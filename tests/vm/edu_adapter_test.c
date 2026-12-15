@@ -101,6 +101,8 @@ static unsigned int host_os_checks,host_irq_checks,thread_state_checks,nano_time
 static bool passed;
 static unsigned int irq_allowed = NV_RS_IRQ_MSI;
 module_param(irq_allowed, uint, 0400);
+bool vm_small_video_heap(void);
+bool vm_small_video_heap(void){return irq_allowed==NV_RS_IRQ_INTX;}
 #define CHECK(x) do { if (!(x)) panic("NV_RS_VM_FAIL line %d",__LINE__); checks++; } while(0)
 #define REGISTER_CHECK(x) do { CHECK(x); gpu_register_checks++; } while(0)
 #define OPERATION_CHECK(x) do { CHECK(x); gpu_operation_checks++; } while(0)

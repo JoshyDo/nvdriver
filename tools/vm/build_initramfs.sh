@@ -211,7 +211,7 @@ for irq_mode in 2 4; do
     if insmod /test.ko irq_allowed=$irq_mode gtt=1 NVreg_GTTsize=1 "$@"; then
         mark NV_RS_VM_MODULE_LOADED_$irq_mode
         # RM API control and device nodes from userspace (tests/vm/rmapi_user_test.c).
-        /rmapi_test || mark NV_RS_VM_RMAPI_FAIL exit $?
+        /rmapi_test "$irq_mode" || mark NV_RS_VM_RMAPI_FAIL exit $?
         if rmmod nv_rs_edu_test; then mark NV_RS_VM_CLEAN_UNLOAD_$irq_mode; else mark NV_RS_VM_UNLOAD_FAIL_$irq_mode; fi
     else
         mark NV_RS_VM_MODULE_FAIL_$irq_mode

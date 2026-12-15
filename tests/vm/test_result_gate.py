@@ -91,11 +91,13 @@ class ResultGate(unittest.TestCase):
                     serial.replace("NV_RS_VM_PAGE_BATCH_PAIR", "missing", 1),
                     serial.replace('"maps":8', '"maps":7', 1),
                     serial.replace('NV_RS_VM_RMAPI_PASS {"checks":462', 'NV_RS_VM_RMAPI_PASS {"checks":461', 1),
+                    serial.replace('NV_RS_VM_RMAPI_PASS {"checks":471', 'NV_RS_VM_RMAPI_PASS {"checks":462', 1),
                 ])
             else:
                 mutations.extend([
                     serial + "\nNV_RS_VM_BATCH_PARTIAL_FAIL\n",
                     serial.replace('NV_RS_VM_RMAPI_PASS {"checks":460', 'NV_RS_VM_RMAPI_PASS {"checks":459', 1),
+                    serial.replace('NV_RS_VM_RMAPI_PASS {"checks":469', 'NV_RS_VM_RMAPI_PASS {"checks":460', 1),
                 ])
             for modified_serial in mutations:
                 self.assertNotEqual(modified_serial, serial)

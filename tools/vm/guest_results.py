@@ -5,7 +5,7 @@ import json
 import re
 
 # Assertions of tests/vm/rmapi_user_test.c.
-RMAPI_USER_CHECKS = 460
+RMAPI_USER_CHECKS = (460, 469)  # No heap (MSI), then GTT spill and VMA lifetime (INTx).
 RMAPI_BATCH_EXTRA_CHECKS = 2
 
 
@@ -106,13 +106,13 @@ def validate_guest_results(results, serial, iommu):
     rmapi = re.findall(r"NV_RS_VM_RMAPI_PASS (\{[^\n]*\})", serial)
     if len(rmapi) != 2:
         errors.append("expected two RM API userspace results")
-    for text in rmapi:
+    for text, checks in zip(rmapi, RMAPI_USER_CHECKS):
         try:
             record = json.loads(text)
         except ValueError:
             errors.append("unreadable RM API userspace result")
             continue
-        expected = {"checks": RMAPI_USER_CHECKS + (RMAPI_BATCH_EXTRA_CHECKS if batch_enabled else 0), "gpus": 1, "gpu_id": 1}
+        expected = {"checks": checks + (RMAPI_BATCH_EXTRA_CHECKS if batch_enabled else 0), "gpus": 1, "gpu_id": 1}
         if record != expected or any(type(value) is not int for value in record.values()):
             errors.append("missing/incomplete RM API userspace checks")
     if "NV_RS_VM_RMAPI_FAIL" in serial:

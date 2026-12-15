@@ -247,7 +247,7 @@ static int root(int fd, uint32_t *handle, uint32_t *status)
     return r == 0 && a.klass == 0x41 && a.root == 0 ? 0 : -1;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     static uint8_t block[16384];
     static uint32_t list[201];
@@ -801,9 +801,33 @@ int main(void)
     words[0] = hvirt; words[1] = 0; words[2] = 0xa5a5a5a5;
     CHECK(control(fd, client, client, 0xd01, words, 12, &status) == 0 && status == 0x1f);
     CHECK(map(fd, client, hdev, hvirt, 0, 0x1000, mfd3, &m2) == 0x56);
-    /* Video memory (0x40): this driver's first open builds no framebuffer heap. */
-    memset(&mem, 0, sizeof mem); mem.owner = client; mem.flags = 0x1c101; mem.attr = 0x18000000; mem.size = 0x280000; mem.alignment = 0x200000;
-    CHECK(make(fd, client, hdev, 0x5c000024, 0x40, &mem) == 0x56);
+    if (argc == 2 && !strcmp(argv[1], "4")) {
+        /* A 64 KiB heap cannot satisfy this request. The VMA keeps the whole
+         * 1 MiB GTT budget charged even after the RM handle is gone. */
+        const uint32_t spill = 0x5c000024;
+        struct memory request = { .owner = client, .size = 0x100000 };
+        mem = request;
+        CHECK(make(fd, client, hdev, spill, 0x40, &mem) == 0);
+        CHECK(map(fd, client, hdev, spill, 0, request.size, fd, &m) == 0x1f);
+        mfd = open(GPU_NODE, O_RDWR | O_CLOEXEC);
+        CHECK(mfd >= 0);
+        CHECK(map(fd, client, hdev, spill, 0, request.size, mfd, &m) == 0);
+        big = mmap(NULL, request.size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+        CHECK(big != MAP_FAILED && close(mfd) == 0);
+        big[request.size - 1] = 0x73;
+        CHECK(unmap(fd, client, hdev, spill, m.address) == 0);
+        f.root = client; f.parent = 0; f.object = spill; f.status = 0xdddddddd;
+        CHECK(ioctl(fd, ESC(0x29, sizeof f), &f) == 0 && f.status == 0);
+        mem = request;
+        CHECK(make(fd, client, hdev, spill, 0x40, &mem) == 0x51);
+        CHECK(big[request.size - 1] == 0x73 && munmap((void *)big, request.size) == 0);
+        mem = request;
+        CHECK(make(fd, client, hdev, spill, 0x40, &mem) == 0);
+    } else {
+        /* No framebuffer heap: spill must not mask NOT_SUPPORTED. */
+        memset(&mem, 0, sizeof mem); mem.owner = client; mem.flags = 0x1c101; mem.attr = 0x18000000; mem.size = 0x280000; mem.alignment = 0x200000;
+        CHECK(make(fd, client, hdev, 0x5c000024, 0x40, &mem) == 0x56);
+    }
     /* The last close of the device node detaches the GPU and frees its devices, and with
      * them the notifier object; its mapping stays readable. */
     CHECK(close(gfd2) == 0);

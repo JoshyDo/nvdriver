@@ -152,7 +152,9 @@ compression-required requests keep their original failure status.
 
 The host regression `gtt_spills_only_relocatable_local_memory_after_exhaustion`
 exercises RM allocation, CPU and GPU mapping dispatch and release with mock backends.
-It does not verify physical DMA or GSP behavior. Existing VRAM allocations stay
+The QEMU EDU guest uses a synthetic 64 KiB heap on the INTx pass. It checks
+`0x0040` spill, GPU-file `mmap`, and release of the 1 MiB charge after `munmap`.
+Neither test verifies NVIDIA hardware or GSP behavior. Existing VRAM allocations stay
 resident; this path does not implement eviction or promotion.
 
 ## NVIDIA Artificial Restrictions Exposed & Unlocked

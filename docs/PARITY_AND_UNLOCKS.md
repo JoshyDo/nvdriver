@@ -141,6 +141,20 @@ Verified live on the same physical **RTX 4060 (`AD107`, `10de:2882`, 115 W board
 
 ---
 
+## Experimental GTT spill (#618)
+
+`gtt=1` lets eligible new `0x0040` allocations use DMA-mapped host pages after
+VRAM allocation fails. It defaults to off. `NVreg_GTTsize` limits these pages
+across GPUs and clients in MiB (0 adds no limit beyond the system-memory budget).
+Aliases and live mappings retain the charge until the backing is destroyed.
+This requires 4 KiB host pages. Fixed, display, explicitly contiguous and
+compression-required requests keep their original failure status.
+
+The host regression `gtt_spills_only_relocatable_local_memory_after_exhaustion`
+exercises RM allocation, CPU and GPU mapping dispatch and release with mock backends.
+It does not verify physical DMA or GSP behavior. Existing VRAM allocations stay
+resident; this path does not implement eviction or promotion.
+
 ## NVIDIA Artificial Restrictions Exposed & Unlocked
 
 Static reverse engineering of NVIDIA's closed-source **580.178.04** kernel binary (`nv-kernel.o_binary`, SHA-256 `5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`) revealed an extensive set of **software-enforced product-tier, architecture-generation, and virtualization restrictions** that intentionally cripple consumer, workstation, and older GPUs independently of hardware capability.

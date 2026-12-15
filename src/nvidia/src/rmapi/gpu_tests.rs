@@ -13938,6 +13938,7 @@ mod pr10_tests {
 
     #[derive(Default)]
     struct TestOs {
+        gtt: bool,
         dma_cleanup_log: Option<DmaCleanupLog>,
         next_token: u64,
         freed_pages: Vec<OsToken>,
@@ -13957,6 +13958,18 @@ mod pr10_tests {
     }
 
     impl OsMemory for TestOs {
+        fn alloc_gtt_pages(
+            &mut self,
+            gpu: u32,
+            count: u64,
+        ) -> Result<OsToken, nv_rs_abi::NvStatus> {
+            if !self.gtt {
+                return Err(status::NO_MEMORY);
+            }
+            assert_eq!(count, 32);
+            self.alloc_pages(gpu, count, 4096, false, 0, -1)
+        }
+
         fn alloc_pages(
             &mut self,
             _: u32,
@@ -16236,6 +16249,125 @@ mod pr10_tests {
             &mut node, &mut os, &mut eng, who1, cl1, dev1, 0x7001, 0x4003,
         );
         assert_eq!(va3, va1);
+    }
+
+    #[test]
+    fn gtt_spills_only_relocatable_local_memory_after_exhaustion() {
+        let mut node = Box::new(Node::new());
+        let mut g = ga106(0, 0x1073);
+        g.facts.as_mut().unwrap().video = Some(VideoRegion {
+            base: 0x1000_0000,
+            last: 0x1000_ffff,
+        });
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(74, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        for (enabled, kind, flags, attr, attr2, expected) in [
+            (false, 0, 0, 0, 0, status::NO_MEMORY),
+            (true, 8, 0, 0, 0, status::NO_MEMORY),
+            (true, 0, memory::FLAG_FIXED, 0, 0, status::INVALID_STATE),
+            (true, 0, 0, 2 << 27, 0, status::NO_MEMORY),
+            (true, 0, 0, 1 << 12, 0, status::NO_MEMORY),
+            (true, 0, 0, 0, 1 << 16, status::NO_MEMORY),
+            (true, 0, 0, 0, 1 << 18, status::NO_MEMORY),
+            (true, 0, 0, 0, 0, status::OK),
+        ] {
+            os.gtt = enabled;
+            let mut p = [0u8; memory::PARAMS];
+            p[0..4].copy_from_slice(&1u32.to_le_bytes());
+            p[4..8].copy_from_slice(&u32::to_le_bytes(kind));
+            p[8..12].copy_from_slice(&flags.to_le_bytes());
+            p[24..28].copy_from_slice(&u32::to_le_bytes(attr));
+            p[28..32].copy_from_slice(&u32::to_le_bytes(attr2));
+            p[64..72].copy_from_slice(&0x2_0000u64.to_le_bytes());
+            p[80..88].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+            let original = p;
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    dev,
+                    0x4101,
+                    memory::CLASS_VIDEO,
+                    &mut p
+                ),
+                expected.0
+            );
+            if expected != status::OK {
+                assert_eq!(p, original);
+                assert!(node.classes.memory.find(cl, 0x4101).is_none());
+            }
+        }
+        let obj = node.classes.memory.find(cl, 0x4101).unwrap();
+        assert!(matches!(
+            obj.backing,
+            Backing::System {
+                pages: 0x1000_0001,
+                contiguous: false,
+                ..
+            }
+        ));
+        assert_eq!(obj.size, 0x2_0000);
+        let mut cpu = [0u8; 0x38];
+        cpu[..4].copy_from_slice(&cl.to_le_bytes());
+        cpu[4..8].copy_from_slice(&dev.to_le_bytes());
+        cpu[8..12].copy_from_slice(&0x4101u32.to_le_bytes());
+        cpu[24..32].copy_from_slice(&obj.size.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_MAP_MEMORY,
+                &mut cpu,
+                &mut []
+            ),
+            0
+        );
+        assert_eq!(os.user_maps[0].0, 0x1000_0001);
+
+        let mut va = [0u8; 24];
+        va[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x70f2, 0x70, &mut va),
+            0
+        );
+        let mut dma = [0u8; 0x40];
+        dma[..8].copy_from_slice(&cpu[..8]);
+        dma[8..12].copy_from_slice(&0x70f2u32.to_le_bytes());
+        dma[12..16].copy_from_slice(&0x4101u32.to_le_bytes());
+        dma[24..32].copy_from_slice(&0x2_0000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut dma, &mut []),
+            0
+        );
+        assert_eq!(eng.sysmem_maps.last().unwrap().4, 0x06);
+        let mut f = [0u8; 16];
+        f[..4].copy_from_slice(&cl.to_le_bytes());
+        f[4..8].copy_from_slice(&dev.to_le_bytes());
+        f[8..12].copy_from_slice(&0x4101u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut f,
+                &mut []
+            ),
+            0
+        );
+        assert_eq!(os.freed_pages, [0x1000_0001]);
     }
 
     #[test]

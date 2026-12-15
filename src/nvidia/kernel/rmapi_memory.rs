@@ -25,6 +25,7 @@ use crate::kernel_vec::{AutoKernelVec, KernelVec};
 
 unsafe extern "C" {
     fn nv_rs_rmapi_gp104_ce_config(gpu: u32, value: *mut u32) -> bool;
+    fn nv_rs_rmapi_os_alloc_gtt(gpu_id: u32, count: u64, token: *mut u64) -> u32;
     fn nv_rs_rmapi_os_alloc_pages(
         count: u64,
         page: u64,
@@ -447,6 +448,15 @@ impl OsMemory for KernelOs {
     fn gp104_ce_config(&mut self, gpu: u32) -> Option<u32> {
         let mut value = 0;
         unsafe { nv_rs_rmapi_gp104_ce_config(gpu, &mut value) }.then_some(value)
+    }
+
+    fn alloc_gtt_pages(&mut self, gpu: u32, count: u64) -> Result<OsToken, NvStatus> {
+        let mut token = 0;
+        // SAFETY: the out pointer is a live local; the caller holds the node mutex.
+        match unsafe { nv_rs_rmapi_os_alloc_gtt(gpu, count, &mut token) } {
+            0 => Ok(token),
+            error => Err(NvStatus(error)),
+        }
     }
 
     /// One zeroed kernel page per 4 KiB page. Big and huge granules and contiguous runs of

@@ -208,7 +208,7 @@ for irq_mode in 2 4; do
     else
         set -- NVreg_EnableMSI=1 'NVreg_RegistryDwordsPerDevice=pci=0000:00:01.0;EnableMSI=0'
     fi
-    if insmod /test.ko irq_allowed=$irq_mode "$@"; then
+    if insmod /test.ko irq_allowed=$irq_mode gtt=1 NVreg_GTTsize=1 "$@"; then
         mark NV_RS_VM_MODULE_LOADED_$irq_mode
         # RM API control and device nodes from userspace (tests/vm/rmapi_user_test.c).
         /rmapi_test || mark NV_RS_VM_RMAPI_FAIL exit $?

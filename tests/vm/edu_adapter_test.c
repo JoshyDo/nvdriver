@@ -384,6 +384,7 @@ static int rmapi_read32(void *cookie,u64 offset,u32 *value)
  * get one IOVA range, in order; without one each page's DMA address is its own physical address. An allocation that
  * is not cached (cache type 1 or 2) has an uncached (UC-) kernel mapping until it is freed (nv_set_memory_type). */
 u32 nv_rs_rmapi_os_alloc_pages(u64 count,u64 page,bool contiguous,u32 cache,u64 *token);
+u32 nv_rs_rmapi_os_alloc_gtt(u32 gpu_id,u64 count,u64 *token);
 void nv_rs_rmapi_os_free_pages(u64 token);
 u32 nv_rs_rmapi_os_page_phys(u64 token,u64 page_index,u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id,u64 token,u64 page_index,u64 *dma_out);
@@ -423,6 +424,24 @@ static bool rmapi_page_cache_is(u64 phys,bool uncached)
 {
  return rmapi_pte_cache_is((unsigned long)page_address(pfn_to_page(phys>>PAGE_SHIFT)),uncached?_PAGE_CACHE_MODE_UC_MINUS:_PAGE_CACHE_MODE_WB);
 }
+/* The guest sets a 1 MiB cap. Cross multiple DMA batches and exhaust it across two records. */
+static int rmapi_gtt_check(u32 gpu_id)
+{
+ const u64 half=0x80000/PAGE_SIZE;
+ u64 first=0,second=0,extra=0,dma;
+ int e=0;
+ if(nv_rs_rmapi_os_alloc_gtt(gpu_id,half,&first)||
+    nv_rs_rmapi_os_alloc_gtt(gpu_id,half,&second))e=-ENOMEM;
+ if(!e&&nv_rs_rmapi_os_page_dma(gpu_id,second,half-1,&dma))e=-EIO;
+ if(!e&&nv_rs_rmapi_os_alloc_gtt(gpu_id,1,&extra)!=0x51)e=-EINVAL;
+ if(first)nv_rs_rmapi_os_free_pages(first);
+ if(!e&&nv_rs_rmapi_os_alloc_gtt(gpu_id,half,&extra))e=-ENOMEM;
+ if(extra)nv_rs_rmapi_os_free_pages(extra);
+ if(second)nv_rs_rmapi_os_free_pages(second);
+ if(e)pr_err("NV_RS_VM_FAIL rmapi GTT cap and release: %d\n",e);
+ else pr_info("rmapi GTT DMA, cap and release passed\n");
+ return e;
+}
 static int rmapi_sysmem_check(struct pci_dev *pdev,u32 cache)
 {
  struct iommu_domain *domain=iommu_get_domain_for_dev(&pdev->dev);
@@ -444,6 +463,7 @@ static int rmapi_sysmem_check(struct pci_dev *pdev,u32 cache)
  if(e)pr_err("NV_RS_VM_FAIL rmapi system memory (cache type %u): %d\n",cache,e);
  if(!e)e=rmapi_dma_batch_check(gpu_id,translated,false,cache);
  if(!e)e=rmapi_dma_batch_check(gpu_id,translated,true,cache);
+ if(!e&&!cache)e=rmapi_gtt_check(gpu_id);
  return e;
 }
 /* Pinned user pages (class 0x71) of anonymous memory, pinned under the mmap lock as os_lock_user_pages does: the

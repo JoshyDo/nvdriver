@@ -161,8 +161,8 @@ existing VRAM allocations stay resident.
 active GV100 with only the scrub copy channel tracked. On VRAM exhaustion,
 RM tries one unmapped, unaliased victim across clients and retries the grant
 once after a completed copy to coherent host memory. Before the first GPU map,
-the last displaced grant can return to its original extent if still free.
-CPU mappings, exports and aliases cancel that opportunity. Active mappings
+each tracked displaced grant can return to its original extent if still free.
+CPU mappings, exports and aliases cancel only that grant's opportunity. Active mappings
 are not migrated. Neither copy direction has been verified on hardware.
 
 `eviction_holds_both_endpoints_across_handle_close_until_retired` checks that

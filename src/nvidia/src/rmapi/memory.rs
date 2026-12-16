@@ -3164,8 +3164,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     // Zero disables tracking. Only explicitly admitted local grants have nonzero stamps.
     video_clock: u64,
     video_use: DynVec<u64, A>,
-    // shortcut: remember only the last displacement until its first exposure.
-    promotion: Option<(usize, OsToken, Backing)>,
+    // Only displaced grants that have never been exposed through their host token.
+    promotions: DynVec<(usize, OsToken, Backing), A>,
     /// Per-`objects`-slot count of live `dma_mappings` referencing that object (as `dma` or
     /// `memory`), allowing `remove()` to skip scanning `dma_mappings` when zero.
     dma_refs: DynVec<u32, A>,
@@ -3371,7 +3371,7 @@ impl<A: RmAlloc> Table<A> {
             object_ids: ObjectIdentities::new(),
             video_clock: 0,
             video_use: DynVec::new(),
-            promotion: None,
+            promotions: DynVec::new(),
             dma_refs: DynVec::new(),
             dma_refs_disabled: false,
             virt_stamps: DynVec::new(),
@@ -3814,10 +3814,8 @@ impl<A: RmAlloc> Table<A> {
 
     fn video_cache_on_add(&mut self, gpu: u32, backing: Backing) {
         // A system alias, export or CPU pin may outlive its RM handle.
-        if let Backing::System { pages, .. } = backing
-            && self.promotion.is_some_and(|(_, token, _)| token == pages)
-        {
-            self.promotion = None;
+        if let Backing::System { pages, .. } = backing {
+            self.forget_promotion(|_, token| token == pages);
         }
         if !self.video_cache_valid || self.video_cache_gpu != gpu {
             return;
@@ -4153,7 +4151,8 @@ impl<A: RmAlloc> Table<A> {
             ..source
         });
         if let Backing::System { pages, .. } = target {
-            self.promotion = Some((slot, pages, source.backing));
+            // Metadata OOM leaves this grant in system RAM; the copy already succeeded.
+            let _ = self.promotions.try_push((slot, pages, source.backing));
             self.video_use[slot] = 0;
         } else {
             self.video_use[slot] = 1;
@@ -4171,7 +4170,8 @@ impl<A: RmAlloc> Table<A> {
         source: Object,
         heap: VideoRegion,
     ) -> Option<Backing> {
-        let (slot, token, target) = self.promotion?;
+        let slot = self.obj_slot(source.client, source.handle)?;
+        let &(_, token, target) = self.promotions.iter().find(|&&(i, ..)| i == slot)?;
         let Backing::Video { offset, bytes, .. } = target else {
             return None;
         };
@@ -4228,10 +4228,20 @@ impl<A: RmAlloc> Table<A> {
         self.touch_video(slot);
     }
 
-    fn touch_video(&mut self, slot: usize) {
-        if self.promotion.is_some_and(|(index, ..)| index == slot) {
-            self.promotion = None;
+    fn forget_promotion(&mut self, matches: impl Fn(usize, OsToken) -> bool) {
+        if let Some(i) = self
+            .promotions
+            .iter()
+            .position(|&(slot, token, _)| matches(slot, token))
+        {
+            let last = self.promotions.len() - 1;
+            self.promotions[i] = self.promotions[last];
+            self.promotions.pop();
         }
+    }
+
+    fn touch_video(&mut self, slot: usize) {
+        self.forget_promotion(|i, _| i == slot);
         if slot < self.video_use.len() && self.video_use[slot] != 0 {
             self.video_clock = self.video_clock.saturating_add(1);
             self.video_use[slot] = self.video_clock;
@@ -6967,6 +6977,7 @@ impl<A: RmAlloc> Table<A> {
         }
         let slot = obj_slot?;
         let removed = self.objects.clear_slot(slot)?;
+        self.forget_promotion(|i, _| i == slot);
         self.obj_index.remove(client, handle, slot);
         if let Some((k0, k1)) = backing_index_key(removed.gpu, removed.backing) {
             self.backing_index.remove(k0, k1, slot);
@@ -8552,53 +8563,131 @@ mod tests {
         block
     }
 
-    #[test]
-    fn eviction_tracks_clients_and_rejects_overlaps_and_stale_slots() {
-        let mut table: Table = Table::new();
-        let input = make_video_block(0x4000, 0, 0, 0);
-        let video = |offset, bytes| Backing::Video {
+    fn eviction_video(offset: u64, bytes: u64) -> Backing {
+        Backing::Video {
             offset,
             bytes,
             page: PAGE_4K,
             pte_kind: 0,
             scatter_id: 0,
-        };
+        }
+    }
+
+    fn tracked_eviction_pair() -> (Table, Object, Object) {
+        let mut table: Table = Table::new();
+        let input = make_video_block(0x4000, 0, 0, 0);
         let a = Object {
             client: 1,
             handle: 10,
             gpu: 7,
             size: 0x4000,
-            backing: video(0x4000, 0x4000),
+            backing: eviction_video(0x4000, 0x4000),
             p2p: 0,
             device_read_only: false,
             duped: false,
         };
         let b = Object {
             client: 2,
-            backing: video(0x8000, 0x4000),
+            backing: eviction_video(0x8000, 0x4000),
             ..a
-        };
-        let pick = |t: &mut Table| {
-            t.select_eviction_victim(&crate::rmapi::channel::NoEngine, 7, |_| false)
-                .unwrap()
         };
         table.insert(a).unwrap();
         table.track_video(1, 10, &input, false);
-        assert_eq!(pick(&mut table), None);
+        assert_eq!(
+            table.select_eviction_victim(&crate::rmapi::channel::NoEngine, a.gpu, |_| false),
+            Ok(None)
+        );
         table.enable_eviction_tracking();
         table.track_video(1, 10, &input, false);
         table.insert(b).unwrap();
         table.track_video(2, 10, &input, false);
+        (table, a, b)
+    }
+
+    fn displaced_pair() -> (Table, Object, Object) {
+        let (mut table, a, b) = tracked_eviction_pair();
+        for obj in [a, b] {
+            let host = System::gtt(obj.size).backing(u64::from(obj.client), 0, true);
+            table.commit_eviction(obj, host).unwrap();
+        }
+        (table, a, b)
+    }
+
+    fn return_target(table: &mut Table, host: Object) -> Option<Backing> {
+        table.promotion_target(
+            &crate::rmapi::channel::NoEngine,
+            host,
+            VideoRegion {
+                base: 0,
+                last: 0xffff,
+            },
+        )
+    }
+
+    #[test]
+    fn eviction_promotes_independent_clients_in_displacement_order() {
+        let (mut table, a, b) = displaced_pair();
+        for obj in [a, b] {
+            let host = table.find(obj.client, obj.handle).unwrap();
+            assert_eq!(return_target(&mut table, host), Some(obj.backing));
+            table.commit_eviction(host, obj.backing).unwrap();
+        }
+        assert!(table.promotions.is_empty());
+    }
+
+    #[test]
+    fn eviction_cancels_only_the_exposed_or_reused_grant() {
+        for case in ["alias", "export", "dma", "reuse"] {
+            let (mut table, a, b) = displaced_pair();
+            let host = table.find(a.client, a.handle).unwrap();
+            let other = table.find(b.client, b.handle).unwrap();
+            match case {
+                "alias" => {
+                    let alias = Object {
+                        handle: 11,
+                        duped: true,
+                        ..host
+                    };
+                    table.insert(alias).unwrap();
+                    assert_eq!(table.remove(alias.client, alias.handle), Some(alias));
+                }
+                "export" => {
+                    assert!(table.pin_export(a.gpu, host.backing));
+                    table.unpin_export(a.gpu, host.backing);
+                }
+                "dma" => {
+                    assert!(table.record_dma_va(a.client, 3, 4, a.handle, 0x10000, a.size, true));
+                    table
+                        .take_dma_va(a.client, 3, 4, a.handle, 0x10000, 0)
+                        .unwrap();
+                }
+                _ => {
+                    assert_eq!(table.remove(a.client, a.handle), Some(host));
+                    table.insert(host).unwrap();
+                }
+            }
+            assert_eq!(return_target(&mut table, host), None, "{case}");
+            assert_eq!(return_target(&mut table, other), Some(b.backing), "{case}");
+        }
+    }
+
+    #[test]
+    fn eviction_tracks_clients_and_rejects_overlaps_and_stale_slots() {
+        let (mut table, a, b) = tracked_eviction_pair();
+        let pick = |t: &mut Table| {
+            t.select_eviction_victim(&crate::rmapi::channel::NoEngine, 7, |_| false)
+                .unwrap()
+        };
         assert_eq!(pick(&mut table), Some(a));
         assert!(table.record_dma_va(1, 3, 4, 10, 0x10000, 0x4000, true));
         assert_eq!(pick(&mut table), Some(b));
         assert_eq!(table.take_dma_va(1, 3, 4, 10, 0x10000, 0), Ok(Some(0x4000)));
         assert_eq!(pick(&mut table), Some(b));
-        let partial = video(0x9000, 0x1000);
+        let partial = eviction_video(0x9000, 0x1000);
         assert!(table.pin_export(7, partial));
         assert_eq!(pick(&mut table), Some(a));
         let slot = table.reserve_cpu_map_pin().unwrap();
-        table.commit_cpu_map_pin(slot, 42, 7, video(0, 0xc000));
+        table.commit_cpu_map_pin(slot, 42, 7, eviction_video(0, 0xc000));
         table.unpin_export(7, partial);
         assert_eq!(pick(&mut table), None);
         table.release_cpu_map_pins(42);

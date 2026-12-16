@@ -685,7 +685,7 @@ struct nv_rs_extent {
     u64 last;
 };
 extern int nv_rs_file_map_insert_alloc(u64 owner, void *alloc_ptr, u64 page_index,
-                                       u32 protection, u32 caching);
+                                       u32 protection, u32 caching, u64 area_size);
 extern int nv_rs_file_map_insert_io(u64 owner, u64 io_phys, u64 io_bytes,
                                     u32 protection, u32 caching);
 extern int nv_rs_file_map_insert_io_scatter(u64 owner, void *scatter_ptr, u64 io_bytes,
@@ -3169,7 +3169,7 @@ u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 desc
 void nv_rs_rmapi_os_unmap_pascal_userd(u64 cookie);
 bool nv_rs_rmapi_userd_block_available(u32 gpu_id, u32 block, u64 owner);
 u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 page_index,
-                               u32 caching);
+                               u32 caching, u64 area_size);
 u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_only,
                                 s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descriptor, u64 *address);
@@ -8810,7 +8810,7 @@ static bool nv_rs_rmapi_context_on_gpu(const struct nv_rs_rmapi_file *context, u
  * a file takes one context for its lifetime (STATE_IN_USE). The file is only looked at
  * here; fput of a user task defers the final release, which takes nv_rs_rmapi_lock. */
 u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 page_index,
-                               u32 caching)
+                               u32 caching, u64 area_size)
 {
     struct nv_rs_rmapi_alloc *alloc;
     struct nv_rs_rmapi_file *context;
@@ -8821,6 +8821,8 @@ u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 pa
     context = target->private_data;
     if (!context || (target->f_op != &nv_rs_rmapi_operations && !nv_rs_is_gpu_file(target))) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
+    } else if (nv_rs_is_gpu_file(target) && nv_rs_dyn_bar1_file_busy(context)) {
+        status = NV_RS_STATUS_STATE_IN_USE;
     } else {
         struct nv_rs_rmapi_alloc *retained = NULL;
         int rc = 0;
@@ -8841,7 +8843,7 @@ u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 pa
                 status = NV_RS_STATUS_INVALID_ARGUMENT;
             } else {
                 rc = nv_rs_file_map_insert_alloc(context->owner, retained, page_index,
-                                                 protection, caching);
+                                                 protection, caching, area_size);
                 mutex_unlock(&nv_rs_rmapi_alloc_lock);
                 if (rc == 1) {
                     nv_rs_rmapi_alloc_put(retained);
@@ -11741,7 +11743,8 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
     struct nv_rs_file_map_record mapping;
     struct nv_rs_rmapi_alloc *alloc;
     unsigned long address = vma->vm_start;
-    u64 pages = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;
+    unsigned long size = vma->vm_end - vma->vm_start;
+    u64 pages = size >> PAGE_SHIFT;
     bool has_map;
     int dyn_rc;
 
@@ -11778,7 +11781,6 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
     if (!has_map)
         return -EINVAL;
     if (mapping.is_io) {
-        unsigned long size = vma->vm_end - vma->vm_start;
         struct nv_rs_pci *pci = NULL;
         struct pci_dev *pdev = NULL;
         struct device *plat_dev = NULL;
@@ -11851,7 +11853,8 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         return rc;
     }
     alloc = (struct nv_rs_rmapi_alloc *)mapping.alloc_ptr;
-    if (!alloc || alloc->external_dma || mapping.page_index + pages > alloc->count)
+    if (!alloc || alloc->external_dma || mapping.page_index + pages > alloc->count ||
+        (alloc->gtt_backing && size > mapping.io_bytes))
         return -ERANGE;
     if (!(mapping.protection & 2)) {
         nv_rs_vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);

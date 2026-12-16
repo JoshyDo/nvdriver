@@ -14103,6 +14103,7 @@ mod pr10_tests {
     struct TestOs {
         gtt: bool,
         fail_dma_at: Option<u64>,
+        needs_sync: bool,
         dma_cleanup_log: Option<DmaCleanupLog>,
         next_token: u64,
         freed_pages: Vec<OsToken>,
@@ -14129,6 +14130,9 @@ mod pr10_tests {
             Ok(0x1_0000_0000 + index * 8192)
         }
 
+        fn gtt_coherent(&self, _: u32, _: OsToken) -> bool {
+            !self.needs_sync
+        }
         fn alloc_gtt_pages(
             &mut self,
             gpu: u32,
@@ -14331,19 +14335,26 @@ mod pr10_tests {
             path: CopyPath<'_>,
             _: &dyn RunlistOwner,
         ) -> ScrubCeOutcome {
-            let CopyPath::Evict { pages, .. } = path else {
+            let (CopyPath::Evict { pages, .. } | CopyPath::Promote { pages, .. }) = path else {
                 panic!()
             };
             assert_eq!(pages.len(), 32);
             assert_eq!(pages[31], 0x1_0003_e000);
             self.eviction.take().unwrap()
         }
-        fn eviction_retired(&mut self, _: u32) -> bool {
+        fn eviction_retired(&mut self, _: u32, _: &dyn RunlistOwner) -> bool {
             self.retired
         }
     }
 
     impl Engine for TestEngine {
+        fn eviction_engine(
+            &mut self,
+            _: u32,
+        ) -> Option<&mut dyn crate::rmapi::gpu::EvictionEngine> {
+            self.eviction.as_ref()?;
+            Some(self)
+        }
         fn present(&self, _: u32) -> bool {
             self.space_active
         }
@@ -16497,7 +16508,7 @@ mod pr10_tests {
         assert_eq!(st, 0);
         let mut eng = TestEngine::active();
         let mut os = TestOs::default();
-        node.classes.memory.enable_eviction_tracking();
+        eng.eviction = Some(ScrubCeOutcome::Done);
         for (h, attr) in [(0x4101, 2u32 << 27), (0x4102, 0)] {
             let mut p = [0u8; memory::PARAMS];
             p[..4].copy_from_slice(&1u32.to_le_bytes());
@@ -16522,6 +16533,134 @@ mod pr10_tests {
         assert_eq!(entry.gpu, gpu);
         os.gtt = true;
         (node, os, eng, entry, dev)
+    }
+
+    #[test]
+    fn eviction_reclaims_original_extent_on_first_gpu_map() {
+        let (mut node, mut os, mut eng, source, dev) = eviction_fixture(v100(0));
+        let who = caller(74, false, 1);
+        let cl = source.client;
+        let mut va = [0u8; 24];
+        va[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x70f2, 0x70, &mut va),
+            0
+        );
+        assert_eq!(
+            node.classes.evict_one(&mut os, &mut eng, source.gpu),
+            Ok(true)
+        );
+        eng.eviction = Some(ScrubCeOutcome::Done);
+        let mut dma = [0u8; 0x40];
+        dma[..4].copy_from_slice(&cl.to_le_bytes());
+        dma[4..8].copy_from_slice(&dev.to_le_bytes());
+        dma[8..12].copy_from_slice(&0x70f2u32.to_le_bytes());
+        dma[12..16].copy_from_slice(&source.handle.to_le_bytes());
+        dma[24..32].copy_from_slice(&source.size.to_le_bytes());
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut dma, &mut []),
+            0
+        );
+        assert_eq!(node.classes.memory.find(cl, source.handle), Some(source));
+        assert!(eng.sysmem_maps.is_empty());
+        assert_eq!(os.freed_pages, [0x1000_0001]);
+    }
+
+    #[test]
+    fn eviction_pending_promotion_reserves_vram_until_retirement() {
+        let (mut node, mut os, mut eng, source, _) = eviction_fixture(v100(0));
+        let gpu = source.gpu;
+        let heap = node.gpus.facts(gpu).unwrap().video.unwrap();
+        let classes = &mut node.classes;
+        assert_eq!(classes.evict_one(&mut os, &mut eng, gpu), Ok(true));
+        let displaced = classes.memory.find(source.client, source.handle).unwrap();
+        eng.eviction = Some(ScrubCeOutcome::RetirePending { submitted: true });
+        assert_eq!(
+            classes.promote_before_map(&mut os, &mut eng, displaced, heap),
+            None
+        );
+        assert!(eng.eviction.is_none());
+        assert!(classes.memory.has_backing_ref(gpu, source.backing));
+        assert_eq!(
+            classes.retire_all_evictions(&mut os, &mut eng),
+            Err(status::BUSY_RETRY)
+        );
+        eng.retired = true;
+        assert_eq!(classes.retire_all_evictions(&mut os, &mut eng), Ok(()));
+        assert!(!classes.memory.has_backing_ref(gpu, source.backing));
+        assert_eq!(
+            classes.memory.find(source.client, source.handle),
+            Some(displaced)
+        );
+        assert!(os.freed_pages.is_empty());
+    }
+
+    #[test]
+    fn eviction_rejects_noncoherent_dma_before_submission() {
+        let (mut node, mut os, mut eng, source, _) = eviction_fixture(v100(0));
+        os.needs_sync = true;
+        assert_eq!(
+            node.classes.evict_one(&mut os, &mut eng, source.gpu),
+            Err(status::NOT_SUPPORTED)
+        );
+        assert!(eng.eviction.is_some());
+        assert_eq!(os.freed_pages, [0x1000_0001]);
+        assert_eq!(
+            node.classes.memory.find(source.client, source.handle),
+            Some(source)
+        );
+    }
+
+    #[test]
+    fn eviction_retries_local_grant_under_pressure() {
+        let (mut node, mut os, mut eng, source, dev) = eviction_fixture(v100(0));
+        let mut p = [0u8; memory::PARAMS];
+        p[..4].copy_from_slice(&1u32.to_le_bytes());
+        p[64..72].copy_from_slice(&0xe0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                caller(74, false, 1),
+                source.client,
+                dev,
+                0x4103,
+                memory::CLASS_VIDEO,
+                &mut p
+            ),
+            0
+        );
+        assert!(eng.eviction.is_none());
+        assert!(matches!(
+            node.classes
+                .memory
+                .find(source.client, source.handle)
+                .unwrap()
+                .backing,
+            Backing::System { .. }
+        ));
+        assert!(matches!(
+            node.classes
+                .memory
+                .find(source.client, 0x4103)
+                .unwrap()
+                .backing,
+            Backing::Video { .. }
+        ));
+        let displaced = node
+            .classes
+            .memory
+            .find(source.client, source.handle)
+            .unwrap();
+        let heap = node.gpus.facts(source.gpu).unwrap().video.unwrap();
+        eng.eviction = Some(ScrubCeOutcome::Done);
+        assert_eq!(
+            node.classes
+                .promote_before_map(&mut os, &mut eng, displaced, heap),
+            None
+        );
+        assert!(eng.eviction.is_some());
     }
 
     #[test]
@@ -16600,6 +16739,10 @@ mod pr10_tests {
             assert_eq!(eng.async_scrubs.is_empty(), submitted);
             if submitted {
                 assert_eq!(
+                    classes.retire_all_evictions(&mut os, &mut eng),
+                    Err(status::BUSY_RETRY)
+                );
+                assert_eq!(
                     classes.evict_one(&mut os, &mut eng, gpu),
                     Err(status::BUSY_RETRY)
                 );
@@ -16608,7 +16751,7 @@ mod pr10_tests {
             }
             eng.retired = true;
             for _ in 0..2 {
-                assert_eq!(classes.retire_eviction(&mut os, &mut eng, gpu), Ok(()));
+                assert_eq!(classes.retire_all_evictions(&mut os, &mut eng), Ok(()));
             }
             assert_eq!(os.freed_pages, [0x1000_0001]);
             assert_eq!(eng.async_scrubs.len(), 1);

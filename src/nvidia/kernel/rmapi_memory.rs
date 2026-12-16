@@ -26,6 +26,7 @@ use crate::kernel_vec::{AutoKernelVec, KernelVec};
 unsafe extern "C" {
     fn nv_rs_rmapi_gp104_ce_config(gpu: u32, value: *mut u32) -> bool;
     fn nv_rs_rmapi_os_alloc_gtt(gpu_id: u32, count: u64, token: *mut u64) -> u32;
+    fn nv_rs_rmapi_gtt_coherent(gpu_id: u32, token: u64) -> bool;
     fn nv_rs_rmapi_os_alloc_pages(
         count: u64,
         page: u64,
@@ -473,6 +474,10 @@ impl OsMemory for KernelOs {
     fn gp104_ce_config(&mut self, gpu: u32) -> Option<u32> {
         let mut value = 0;
         unsafe { nv_rs_rmapi_gp104_ce_config(gpu, &mut value) }.then_some(value)
+    }
+
+    fn gtt_coherent(&self, gpu: u32, pages: OsToken) -> bool {
+        unsafe { nv_rs_rmapi_gtt_coherent(gpu, pages) }
     }
 
     fn alloc_gtt_pages(&mut self, gpu: u32, count: u64) -> Result<OsToken, NvStatus> {

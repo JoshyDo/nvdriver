@@ -1523,6 +1523,7 @@ pub struct LiveEngine {
     pub used_runlists: u32,
     pub tracked_tsgs: KernelVec<TsgTrack>,
     pub tracked_channels: KernelVec<u32>,
+    channel_tracking_failed: bool,
     /// Storm-guarded PGRAPH-only (`0x1000`) IRQ servicer (armed only when `live_pci_irq=1`).
     pub irq_servicer: StormGuardedServicer,
     pub irq_armed: bool,
@@ -1779,6 +1780,7 @@ impl LiveEngine {
             used_runlists: 0,
             tracked_tsgs: KernelVec::new(),
             tracked_channels: KernelVec::new(),
+            channel_tracking_failed: false,
             irq_servicer: StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH),
             irq_armed: false,
             irq_handle: core::ptr::null_mut(),
@@ -1842,7 +1844,7 @@ impl LiveEngine {
 
     fn record_channel(&mut self, channel: u32) {
         if !self.tracked_channels.as_slice().contains(&channel) {
-            let _ = self.tracked_channels.push(channel);
+            self.channel_tracking_failed |= self.tracked_channels.push(channel).is_none();
         }
     }
 
@@ -12911,7 +12913,75 @@ impl LiveEnginePool {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+impl LiveEnginePool {
+    fn eviction_ready(&self, gpu: u32) -> bool {
+        // The node lock serializes RM, not submissions from already bound channels.
+        self.by_gpu(gpu).is_some_and(|e| {
+            e.arch_mode == EngineArchMode::VoltaGv100
+                && !e.pci.is_null()
+                && e.scrub_ce.active
+                && !e.ce_topo_hw_dirty
+                && !e.ce_topo_switch_pending
+                && e.used_runlists == 1 << SCRUB_RUNLIST
+                && matches!(e.tracked_channels.as_slice(), [id] if *id == u32::from(SCRUB_CHID))
+        }) && self.engines.iter().all(|e| {
+            !e.channel_tracking_failed
+                && !e.pt_quiescence_unconfirmed()
+                && ((e.active && e.gpu_id == gpu)
+                    || (!e.active && e.used_runlists == 0 && e.tracked_channels.is_empty()))
+        })
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl nv_rs_core::rmapi::gpu::EvictionEngine for LiveEnginePool {
+    fn hardware_pinned(&self, source: &nv_rs_core::rmapi::memory::Object) -> bool {
+        let nv_rs_core::rmapi::memory::Backing::Video { offset, bytes, .. } = source.backing else {
+            return true;
+        };
+        offset
+            .checked_add(bytes)
+            .is_none_or(|end| crate::uvm_interface_ffi::fb_pinned(self, source.gpu, offset..end))
+    }
+
+    fn copy_eviction(
+        &mut self,
+        gpu: u32,
+        path: CopyPath<'_>,
+        runlists: &dyn RunlistOwner,
+    ) -> ScrubCeOutcome {
+        if !self.eviction_ready(gpu) {
+            return ScrubCeOutcome::Unavailable;
+        }
+        self.by_gpu_mut(gpu)
+            .map_or(ScrubCeOutcome::Unavailable, |e| {
+                e.scrub_ce_transfer(path, runlists)
+            })
+    }
+
+    fn eviction_retired(&mut self, gpu: u32, runlists: &dyn RunlistOwner) -> bool {
+        self.by_gpu_mut(gpu)
+            .is_some_and(|e| !e.scrub_ce.retire_pending || e.stop_scrub_ce(runlists))
+    }
+}
+
 impl Engine for LiveEnginePool {
+    #[cfg(not(nv_rs_edu_guest))]
+    fn eviction_engine(
+        &mut self,
+        gpu: u32,
+    ) -> Option<&mut dyn nv_rs_core::rmapi::gpu::EvictionEngine> {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_gtt_evict_enabled() -> bool;
+        }
+        if unsafe { nv_rs_rmapi_gtt_evict_enabled() } && self.eviction_ready(gpu) {
+            Some(self)
+        } else {
+            None
+        }
+    }
+
     fn present(&self, gpu: u32) -> bool {
         self.by_gpu(gpu).is_some()
     }
@@ -13898,6 +13968,29 @@ mod tests {
     use super::*;
     use core::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn eviction_requires_exclusive_scrub_channel() {
+        let mut pool = LiveEnginePool::new();
+        let e = &mut pool.engines[0];
+        e.active = true;
+        e.gpu_id = 7;
+        e.pci = core::ptr::dangling_mut();
+        e.arch_mode = EngineArchMode::VoltaGv100;
+        e.scrub_ce.active = true;
+        e.used_runlists = 1 << SCRUB_RUNLIST;
+        e.record_channel(u32::from(SCRUB_CHID));
+        assert!(pool.eviction_ready(7));
+        assert!(!pool.eviction_ready(8));
+        pool.engines[1].active = true;
+        assert!(!pool.eviction_ready(7));
+        pool.engines[1].active = false;
+        pool.engines[0].channel_tracking_failed = true;
+        assert!(!pool.eviction_ready(7));
+        pool.engines[0].channel_tracking_failed = false;
+        pool.engines[0].record_channel(1);
+        assert!(!pool.eviction_ready(7));
+    }
 
     fn test_gv100_bar2_plan() -> nv_rs_core::mmu::bar2_setup::Plan {
         nv_rs_core::mmu::bar2_setup::Plan::new(nv_rs_core::mmu::bar2_setup::Inputs {

@@ -3649,6 +3649,15 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
+                if node
+                    .classes
+                    .retire_eviction(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id)
+                    .is_err()
+                {
+                    nv_rs_rmapi_node_unlock();
+                    nv_rs_rm_api_lock();
+                    return Err(-5);
+                }
                 node.classes.channels.clear_deferred_instances(gpu_id);
                 node.recover_mem_mapper_map_pins(
                     &mut KernelOs,
@@ -7920,7 +7929,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             nv_rs_rmapi_drain_uvm_unpins();
             #[cfg(not(nv_rs_edu_guest))]
             {
-                if !(&mut *ptr::addr_of_mut!(LIVE_ENGINES)).shutdown_quiesced() {
+                let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+                if (*node)
+                    .classes
+                    .retire_all_evictions(&mut KernelOs, engines)
+                    .is_err()
+                    || !engines.shutdown_quiesced()
+                {
                     return EBUSY;
                 }
                 crate::gsp_route::invalidate_fast_nonstall_table();

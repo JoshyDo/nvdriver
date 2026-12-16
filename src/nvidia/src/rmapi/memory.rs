@@ -1715,17 +1715,32 @@ impl System {
         }
         let count = size / request.page;
         let pages = os.alloc_gtt_pages(gpu, count)?;
-        let mut dma = DynVec::new();
-        for i in 0..count {
-            let failure = match os.page_dma(gpu, pages, i) {
-                Ok(addr) if dma.try_push(addr) => continue,
-                Ok(_) => status::INSUFFICIENT_RESOURCES,
-                Err(st) => st,
-            };
-            os.free_pages(gpu, pages, count, request.contiguous, request.cache);
-            return Err(failure);
+        match Self::migration_dma(os, gpu, pages, size) {
+            Ok(dma) => Ok((request.backing(pages, pte_kind), dma)),
+            Err(st) => {
+                os.free_pages(gpu, pages, count, request.contiguous, request.cache);
+                Err(st)
+            }
         }
-        Ok((request.backing(pages, pte_kind), dma))
+    }
+
+    #[inline(never)]
+    pub(super) fn migration_dma<A: RmAlloc>(
+        os: &mut dyn OsMemory,
+        gpu: u32,
+        pages: OsToken,
+        size: u64,
+    ) -> Result<DynVec<u64, A>, NvStatus> {
+        let mut dma = DynVec::new();
+        for i in 0..size / 4096 {
+            if !dma.try_push(os.page_dma(gpu, pages, i)?) {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+        }
+        if !os.gtt_coherent(gpu, pages) {
+            return Err(status::NOT_SUPPORTED);
+        }
+        Ok(dma)
     }
 
     pub(super) fn gtt(size: u64) -> Self {
@@ -2251,6 +2266,11 @@ pub const CAP_MINOR_MIG_MONITOR: u32 = 2;
 /// The operating-system side of memory objects: the functions of the open kernel interface
 /// layer the original calls on these paths, plus the two hardware operations of this slice.
 pub trait OsMemory {
+    /// Physical CE migration cannot transfer ownership of bounce buffers.
+    fn gtt_coherent(&self, _gpu: u32, _pages: OsToken) -> bool {
+        false
+    }
+
     /// Reserve the shared spill budget and DMA-map all pages before publication.
     fn alloc_gtt_pages(&mut self, _gpu: u32, _count: u64) -> Result<OsToken, NvStatus> {
         Err(status::NO_MEMORY)
@@ -3095,6 +3115,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     // Zero disables tracking. Only explicitly admitted local grants have nonzero stamps.
     video_clock: u64,
     video_use: DynVec<u64, A>,
+    // shortcut: remember only the last displacement until its first exposure.
+    promotion: Option<(usize, OsToken, Backing)>,
     /// Per-`objects`-slot count of live `dma_mappings` referencing that object (as `dma` or
     /// `memory`), allowing `remove()` to skip scanning `dma_mappings` when zero.
     dma_refs: DynVec<u32, A>,
@@ -3263,6 +3285,7 @@ impl<A: RmAlloc> Table<A> {
             object_ids: ObjectIdentities::new(),
             video_clock: 0,
             video_use: DynVec::new(),
+            promotion: None,
             dma_refs: DynVec::new(),
             dma_refs_disabled: false,
             virt_stamps: DynVec::new(),
@@ -3682,6 +3705,12 @@ impl<A: RmAlloc> Table<A> {
     }
 
     fn video_cache_on_add(&mut self, gpu: u32, backing: Backing) {
+        // A system alias, export or CPU pin may outlive its RM handle.
+        if let Backing::System { pages, .. } = backing
+            && self.promotion.is_some_and(|(_, token, _)| token == pages)
+        {
+            self.promotion = None;
+        }
         if !self.video_cache_valid || self.video_cache_gpu != gpu {
             return;
         }
@@ -4009,9 +4038,52 @@ impl<A: RmAlloc> Table<A> {
             backing: target,
             ..source
         });
-        self.video_use[slot] = 0;
+        if let Backing::System { pages, .. } = target {
+            self.promotion = Some((slot, pages, source.backing));
+            self.video_use[slot] = 0;
+        } else {
+            self.video_use[slot] = 1;
+            self.touch_video(slot);
+        }
         self.video_cache_valid = false;
         Ok(())
+    }
+
+    /// Reuse only the original extent, with the original page size and alignment.
+    #[inline(never)]
+    pub(super) fn promotion_target(
+        &mut self,
+        engine: &dyn super::channel::Engine,
+        source: Object,
+        heap: VideoRegion,
+    ) -> Option<Backing> {
+        let (slot, token, target) = self.promotion?;
+        let Backing::Video { offset, bytes, .. } = target else {
+            return None;
+        };
+        let last = offset.checked_add(bytes.checked_sub(1)?)?;
+        if self.objects[slot] != Some(source)
+            || !matches!(source.backing, Backing::System { pages, .. } if pages == token)
+            || source.duped
+            || source.p2p != 0
+            || self.dma_refs_disabled
+            || self.dma_refs[slot] != 0
+            || offset < heap.base
+            || last > heap.last
+            || self.video_held(source.gpu)
+            || self
+                .scrub_spans
+                .iter()
+                .flatten()
+                .any(|s| s.gpu == source.gpu && s.base <= last && offset <= s.last)
+        {
+            return None;
+        }
+        let n = self.collect_occupied_with_engine(engine, source.gpu).ok()?;
+        (!self.scratch.as_slice()[..n]
+            .iter()
+            .any(|s| s.base <= last && offset <= s.last))
+        .then_some(target)
     }
 
     pub fn enable_eviction_tracking(&mut self) {
@@ -4043,6 +4115,9 @@ impl<A: RmAlloc> Table<A> {
     }
 
     fn touch_video(&mut self, slot: usize) {
+        if self.promotion.is_some_and(|(index, ..)| index == slot) {
+            self.promotion = None;
+        }
         if slot < self.video_use.len() && self.video_use[slot] != 0 {
             self.video_clock = self.video_clock.saturating_add(1);
             self.video_use[slot] = self.video_clock;

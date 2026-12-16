@@ -154,18 +154,22 @@ The host regression `gtt_spills_only_relocatable_local_memory_after_exhaustion`
 exercises RM allocation, CPU and GPU mapping dispatch and release with mock backends.
 The QEMU EDU guest uses a synthetic 64 KiB heap on the INTx pass. It checks
 `0x0040` spill, GPU-file `mmap`, and release of the 1 MiB charge after `munmap`.
-Neither test verifies NVIDIA hardware or GSP behavior. Existing VRAM allocations stay
-resident; this path does not implement eviction or promotion.
+Neither test verifies NVIDIA hardware or GSP behavior. With `gtt=1` alone,
+existing VRAM allocations stay resident.
 
-The separate `GpuClasses::evict_one` transaction has a host test backend only.
-It selects an unmapped, unaliased grant, resolves the full host DMA list, and
-changes the existing handle's backing only on confirmed copy completion.
+`gtt=1 gtt_evict=1` additionally enables experimental eviction on a single
+active GV100 with only the scrub copy channel tracked. On VRAM exhaustion,
+RM tries one unmapped, unaliased victim across clients and retries the grant
+once after a completed copy to coherent host memory. Before the first GPU map,
+the last displaced grant can return to its original extent if still free.
+CPU mappings, exports and aliases cancel that opportunity. Active mappings
+are not migrated. Neither copy direction has been verified on hardware.
+
 `eviction_holds_both_endpoints_across_handle_close_until_retired` checks that
 closing a handle cannot recycle either endpoint of an outstanding transfer.
 `eviction_publishes_only_completed_copies` checks subsequent CPU and GPU map
-dispatch with simulated completion, not data integrity on hardware. Live use
-requires GPU quiescence, external physical-range pin checks, coherent DMA and
-retirement during teardown. Active mapping migration and promotion remain open.
+dispatch with simulated completion. `eviction_pending_promotion_reserves_vram_until_retirement`
+checks that a timed-out return copy keeps its destination reserved.
 
 On GB203 at `e451436f`, 64 × 32 MiB filled a 2048 MiB client heap. A further
 32 MiB passed CPU page probes and retained its charge until `munmap`.

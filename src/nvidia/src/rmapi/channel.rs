@@ -261,6 +261,10 @@ pub struct ContextBuffer {
 ///
 /// Unless a method says otherwise a failure status is returned to the client as it is.
 pub trait Engine {
+    fn eviction_engine(&mut self, _gpu: u32) -> Option<&mut dyn super::gpu::EvictionEngine> {
+        None
+    }
+
     /// Whether the FIFO side of `gpu` exists at all. `false` makes every channel-class
     /// constructor answer NOT_SUPPORTED after its parameter checks, before any state is
     /// made. Precondition for `true`: level 6 (KernelFifo and OBJFIFO loaded: CHID

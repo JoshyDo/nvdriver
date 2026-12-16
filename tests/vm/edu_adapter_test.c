@@ -387,6 +387,7 @@ static int rmapi_read32(void *cookie,u64 offset,u32 *value)
  * is not cached (cache type 1 or 2) has an uncached (UC-) kernel mapping until it is freed (nv_set_memory_type). */
 u32 nv_rs_rmapi_os_alloc_pages(u64 count,u64 page,bool contiguous,u32 cache,u64 *token);
 u32 nv_rs_rmapi_os_alloc_gtt(u32 gpu_id,u64 count,u64 *token);
+bool nv_rs_rmapi_gtt_coherent(u32 gpu_id,u64 token);
 void nv_rs_rmapi_os_free_pages(u64 token);
 u32 nv_rs_rmapi_os_page_phys(u64 token,u64 page_index,u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id,u64 token,u64 page_index,u64 *dma_out);
@@ -435,8 +436,10 @@ static int rmapi_gtt_check(u32 gpu_id)
  if(nv_rs_rmapi_os_alloc_gtt(gpu_id,half,&first)||
     nv_rs_rmapi_os_alloc_gtt(gpu_id,half,&second))e=-ENOMEM;
  if(!e&&nv_rs_rmapi_os_page_dma(gpu_id,second,half-1,&dma))e=-EIO;
+ if(!e&&!nv_rs_rmapi_gtt_coherent(gpu_id,second))e=-EIO;
  if(!e&&nv_rs_rmapi_os_alloc_gtt(gpu_id,1,&extra)!=0x51)e=-EINVAL;
  if(first)nv_rs_rmapi_os_free_pages(first);
+ if(!e&&nv_rs_rmapi_gtt_coherent(gpu_id,first))e=-EINVAL;
  if(!e&&nv_rs_rmapi_os_alloc_gtt(gpu_id,half,&extra))e=-ENOMEM;
  if(extra)nv_rs_rmapi_os_free_pages(extra);
  if(second)nv_rs_rmapi_os_free_pages(second);

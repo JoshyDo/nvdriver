@@ -5997,7 +5997,7 @@ pub trait EvictionEngine: Engine {
         path: CopyPath<'_>,
         runlists: &dyn channel::RunlistOwner,
     ) -> ScrubCeOutcome;
-    fn eviction_retired(&mut self, gpu: u32) -> bool;
+    fn eviction_retired(&mut self, gpu: u32, runlists: &dyn channel::RunlistOwner) -> bool;
 }
 
 /// State of the GPU-bound objects, beside the resource server's handle database.
@@ -6217,7 +6217,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn retire_eviction(
         &mut self,
         os: &mut dyn OsMemory,
-        engine: &mut impl EvictionEngine,
+        engine: &mut dyn EvictionEngine,
         gpu: u32,
     ) -> Result<(), NvStatus> {
         let Some(slot) = self
@@ -6227,12 +6227,26 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         else {
             return Ok(());
         };
-        if !engine.eviction_retired(gpu) {
+        if !engine.eviction_retired(gpu, &self.channels) {
             return Err(status::BUSY_RETRY);
         }
         if let Some((source, target)) = self.pending_evictions.clear_slot(slot) {
-            self.release_backing_if_unreferenced(os, engine, gpu, source.size, target);
+            self.unpin_and_release_backing(os, engine, gpu, source.size, target);
             self.unpin_and_release_backing(os, engine, gpu, source.size, source.backing);
+        }
+        Ok(())
+    }
+
+    /// Drain before engine shutdown can discard CE retirement state.
+    pub fn retire_all_evictions(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn EvictionEngine,
+    ) -> Result<(), NvStatus> {
+        for slot in 0..self.pending_evictions.len() {
+            if let Some((source, _)) = self.pending_evictions[slot] {
+                self.retire_eviction(os, engine, source.gpu)?;
+            }
         }
         Ok(())
     }
@@ -6242,7 +6256,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn evict_one(
         &mut self,
         os: &mut dyn OsMemory,
-        engine: &mut impl EvictionEngine,
+        engine: &mut dyn EvictionEngine,
         gpu: u32,
     ) -> Result<bool, NvStatus> {
         self.retire_eviction(os, engine, gpu)?;
@@ -6262,14 +6276,65 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .alloc_slot()
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
         let (target, dma) = memory::System::prepare_eviction::<A>(os, gpu, source.size, pte_kind)?;
-        if !self.memory.pin_export(gpu, source.backing) {
-            self.release_backing_if_unreferenced(os, engine, gpu, source.size, target);
-            return Err(status::INSUFFICIENT_RESOURCES);
-        }
         let path = CopyPath::Evict {
             vram: offset,
             pages: dma.as_slice(),
         };
+        self.migrate(os, engine, slot, source, target, path)
+    }
+
+    #[inline(never)]
+    pub(super) fn promote_before_map(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn EvictionEngine,
+        source: memory::Object,
+        heap: memory::VideoRegion,
+    ) -> Option<Backing> {
+        let Backing::System { pages, .. } = source.backing else {
+            return None;
+        };
+        self.retire_eviction(os, engine, source.gpu).ok()?;
+        let target = self.memory.promotion_target(engine, source, heap)?;
+        let Backing::Video { offset, .. } = target else {
+            return None;
+        };
+        if engine.hardware_pinned(&memory::Object {
+            backing: target,
+            ..source
+        }) {
+            return None;
+        }
+        let slot = self.pending_evictions.alloc_slot()?;
+        let dma = memory::System::migration_dma::<A>(os, source.gpu, pages, source.size).ok()?;
+        let path = CopyPath::Promote {
+            vram: offset,
+            pages: dma.as_slice(),
+        };
+        self.migrate(os, engine, slot, source, target, path).ok()?;
+        Some(target)
+    }
+
+    #[inline(never)]
+    fn migrate(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn EvictionEngine,
+        slot: usize,
+        source: memory::Object,
+        target: Backing,
+        path: CopyPath<'_>,
+    ) -> Result<bool, NvStatus> {
+        let gpu = source.gpu;
+        if !self.memory.pin_export(gpu, source.backing) {
+            self.release_backing_if_unreferenced(os, engine, gpu, source.size, target);
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        if !self.memory.pin_export(gpu, target) {
+            self.memory.unpin_export(gpu, source.backing);
+            self.release_backing_if_unreferenced(os, engine, gpu, source.size, target);
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
         let result = match engine.copy_eviction(gpu, path, &self.channels) {
             ScrubCeOutcome::Done => self.memory.commit_eviction(source, target).map(|()| true),
             ScrubCeOutcome::Unavailable => Err(status::NOT_SUPPORTED),
@@ -6279,9 +6344,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 return Err(status::BUSY_RETRY);
             }
         };
-        if result.is_err() {
-            self.release_backing_if_unreferenced(os, engine, gpu, source.size, target);
-        }
+        self.unpin_and_release_backing(os, engine, gpu, source.size, target);
         self.unpin_and_release_backing(os, engine, gpu, source.size, source.backing);
         result
     }
@@ -9650,14 +9713,34 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         copy_block(&mut reply, &params[..memory::PARAMS]);
         let compr_req = (get(params, 24) >> 12) & 3;
         let gpu_id = device.gpu_id;
-        let (granted, skip_vram_scrub) = match grant_client_video(
-            &mut self.classes.memory,
-            self.engine,
-            gpu_id,
-            &mut reply,
-            &region,
-            turing_plus,
-        ) {
+        let eviction = self.engine.eviction_engine(gpu_id).is_some();
+        if eviction {
+            self.classes.memory.enable_eviction_tracking();
+        }
+        // Bound synchronous CE work to one victim and one allocator retry per request.
+        let mut retry = eviction;
+        let result = loop {
+            let result = grant_client_video(
+                &mut self.classes.memory,
+                self.engine,
+                gpu_id,
+                &mut reply,
+                &region,
+                turing_plus,
+            );
+            if retry
+                && matches!(result, Err(status::NO_MEMORY))
+                && !self.classes.memory.video_held(gpu_id)
+                && let Some(engine) = self.engine.eviction_engine(gpu_id)
+                && self.classes.evict_one(self.os, engine, gpu_id) == Ok(true)
+            {
+                retry = false;
+                copy_block(&mut reply, &params[..memory::PARAMS]);
+                continue;
+            }
+            break result;
+        };
+        let (granted, skip_vram_scrub) = match result {
             Ok(memory::ScrubGrant::Clean(video)) => (video, true),
             Ok(memory::ScrubGrant::Fallback(video)) => (video, false),
             Err(status::NO_MEMORY) if !self.classes.memory.video_held(gpu_id) => {

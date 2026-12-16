@@ -9758,6 +9758,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     pages,
                     &reply,
                     memory::System::gtt(grant.size),
+                    true,
                 );
                 if rc == status::OK {
                     copy_block(&mut params[..memory::PARAMS], &reply);
@@ -9920,7 +9921,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             }
         }
         copy_block(&mut params[..memory::PARAMS], &reply);
-        self.publish_system(object, device.gpu_id, pages, &reply, request)
+        self.publish_system(object, device.gpu_id, pages, &reply, request, false)
     }
 
     fn publish_system(
@@ -9930,6 +9931,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         pages: memory::OsToken,
         params: &[u8],
         request: memory::System,
+        spilled: bool,
     ) -> NvStatus {
         let result = self.memory_entry(
             object,
@@ -9938,7 +9940,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 handle: object.handle,
                 gpu,
                 size: request.size,
-                backing: request.backing(pages, get(params, 32) as u8),
+                backing: request.backing(pages, get(params, 32) as u8, spilled),
                 p2p: 0,
                 device_read_only: get(params, 28) & memory::ATTR2_PROTECTION_DEVICE_READ_ONLY != 0,
                 duped: false,
@@ -9995,6 +9997,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     kernel_mapped: false,
                     shared: false,
                     pte_kind: 0,
+                    spilled: false,
                 },
                 p2p: 0,
                 device_read_only: false,
@@ -10358,7 +10361,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 status::OBJECT_NOT_FOUND
             };
         };
-        if !matches!(entry.backing, Backing::Video { .. }) {
+        // A spilled class 0x40 object is video memory to the client.
+        if !matches!(
+            entry.backing,
+            Backing::Video { .. } | Backing::System { spilled: true, .. }
+        ) {
             return status::NOT_SUPPORTED;
         }
         if register {
@@ -11725,6 +11732,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             kernel_mapped: false,
                             shared: true,
                             pte_kind: 0,
+                            spilled: false,
                         };
                         let already_held =
                             self.classes.memory.has_backing_ref(gpu_id, shared_backing);

@@ -179,8 +179,11 @@ passes each at 2080 and 2082 MiB verified all bytes. Each pass had four 64 MiB
 noncontiguous class `0x40` replies with zero offset. CUDA context allocations
 also consume the heap: the capture includes 28 and 166 MiB grants. With the
 same 256 MiB GTT cap, a 2112 MiB target stopped at 2082 MiB (CUDA OOM).
-[AD107GLM without an IOMMU reported CUDA status 801](https://github.com/nvdriver/nvdriver/pull/1690#issuecomment-7769960062)
-at the same allocation total as the feature-off control. Its cause is unresolved.
+[AD107 with libcuda 580.196.07](https://github.com/nvdriver/nvdriver/pull/1690#issuecomment-7773217206)
+returned CUDA 801 because ThirdPartyP2P registration rejected the first spill.
+With `7c3eb69a`, registration accepts spilled video handles but still rejects ordinary
+system memory. The tester reported two successful 3840 MiB passes and CUDA OOM
+at 3894 MiB with the 256 MiB cap.
 
 In a dedicated guest with `vram_limit_mb=2048 gtt=1 NVreg_GTTsize=256` and
 the replacement driver selected, run `timeout 90s python3 tools/ioctl_capture/cuda_gtt.py 2080`.

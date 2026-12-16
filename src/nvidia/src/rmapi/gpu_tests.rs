@@ -16695,7 +16695,7 @@ mod pr10_tests {
             assert_eq!(
                 current,
                 memory::Object {
-                    backing: memory::System::gtt(source.size).backing(0x1000_0002, kind),
+                    backing: memory::System::gtt(source.size).backing(0x1000_0002, kind, true),
                     ..source
                 }
             );
@@ -16879,6 +16879,73 @@ mod pr10_tests {
             panic!()
         };
         assert!(!os.freed_pages.contains(&pages));
+        // The client sees video memory, so it registers with a ThirdPartyP2P object like
+        // video memory (0x503c0104) and unregisters again (0x503c0105).
+        let mut sub = [0u8; 4];
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x4201, 0x2080, &mut sub),
+            0
+        );
+        let mut p2p = [0u8; 4];
+        p2p[0] = 1;
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, 0x4201, 0x4202, 0x503c, &mut p2p),
+            0
+        );
+        let mut p2p_control = |node: &mut Node, cmd: u32, params: &mut [u8]| {
+            let mut top = [0u8; 0x20];
+            top[0..4].copy_from_slice(&cl.to_le_bytes());
+            top[4..8].copy_from_slice(&0x4202u32.to_le_bytes());
+            top[8..12].copy_from_slice(&cmd.to_le_bytes());
+            top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            top[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+            run_escape(
+                node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_CONTROL,
+                &mut top,
+                params,
+            )
+        };
+        let mut register = [0u8; 32];
+        register[0..4].copy_from_slice(&obj.handle.to_le_bytes());
+        register[16..24].copy_from_slice(&obj.size.to_le_bytes());
+        assert_eq!(
+            p2p_control(&mut node, memory::CMD_P2P_REGISTER_VIDMEM, &mut register),
+            0
+        );
+        assert_eq!(
+            node.classes.memory.find(cl, obj.handle).unwrap().p2p,
+            0x4202
+        );
+        let mut unregister = [0u8; 4];
+        unregister.copy_from_slice(&obj.handle.to_le_bytes());
+        assert_eq!(
+            p2p_control(
+                &mut node,
+                memory::CMD_P2P_UNREGISTER_VIDMEM,
+                &mut unregister
+            ),
+            0
+        );
+        assert_eq!(node.classes.memory.find(cl, obj.handle).unwrap().p2p, 0);
+        // Real system memory is not video memory: stock refuses it (`ADDR_FBMEM` check).
+        let entry = node.classes.memory.find_mut(cl, obj.handle).unwrap();
+        let Backing::System { spilled, .. } = &mut entry.backing else {
+            unreachable!()
+        };
+        *spilled = false;
+        assert_eq!(
+            p2p_control(&mut node, memory::CMD_P2P_REGISTER_VIDMEM, &mut register),
+            status::NOT_SUPPORTED.0
+        );
+        node.classes
+            .memory
+            .find_mut(cl, obj.handle)
+            .unwrap()
+            .backing = obj.backing;
         let mut cpu = [0u8; 0x38];
         cpu[..4].copy_from_slice(&cl.to_le_bytes());
         cpu[4..8].copy_from_slice(&dev.to_le_bytes());

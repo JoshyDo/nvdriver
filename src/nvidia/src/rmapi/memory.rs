@@ -1716,7 +1716,7 @@ impl System {
         let count = size / request.page;
         let pages = os.alloc_gtt_pages(gpu, count)?;
         match Self::migration_dma(os, gpu, pages, size) {
-            Ok(dma) => Ok((request.backing(pages, pte_kind), dma)),
+            Ok(dma) => Ok((request.backing(pages, pte_kind, true), dma)),
             Err(st) => {
                 os.free_pages(gpu, pages, count, request.contiguous, request.cache);
                 Err(st)
@@ -1757,13 +1757,14 @@ impl System {
         }
     }
 
-    pub(super) fn backing(&self, pages: OsToken, pte_kind: u8) -> Backing {
+    pub(super) fn backing(&self, pages: OsToken, pte_kind: u8, spilled: bool) -> Backing {
         Backing::System {
             pages,
             contiguous: self.contiguous,
             cache: self.cache,
             gpu_cacheable: self.gpu_cacheable,
             kernel_mapped: self.kernel_mapping,
+            spilled,
             shared: false,
             pte_kind,
         }
@@ -2778,6 +2779,9 @@ pub enum Backing {
         /// PTE kind the allocation chose (`memdescSetPteKind`); 0 or `0xfe` without a depth or
         /// stencil kind.
         pte_kind: u8,
+        /// A class 0x40 allocation that spilled to host memory (`gtt`): the client still sees
+        /// video memory, so it registers like video memory (0x503c0104).
+        spilled: bool,
     },
     /// A range of an address space (the 0x90f1 object `space`); no range when the
     /// original made the object without one. `pte_kind` records the virtual surface's
@@ -7866,6 +7870,7 @@ mod tests {
                 kernel_mapped: false,
                 shared: false,
                 pte_kind: 0,
+                spilled: false,
             }
         ));
     }
@@ -9883,6 +9888,7 @@ mod tests {
                 kernel_mapped: false,
                 shared: false,
                 pte_kind: 0,
+                spilled: false,
             },
             p2p: 0,
             device_read_only: false,

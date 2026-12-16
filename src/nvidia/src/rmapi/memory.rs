@@ -1351,29 +1351,33 @@ pub fn gtt_request(
     turing_plus: bool,
 ) -> Result<Video, NvStatus> {
     let mut params = Params::read(block);
-    if params.flags
-        & (FLAG_FIXED
+    if !params.gtt_eligible(turing_plus) {
+        return Err(status::NO_MEMORY);
+    }
+    let grant = video_request::<DefaultAlloc>(&mut params, region, None, None, None, turing_plus)?;
+    params.write(block);
+    Ok(grant)
+}
+
+impl Params {
+    fn gtt_eligible(&self, turing_plus: bool) -> bool {
+        let excluded = FLAG_FIXED
             | FLAG_USE_BEGIN_END
             | FLAG_PROTECTED
             | FLAG_WPR1
             | FLAG_WPR2
             | FLAG_VIRTUAL
             | FLAG_EXTERNALLY_MANAGED
-            | FLAG_KERNEL_PRIVILEGED)
-        != 0
-        || params.physicality() == 2
-        // Only ordinary images, textures, fonts and shader programs.
-        || !matches!(params.kind, 0 | 2 | 4 | 11)
-        // Pre-Turing default sysmem mappings force pitch, losing the block-linear kind.
-        || (!turing_plus && params.attr & 0x2_0000 != 0)
-        || params.attr2 & 0x5_0000 != 0 // ISO or NISO_DISPLAY
-        || (params.attr >> 12) & 3 == 1
-    {
-        return Err(status::NO_MEMORY);
+            | FLAG_KERNEL_PRIVILEGED;
+        self.flags & excluded == 0
+            && self.physicality() != 2
+            // Only ordinary images, textures, fonts and shader programs.
+            && matches!(self.kind, 0 | 2 | 4 | 11)
+            // Pre-Turing default sysmem mappings force pitch, losing the block-linear kind.
+            && (turing_plus || self.attr & 0x2_0000 == 0)
+            && self.attr2 & 0x5_0000 == 0 // ISO or NISO_DISPLAY
+            && (self.attr >> 12) & 3 != 1
     }
-    let grant = video_request::<DefaultAlloc>(&mut params, region, None, None, None, turing_plus)?;
-    params.write(block);
-    Ok(grant)
 }
 
 fn video_request<A: RmAlloc>(
@@ -3033,6 +3037,9 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// O(1) chained hash index over `objects` keyed by `(client, handle)`.
     obj_index: HandleIndex<A>,
     object_ids: ObjectIdentities<A>,
+    // Zero disables tracking. Only explicitly admitted local grants have nonzero stamps.
+    video_clock: u64,
+    video_use: DynVec<u64, A>,
     /// Per-`objects`-slot count of live `dma_mappings` referencing that object (as `dma` or
     /// `memory`), allowing `remove()` to skip scanning `dma_mappings` when zero.
     dma_refs: DynVec<u32, A>,
@@ -3199,6 +3206,8 @@ impl<A: RmAlloc> Table<A> {
             objects: Slab::new(),
             obj_index: HandleIndex::new(),
             object_ids: ObjectIdentities::new(),
+            video_clock: 0,
+            video_use: DynVec::new(),
             dma_refs: DynVec::new(),
             dma_refs_disabled: false,
             virt_stamps: DynVec::new(),
@@ -3893,6 +3902,16 @@ impl<A: RmAlloc> Table<A> {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
+        self.append_video_pins(engine, gpu)?;
+        sort_extents_by_base(self.scratch.as_mut_slice());
+        Ok(merge_sorted_extents(self.scratch.as_mut_slice()))
+    }
+
+    fn append_video_pins(
+        &mut self,
+        engine: &dyn super::channel::Engine,
+        gpu: u32,
+    ) -> Result<(), NvStatus> {
         // A pinned span (a free under a pin, held until a grant releases it) occupies
         // after the pin itself has retired (R2 LOW-3).
         for span in self.scrub_spans.iter().flatten() {
@@ -3917,8 +3936,126 @@ impl<A: RmAlloc> Table<A> {
         }) {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
-        sort_extents_by_base(self.scratch.as_mut_slice());
-        Ok(merge_sorted_extents(self.scratch.as_mut_slice()))
+        Ok(())
+    }
+
+    pub fn enable_eviction_tracking(&mut self) {
+        self.video_clock = self.video_clock.max(1);
+    }
+
+    /// Called only on publication of a new local grant, before rewriting its input flags.
+    #[inline(never)]
+    pub(super) fn track_video(
+        &mut self,
+        client: u32,
+        handle: u32,
+        input: &[u8],
+        turing_plus: bool,
+    ) {
+        if self.video_clock == 0 || !Params::read(input).gtt_eligible(turing_plus) {
+            return;
+        }
+        let Some(slot) = self.obj_slot(client, handle) else {
+            return;
+        };
+        while self.video_use.len() <= slot {
+            if !self.video_use.try_push(0) {
+                return; // A grant without metadata stays pinned.
+            }
+        }
+        self.video_use[slot] = 1;
+        self.touch_video(slot);
+    }
+
+    fn touch_video(&mut self, slot: usize) {
+        if slot < self.video_use.len() && self.video_use[slot] != 0 {
+            self.video_clock = self.video_clock.saturating_add(1);
+            self.video_use[slot] = self.video_clock;
+        }
+    }
+
+    /// Oldest allocation/map event across clients. Advisory only: the caller must
+    /// exclude external users and keep RM serialized through migration.
+    #[inline(never)]
+    pub(super) fn select_eviction_victim(
+        &mut self,
+        engine: &dyn super::channel::Engine,
+        gpu: u32,
+        exclude: impl Fn(u32, u32) -> bool,
+    ) -> Result<Option<Object>, NvStatus> {
+        if self.video_use.is_empty() || self.video_held(gpu) || self.dma_refs_disabled {
+            return Ok(None);
+        }
+        self.collect_video_extents(gpu)?;
+        self.append_video_pins(engine, gpu)?;
+        // Add CPU aliases once rather than scanning all mappings per candidate.
+        for mapping in self.mappings.iter().flatten() {
+            if let Some(obj) = self.find(mapping.client, mapping.memory) {
+                if obj.gpu == gpu && matches!(obj.backing, Backing::Video { scatter_id: 0, .. }) {
+                    collect_backing_extent_or_scatter(
+                        obj.backing,
+                        &mut self.scratch,
+                        &mut self.scatter_id_scratch,
+                    )?;
+                }
+            }
+        }
+        // Keep only isolated extents. A long enclosing alias may start many entries earlier.
+        let spans = self.scratch.as_mut_slice();
+        sort_extents_by_base(spans);
+        let mut count = 0;
+        let mut high = 0;
+        for i in 0..spans.len() {
+            let span = spans[i];
+            if (i == 0 || high < span.base)
+                && (i + 1 == spans.len() || span.last < spans[i + 1].base)
+            {
+                spans[count] = span;
+                count += 1;
+            }
+            high = high.max(span.last);
+        }
+        let mut oldest = None;
+        let mut best = u64::MAX;
+        for (slot, &stamp) in self.video_use.as_slice().iter().enumerate() {
+            if stamp == 0 || stamp >= best || self.dma_refs[slot] != 0 {
+                continue;
+            }
+            let Some(obj) = self.objects[slot] else {
+                continue;
+            };
+            let Backing::Video {
+                offset,
+                bytes,
+                scatter_id: 0,
+                pte_kind: 0,
+                ..
+            } = obj.backing
+            else {
+                continue;
+            };
+            if obj.gpu != gpu
+                || obj.handle == 0
+                || obj.duped
+                || obj.p2p != 0
+                || bytes == 0
+                || bytes != obj.size
+                || (offset | bytes) & 0xfff != 0
+            {
+                continue;
+            }
+            let Ok(i) = spans[..count].binary_search_by_key(&offset, |ext| ext.base) else {
+                continue;
+            };
+            if offset.checked_add(bytes - 1) != Some(spans[i].last)
+                || exclude(obj.client, obj.handle)
+            {
+                continue;
+            }
+            best = stamp;
+            oldest = Some(obj);
+        }
+        Ok(oldest)
     }
 
     /// Allocates a video-memory extent (or scatter chain for non-contiguous requests) using
@@ -4828,6 +4965,7 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         if delta > 0 {
+            self.touch_video(slot);
             self.dma_refs[slot] = self.dma_refs[slot].saturating_add(1);
         } else {
             self.dma_refs[slot] = self.dma_refs[slot].saturating_sub(1);
@@ -6464,6 +6602,9 @@ impl<A: RmAlloc> Table<A> {
             .alloc_slot()
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
         self.object_ids.assign(slot)?;
+        if slot < self.video_use.len() {
+            self.video_use[slot] = 0;
+        }
         self.objects[slot] = Some(object);
         self.obj_index.insert(object.client, object.handle, slot);
         if !self.dma_refs_disabled {
@@ -7040,6 +7181,11 @@ impl<A: RmAlloc> Table<A> {
         self.mappings
             .insert(mapping)
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
+        if !self.video_use.is_empty() {
+            if let Some(slot) = self.obj_slot(mapping.client, mapping.memory) {
+                self.touch_video(slot);
+            }
+        }
         Ok(())
     }
     pub fn mapping_room(&self) -> bool {
@@ -7997,6 +8143,87 @@ mod tests {
         put_quad(&mut block, 64, size);
         put_quad(&mut block, 72, align);
         block
+    }
+
+    #[test]
+    fn eviction_tracks_clients_and_rejects_overlaps_and_stale_slots() {
+        let mut table: Table = Table::new();
+        let input = make_video_block(0x4000, 0, 0, 0);
+        let video = |offset, bytes| Backing::Video {
+            offset,
+            bytes,
+            page: PAGE_4K,
+            pte_kind: 0,
+            scatter_id: 0,
+        };
+        let a = Object {
+            client: 1,
+            handle: 10,
+            gpu: 7,
+            size: 0x4000,
+            backing: video(0x4000, 0x4000),
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        };
+        let b = Object {
+            client: 2,
+            backing: video(0x8000, 0x4000),
+            ..a
+        };
+        let pick = |t: &mut Table| {
+            t.select_eviction_victim(&crate::rmapi::channel::NoEngine, 7, |_, _| false)
+                .unwrap()
+        };
+        table.insert(a).unwrap();
+        table.track_video(1, 10, &input, false);
+        assert_eq!(pick(&mut table), None);
+        table.enable_eviction_tracking();
+        table.track_video(1, 10, &input, false);
+        table.insert(b).unwrap();
+        table.track_video(2, 10, &input, false);
+        assert_eq!(pick(&mut table), Some(a));
+        assert!(table.record_dma_va(1, 3, 4, 10, 0x10000, 0x4000, true));
+        assert_eq!(pick(&mut table), Some(b));
+        assert_eq!(table.take_dma_va(1, 3, 4, 10, 0x10000, 0), Ok(Some(0x4000)));
+        assert_eq!(pick(&mut table), Some(b));
+        let partial = video(0x9000, 0x1000);
+        assert!(table.pin_export(7, partial));
+        assert_eq!(pick(&mut table), Some(a));
+        let slot = table.reserve_cpu_map_pin().unwrap();
+        table.commit_cpu_map_pin(slot, 42, 7, video(0, 0xc000));
+        table.unpin_export(7, partial);
+        assert_eq!(pick(&mut table), None);
+        table.release_cpu_map_pins(42);
+        assert_eq!(pick(&mut table), Some(b));
+        table
+            .add_mapping(Mapping {
+                client: b.client,
+                memory: b.handle,
+                gpu: b.gpu,
+                address: 0x80000,
+                video: true,
+                kernel: false,
+                phys_only: false,
+                kernel_io: false,
+                userd_cookie: 0,
+                bar1_cookie: 0,
+            })
+            .unwrap();
+        assert_eq!(pick(&mut table), Some(a));
+        assert!(table.pin_export(a.gpu, a.backing));
+        assert_eq!(pick(&mut table), None);
+        table.unpin_export(a.gpu, a.backing);
+        table.dma_refs_disabled = true;
+        assert_eq!(pick(&mut table), None);
+        table.dma_refs_disabled = false;
+        table.take_mapping(b.client, b.handle, 0x80000).unwrap();
+        assert_eq!(pick(&mut table), Some(a));
+        assert_eq!(table.remove(2, 10), Some(b));
+        table.insert(b).unwrap();
+        table.track_video(2, 10, &make_video_block(b.size, 0, FLAG_FIXED, 0), false);
+        table.remove(1, 10).unwrap();
+        assert_eq!(pick(&mut table), None);
     }
 
     #[test]

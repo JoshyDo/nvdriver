@@ -439,6 +439,20 @@ pub enum CopyPath<'a> {
     Promote { vram: u64, pages: &'a [u64] },
 }
 
+impl CopyPath<'_> {
+    pub fn copy_size(self) -> Option<u64> {
+        match self {
+            Self::Local { bytes, .. } => Some(bytes),
+            Self::Evict { vram, pages } | Self::Promote { vram, pages } => {
+                if vram & 4095 != 0 {
+                    return None;
+                }
+                (pages.len() as u64).checked_mul(4096)
+            }
+        }
+    }
+}
+
 /// Encodes a physical copy (`uvm_hal_volta_ce_memcopy`)
 /// followed by a SYS-flushed 1-word semaphore release.
 ///
@@ -463,24 +477,29 @@ pub fn encode_memcopy_push(
     )
 }
 
-/// One push covers a prefix of whole DMA pages. Advance both the VRAM base and
-/// the page slice by the reported coverage before encoding the next push.
+/// One push covers a prefix of whole DMA pages.
 pub fn encode_copy_runs(
     path: CopyPath<'_>,
     sem_va: u64,
     seq: u32,
     out: &mut [u32],
 ) -> Option<(usize, u64)> {
+    encode_copy_at(path, 0, sem_va, seq, out)
+}
+
+/// `completed` counts bytes acknowledged by earlier pushes of this same path.
+pub fn encode_copy_at(
+    path: CopyPath<'_>,
+    completed: u64,
+    sem_va: u64,
+    seq: u32,
+    out: &mut [u32],
+) -> Option<(usize, u64)> {
     const PAGE: u64 = 4096;
-    let bytes = match path {
-        CopyPath::Local { bytes, .. } => bytes,
-        CopyPath::Evict { vram, pages } | CopyPath::Promote { vram, pages } => {
-            if vram % PAGE != 0 {
-                return None;
-            }
-            (pages.len() as u64).checked_mul(PAGE)?
-        }
-    };
+    if !matches!(path, CopyPath::Local { .. }) && !completed.is_multiple_of(PAGE) {
+        return None;
+    }
+    let bytes = path.copy_size()?.checked_sub(completed)?;
     if bytes == 0 {
         return Some((0, 0));
     }
@@ -505,7 +524,7 @@ pub fn encode_copy_runs(
 
     let mut rem = total;
     while rem > 0 {
-        let done = total - rem;
+        let done = completed + (total - rem);
         let limit = rem.min(MAX_CHUNK_BYTES);
         let (cur_src, cur_dst, chunk) = match path {
             CopyPath::Local { src, dst, .. } => {
@@ -1561,6 +1580,41 @@ mod tests {
     }
 
     #[test]
+    fn migration_round_trip_visits_each_page_once_per_direction() {
+        let pages = [0x8000, 0x3000, 0xa000];
+        let mut buf = [0; 18];
+        for path in [
+            CopyPath::Evict {
+                vram: 0x10000,
+                pages: &pages,
+            },
+            CopyPath::Promote {
+                vram: 0x10000,
+                pages: &pages,
+            },
+        ] {
+            let mut done = 0;
+            for dma in pages {
+                let (words, covered) = encode_copy_at(path, done, 0x1000, 1, &mut buf).unwrap();
+                assert_eq!((words, covered), (18, 4096));
+                let local = 0x10000 + done;
+                let expected = if matches!(path, CopyPath::Evict { .. }) {
+                    (local, dma)
+                } else {
+                    (dma, local)
+                };
+                assert_eq!((u64::from(buf[5]), u64::from(buf[7])), expected);
+                done += covered;
+            }
+            assert_eq!(path.copy_size(), Some(done));
+            assert_eq!(
+                encode_copy_at(path, done, 0x1000, 1, &mut buf),
+                Some((0, 0))
+            );
+        }
+    }
+
+    #[test]
     fn migration_copy_stops_at_dma_gaps_and_flushes_each_push() {
         let pages = [0x8000, 0x9000, 0x2000, 0x5000];
         let mut buf = [0u32; 27];
@@ -1577,6 +1631,14 @@ mod tests {
         assert_eq!((buf[14], buf[16], buf[18]), (0x2000, 0x12000, 4096));
         assert_eq!(buf[20], LAUNCH_DMA_PHYS_MEMCOPY_FLUSH);
         assert_eq!(buf[26], LAUNCH_DMA_SEMAPHORE_RELEASE_SYS);
+        assert_eq!(
+            encode_copy_at(path, 12288, 0x1000, 3, &mut buf),
+            Some((18, 4096))
+        );
+        assert_eq!((buf[5], buf[7], buf[9]), (0x5000, 0x13000, 4096));
+        assert_eq!(buf[11], LAUNCH_DMA_PHYS_MEMCOPY_FLUSH);
+        assert_eq!(encode_copy_at(path, 12289, 0x1000, 3, &mut buf), None);
+        assert_eq!(encode_copy_at(path, 20480, 0x1000, 3, &mut buf), None);
         for dma in [0x8001, 1 << 49, u64::MAX - 4095] {
             let bad = CopyPath::Evict {
                 vram: 0,

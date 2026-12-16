@@ -6196,6 +6196,49 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             s.refcount = s.refcount.saturating_add(1);
         }
     }
+    /// Include references outside the memory table, even DMA reservations and pending cleanup.
+    #[inline(never)]
+    pub fn eviction_candidate(
+        &mut self,
+        engine: &dyn Engine,
+        gpu: u32,
+        hardware_pinned: impl Fn(u32, u32) -> bool,
+    ) -> Result<Option<memory::Object>, NvStatus> {
+        let mut pins = super::slab::DynVec::<(u32, u32), A>::new();
+        let mut pin = |client, handle| {
+            if handle != 0 && !pins.try_push((client, handle)) {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+            Ok(())
+        };
+        for ch in self.channels.channels.iter().flatten() {
+            pin(ch.client, ch.userd_memory)?;
+            if let Some(notifier) = ch.notifier {
+                pin(ch.client, notifier.memory)?;
+            }
+        }
+        for group in self.channels.groups.iter().flatten() {
+            pin(group.client, group.error_notifier)?;
+        }
+        for entry in self.entries.iter().flatten() {
+            if entry.kind == Kind::ContextDma {
+                pin(entry.client, entry.instance)?;
+            }
+        }
+        for rec in self.dma_maps.iter().flatten() {
+            pin(rec.client, rec.dma)?;
+            pin(rec.client, rec.memory)?;
+            pin(rec.client, rec.resolved_mem)?;
+        }
+        memory::heapsort_by_key(pins.as_mut_slice(), |&key| key);
+        self.memory
+            .select_eviction_victim(engine, gpu, |client, handle| {
+                super::server::is_reserved_internal_client(client)
+                    || pins.as_slice().binary_search(&(client, handle)).is_ok()
+                    || hardware_pinned(client, handle)
+            })
+    }
+
     /// Scrubs a video backing (`channel::release_video_final`), frees any scatter chain, and releases OS
     /// resources once no live memory handle or export pin still references `(gpu, backing)`.
     ///
@@ -9629,6 +9672,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             },
         );
         if rc == status::OK {
+            self.classes
+                .memory
+                .track_video(object.client, object.handle, params, turing_plus);
             copy_block(&mut params[..memory::PARAMS], &reply);
         } else {
             self.classes.memory.free_scatter_id(granted.scatter_id);

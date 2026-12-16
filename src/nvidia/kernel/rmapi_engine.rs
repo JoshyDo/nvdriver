@@ -11,6 +11,7 @@ use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ord
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gr_global_buffers;
+use nv_rs_core::gpu::gv100_ce_scrub::{encode_copy_at, CopyPath};
 use nv_rs_core::gpu::gv100_irq_service::{
     clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, FatalFaultSink,
     PgraphClearPhaseError, PgraphExceptionSummary, ServiceOutcome, StormGuardedServicer,
@@ -7606,15 +7607,29 @@ impl LiveEngine {
         bytes: u64,
         runlists: &dyn RunlistOwner,
     ) -> ScrubCeOutcome {
-        self.scrub_ce_chunks(bytes, runlists, |done, rem, seq, scratch| {
-            nv_rs_core::gpu::gv100_ce_scrub::encode_memcopy_push(
-                dst_phys.wrapping_add(done),
-                src_phys.wrapping_add(done),
-                rem,
-                SCRUB_SEM_VA,
-                seq,
-                scratch,
-            )
+        self.scrub_ce_transfer(
+            CopyPath::Local {
+                dst: dst_phys,
+                src: src_phys,
+                bytes,
+            },
+            runlists,
+        )
+    }
+
+    /// Keep both endpoints pinned until completion or confirmed retirement.
+    /// Only Done permits publishing the destination, even after a partial copy.
+    #[inline(never)]
+    pub fn scrub_ce_transfer(
+        &mut self,
+        path: CopyPath<'_>,
+        runlists: &dyn RunlistOwner,
+    ) -> ScrubCeOutcome {
+        let Some(bytes) = path.copy_size() else {
+            return ScrubCeOutcome::Unavailable;
+        };
+        self.scrub_ce_chunks(bytes, runlists, |done, _, seq, scratch| {
+            encode_copy_at(path, done, SCRUB_SEM_VA, seq, scratch)
         })
     }
 
@@ -7660,8 +7675,8 @@ impl LiveEngine {
             let Some((dwords, covered)) = encoded else {
                 return ScrubCeOutcome::Unavailable;
             };
-            if dwords == 0 || covered == 0 {
-                break;
+            if dwords == 0 || covered == 0 || covered > rem {
+                return ScrubCeOutcome::Unavailable;
             }
             match self.scrub_ce_submit(dwords, seq, 2_000_000, runlists) {
                 ScrubCeOutcome::Done => {}

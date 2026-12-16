@@ -16414,6 +16414,90 @@ mod pr10_tests {
     }
 
     #[test]
+    fn eviction_rejects_incomplete_pin_snapshot() {
+        use crate::rmapi::slab::{EmptyVec, RmAlloc};
+        struct NoScratch;
+        impl RmAlloc for NoScratch {
+            type Slots<T> = std::vec::Vec<Option<T>>;
+            type Vec<T> = EmptyVec<T>;
+        }
+        let mut classes = crate::rmapi::gpu::GpuClasses::<1, NoScratch>::new();
+        classes
+            .reserve_dma_map(1, 3, 0x4102, 1, 0, 0, 0x40000, 4096)
+            .unwrap();
+        assert_eq!(
+            classes.eviction_candidate(&TestEngine::active(), 1, |_, _| false),
+            Err(crate::rmapi::status::INSUFFICIENT_RESOURCES)
+        );
+    }
+
+    #[test]
+    fn eviction_observes_local_grants_and_bar1_quarantine() {
+        let mut node = Box::new(Node::new());
+        let mut g = v100(0);
+        let gpu = g.card.gpu_id;
+        g.facts.as_mut().unwrap().video = Some(VideoRegion {
+            base: 0x1000_0000,
+            last: 0x100f_ffff,
+        });
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(74, false, 1);
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let mut eng = TestEngine::active();
+        let mut os = TestOs::default();
+        node.classes.memory.enable_eviction_tracking();
+        for (h, attr) in [(0x4101, 2u32 << 27), (0x4102, 0)] {
+            let mut p = [0u8; memory::PARAMS];
+            p[..4].copy_from_slice(&1u32.to_le_bytes());
+            p[24..28].copy_from_slice(&attr.to_le_bytes());
+            p[64..72].copy_from_slice(&0x10000u64.to_le_bytes());
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    dev,
+                    h,
+                    memory::CLASS_VIDEO,
+                    &mut p
+                ),
+                0
+            );
+        }
+        let classes = &mut node.classes;
+        let entry = classes.memory.find(cl, 0x4102).unwrap();
+        classes
+            .reserve_dma_map(cl, 3, 0x4102, gpu, 0, 0, 0x40000, 4096)
+            .unwrap();
+        assert_eq!(
+            classes.eviction_candidate(&eng, gpu, |_, _| false),
+            Ok(None)
+        );
+        classes.cancel_dma_map(cl, 3, 0x40000);
+        assert_eq!(
+            classes.eviction_candidate(&eng, gpu, |c, h| (c, h) == (cl, 0x4102)),
+            Ok(None)
+        );
+        assert_eq!(
+            classes.eviction_candidate(&eng, gpu, |_, _| false),
+            Ok(Some(entry))
+        );
+        let Backing::Video { offset, .. } = entry.backing else {
+            panic!()
+        };
+        eng.bar1_quarantined.push((gpu, offset + 4096, 4096));
+        assert_eq!(
+            classes.eviction_candidate(&eng, gpu, |_, _| false),
+            Ok(None)
+        );
+    }
+
+    #[test]
     fn gtt_spills_only_relocatable_local_memory_after_exhaustion() {
         let ampere = ga106(0, 0x1073);
         check_gtt_spill(ampere);

@@ -6934,6 +6934,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             kernel_mapped: false,
             shared: false,
             pte_kind: 0,
+            spilled: false,
         };
         if !self.classes.memory.has_backing_ref(gpu, backing) {
             os.free_pages(gpu, b.pages, rusd::buffer_pages(b.shadow), true, 0);

@@ -2699,6 +2699,9 @@ pub enum Backing {
         /// PTE kind the allocation chose (`memdescSetPteKind`); 0 or `0xfe` without a depth or
         /// stencil kind.
         pte_kind: u8,
+        /// A class 0x40 allocation that spilled to host memory (`gtt`): the client still sees
+        /// video memory, so it registers like video memory (0x503c0104).
+        spilled: bool,
     },
     /// A range of an address space (the 0x90f1 object `space`); no range when the
     /// original made the object without one. `pte_kind` records the virtual surface's
@@ -7572,6 +7575,7 @@ mod tests {
                 kernel_mapped: false,
                 shared: false,
                 pte_kind: 0,
+                spilled: false,
             }
         ));
     }
@@ -9508,6 +9512,7 @@ mod tests {
                 kernel_mapped: false,
                 shared: false,
                 pte_kind: 0,
+                spilled: false,
             },
             p2p: 0,
             device_read_only: false,

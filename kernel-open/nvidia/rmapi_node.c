@@ -5173,6 +5173,10 @@ u32 nv_rs_rmapi_os_alloc_gtt(u32 gpu_id, u64 count, u64 *token)
         }
         start += n;
     }
+    if (!nv_rs_rmapi_gtt_coherent(gpu_id, tok)) {
+        nv_rs_rmapi_os_free_pages(tok);
+        return NV_RS_STATUS_NO_MEMORY;
+    }
     *token = tok;
     return 0;
 }
@@ -8824,7 +8828,9 @@ u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 pa
         alloc = nv_rs_rmapi_alloc_find(token);
         if (!alloc || alloc->external_dma || page_index >= alloc->count ||
             (alloc->gtt_backing ? (!nv_rs_is_gpu_file(target) ||
-                                   !nv_rs_rmapi_context_on_gpu(context, alloc->gtt_gpu))
+                                   !nv_rs_rmapi_context_on_gpu(context, alloc->gtt_gpu) ||
+                                   !nv_rs_gpu_slot_is_live_gen((u32)context->gpu,
+                                                               context->generation))
                                 : target->f_op != &nv_rs_rmapi_operations)) {
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
             status = NV_RS_STATUS_INVALID_ARGUMENT;

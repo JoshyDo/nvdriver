@@ -64,6 +64,7 @@ class TestDevLoopScripts(unittest.TestCase):
             if not fresh:
                 params.mkdir(parents=True)
                 (params / "uvm_sysfs_compat").write_text("Y\n")
+                (params.parent / "initstate").write_text("live\n")
             if display_status is not None:
                 (root / "sys/module/nvidia_rs_modeset").mkdir(parents=True)
                 (root / "nvidia_rs_modeset.ko").touch()
@@ -279,6 +280,8 @@ class TestDevLoopScripts(unittest.TestCase):
                        CAPTURE_TIMEOUT="10", LD_LIBRARY_PATH="/inherited")
             env.pop("LD_PRELOAD", None)
             env.pop("NV_CAPTURE_ALLOW_WORKLOAD_FAIL", None)
+            env.pop("NV_CAPTURE_ROOT", None)
+            env.pop("NV_CAPTURE_BUILD_DIR", None)
             explicit = str(root / "versioned libs") + ":/another"
             for value, sudo, expected, status in (
                 (None, True, "", 0),
@@ -405,6 +408,26 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertIn("bash tools/bind_dev_nodes.sh --bind --only nvidiactl nvidia-uvm", proc.stdout)
         self.assertNotIn("sudo:rmmod", proc.stderr)
         self.assertNotIn("sudo:insmod", proc.stderr)
+
+    def test_failed_unbind_restores_persistence_without_unloading(self):
+        for options in ({}, {"bind_status": 1}, {"start_status": 1},
+                        {"verify_status": 1}, {"start_timeout": True}):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload("nvidiactl nvidia-uvm",
+                    unbind_status=1, persisted=True, **options)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn("failed to unbind", proc.stderr)
+                self.assertIn("bash tools/bind_dev_nodes.sh --bind --only", proc.stdout)
+                self.assertNotIn("sudo:rmmod", proc.stderr)
+                self.assertNotIn("sudo:insmod", proc.stderr)
+                self.assertNotIn("health:post", calls)
+                self.assertEqual(calls.count("timeout:--kill-after=5s 30s"), 2, calls)
+                self.assertEqual(calls.count("health:pre"), 2, calls)
+                if options.get("start_timeout"):
+                    self.assertIn("systemd job may still be running", proc.stderr)
+                    self.assertNotIn("is-active --quiet", calls)
+                else:
+                    self.assertEqual(calls.count("start nvidia-persistenced"), 1, calls)
 
     def test_display_timeout_does_not_restore_aliases_or_persistence(self):
         for module in ("nvidia_rs_modeset", "nvidia_rs_drm"):

@@ -708,6 +708,12 @@ impl ManagedPolicy {
             }
         }
     }
+
+    pub const fn accessed_by_mask(&self) -> super::managed::ProcessorMask {
+        let cpu = if self.accessed_by_cpu { 1u64 } else { 0u64 };
+        let gpus = (self.accessed_by_gpus as u64) << 1;
+        super::managed::ProcessorMask(cpu | gpus)
+    }
 }
 
 /// `uvm_va_range_type_t` with the state each type carries.

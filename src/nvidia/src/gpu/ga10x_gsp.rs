@@ -3251,6 +3251,9 @@ pub const REGISTRY: [(&[u8], u32); 3] = [
     (b"RMDevidCheckIgnore\0", 1),
 ];
 
+/// `RmLogonRC = 1`, which both boot paths send after [`REGISTRY`] (see [`write_registry_with_options`]).
+pub const LOGON_RC: (&[u8], u32) = (b"RmLogonRC\0", 1);
+
 /// Feature-unlock options encoded into the `SET_REGISTRY` boot RPC alongside [`REGISTRY`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootRegistryOptions {
@@ -3276,16 +3279,22 @@ pub fn write_registry(out: &mut [u8]) -> Result<usize> {
     write_registry_entries(out, &REGISTRY)
 }
 
-/// Encodes [`REGISTRY`] plus opt-in/default feature-unlock keys (`EnableResizableBar`,
+/// Encodes [`REGISTRY`], [`LOGON_RC`], and opt-in/default feature-unlock keys (`EnableResizableBar`,
 /// `RMDynBar1P2PEnable`, `RMDisableFeatureDisablement`, `RMForceP2PType`,
 /// `RMRestrictProfilingToAdminUsers`, and `RMEnableEcc = 0` when `disable_ecc` is set).
+///
+/// `RmLogonRC` is stock's `nv-reg.h` default (`NV_DEFINE_REG_ENTRY(__NV_RM_LOGON_RC, 1)`), which stock CPU-RM sends
+/// with every other module parameter (`os_registry_init` -> `RmPackageRegistry`); GSP-RM reads it before it reports
+/// Xids through `EVENT_OS_ERROR_LOG` (see [`crate::gpu::gsp_xid`]).
 pub fn write_registry_with_options(out: &mut [u8], opts: &BootRegistryOptions) -> Result<usize> {
-    let mut entries: [(&[u8], u32); 9] = [(b"\0", 0); 9];
+    let mut entries: [(&[u8], u32); 10] = [(b"\0", 0); 10];
     let mut n = 0usize;
     for &(name, val) in REGISTRY.iter() {
         entries[n] = (name, val);
         n += 1;
     }
+    entries[n] = LOGON_RC;
+    n += 1;
     if opts.enable_resizable_bar {
         entries[n] = (b"EnableResizableBar\0", 1);
         n += 1;
@@ -4984,14 +4993,15 @@ mod tests {
         let mut full = [0u8; 512];
         let full_len = write_registry_with_options(&mut full, &opts).unwrap();
         assert_eq!(rd32(&full, 0).unwrap() as usize, full_len);
-        assert_eq!(rd32(&full, 4).unwrap(), 9);
+        assert_eq!(rd32(&full, 4).unwrap(), 10);
         assert!(full_len <= 512);
 
         // Decode every entry and confirm names + DWORD values match.
         let mut found_ecc = false;
         let mut found_p2p = false;
         let mut found_prof = false;
-        for i in 0..9usize {
+        let mut found_logon_rc = false;
+        for i in 0..10usize {
             let e = 8 + i * 16;
             let name_off = rd32(&full, e).unwrap() as usize;
             let ty = rd8(&full, e + 4).unwrap();
@@ -5013,9 +5023,12 @@ mod tests {
             } else if name == b"RMRestrictProfilingToAdminUsers" {
                 assert_eq!(val, 0);
                 found_prof = true;
+            } else if name == b"RmLogonRC" {
+                assert_eq!(val, 1);
+                found_logon_rc = true;
             }
         }
-        assert!(found_ecc && found_p2p && found_prof);
+        assert!(found_ecc && found_p2p && found_prof && found_logon_rc);
 
         // Buffer smaller than encoded size fails cleanly with Truncated.
         let mut small = [0u8; 64];

@@ -87,6 +87,11 @@ module_param(enable_resizable_bar, bool, 0444);
 MODULE_PARM_DESC(enable_resizable_bar, "Automatically resize PCIe BAR1 to the largest supported ReBAR aperture (default: 1; skipped on primary boot display or framebuffer-claimed BAR1)");
 #endif
 
+bool nv_rs_pci_resizable_bar_enabled(void)
+{
+    return enable_resizable_bar;
+}
+
 static bool nv_rs_pci_is_primary_display(struct pci_dev *pdev)
 {
 #if defined(NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE) && IS_ENABLED(CONFIG_VIDEO)
@@ -159,6 +164,11 @@ static bool nv_rs_pci_bar_is_assigned(const struct pci_dev *pdev, int bar)
            resource_size(r) != 0;
 }
 #endif
+#else
+bool nv_rs_pci_resizable_bar_enabled(void)
+{
+    return false;
+}
 #endif
 struct nv_rs_pci {
     struct pci_dev *pdev;

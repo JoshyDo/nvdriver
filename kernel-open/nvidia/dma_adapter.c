@@ -8,6 +8,9 @@
 #include <linux/errno.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
+#ifdef CONFIG_X86
+#include <asm/cacheflush.h>
+#endif
 #ifndef NV_RS_DMA_HOST_FIXTURE
 #include <linux/module.h>
 #endif

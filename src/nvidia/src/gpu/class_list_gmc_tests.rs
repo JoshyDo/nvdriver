@@ -477,6 +477,7 @@ fn stock_580_fixture_is_the_committed_capture() {
         rec.contains("\"cmd\": \"0x800292\""),
         "record 49 is not GET_CLASSLIST_V2"
     );
+    assert!(rec.contains("\"rc\": 0,"), "record 49 failed");
     let hex = rec
         .split_once("\"pout\": \"")
         .expect("record 49 has no pout")
@@ -563,7 +564,34 @@ fn boot_probe_fails_bring_up_only_when_the_transport_stopped() {
 }
 
 #[test]
-fn bring_up_ends_failed_when_any_boot_step_stopped_the_transport() {
+fn boot_transport_check_fails_only_when_the_transport_stopped() {
     assert_eq!(boot_transport_check(true), Ok(()));
     assert_eq!(boot_transport_check(false), Err(TransportStopped));
+}
+
+#[test]
+fn sec2_is_exposed_only_where_the_580_database_has_a_sec2_class() {
+    use super::ad10x_580_has_sec2;
+    // the database holds both SEC2 classes of the stock list [O]; every AD10x implementation shares it
+    let db = ad10x_db_580(6).unwrap();
+    for class in [0xb6b9, 0x95a1] {
+        assert!(db.contains(&(class, Eng::Sec2)), "{class:#x}");
+        assert!(STOCK_580_AD106M.contains(&class), "{class:#x}");
+    }
+    for implementation in [2, 3, 4, 6, 7] {
+        assert!(ad10x_580_has_sec2(implementation), "{implementation}");
+    }
+    // AD10x without a database (impl 5) and a non-AD10x implementation number: no SEC2 claim
+    assert!(!ad10x_580_has_sec2(5));
+    assert!(!ad10x_580_has_sec2(0));
+}
+
+#[test]
+fn ad106m_caps_literal_matches_the_committed_engine_capture() {
+    // record 182 of ad106m-engines-stock-580.json: GR0, COPY0..3, NVDEC0, NVENC0, SW, SEC2, OFA0
+    let mut caps = [0u32; 3];
+    for w in crate::gpu::gsp_split_turing::stock_ad106m_engines() {
+        caps[(w / 32) as usize] |= 1 << (w % 32);
+    }
+    assert_eq!(caps, AD106M.caps);
 }

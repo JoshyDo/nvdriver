@@ -2186,6 +2186,36 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_find(
     }
 }
 
+/// Bounded, read-only prefix check under the C UVM DMA-ledger mutex.
+/// A negative return is a known mismatch; a short prefix requires the
+/// original mapping path. No mapping is installed or pinned here.
+/// # Safety
+/// Caller holds the UVM DMA-ledger mutex and keeps `cpu_pages` valid for
+/// `count` pointers, with the managed-range lifetime locked.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_dma_cached_prefix(
+    cpu_pages: *const *mut c_void,
+    gpu_id: u32,
+    first_dma: u64,
+    count: u32,
+) -> i32 {
+    if cpu_pages.is_null() || count == 0 || count > 32 {
+        return -1;
+    }
+    let ledger = unsafe { &*ptr::addr_of!(UVM_CPU_DMA_LEDGER) };
+    let slots = unsafe { &*ptr::addr_of!(UVM_CPU_DMA_SLOTS) };
+    match ledger.cached_contiguous_prefix(
+        slots.as_slice(),
+        gpu_id,
+        first_dma,
+        count as usize,
+        |i| unsafe { ptr::read(cpu_pages.add(i)) as usize },
+    ) {
+        Ok(n) => n as i32,
+        Err(_) => -1,
+    }
+}
+
 /// Inserts a UVM CPU-to-DMA mapping record in O(1) average time.
 /// Returns:
 /// - `0`: inserted
@@ -2262,28 +2292,24 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_detach_dev(dev: *mut c_void) -> u32 {
     ledger.detach_for_dev(slots.as_mut_slice(), dev as usize)
 }
 
+/// Drain only the caller-owned detached chain under the existing UVM DMA mutex.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_dma_pop_detached(
+pub unsafe extern "C" fn nv_rs_uvm_dma_pop_detached_batch(
     head: *mut u32,
     out: *mut UvmCpuDmaRecord,
-) -> bool {
-    if head.is_null() {
-        return false;
+    capacity: u32,
+) -> u32 {
+    if head.is_null() || out.is_null() || capacity == 0 || capacity > 16 {
+        return 0;
     }
     let ledger = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_LEDGER) };
     let slots = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_SLOTS) };
     let mut cur = unsafe { *head };
-    let res = ledger.pop_detached(slots.as_mut_slice(), &mut cur);
+    // SAFETY: the C caller supplies capacity initialized, exclusive records.
+    let out = unsafe { core::slice::from_raw_parts_mut(out, capacity as usize) };
+    let count = ledger.pop_detached_batch(slots.as_mut_slice(), &mut cur, out);
     unsafe { *head = cur };
-    match res {
-        Some(rec) => {
-            if !out.is_null() {
-                unsafe { *out = rec };
-            }
-            true
-        }
-        None => false,
-    }
+    count as u32
 }
 
 /// Drain a bounded batch of initialized output records under the existing

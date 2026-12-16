@@ -1038,15 +1038,17 @@ class SignalFlag:
             raise Interrupted(self.signum)
 
 def decide_state(*, phase: str, guest_started: bool, live_children: bool, signal_seen: bool, raised: bool,
-                 timed_out: bool = False, booted: bool = True, passed: bool = False) -> str:
+                 timed_out: bool = False, booted: bool = True, passed: bool = False,
+                 teardown_unconfirmed: bool = False) -> str:
     """The one place the final state is computed (pure; table-tested over every combination).
 
     `phase` is "prepare" (nothing has touched the lock, a unbind or QEMU yet) or "hardware".
-    Precedence: a child that is not confirmed gone (`live_children`) always wins (`errored`; the
-    report lists it); then a seen signal; then an exception (`refused` if the guest was never started
+    Precedence: a child that is not confirmed gone (`live_children`, or `teardown_unconfirmed` when a child may
+    exist but none could be named) always wins (`errored`; the
+    report lists a known child, and for an unnamed one only `error` says that QEMU may still be running); then a seen signal; then an exception (`refused` if the guest was never started
     or the run never left "prepare", else `errored`); then a timeout; a run that ended before the
     guest boot marker is `errored` (never a verdict); only then passed/failed."""
-    if live_children:
+    if live_children or teardown_unconfirmed:  # no PID is known, but nobody confirmed that the hardware side is gone
         return "errored"
     if signal_seen:
         return "interrupted"
@@ -1501,6 +1503,7 @@ def run_lifecycle(
     exc_to_raise: Optional[BaseException] = None
     signum: Optional[int] = None
     live: List[Dict[str, Any]] = []
+    unconfirmed = False
     raised = False
     note = ""
     try:
@@ -1511,6 +1514,7 @@ def run_lifecycle(
         signum, note = exc.signum, exc.note
     except QemuStillRunning as exc:
         live, error, exc_to_raise = list(exc.children), str(exc), exc
+        unconfirmed = not live  # a child may exist that nobody could list: the same precedence as a listed one
         if workspace is not None:
             workspace.keep = True
     except Exception as exc:
@@ -1521,11 +1525,13 @@ def run_lifecycle(
         phase="hardware", guest_started=bool(phase.get("guest")), live_children=bool(live),
         signal_seen=signum is not None, raised=raised,
         timed_out=bool(fields.get("timed_out")), booted=bool(fields.get("booted", True)),
-        passed=bool(fields.get("passed")))
+        passed=bool(fields.get("passed")), teardown_unconfirmed=unconfirmed)
     out: Dict[str, Any] = {**ident, **fields, "state": state, "live_children": live,
                            "bindings": list(phase.get("bindings", []))}
     if state not in FINAL_STATES:
         out["passed"] = False
+    if unconfirmed:
+        out["teardown_unconfirmed"] = True  # no PID is known; a reader must not treat the empty live_children as confirmed
     if signum is not None and state == "interrupted":
         out["error"] = f"signal {signum}" + (f"; {note}" if note else "")
     elif error:

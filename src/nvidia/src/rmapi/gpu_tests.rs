@@ -14280,6 +14280,7 @@ mod pr10_tests {
     struct TestEngine {
         uvm_pin: Option<u64>,
         eviction: Option<ScrubCeOutcome>,
+        copy_endpoints: Vec<(u64, u64)>,
         retired: bool,
         dma_cleanup_log: Option<DmaCleanupLog>,
         vram_maps: Vec<(u32, u64, u64, u64, u8, bool, bool)>,
@@ -14335,9 +14336,12 @@ mod pr10_tests {
             path: CopyPath<'_>,
             _: &dyn RunlistOwner,
         ) -> ScrubCeOutcome {
-            let (CopyPath::Evict { pages, .. } | CopyPath::Promote { pages, .. }) = path else {
-                panic!()
+            let (src, dst, pages) = match path {
+                CopyPath::Evict { vram, pages } => (vram, pages[0], pages),
+                CopyPath::Promote { vram, pages } => (pages[0], vram, pages),
+                CopyPath::Local { .. } => panic!("expected a host transfer"),
             };
+            self.copy_endpoints.push((src, dst));
             assert_eq!(pages.len(), 32);
             assert_eq!(pages[31], 0x1_0003_e000);
             self.eviction.take().unwrap()
@@ -16550,6 +16554,10 @@ mod pr10_tests {
             node.classes.evict_one(&mut os, &mut eng, source.gpu),
             Ok(true)
         );
+        let memory = &node.classes.memory;
+        let host_backing = memory.find(cl, source.handle).unwrap().backing;
+        assert!(memory.has_backing_ref(source.gpu, host_backing));
+        assert!(!memory.has_backing_ref(source.gpu, source.backing));
         eng.eviction = Some(ScrubCeOutcome::Done);
         let mut dma = [0u8; 0x40];
         dma[..4].copy_from_slice(&cl.to_le_bytes());
@@ -16562,6 +16570,14 @@ mod pr10_tests {
             0
         );
         assert_eq!(node.classes.memory.find(cl, source.handle), Some(source));
+        let memory = &node.classes.memory;
+        assert!(memory.has_backing_ref(source.gpu, source.backing));
+        assert!(!memory.has_backing_ref(source.gpu, host_backing));
+        let Backing::Video { offset, .. } = source.backing else {
+            unreachable!()
+        };
+        let host = 0x1_0000_0000;
+        assert_eq!(eng.copy_endpoints, [(offset, host), (host, offset)]);
         assert!(eng.sysmem_maps.is_empty());
         assert_eq!(os.freed_pages, [0x1000_0001]);
     }

@@ -71,7 +71,10 @@ To see what a regenerated ledger actually changes, compare the two JSON files
 with `python3 tools/build_parity_ledger.py --semantic-diff OLD.json NEW.json`.
 It needs no stock inputs. It reports rows whose only change is a moved source
 line (`location_drift`, exit 0) separately from added or removed rows and from
-changed status, verification or evidence (`semantic`, exit 5).
+changed status, verification or evidence (`semantic`, exit 5). Rows of one file
+that share a masked id (several loops in that file) cannot be matched to one
+loop from the ledger; a line-only change among them is reported as
+`uncertain_correspondence` (`uncertain`, exit 6), not as drift.
 
 ## Hardware Testing Safety
 

@@ -1250,23 +1250,10 @@ pub struct TsgGrCtx {
     pub vram: u64,
 }
 
+pub use nv_rs_core::gpu::gv100_ce_scrub::ScrubCeOutcome;
+
 /// Internal GV100 Copy Engine (`0xC3B5`) channel state for physical-VRAM zero-scrubbing
 /// (`NV01_MEMORY_LOCAL_USER` `0x40`) and fast golden GR context cloning.
-/// Outcome of an internal GV100 CE scrub/copy request.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ScrubCeOutcome {
-    /// CE operation completed cleanly.
-    Done,
-    /// CE scrubber is unavailable (never initialized or cleanly retired); no CE work is in flight,
-    /// so PRAMIN fallback is safe where permitted.
-    Unavailable,
-    /// A timed-out CE operation could not be retired (`TSG_PREEMPT`/runlist `PENDING` or channel
-    /// busy/loaded remained set). CE work may still be in flight; callers must fail closed and
-    /// must not fall back to PRAMIN. `submitted` is `true` only when this call submitted a CE
-    /// operation targeting the caller's destination range (requiring quarantine of that range).
-    RetirePending { submitted: bool },
-}
-
 #[derive(Clone, Copy)]
 pub struct ScrubCeState {
     pub active: bool,

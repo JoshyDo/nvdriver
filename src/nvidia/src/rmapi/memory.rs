@@ -1700,6 +1700,61 @@ pub struct System {
     pub smmu_refused: bool,
 }
 
+impl System {
+    /// Resolve every page before the first CE push; the token owns the DMA mappings.
+    #[inline(never)]
+    pub(super) fn prepare_eviction<A: RmAlloc>(
+        os: &mut dyn OsMemory,
+        gpu: u32,
+        size: u64,
+        pte_kind: u8,
+    ) -> Result<(Backing, DynVec<u64, A>), NvStatus> {
+        let request = Self::gtt(size);
+        if size == 0 || !size.is_multiple_of(request.page) {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        let count = size / request.page;
+        let pages = os.alloc_gtt_pages(gpu, count)?;
+        let mut dma = DynVec::new();
+        for i in 0..count {
+            let failure = match os.page_dma(gpu, pages, i) {
+                Ok(addr) if dma.try_push(addr) => continue,
+                Ok(_) => status::INSUFFICIENT_RESOURCES,
+                Err(st) => st,
+            };
+            os.free_pages(gpu, pages, count, request.contiguous, request.cache);
+            return Err(failure);
+        }
+        Ok((request.backing(pages, pte_kind), dma))
+    }
+
+    pub(super) fn gtt(size: u64) -> Self {
+        Self {
+            size,
+            page: 0x1000,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable: false,
+            kernel_mapping: false,
+            node: -1,
+            refused: None,
+            smmu_refused: false,
+        }
+    }
+
+    pub(super) fn backing(&self, pages: OsToken, pte_kind: u8) -> Backing {
+        Backing::System {
+            pages,
+            contiguous: self.contiguous,
+            cache: self.cache,
+            gpu_cacheable: self.gpu_cacheable,
+            kernel_mapped: self.kernel_mapping,
+            shared: false,
+            pte_kind,
+        }
+    }
+}
+
 /// The attribute words a memory-class constructor derives from the request flags
 /// (`_nv015907rm` calls `_nv000741rm` with the `NV_MEMORY_ALLOCATION_PARAMS` of the
 /// request): LOCATION from the class (`NV01_MEMORY_SYSTEM` is system, everything else is
@@ -3939,6 +3994,26 @@ impl<A: RmAlloc> Table<A> {
         Ok(())
     }
 
+    pub(super) fn commit_eviction(
+        &mut self,
+        source: Object,
+        target: Backing,
+    ) -> Result<(), NvStatus> {
+        let slot = self
+            .obj_slot(source.client, source.handle)
+            .ok_or(status::INVALID_STATE)?;
+        if self.objects[slot] != Some(source) {
+            return Err(status::INVALID_STATE);
+        }
+        self.objects[slot] = Some(Object {
+            backing: target,
+            ..source
+        });
+        self.video_use[slot] = 0;
+        self.video_cache_valid = false;
+        Ok(())
+    }
+
     pub fn enable_eviction_tracking(&mut self) {
         self.video_clock = self.video_clock.max(1);
     }
@@ -3981,7 +4056,7 @@ impl<A: RmAlloc> Table<A> {
         &mut self,
         engine: &dyn super::channel::Engine,
         gpu: u32,
-        exclude: impl Fn(u32, u32) -> bool,
+        exclude: impl Fn(&Object) -> bool,
     ) -> Result<Option<Object>, NvStatus> {
         if self.video_use.is_empty() || self.video_held(gpu) || self.dma_refs_disabled {
             return Ok(None);
@@ -4028,7 +4103,7 @@ impl<A: RmAlloc> Table<A> {
                 offset,
                 bytes,
                 scatter_id: 0,
-                pte_kind: 0,
+                pte_kind: 0 | 0x06,
                 ..
             } = obj.backing
             else {
@@ -4047,9 +4122,7 @@ impl<A: RmAlloc> Table<A> {
             let Ok(i) = spans[..count].binary_search_by_key(&offset, |ext| ext.base) else {
                 continue;
             };
-            if offset.checked_add(bytes - 1) != Some(spans[i].last)
-                || exclude(obj.client, obj.handle)
-            {
+            if offset.checked_add(bytes - 1) != Some(spans[i].last) || exclude(&obj) {
                 continue;
             }
             best = stamp;
@@ -8172,7 +8245,7 @@ mod tests {
             ..a
         };
         let pick = |t: &mut Table| {
-            t.select_eviction_victim(&crate::rmapi::channel::NoEngine, 7, |_, _| false)
+            t.select_eviction_victim(&crate::rmapi::channel::NoEngine, 7, |_| false)
                 .unwrap()
         };
         table.insert(a).unwrap();

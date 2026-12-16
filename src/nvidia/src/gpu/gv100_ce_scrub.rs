@@ -431,6 +431,18 @@ pub fn select_async_ce_engine(
     None
 }
 
+/// Outcome of an internal GV100 CE scrub/copy request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ScrubCeOutcome {
+    /// CE operation completed cleanly.
+    Done,
+    /// No CE work is in flight; PRAMIN fallback is safe where permitted.
+    Unavailable,
+    /// Failed to retire the channel. No PRAMIN fallback. If this call submitted
+    /// work, both endpoints must remain pinned until retirement is confirmed.
+    RetirePending { submitted: bool },
+}
+
 /// The host side is a list of coherent 4 KiB GPU DMA addresses, not CPU physical addresses.
 #[derive(Clone, Copy)]
 pub enum CopyPath<'a> {

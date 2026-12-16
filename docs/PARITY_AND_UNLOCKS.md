@@ -157,6 +157,16 @@ The QEMU EDU guest uses a synthetic 64 KiB heap on the INTx pass. It checks
 Neither test verifies NVIDIA hardware or GSP behavior. Existing VRAM allocations stay
 resident; this path does not implement eviction or promotion.
 
+The separate `GpuClasses::evict_one` transaction has a host test backend only.
+It selects an unmapped, unaliased grant, resolves the full host DMA list, and
+changes the existing handle's backing only on confirmed copy completion.
+`eviction_holds_both_endpoints_across_handle_close_until_retired` checks that
+closing a handle cannot recycle either endpoint of an outstanding transfer.
+`eviction_publishes_only_completed_copies` checks subsequent CPU and GPU map
+dispatch with simulated completion, not data integrity on hardware. Live use
+requires GPU quiescence, external physical-range pin checks, coherent DMA and
+retirement during teardown. Active mapping migration and promotion remain open.
+
 On GB203 at `e451436f`, 64 × 32 MiB filled a 2048 MiB client heap. A further
 32 MiB passed CPU page probes and retained its charge until `munmap`.
 

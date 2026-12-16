@@ -51,6 +51,7 @@
 //! Slice 6 adds the channel classes and their controls (`rmapi::channel`, hardware effects
 //! behind `channel::Engine`) and the event class (`rmapi::event`).
 use super::mem_mapper::{MemMapperNode, ObjectIdentities, MM_OBJ_ID_MISSING};
+use crate::gpu::gv100_ce_scrub::{CopyPath, ScrubCeOutcome};
 use crate::gpu::{
     chip_arch::{ArchFamily, MmuFormat},
     cpu_rm_info,
@@ -5987,8 +5988,22 @@ pub fn next_semsurf_waiter_order() -> u64 {
     SEMSURF_WAITER_ORDER.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
 }
 
+/// Implement only for a quiesced GPU with coherent DMA and complete external pin tracking.
+pub trait EvictionEngine: Engine {
+    fn hardware_pinned(&self, source: &memory::Object) -> bool;
+    fn copy_eviction(
+        &mut self,
+        gpu: u32,
+        path: CopyPath<'_>,
+        runlists: &dyn channel::RunlistOwner,
+    ) -> ScrubCeOutcome;
+    fn eviction_retired(&mut self, gpu: u32) -> bool;
+}
+
 /// State of the GPU-bound objects, beside the resource server's handle database.
 pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
+    // Owns the unpublished GTT allocation and an export pin on the source.
+    pending_evictions: Slab<(memory::Object, Backing), 0, A>,
     entries: Slab<Entry, N, A>,
     /// O(1) chained hash index over `entries` keyed by `(client, handle)`.
     entry_index: HandleIndex<A>,
@@ -6138,6 +6153,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 
     pub const fn new() -> Self {
         Self {
+            pending_evictions: Slab::new(),
             entries: Slab::new(),
             entry_index: HandleIndex::new(),
             device_by_client_index: HandleIndex::new(),
@@ -6196,13 +6212,87 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             s.refcount = s.refcount.saturating_add(1);
         }
     }
+    /// Called under RM serialization. A timed-out copy is never published.
+    #[inline(never)]
+    pub fn retire_eviction(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut impl EvictionEngine,
+        gpu: u32,
+    ) -> Result<(), NvStatus> {
+        let Some(slot) = self
+            .pending_evictions
+            .iter()
+            .position(|entry| entry.is_some_and(|(source, _)| source.gpu == gpu))
+        else {
+            return Ok(());
+        };
+        if !engine.eviction_retired(gpu) {
+            return Err(status::BUSY_RETRY);
+        }
+        if let Some((source, target)) = self.pending_evictions.clear_slot(slot) {
+            self.release_backing_if_unreferenced(os, engine, gpu, source.size, target);
+            self.unpin_and_release_backing(os, engine, gpu, source.size, source.backing);
+        }
+        Ok(())
+    }
+
+    /// Migrate one unmapped grant without changing the RM handle or its generation.
+    #[inline(never)]
+    pub fn evict_one(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut impl EvictionEngine,
+        gpu: u32,
+    ) -> Result<bool, NvStatus> {
+        self.retire_eviction(os, engine, gpu)?;
+        let Some(source) =
+            self.eviction_candidate(engine, gpu, |source| engine.hardware_pinned(source))?
+        else {
+            return Ok(false);
+        };
+        let Backing::Video {
+            offset, pte_kind, ..
+        } = source.backing
+        else {
+            return Err(status::INVALID_STATE);
+        };
+        let slot = self
+            .pending_evictions
+            .alloc_slot()
+            .ok_or(status::INSUFFICIENT_RESOURCES)?;
+        let (target, dma) = memory::System::prepare_eviction::<A>(os, gpu, source.size, pte_kind)?;
+        if !self.memory.pin_export(gpu, source.backing) {
+            self.release_backing_if_unreferenced(os, engine, gpu, source.size, target);
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        let path = CopyPath::Evict {
+            vram: offset,
+            pages: dma.as_slice(),
+        };
+        let result = match engine.copy_eviction(gpu, path, &self.channels) {
+            ScrubCeOutcome::Done => self.memory.commit_eviction(source, target).map(|()| true),
+            ScrubCeOutcome::Unavailable => Err(status::NOT_SUPPORTED),
+            ScrubCeOutcome::RetirePending { submitted: false } => Err(status::BUSY_RETRY),
+            ScrubCeOutcome::RetirePending { submitted: true } => {
+                self.pending_evictions[slot] = Some((source, target));
+                return Err(status::BUSY_RETRY);
+            }
+        };
+        if result.is_err() {
+            self.release_backing_if_unreferenced(os, engine, gpu, source.size, target);
+        }
+        self.unpin_and_release_backing(os, engine, gpu, source.size, source.backing);
+        result
+    }
+
     /// Include references outside the memory table, even DMA reservations and pending cleanup.
     #[inline(never)]
     pub fn eviction_candidate(
         &mut self,
         engine: &dyn Engine,
         gpu: u32,
-        hardware_pinned: impl Fn(u32, u32) -> bool,
+        hardware_pinned: impl Fn(&memory::Object) -> bool,
     ) -> Result<Option<memory::Object>, NvStatus> {
         let mut pins = super::slab::DynVec::<(u32, u32), A>::new();
         let mut pin = |client, handle| {
@@ -6231,12 +6321,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             pin(rec.client, rec.resolved_mem)?;
         }
         memory::heapsort_by_key(pins.as_mut_slice(), |&key| key);
-        self.memory
-            .select_eviction_victim(engine, gpu, |client, handle| {
-                super::server::is_reserved_internal_client(client)
-                    || pins.as_slice().binary_search(&(client, handle)).is_ok()
-                    || hardware_pinned(client, handle)
-            })
+        self.memory.select_eviction_victim(engine, gpu, |source| {
+            super::server::is_reserved_internal_client(source.client)
+                || pins
+                    .as_slice()
+                    .binary_search(&(source.client, source.handle))
+                    .is_ok()
+                || hardware_pinned(source)
+        })
     }
 
     /// Scrubs a video backing (`channel::release_video_final`), frees any scatter chain, and releases OS
@@ -8829,6 +8921,11 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .iter()
             .flatten()
             .any(|rec| rec.client == client && (rec.gpu == gpu_id || rec.phys_gpu == gpu_id))
+            || self
+                .pending_evictions
+                .iter()
+                .flatten()
+                .any(|(source, _)| source.client == client && source.gpu == gpu_id)
     }
     pub fn remove_client(&mut self, os: &mut dyn OsMemory, client: u32) {
         if client == 0 {
@@ -9577,17 +9674,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     gpu_id,
                     pages,
                     &reply,
-                    memory::System {
-                        size: grant.size,
-                        page: 0x1000,
-                        contiguous: false,
-                        cache: 0,
-                        gpu_cacheable: false,
-                        kernel_mapping: false,
-                        node: -1,
-                        refused: None,
-                        smmu_refused: false,
-                    },
+                    memory::System::gtt(grant.size),
                 );
                 if rc == status::OK {
                     copy_block(&mut params[..memory::PARAMS], &reply);
@@ -9768,15 +9855,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 handle: object.handle,
                 gpu,
                 size: request.size,
-                backing: Backing::System {
-                    pages,
-                    contiguous: request.contiguous,
-                    cache: request.cache,
-                    gpu_cacheable: request.gpu_cacheable,
-                    kernel_mapped: request.kernel_mapping,
-                    shared: false,
-                    pte_kind: get(params, 32) as u8,
-                },
+                backing: request.backing(pages, get(params, 32) as u8),
                 p2p: 0,
                 device_read_only: get(params, 28) & memory::ATTR2_PROTECTION_DEVICE_READ_ONLY != 0,
                 duped: false,

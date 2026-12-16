@@ -199,11 +199,13 @@ struct nv_rs_uvm_cpu_dma_record {
 };
 
 extern bool nv_rs_uvm_dma_find(void *cpu_ptr, u32 gpu_id, u64 *dma_out);
+extern int nv_rs_uvm_dma_cached_prefix(void *const *cpu_pages, u32 gpu_id, u64 first_dma, u32 count);
 extern int nv_rs_uvm_dma_insert(void *cpu_ptr, struct page *page, u32 gpu_id,
                                 struct device *dev, u64 dma, u64 *existing_dma_out);
 extern bool nv_rs_uvm_dma_pop_cpu(void *cpu_ptr, struct nv_rs_uvm_cpu_dma_record *out);
 extern u32 nv_rs_uvm_dma_detach_dev(struct device *dev);
-extern bool nv_rs_uvm_dma_pop_detached(u32 *head, struct nv_rs_uvm_cpu_dma_record *out);
+extern u32 nv_rs_uvm_dma_pop_detached_batch(u32 *head,
+                                          struct nv_rs_uvm_cpu_dma_record *out, u32 capacity);
 extern u32 nv_rs_uvm_dma_pop_batch(struct nv_rs_uvm_cpu_dma_record *out, u32 capacity);
 extern void nv_rs_uvm_dma_release_storage(void);
 
@@ -396,6 +398,21 @@ u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)
     return rc == 1 ? existing : 0;
 }
 
+/* Read-only batch of already mapped pages, never creates a DMA mapping.
+ * The outer fault-service locks retain the existing range/engine lifetime;
+ * this leaf mutex is acquired in the same order as cpu_to_dma(). */
+int nv_rs_uvm_cached_dma_prefix(u32 gpu_id, void *const *cpu_pages, u64 first_dma, u32 count);
+int nv_rs_uvm_cached_dma_prefix(u32 gpu_id, void *const *cpu_pages, u64 first_dma, u32 count)
+{
+    int matched;
+    if (!cpu_pages || !count || count > 32 || !cpu_pages[0])
+        return -1;
+    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    matched = nv_rs_uvm_dma_cached_prefix(cpu_pages, gpu_id, first_dma, count);
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+    return matched;
+}
+
 static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
 {
     struct nv_rs_uvm_cpu_dma_record rec;
@@ -418,7 +435,7 @@ static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
 
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
 {
-    struct nv_rs_uvm_cpu_dma_record rec;
+    struct nv_rs_uvm_cpu_dma_record records[16] = {};
     u32 dead_head;
 
     if (!dev)
@@ -427,16 +444,19 @@ void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
     dead_head = nv_rs_uvm_dma_detach_dev(dev);
     mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
     while (dead_head) {
-        bool found;
+        u32 count, i;
 
         mutex_lock(&nv_rs_uvm_cpu_dma_lock);
-        found = nv_rs_uvm_dma_pop_detached(&dead_head, &rec);
+        count = nv_rs_uvm_dma_pop_detached_batch(&dead_head, records, ARRAY_SIZE(records));
         mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
-        if (!found)
+        if (!count)
             break;
-        dma_unmap_page(rec.dev, (dma_addr_t)rec.dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
-        put_page(rec.page);
-        put_device(rec.dev);
+        for (i = 0; i < count; i++) {
+            dma_unmap_page(records[i].dev, (dma_addr_t)records[i].dma,
+                           PAGE_SIZE, DMA_BIDIRECTIONAL);
+            put_page(records[i].page);
+            put_device(records[i].dev);
+        }
     }
 }
 

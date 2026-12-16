@@ -295,6 +295,13 @@ pub fn ad10x_db_580(implementation: u32) -> Option<&'static [(u32, Eng)]> {
     chip_db(&super::class_db_580::CHIPS, 0x190, implementation)
 }
 
+/// Whether the 580 class database of AD10x `implementation` has a SEC2 class (0xb6b9 / 0x95a1): the engine is then
+/// exposed in GET_ENGINES_V2 on the boards `class_list_580_boot` (kernel `ga10x`) admits, also when its boot query
+/// fails and GSP-RM's class list is kept ([O] AD106M; per-chip membership of the other AD10x implementations is the
+/// shared database's, not separately observed).
+pub fn ad10x_580_has_sec2(implementation: u32) -> bool {
+    ad10x_db_580(implementation).is_some_and(|db| db.iter().any(|&(_, e)| matches!(e, Eng::Sec2)))
+}
 #[cfg(test)]
 #[path = "class_list_gmc_tests.rs"]
 mod tests;

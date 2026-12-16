@@ -99,7 +99,42 @@ void nv_rs_ga10x_error(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_events_enabled(void) { return false; }
 void nv_rs_ga10x_note(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_route_trace(void) { return false; }
-void nv_rs_ga10x_text(void *, const uint8_t *, u32, u32, u32, const uint8_t *, u32) {}
+/* Copies a recorded line out and forgets it. */
+static u32 take_line(const uint8_t *line, u32 *line_len, uint8_t *out, u32 len)
+{
+    u32 n = *line_len < len ? *line_len : len;
+    for (u32 i = 0; i < n; i++)
+        out[i] = line[i];
+    *line_len = 0;
+    return n;
+}
+/* The ga10x_adapter.c dev_err text without the device prefix. */
+static char last_text_line[512];
+static u32 last_text_len;
+void nv_rs_ga10x_text(void *, const uint8_t *what, u32 a, u32 b, u32 c, const uint8_t *text, u32 len)
+{
+    int n = snprintf(last_text_line, sizeof(last_text_line), "ga10x: %s %u %u %u: %.*s",
+                     what ? (const char *)what : "", a, b, c, (int)(len < 256 ? len : 256),
+                     text ? (const char *)text : "");
+    last_text_len = n < 0 ? 0 : (u32)n < sizeof(last_text_line) ? (u32)n : (u32)sizeof(last_text_line) - 1;
+}
+u32 nv_rs_test_last_text_line(uint8_t *out, u32 len)
+{
+    return take_line((const uint8_t *)last_text_line, &last_text_len, out, len);
+}
+static uint8_t last_xid_line[384];
+static u32 last_xid_len;
+void nv_rs_ga10x_xid(const uint8_t *line, u32 len)
+{
+    last_xid_len = len < sizeof(last_xid_line) ? len : (u32)sizeof(last_xid_line);
+    for (u32 i = 0; i < last_xid_len; i++)
+        last_xid_line[i] = line[i];
+}
+u32 nv_rs_test_last_xid_line(uint8_t *out, u32 len)
+{
+    return take_line(last_xid_line, &last_xid_len, out, len);
+}
+u32 nv_rs_pci_gpu_id(void *) { return UINT32_MAX; }
 void nv_rs_gsp_falcon_stop_error(void *, u32) {}
 void nv_rs_nvlink_hshub_log(u32, u32, u32, u32, u32, u32) {}
 bool nv_rs_os_capable_admin(void) { return false; }

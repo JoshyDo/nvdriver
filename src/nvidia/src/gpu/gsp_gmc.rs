@@ -523,6 +523,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn boot_registry_sends_the_580_keys_and_logon_rc() {
+        use crate::gpu::ga10x_gsp::REGISTRY;
+        for (e, &(name, value)) in BOOT_REGISTRY.iter().zip(REGISTRY.iter()) {
+            assert_eq!((e.name, e.value), (name, RegValue::Dword(value)));
+        }
+        // stock nv-reg.h `__NV_RM_LOGON_RC` default, as the 580 path's SET_REGISTRY sends it
+        assert!(BOOT_REGISTRY
+            .iter()
+            .any(|e| e.name == b"RmLogonRC\0" && e.value == RegValue::Dword(1)));
+        assert_eq!(BOOT_REGISTRY.len(), REGISTRY.len() + 1);
+        let mut buf = [0u8; 4096];
+        let n = encode_system_info(&mut buf, &full_system_info(&[], &[], &BOOT_REGISTRY)).unwrap();
+        assert!(buf[..n as usize * 8]
+            .windows(10)
+            .any(|w| w == b"RmLogonRC\0"));
+    }
+
     mod static_vectors {
         include!("../profile/v615_71_09/vectors/static_info.rs");
     }
@@ -742,6 +760,25 @@ pub struct RegEntry<'a> {
     pub name: &'a [u8],
     pub value: RegValue<'a>,
 }
+
+/// The registry the 615 `GSP_INIT` sends in [`SystemInfo::registry`]: the 580 path's base
+/// [`crate::gpu::ga10x_gsp::REGISTRY`] keys and [`crate::gpu::ga10x_gsp::LOGON_RC`], which the 580 path sends in
+/// `SET_REGISTRY` and stock CPU-RM sends with its other `nv-reg.h` defaults.
+pub const BOOT_REGISTRY: [RegEntry<'static>; 4] = {
+    use crate::gpu::ga10x_gsp::{LOGON_RC, REGISTRY};
+    const fn dword(e: (&'static [u8], u32)) -> RegEntry<'static> {
+        RegEntry {
+            name: e.0,
+            value: RegValue::Dword(e.1),
+        }
+    }
+    [
+        dword(REGISTRY[0]),
+        dword(REGISTRY[1]),
+        dword(REGISTRY[2]),
+        dword(LOGON_RC),
+    ]
+};
 
 /// Everything `_kgspEncodeSystemInfo` (`kernel_gsp.c:4975`) reads from GPU and RM state, in its terms.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

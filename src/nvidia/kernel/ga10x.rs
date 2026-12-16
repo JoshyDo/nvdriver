@@ -21,6 +21,7 @@ use crate::pci::{
     nv_rs_pci_store_u32_release_for_gen, nv_rs_pci_suspend_dma_gen,
 };
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function};
+use nv_rs_core::gpu::gsp_xid::ChannelProcess;
 use nv_rs_core::gpu::gsp_rpc::{
     FREE_PAYLOAD_BYTES, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
 };
@@ -577,6 +578,36 @@ impl Ga10xGpu {
             None
         } else {
             unsafe { (&mut *self.gsp).take_posted_event() }
+        }
+    }
+
+    /// Prints the stock `NVRM: Xid` line of each Xid GSP-RM raised since the last call (`krcReportXid_IMPL`), with the
+    /// pid and name of the process that allocated the channel (`KernelChannel::ProcessID`), the name as captured then
+    /// ([`ChannelProcess`]). The lines are rate-limited per GPU ([`nv_rs_core::gpu::gsp_xid::XidQueue::admit`]). An
+    /// empty error log can wait a few passes for its RC ([`nv_rs_core::gpu::gsp_xid::XidQueue::hold_front`]).
+    pub(crate) fn log_gsp_xids(&mut self, gpu: u32) {
+        if self.gsp.is_null() {
+            return;
+        }
+        let objs = &self.objs;
+        unsafe { &mut *self.gsp }.log_xids(gpu, false, |r| {
+            r.owner_process(|chid| objs.chid_process(chid))
+        });
+    }
+
+    /// Channel `chid` of `process` is being freed: Xids of it still queued keep `process` as their owner
+    /// ([`nv_rs_core::gpu::gsp_xid::XidQueue::channel_freed`]).
+    pub(crate) fn xid_channel_freed(&mut self, chid: u32, process: ChannelProcess) {
+        if !self.gsp.is_null() {
+            unsafe { (*self.gsp).xid.channel_freed(chid, process) };
+        }
+    }
+
+    /// A new channel holds `chid`: Xids of the ChID's earlier channels still queued neither pair with its events nor
+    /// take its owner ([`nv_rs_core::gpu::gsp_xid::XidQueue::channel_allocated`]).
+    pub(crate) fn xid_channel_allocated(&mut self, chid: u32) {
+        if !self.gsp.is_null() {
+            unsafe { (*self.gsp).xid.channel_allocated(chid) };
         }
     }
 
@@ -1343,6 +1374,7 @@ impl Ga10xGpu {
                 0x08,
                 0x00,
                 0x02,
+                0x03,
             ];
             let mut chosen = None;
             let mut saw_transient = false;
@@ -1806,6 +1838,7 @@ impl Ga10xGpu {
     fn class_list_580_boot(&mut self, pci: &PciInfo) -> Result<(), i32> {
         self.class_list_580 = false;
         self.gsp_lists_pmu_class = false;
+        self.mem.sec2_class = false;
         let id = self.boot_id();
         if self.gmc() || id.architecture != 0x190 || id.implementation != 6 || self.display_fused_off() {
             return Ok(());
@@ -1826,6 +1859,10 @@ impl Ga10xGpu {
         if !product.name.starts_with("NVIDIA GeForce") {
             return Ok(());
         }
+        // SEC2 is an exposed engine where the static 580 class database has a SEC2 class (AD106, GeForce, not the
+        // 615/GMC path: no evidence there). The query below decides only the PMU class, so its failure does not hide SEC2.
+        self.mem.sec2_class =
+            nv_rs_core::gpu::class_list_gmc::ad10x_580_has_sec2(id.implementation);
         // a stopped transport fails bring-up (boot_rm's error path tears GSP-RM down); other failures keep GSP-RM's list
         if let Some(found) = self.gsp_lists_pmu_class()? {
             self.gsp_lists_pmu_class = found;
@@ -1912,7 +1949,7 @@ impl Ga10xGpu {
         );
         Ok(())
     }
-    /// Turing, GA100 and GB20x: `NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB` (0x20802a06, `stubbedCeMask` u32) on GSP-RM's
+    /// Turing, GA100, Ada and GB20x: `NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB` (0x20802a06, `stubbedCeMask` u32) on GSP-RM's
     /// internal subdevice, as NVIDIA's kernel side does when it loads its copy engines (`kceStateLoad_GP100` ->
     /// `kceTopLevelPceLceMappingsUpdate_IMPL` -> `kceUpdateClassDB_KERNEL`, `kernel_ce.c:618`): the copy engines
     /// without a physical engine are not exposed. A refusal leaves every copy engine of `engineCaps` exposed.
@@ -2158,8 +2195,8 @@ impl Ga10xGpu {
         let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
 
         // Probe 0x2080_a61f (NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET, 8 bytes)
-        // using semantic policy indices (0x08 = TGP limit on Ampere+, 0x01/0x00 = TGP/RTP fallback).
-        for idx in [0x08u8, 0x01u8, 0x00u8] {
+        // using semantic policy indices (0x08 = TGP limit on Ampere+, 0x01/0x00/0x03 = TGP/RTP fallback).
+        for idx in [0x08u8, 0x01u8, 0x00u8, 0x03u8] {
             let b = &mut p.get()[..8];
             fw::zero(b);
             b[0] = idx;
@@ -2852,6 +2889,8 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
                 slot.retire_lost_boot(h, gpu_id, cur_dsn);
                 return Err(EIO);
             }
+            // Xids an init RPC wait queued while the slot was BOOTING: the event retry found no published GPU then
+            unsafe { (*h.get().gsp).xids_later() };
             let _ = h.into_raw();
             {
                 let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();

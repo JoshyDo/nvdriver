@@ -139,9 +139,12 @@ pub(crate) struct Ga10xMem {
     pt_wc: bool,
     /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
     pub bar1_doorbell: u64,
-    /// A TU10x / TU11x, GA100 or GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the
+    /// A TU10x / TU11x, GA100, Ada or GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the
     /// RTX 3090's answers.
     pub ce_class_db: bool,
+    /// SEC2 is an exposed engine: the static 580 class database of the board has a SEC2 class (AD106M [O]), set
+    /// in `class_list_580_boot`. False on Turing, GB20x and the 615/GMC path (no evidence there).
+    pub sec2_class: bool,
     /// Turing: `NV2080_CTRL_CE_UPDATE_CLASS_DB_PARAMS.stubbedCeMask` (bit i: COPYi has no physical engine), with
     /// the copy engines GSP-RM gave no runlist added.
     pub ce_stubbed: u32,
@@ -1830,12 +1833,16 @@ impl Ga10xMem {
     }
 
     /// `GspStaticConfigInfo.engineCaps` by `NV2080_ENGINE_TYPE` (on an RTX 3090: GR0 1, COPY0..4 9..0xd, NVDEC0
-    /// 0x13, NVENC0 0x1b, SW 0x22, SEC2 0x26, OFA 0x33). NVIDIA's kernel side exposes all but SEC2 and COPY4 (its
-    /// GET_ENGINES_V2 and CE_GET_ALL_CAPS answers on this card; CE4 work faults with RC 71 when a client uses it).
+    /// 0x13, NVENC0 0x1b, SW 0x22, SEC2 0x26, OFA 0x33). On the RTX 3090 NVIDIA's kernel side exposes all but SEC2 and
+    /// COPY4 (its GET_ENGINES_V2 and CE_GET_ALL_CAPS answers on that card; CE4 work faults with RC 71 when a client
+    /// uses it); with `ce_class_db` the rule is `ExposurePolicy::ClassDatabase` (SEC2 only with `sec2_class`).
     pub fn exposed_engines(&self) -> nv_rs_core::gpu::gsp_split_turing::ExposedEngines {
         use nv_rs_core::gpu::gsp_split_turing::{ExposedEngines, ExposurePolicy};
         let policy = if self.ce_class_db {
-            ExposurePolicy::ClassDatabase { stubbed_ce_mask: self.ce_stubbed }
+            ExposurePolicy::ClassDatabase {
+                stubbed_ce_mask: self.ce_stubbed,
+                sec2_class: self.sec2_class,
+            }
         } else {
             ExposurePolicy::LegacySplit
         };

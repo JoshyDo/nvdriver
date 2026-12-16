@@ -206,9 +206,17 @@ if [ "$UNLOAD" = "1" ]; then
             unbound+=("${d##*/}")
           fi
         done
+        unbound_plat=()
+        for d in /sys/bus/platform/drivers/nvidia_rs_gv11b/*; do
+          [ -e "$d" ] && [ -L "$d" ] || continue
+          [ "${d##*/}" != "module" ] || continue
+          if echo "${d##*/}" | sudo tee /sys/bus/platform/drivers/nvidia_rs_gv11b/unbind >/dev/null; then
+            unbound_plat+=("${d##*/}")
+          fi
+        done
         # The check above and the unbind are separate steps, so a program can open a GPU node
         # between them; the unbind then removes that GPU under it. Name that loss.
-        if [ ${#unbound[@]} -gt 0 ] && [ "${#client_nodes[@]}" -gt 0 ] && sudo fuser -s "${client_nodes[@]}" 2>/dev/null; then
+        if [ $((${#unbound[@]} + ${#unbound_plat[@]})) -gt 0 ] && [ "${#client_nodes[@]}" -gt 0 ] && sudo fuser -s "${client_nodes[@]}" 2>/dev/null; then
           echo "WARN: a program opened a GPU node during uninstall and has lost its GPU (sudo fuser -v /dev/nvidia*); restart it after the module is reloaded." >&2
         fi
         if ! sudo rmmod "$m" 2>/dev/null; then
@@ -217,6 +225,10 @@ if [ "$UNLOAD" = "1" ]; then
           for bdf in ${unbound[@]+"${unbound[@]}"}; do
             echo "$bdf" | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null ||
               echo "WARN: $bdf has no driver; rebind it with: echo $bdf | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind" >&2
+          done
+          for pdev in ${unbound_plat[@]+"${unbound_plat[@]}"}; do
+            echo "$pdev" | sudo tee /sys/bus/platform/drivers/nvidia_rs_gv11b/bind >/dev/null ||
+              echo "WARN: $pdev has no driver; rebind it with: echo $pdev | sudo tee /sys/bus/platform/drivers/nvidia_rs_gv11b/bind" >&2
           done
         fi
         continue

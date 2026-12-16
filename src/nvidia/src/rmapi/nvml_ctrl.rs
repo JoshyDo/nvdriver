@@ -3186,6 +3186,42 @@ pub fn parse_perf_util_v2_pct(params: &[u8]) -> (Option<u32>, Option<u32>) {
     (gpu, mem)
 }
 
+/// Fallback semantic PMGR policy indices to try via GSP-RM when `params[0] == 0x01`
+/// (legacy RTP index hardcoded by `nvmlDevice{Set,Get}PowerManagementLimit`) returns
+/// `NV_ERR_NOT_SUPPORTED` (`0x56`) on laptop/Ada VBIOS boards whose TGP policy lives at
+/// `0x08` (`policyIdxs[2]`) or `0x03` (`policyIdxMap[3]`).
+pub fn gsp_pmgr_legacy_policy_remap_candidates(
+    cmd: u32,
+    params_len: usize,
+    req_policy_idx: u8,
+    tgp_policy_idx: Option<u8>,
+) -> [Option<u8>; 3] {
+    let is_idx_limit_arb = cmd == 0x2080_e61e || cmd == 0x2080_a61d;
+    if !is_idx_limit_arb || params_len < 12 || req_policy_idx != 0x01 {
+        return [None; 3];
+    }
+    let mut out = [None; 3];
+    let mut n = 0usize;
+    for cand in [tgp_policy_idx.unwrap_or(0xff), 0x08, 0x03] {
+        if cand == 0x01 || cand >= 0x13 {
+            continue;
+        }
+        let mut seen = false;
+        let mut i = 0;
+        while i < n {
+            if out[i] == Some(cand) {
+                seen = true;
+            }
+            i += 1;
+        }
+        if !seen {
+            out[n] = Some(cand);
+            n += 1;
+        }
+    }
+    out
+}
+
 /// Clock (kHz) of virtual P-state `0x400` on a Maxwell VBIOS, which ships Virtual P-state
 /// Table 1.0 (`0x10`) that `read_prom_vbios_p0_clocks` never reads. A caller with a fallible
 /// page source runs this separately: a failed fetch here must not discard the other clocks.
@@ -5105,6 +5141,38 @@ mod tests {
         );
         assert!(refetched_page0);
         assert!(!cache.take_read_failure());
+    }
+
+    #[test]
+    fn gsp_pmgr_legacy_policy_remap_targets_legacy_rtp_only() {
+        // AD106M / mobile Ada: boot telemetry found policy 0x08, then try 0x03 fallback.
+        assert_eq!(
+            gsp_pmgr_legacy_policy_remap_candidates(0x2080_e61e, 12, 0x01, Some(0x08)),
+            [Some(0x08), Some(0x03), None]
+        );
+        // Paired ARB_INPUT_GET (nvmlDeviceGetPowerManagementLimit) also hardcodes 0x01.
+        assert_eq!(
+            gsp_pmgr_legacy_policy_remap_candidates(0x2080_a61d, 12, 0x01, Some(0x00)),
+            [Some(0x00), Some(0x08), Some(0x03)]
+        );
+        // Without boot discovery, still falls back to [0x08, 0x03].
+        assert_eq!(
+            gsp_pmgr_legacy_policy_remap_candidates(0x2080_e61e, 12, 0x01, None),
+            [Some(0x08), Some(0x03), None]
+        );
+        // Explicit non-0x01 policies, wrong commands, or short buffers are untouched.
+        assert_eq!(
+            gsp_pmgr_legacy_policy_remap_candidates(0x2080_e61e, 12, 0x08, Some(0x08)),
+            [None, None, None]
+        );
+        assert_eq!(
+            gsp_pmgr_legacy_policy_remap_candidates(0x2080_a61f, 8, 0x01, Some(0x08)),
+            [None, None, None]
+        );
+        assert_eq!(
+            gsp_pmgr_legacy_policy_remap_candidates(0x2080_e61e, 8, 0x01, Some(0x08)),
+            [None, None, None]
+        );
     }
 
     #[test]

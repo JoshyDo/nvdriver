@@ -2305,11 +2305,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// The stand-in memory object that lets `NV_ESC_RM_MAP_MEMORY_DMA` map a compute object
-    /// (`*_COMPUTE_A/B`, class `0x??c0` from Volta on), as `kgrobjSetComputeMmio` and
-    /// `kgrobjGetMemInterMapParams` (580.178.04 `kernel_graphics_object.c`) allow: one 4 KiB
-    /// page of kind SMSKED_MESSAGE whose address the GPU ignores. The object owns no video
-    /// memory, so its backing has zero bytes and nothing is pinned, scrubbed or released for
-    /// it. `None` for every other handle, which keeps `INVALID_OBJECT_HANDLE`.
+    /// (`*_COMPUTE_A/B`, class `0xc0c0`/`0xc1c0` and `0xc3c0..=0xcfc0`), as stock 580.196.07
+    /// `_nv041217rm` (`kgrobjSetComputeMmio`) -> `_nv041180rm` and `_nv041209rm`
+    /// (`kgrobjGetMemInterMapParams`) allow on MMU-v2 GPUs: one 4 KiB page of kind
+    /// SMSKED_MESSAGE whose address the GPU ignores. The object owns no video memory, so its
+    /// backing has zero bytes and nothing is pinned, scrubbed or released for it. `None` for
+    /// every other handle, which keeps `INVALID_OBJECT_HANDLE`.
     pub fn compute_mmio_object(
         &self,
         client: u32,

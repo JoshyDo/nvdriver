@@ -312,6 +312,41 @@ fn requested_alignment(params: &Params) -> u64 {
     }
 }
 
+/// Exact `580.196.07` `_nv043847rm` -> `_nv043846rm` (`memmgrChooseKindZ_GM200`/`GM107`,
+/// shared by Maxwell, Pascal, and Volta): selects the uncompressed depth/stencil PTE kind
+/// from `NVOS32_ATTR_{DEPTH,AA_SAMPLES,Z_TYPE,ZS_PACKING}`, returning `None` when invalid.
+fn choose_legacy_z_kind(attr: u32) -> Option<u32> {
+    const AA_ZF32_X24S8: [u32; 4] = [0xa8, 0xa7, 0xa9, 0xaa]; // .rodata+0x4c4fd10
+    const AA_Z24S8_PACK6: [u32; 4] = [0x8c, 0x8b, 0x8d, 0x8e]; // .rodata+0x4c4fd20
+    const AA_S8Z24_PACK4: [u32; 4] = [0x27, 0x26, 0x28, 0x29]; // .rodata+0x4c4fd30
+
+    let depth = attr & 0x7;
+    let zspacking = (attr >> 19) & 0x7;
+    if zspacking == 0 && depth == 1 {
+        return Some(0x2a); // NV_MMU_PTE_KIND_S8
+    }
+    let aa = (attr >> 4) & 0xf;
+    let aa_idx = aa.checked_sub(7).filter(|&i| i <= 3).map(|i| i as usize);
+    let zformat = (attr >> 18) & 1;
+    let kind = if zformat == 0 {
+        match zspacking {
+            0 | 3 => 0x46, // NV_MMU_PTE_KIND_Z24S8
+            1 => 0x11,     // NV_MMU_PTE_KIND_S8Z24
+            4 => aa_idx.map_or(0x11, |i| AA_S8Z24_PACK4[i]),
+            6 => aa_idx.map_or(0, |i| AA_Z24S8_PACK6[i]),
+            7 => 0x01, // NV_MMU_PTE_KIND_Z16
+            _ => 0,
+        }
+    } else {
+        match zspacking {
+            2 => 0x7b, // NV_MMU_PTE_KIND_ZF32
+            5 => aa_idx.map_or(0xc3, |i| AA_ZF32_X24S8[i]),
+            _ => 0,
+        }
+    };
+    (kind != 0).then_some(kind)
+}
+
 /// The attribute work of `memmgrAllocResources` and `memmgrAllocHal_GM107` for a request
 /// without compression: type range, LOCATION and page-size write-back, alignment, the
 /// GPU-cacheable default and the ZBC preference. Returns (page size, alignment).
@@ -388,7 +423,11 @@ fn resources_for_arch(
         } else {
             0
         };
-    // GV100 uses PITCH (0) or GENERIC_16BX2 (0xfe) with BLOCK_LINEAR (attr bit 17).
+    // Pre-Turing (`580.196.07` `_nv043849rm` -> `_nv043847rm` -> `_nv043846rm`):
+    // BLOCK_LINEAR (`(attr >> 16) & 3 == 2`) DEPTH (1) / STENCIL (16) selects a Fermi–Volta
+    // Z/S PTE kind (`S8` 0x2a, `Z16` 0x01, `S8Z24` 0x11, `Z24S8` 0x46, `ZF32` 0x7b,
+    // `ZF32_X24S8` 0xc3, plus AA-specific kinds); other BLOCK_LINEAR surfaces use
+    // `GENERIC_16BX2` (0xfe) and pitch surfaces use `PITCH` (0).
     // Turing+ (`memmgrChooseKind_TU102` / `memmgrChooseKindZ_TU102` / `memmgrChooseKindCompressZ_TU102`)
     // selects uncompressed or compressible Z/S kinds for DEPTH (1) / STENCIL (16) and
     // GENERIC_MEMORY (0x06) / GENERIC_MEMORY_COMPRESSIBLE (0x08) / DISABLE_PLC (0x09) otherwise.
@@ -432,6 +471,8 @@ fn resources_for_arch(
                 _ => return Err(status::INVALID_ARGUMENT),
             }
         }
+    } else if !turing_plus && matches!(params.kind, 1 | 16) && ((params.attr >> 16) & 3) == 2 {
+        choose_legacy_z_kind(params.attr).ok_or(status::INVALID_ARGUMENT)?
     } else if turing_plus && space != Space::System && !backing_is_system {
         match effective_compr {
             0 => 0x06, // NV_MMU_PTE_KIND_GENERIC_MEMORY
@@ -3035,6 +3076,10 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub objects: Slab<Object, 0, A>,
     /// O(1) chained hash index over `objects` keyed by `(client, handle)`.
     obj_index: HandleIndex<A>,
+    /// O(1) chained hash index over `objects` keyed by `backing_index_key(gpu, backing)`.
+    backing_index: HandleIndex<A>,
+    /// Count of live `objects` whose `backing_index_key` is `Some`.
+    backing_objects_live: usize,
     object_ids: ObjectIdentities<A>,
     /// Per-`objects`-slot count of live `dma_mappings` referencing that object (as `dma` or
     /// `memory`), allowing `remove()` to skip scanning `dma_mappings` when zero.
@@ -3076,6 +3121,10 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// Reusable off-stack slot scratch for PDB late-bind refresh without stack temporaries.
     refresh_slot_scratch: DynVec<u32, A>,
     pub mappings: Slab<Mapping, 0, A>,
+    /// O(1) chained hash index over `mappings` keyed by `(client, memory)`.
+    mapping_index: HandleIndex<A>,
+    /// Count of live CPU mappings in `mappings`.
+    mappings_live: usize,
     pub dma_mappings: Slab<DmaMapping, 0, A>,
     /// O(1) chained hash index over `dma_mappings` keyed by `(client, dma_base_key(base))`.
     dma_index: HandleIndex<A>,
@@ -3087,6 +3136,10 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// of such a map on the device file until that file is released, so the frames stay
     /// out of the allocator until then.
     cpu_map_pins: Slab<(u64, u32, Backing), 0, A>,
+    /// O(1) chained hash index over `export_pins` keyed by `backing_index_key(gpu, backing)`.
+    export_pin_index: HandleIndex<A>,
+    /// Count of live `export_pins` whose `backing_index_key` is `Some`.
+    export_pins_live: usize,
     /// Physical segment chains for non-contiguous video allocations (`scatter_id != 0`).
     scatter_segments: Slab<ScatterSegment, 0, A>,
     scratch: DynVec<Extent, A>,
@@ -3196,11 +3249,40 @@ pub fn backing_shares_resource(gpu_a: u32, a: Backing, gpu_b: u32, b: Backing) -
     }
 }
 
+/// Pure hash key matching the exact fields compared by [`backing_shares_resource`].
+/// Returns `None` iff `backing_shares_resource` is guaranteed to return `false` against any backing.
+#[inline(always)]
+fn backing_index_key(gpu: u32, backing: Backing) -> Option<(u32, u32)> {
+    match backing {
+        Backing::System { pages, .. } if pages != 0 => {
+            Some((1u32 ^ ((pages >> 32) as u32), pages as u32))
+        }
+        Backing::UserPages { lock, .. } if lock != 0 => {
+            Some((2u32 ^ ((lock >> 32) as u32), lock as u32))
+        }
+        Backing::Video {
+            offset,
+            bytes,
+            scatter_id,
+            ..
+        } if bytes != 0 => {
+            let k0 = gpu.wrapping_mul(0x9e37_79b1)
+                ^ ((offset >> 32) as u32)
+                ^ scatter_id.rotate_left(13);
+            let k1 = (offset as u32) ^ (bytes as u32).rotate_left(7) ^ ((bytes >> 32) as u32);
+            Some((k0, k1))
+        }
+        _ => None,
+    }
+}
+
 impl<A: RmAlloc> Table<A> {
     pub const fn new() -> Self {
         Self {
             objects: Slab::new(),
             obj_index: HandleIndex::new(),
+            backing_index: HandleIndex::new(),
+            backing_objects_live: 0,
             object_ids: ObjectIdentities::new(),
             dma_refs: DynVec::new(),
             dma_refs_disabled: false,
@@ -3226,11 +3308,15 @@ impl<A: RmAlloc> Table<A> {
             dma_va_zero_sid_live: 0,
             refresh_slot_scratch: DynVec::new(),
             mappings: Slab::new(),
+            mapping_index: HandleIndex::new(),
+            mappings_live: 0,
             dma_mappings: Slab::new(),
             dma_index: HandleIndex::new(),
             last_unmap_dma_size: 0,
             export_pins: Slab::new(),
             cpu_map_pins: Slab::new(),
+            export_pin_index: HandleIndex::new(),
+            export_pins_live: 0,
             scatter_segments: Slab::new(),
             scratch: DynVec::new(),
             scatter_id_scratch: DynVec::new(),
@@ -3438,6 +3524,10 @@ impl<A: RmAlloc> Table<A> {
             return false;
         };
         self.export_pins[idx] = Some((gpu, backing));
+        if let Some((k0, k1)) = backing_index_key(gpu, backing) {
+            self.export_pin_index.insert(k0, k1, idx);
+            self.export_pins_live += 1;
+        }
         self.video_cache_on_add(gpu, backing);
         true
     }
@@ -3539,12 +3629,26 @@ impl<A: RmAlloc> Table<A> {
 
     /// Releases one export-slot pin for `(gpu, backing)`.
     pub fn unpin_export(&mut self, gpu: u32, backing: Backing) {
-        if let Some(slot) = self
-            .export_pins
-            .iter_mut()
-            .find(|s| s.is_some_and(|(g, b)| backing_shares_resource(g, b, gpu, backing)))
-        {
-            if let Some((pin_gpu, pin_backing)) = slot.take() {
+        let Some((k0, k1)) = backing_index_key(gpu, backing) else {
+            return;
+        };
+        if self.export_pins_live == 0 {
+            return;
+        }
+        let found_idx = if self.export_pin_index.is_active() {
+            self.export_pin_index.find(k0, k1, |idx| {
+                self.export_pins[idx]
+                    .is_some_and(|(g, b)| backing_shares_resource(g, b, gpu, backing))
+            })
+        } else {
+            self.export_pins
+                .iter()
+                .position(|s| s.is_some_and(|(g, b)| backing_shares_resource(g, b, gpu, backing)))
+        };
+        if let Some(idx) = found_idx {
+            if let Some((pin_gpu, pin_backing)) = self.export_pins.clear_slot(idx) {
+                self.export_pin_index.remove(k0, k1, idx);
+                self.export_pins_live = self.export_pins_live.saturating_sub(1);
                 self.video_cache_on_remove(pin_gpu, pin_backing);
             }
         }
@@ -6469,6 +6573,10 @@ impl<A: RmAlloc> Table<A> {
         self.object_ids.assign(slot)?;
         self.objects[slot] = Some(object);
         self.obj_index.insert(object.client, object.handle, slot);
+        if let Some((k0, k1)) = backing_index_key(object.gpu, object.backing) {
+            self.backing_index.insert(k0, k1, slot);
+            self.backing_objects_live += 1;
+        }
         if !self.dma_refs_disabled {
             while self.dma_refs.len() <= slot {
                 if !self.dma_refs.try_push(0) {
@@ -6564,6 +6672,10 @@ impl<A: RmAlloc> Table<A> {
         let slot = obj_slot?;
         let removed = self.objects.clear_slot(slot)?;
         self.obj_index.remove(client, handle, slot);
+        if let Some((k0, k1)) = backing_index_key(removed.gpu, removed.backing) {
+            self.backing_index.remove(k0, k1, slot);
+            self.backing_objects_live = self.backing_objects_live.saturating_sub(1);
+        }
         if !self.dma_refs_disabled && slot < self.dma_refs.len() {
             self.dma_refs[slot] = 0;
         }
@@ -6602,20 +6714,50 @@ impl<A: RmAlloc> Table<A> {
     /// the same OS system-page token, pinned user range or GPU VRAM region, preventing UAF
     /// when an original handle is freed before its `NV_ESC_RM_DUP_OBJECT` / FD-imported alias.
     pub fn has_backing_ref(&self, gpu: u32, backing: Backing) -> bool {
-        self.objects
+        let Some((k0, k1)) = backing_index_key(gpu, backing) else {
+            return false;
+        };
+        if self.backing_objects_live > 0 {
+            let hit = if self.backing_index.is_active() {
+                self.backing_index
+                    .find(k0, k1, |slot| {
+                        self.objects[slot].is_some_and(|obj| {
+                            backing_shares_resource(obj.gpu, obj.backing, gpu, backing)
+                        })
+                    })
+                    .is_some()
+            } else {
+                self.objects
+                    .iter()
+                    .flatten()
+                    .any(|obj| backing_shares_resource(obj.gpu, obj.backing, gpu, backing))
+            };
+            if hit {
+                return true;
+            }
+        }
+        if self.export_pins_live > 0 {
+            let hit = if self.export_pin_index.is_active() {
+                self.export_pin_index
+                    .find(k0, k1, |slot| {
+                        self.export_pins[slot]
+                            .is_some_and(|(g, b)| backing_shares_resource(g, b, gpu, backing))
+                    })
+                    .is_some()
+            } else {
+                self.export_pins
+                    .iter()
+                    .flatten()
+                    .any(|&(g, b)| backing_shares_resource(g, b, gpu, backing))
+            };
+            if hit {
+                return true;
+            }
+        }
+        self.cpu_map_pins
             .iter()
             .flatten()
-            .any(|obj| backing_shares_resource(obj.gpu, obj.backing, gpu, backing))
-            || self
-                .export_pins
-                .iter()
-                .flatten()
-                .any(|&(g, b)| backing_shares_resource(g, b, gpu, backing))
-            || self
-                .cpu_map_pins
-                .iter()
-                .flatten()
-                .any(|&(_, g, b)| backing_shares_resource(g, b, gpu, backing))
+            .any(|&(_, g, b)| backing_shares_resource(g, b, gpu, backing))
     }
     /// Returns `Some((other.client, other.handle))` for another live (non-orphan) memory handle
     /// besides `(client, handle)` holding a `FLAG_SPARSE` `Backing::Virtual` reservation on `gpu`
@@ -6720,10 +6862,15 @@ impl<A: RmAlloc> Table<A> {
                     && object.handle == 0
                     && matches!(object.backing, Backing::Virtual { space: owner, .. } if owner == space)
                 {
-                    let _ = self.objects.clear_slot(i);
-                    self.obj_index.remove(object.client, object.handle, i);
-                    self.unlink_virt_object_slot(i, &object);
-                    dropped = true;
+                    if let Some(removed) = self.objects.clear_slot(i) {
+                        self.obj_index.remove(removed.client, removed.handle, i);
+                        self.unlink_virt_object_slot(i, &removed);
+                        if let Some((k0, k1)) = backing_index_key(removed.gpu, removed.backing) {
+                            self.backing_index.remove(k0, k1, i);
+                            self.backing_objects_live = self.backing_objects_live.saturating_sub(1);
+                        }
+                        dropped = true;
+                    }
                 }
             }
         }
@@ -6749,11 +6896,19 @@ impl<A: RmAlloc> Table<A> {
                     } = object.backing
                     {
                         if base == offset {
-                            let _ = self.objects.clear_slot(i);
-                            self.obj_index.remove(object.client, object.handle, i);
-                            self.video_cache_on_remove(object.gpu, object.backing);
-                            if scatter_id != 0 {
-                                released = Some(object.backing);
+                            if let Some(removed) = self.objects.clear_slot(i) {
+                                self.obj_index.remove(removed.client, removed.handle, i);
+                                if let Some((k0, k1)) =
+                                    backing_index_key(removed.gpu, removed.backing)
+                                {
+                                    self.backing_index.remove(k0, k1, i);
+                                    self.backing_objects_live =
+                                        self.backing_objects_live.saturating_sub(1);
+                                }
+                                self.video_cache_on_remove(removed.gpu, removed.backing);
+                                if scatter_id != 0 {
+                                    released = Some(removed.backing);
+                                }
                             }
                         }
                     }
@@ -6790,6 +6945,10 @@ impl<A: RmAlloc> Table<A> {
         })?;
         let obj = self.objects.clear_slot(slot)?;
         self.obj_index.remove(obj.client, obj.handle, slot);
+        if let Some((k0, k1)) = backing_index_key(obj.gpu, obj.backing) {
+            self.backing_index.remove(k0, k1, slot);
+            self.backing_objects_live = self.backing_objects_live.saturating_sub(1);
+        }
         Some(obj)
     }
     fn sum_extents_bytes(extents: &[Extent]) -> u64 {
@@ -7040,9 +7199,13 @@ impl<A: RmAlloc> Table<A> {
             .max()
     }
     pub fn add_mapping(&mut self, mapping: Mapping) -> Result<(), NvStatus> {
-        self.mappings
+        let slot = self
+            .mappings
             .insert(mapping)
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
+        self.mapping_index
+            .insert(mapping.client, mapping.memory, slot);
+        self.mappings_live += 1;
         Ok(())
     }
     pub fn mapping_room(&self) -> bool {
@@ -7050,29 +7213,108 @@ impl<A: RmAlloc> Table<A> {
     }
     /// Removes the first mapping of the object at this address.
     pub fn take_mapping(&mut self, client: u32, memory: u32, address: u64) -> Option<Mapping> {
-        self.mappings
-            .iter_mut()
-            .find(|slot| {
-                slot.is_some_and(|mapping| {
-                    mapping.client == client
-                        && mapping.memory == memory
-                        && mapping.address == address
+        if self.mappings_live == 0 {
+            return None;
+        }
+        let slot = if self.mapping_index.is_active() {
+            let first = self.mapping_index.find(client, memory, |s| {
+                self.mappings[s].is_some_and(|m| {
+                    m.client == client && m.memory == memory && m.address == address
                 })
-            })
-            .and_then(Option::take)
+            })?;
+            let has_other = self
+                .mapping_index
+                .find(client, memory, |s| {
+                    s != first
+                        && self.mappings[s].is_some_and(|m| {
+                            m.client == client && m.memory == memory && m.address == address
+                        })
+                })
+                .is_some();
+            if has_other {
+                self.mappings.iter().position(|slot| {
+                    slot.is_some_and(|m| {
+                        m.client == client && m.memory == memory && m.address == address
+                    })
+                })?
+            } else {
+                first
+            }
+        } else {
+            self.mappings.iter().position(|slot| {
+                slot.is_some_and(|m| {
+                    m.client == client && m.memory == memory && m.address == address
+                })
+            })?
+        };
+        let removed = self.mappings.clear_slot(slot)?;
+        self.mapping_index.remove(client, memory, slot);
+        self.mappings_live = self.mappings_live.saturating_sub(1);
+        Some(removed)
     }
     pub fn mapping_mut(&mut self, client: u32, memory: u32, address: u64) -> Option<&mut Mapping> {
+        if self.mappings_live == 0 {
+            return None;
+        }
+        if self.mapping_index.is_active() {
+            let first = self.mapping_index.find(client, memory, |s| {
+                self.mappings[s].is_some_and(|m| {
+                    m.client == client && m.memory == memory && m.address == address
+                })
+            })?;
+            let has_other = self
+                .mapping_index
+                .find(client, memory, |s| {
+                    s != first
+                        && self.mappings[s].is_some_and(|m| {
+                            m.client == client && m.memory == memory && m.address == address
+                        })
+                })
+                .is_some();
+            if !has_other {
+                return self.mappings[first].as_mut();
+            }
+        }
         self.mappings.iter_mut().flatten().find(|mapping| {
             mapping.client == client && mapping.memory == memory && mapping.address == address
         })
     }
     /// Removes the mappings of an object that is going away, handing each to `ended`.
     pub fn drop_mappings(&mut self, client: u32, memory: u32, mut ended: impl FnMut(&Mapping)) {
-        for slot in self.mappings.iter_mut() {
-            if let Some(mapping) = slot {
+        if self.mappings_live == 0 {
+            return;
+        }
+        if self.mapping_index.is_active() {
+            let Some(first) = self.mapping_index.find(client, memory, |s| {
+                self.mappings[s].is_some_and(|m| m.client == client && m.memory == memory)
+            }) else {
+                return;
+            };
+            let has_other = self
+                .mapping_index
+                .find(client, memory, |s| {
+                    s != first
+                        && self.mappings[s]
+                            .is_some_and(|m| m.client == client && m.memory == memory)
+                })
+                .is_some();
+            if !has_other {
+                if let Some(mapping) = self.mappings.clear_slot(first) {
+                    ended(&mapping);
+                    self.mapping_index.remove(client, memory, first);
+                    self.mappings_live = self.mappings_live.saturating_sub(1);
+                }
+                return;
+            }
+        }
+        for i in 0..self.mappings.len() {
+            if let Some(mapping) = self.mappings[i] {
                 if mapping.client == client && mapping.memory == memory {
-                    ended(mapping);
-                    *slot = None;
+                    ended(&mapping);
+                    if self.mappings.clear_slot(i).is_some() {
+                        self.mapping_index.remove(client, memory, i);
+                        self.mappings_live = self.mappings_live.saturating_sub(1);
+                    }
                 }
             }
         }
@@ -7084,11 +7326,17 @@ impl<A: RmAlloc> Table<A> {
     /// stale dynamic BAR1 mapping records so later unmap/free neither double-`iounmap`s nor
     /// leaves orphaned dynamic BAR1 spans blocking teardown.
     pub fn release_bar1_mappings_for_gpu(&mut self, os: &mut dyn OsMemory, gpu: u32) {
-        for slot in self.mappings.iter_mut() {
-            if let Some(mapping) = slot {
+        if self.mappings_live == 0 {
+            return;
+        }
+        for i in 0..self.mappings.len() {
+            if let Some(mapping) = self.mappings[i] {
                 if mapping.gpu == gpu && mapping.bar1_cookie != 0 {
-                    release_video_mapping(os, gpu, mapping);
-                    *slot = None;
+                    release_video_mapping(os, gpu, &mapping);
+                    if self.mappings.clear_slot(i).is_some() {
+                        self.mapping_index.remove(mapping.client, mapping.memory, i);
+                        self.mappings_live = self.mappings_live.saturating_sub(1);
+                    }
                 }
             }
         }
@@ -9662,6 +9910,200 @@ mod tests {
         assert_eq!(table.video_allocated_bytes(5), Ok(granted.size));
         table.unpin_object(pin, &mut NoOs);
         assert_eq!(table.video_allocated_bytes(5), Ok(0));
+    }
+
+    #[test]
+    fn legacy_z_kind_matches_580_nv043847_nv043846() {
+        // S8 (zspacking=0, depth=1 -> 0x2a)
+        assert_eq!(choose_legacy_z_kind(0x0002_0001), Some(0x2a));
+        // Z24S8 (zspacking=0 or 3 -> 0x46)
+        assert_eq!(choose_legacy_z_kind(0x0002_0004), Some(0x46));
+        assert_eq!(choose_legacy_z_kind(0x001a_0004), Some(0x46));
+        // S8Z24 (zspacking=1 or EGL/GLES depth attr=0x0022_2004 zspacking=4 -> 0x11)
+        assert_eq!(choose_legacy_z_kind(0x000a_0004), Some(0x11));
+        assert_eq!(choose_legacy_z_kind(0x0022_2004), Some(0x11));
+        assert_eq!(choose_legacy_z_kind(0x0022_0074), Some(0x27));
+        // Z16 (zspacking=7 -> 0x01)
+        assert_eq!(choose_legacy_z_kind(0x003a_0002), Some(0x01));
+        // Float ZF32 (0x7b) and ZF32_X24S8 (0xc3 + AA=8 -> 0xa7)
+        assert_eq!(choose_legacy_z_kind(0x0016_0004), Some(0x7b));
+        assert_eq!(choose_legacy_z_kind(0x002e_0004), Some(0xc3));
+        assert_eq!(choose_legacy_z_kind(0x002e_0084), Some(0xa7));
+        // Invalid zspacking -> None
+        assert_eq!(choose_legacy_z_kind(0x0012_0004), None);
+
+        // End-to-end resources_for_arch on pre-Turing: BLOCK_LINEAR DEPTH resolves to S8Z24 (0x11),
+        // PITCH DEPTH stays PITCH (0), BLOCK_LINEAR color stays GENERIC_16BX2 (0xfe), and invalid
+        // zspacking returns INVALID_ARGUMENT.
+        let mut depth_bl = Params::read(&[0u8; 0x90]);
+        depth_bl.size = 0x0040_0000;
+        depth_bl.kind = 1;
+        depth_bl.attr = 0x0022_2004;
+        assert!(resources_for_arch(&mut depth_bl, Space::Framebuffer, false, false).is_ok());
+        assert_eq!(depth_bl.format, 0x11);
+
+        let mut depth_pitch = Params::read(&[0u8; 0x90]);
+        depth_pitch.size = 0x0040_0000;
+        depth_pitch.kind = 1;
+        depth_pitch.attr = 0x0020_2004;
+        assert!(resources_for_arch(&mut depth_pitch, Space::Framebuffer, false, false).is_ok());
+        assert_eq!(depth_pitch.format, 0);
+
+        let mut color_bl = Params::read(&[0u8; 0x90]);
+        color_bl.size = 0x0040_0000;
+        color_bl.kind = 0;
+        color_bl.attr = 0x0002_0004;
+        assert!(resources_for_arch(&mut color_bl, Space::Framebuffer, false, false).is_ok());
+        assert_eq!(color_bl.format, 0xfe);
+
+        let mut depth_bad = Params::read(&[0u8; 0x90]);
+        depth_bad.size = 0x0040_0000;
+        depth_bad.kind = 1;
+        depth_bad.attr = 0x0012_0004;
+        assert_eq!(
+            resources_for_arch(&mut depth_bad, Space::Framebuffer, false, false),
+            Err(status::INVALID_ARGUMENT)
+        );
+    }
+
+    #[test]
+    fn o1_backing_and_mapping_indices_preserve_exact_refcount_and_order() {
+        let mut table = Table::<DefaultAlloc>::new();
+
+        let vid_a = Backing::Video {
+            offset: 0x2000_0000,
+            bytes: 0x20_0000,
+            page: PAGE_64K,
+            pte_kind: 0x06,
+            scatter_id: 0,
+        };
+        let sys_a = Backing::System {
+            pages: 0xdead_beef,
+            spilled: false,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable: false,
+            kernel_mapped: false,
+            shared: false,
+            pte_kind: 0,
+        };
+        let usr_a = Backing::UserPages {
+            lock: 0xcafe_0001,
+            pages: 16,
+            writable: true,
+        };
+        let empty_vid = Backing::Video {
+            offset: 0,
+            bytes: 0,
+            page: PAGE_4K,
+            pte_kind: 0,
+            scatter_id: 0,
+        };
+
+        // Empty / Virtual backings never report a ref.
+        assert!(!table.has_backing_ref(1, empty_vid));
+        assert!(!table.has_backing_ref(1, vid_a));
+        assert!(!table.has_backing_ref(1, sys_a));
+        assert!(!table.has_backing_ref(1, usr_a));
+
+        // Duped Video object + two export pins on the same backing.
+        let mk = |client, handle, backing, duped| Object {
+            client,
+            handle,
+            gpu: 1,
+            size: 0x20_0000,
+            backing,
+            p2p: 0,
+            device_read_only: false,
+            duped,
+        };
+        table.insert(mk(10, 1, vid_a, false)).unwrap();
+        table.insert(mk(20, 2, vid_a, true)).unwrap();
+        table.insert(mk(10, 3, sys_a, false)).unwrap();
+        table.insert(mk(10, 4, usr_a, false)).unwrap();
+        assert!(table.pin_export(1, vid_a));
+        assert!(table.pin_export(1, vid_a));
+        assert_eq!(table.export_pins_live, 2);
+
+        // Removing original still leaves dup + export pins.
+        assert!(table.remove(10, 1).is_some());
+        assert!(table.has_backing_ref(1, vid_a));
+        // Removing dup still leaves both export pins.
+        assert!(table.remove(20, 2).is_some());
+        assert!(table.has_backing_ref(1, vid_a));
+        // Unpinning first leaves second pin.
+        table.unpin_export(1, vid_a);
+        assert_eq!(table.export_pins_live, 1);
+        assert!(table.has_backing_ref(1, vid_a));
+        // Unpinning second drops last reference.
+        table.unpin_export(1, vid_a);
+        assert_eq!(table.export_pins_live, 0);
+        assert!(!table.has_backing_ref(1, vid_a));
+
+        // System & UserPages refs drop cleanly on remove and orphan teardown.
+        assert!(table.has_backing_ref(1, sys_a));
+        assert!(table.remove(10, 3).is_some());
+        assert!(!table.has_backing_ref(1, sys_a));
+        table.insert(mk(0, 0, sys_a, false)).unwrap();
+        assert!(table.has_backing_ref(1, sys_a));
+        assert!(table.take_system_orphan(0xdead_beef).is_some());
+        assert!(!table.has_backing_ref(1, sys_a));
+
+        assert!(table.has_backing_ref(1, usr_a));
+        assert!(table.remove(10, 4).is_some());
+        assert!(!table.has_backing_ref(1, usr_a));
+
+        // Video orphan teardown updates backing_index cleanly.
+        table.insert(mk(0, 0, vid_a, false)).unwrap();
+        assert!(table.has_backing_ref(1, vid_a));
+        table.drop_video_orphan(1, 0x2000_0000);
+        assert!(!table.has_backing_ref(1, vid_a));
+
+        // Mapping index: O(1) empty skip, single-mapping drop, and FIFO order for multi-mapping.
+        let mut seen = std::vec::Vec::new();
+        table.drop_mappings(10, 99, |m| seen.push(m.address));
+        assert!(seen.is_empty());
+
+        let mk_map = |client, memory, address, bar1_cookie| Mapping {
+            client,
+            memory,
+            gpu: 1,
+            address,
+            video: bar1_cookie != 0,
+            kernel: false,
+            phys_only: false,
+            kernel_io: false,
+            userd_cookie: 0,
+            bar1_cookie,
+        };
+        table.add_mapping(mk_map(10, 50, 0x1000, 0)).unwrap();
+        table.add_mapping(mk_map(10, 51, 0x2000, 0)).unwrap();
+        table.add_mapping(mk_map(10, 51, 0x3000, 0)).unwrap();
+        table.add_mapping(mk_map(10, 51, 0x4000, 0)).unwrap();
+        table.add_mapping(mk_map(10, 52, 0x5000, 0xba11)).unwrap();
+        assert_eq!(table.mappings_live, 5);
+
+        // release_bar1_mappings_for_gpu updates mapping_index and mappings_live cleanly.
+        let mut os = NoOs;
+        table.release_bar1_mappings_for_gpu(&mut os, 1);
+        assert_eq!(table.mappings_live, 4);
+        assert!(table.take_mapping(10, 52, 0x5000).is_none());
+
+        // Single-mapping fast path.
+        table.drop_mappings(10, 50, |m| seen.push(m.address));
+        assert_eq!(seen, [0x1000]);
+        assert_eq!(table.mappings_live, 3);
+
+        // take_mapping removes exact address and updates count.
+        let taken = table.take_mapping(10, 51, 0x3000).unwrap();
+        assert_eq!(taken.address, 0x3000);
+        assert_eq!(table.mappings_live, 2);
+
+        // Remaining multi-mappings drop in exact FIFO insertion order.
+        seen.clear();
+        table.drop_mappings(10, 51, |m| seen.push(m.address));
+        assert_eq!(seen, [0x2000, 0x4000]);
+        assert_eq!(table.mappings_live, 0);
     }
 
     #[test]

@@ -7339,10 +7339,15 @@ fn compute_objects_offer_an_empty_mmio_page_for_dma_mapping() {
         .node
         .compute_mmio_object(world.client, 0x5c00_0099, 0x5c00_0099, Some(1))
         .is_none());
+    assert!(!channel::is_compute_mmio_class(0xb0c0));
+    assert!(!channel::is_compute_mmio_class(0xb1c0));
+    assert!(channel::is_compute_mmio_class(0xc0c0));
+    assert!(channel::is_compute_mmio_class(0xc1c0));
     assert!(channel::is_compute_mmio_class(0xc3c0));
     assert!(channel::is_compute_mmio_class(0xc9c0));
     assert!(!channel::is_compute_mmio_class(0xc997));
-    assert!(!channel::is_compute_mmio_class(0xc0c0));
+    assert!(!channel::is_compute_mmio_class(0xc197));
+    assert!(!channel::is_compute_mmio_class(0xa0c0));
 }
 
 #[test]

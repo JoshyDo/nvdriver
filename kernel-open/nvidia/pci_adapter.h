@@ -13,6 +13,8 @@ struct nv_rs_pci;
 int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out);
 /* Linux resource index of GPU BAR0 (0), BAR1 (1) or BAR3 (2); see pci_adapter.c. */
 int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar);
+/* enable_resizable_bar: whether probe resizes BAR1 (false in builds without the ReBAR path). */
+bool nv_rs_pci_resizable_bar_enabled(void);
 bool nv_rs_pci_get(struct nv_rs_pci *pci);
 void nv_rs_pci_put(struct nv_rs_pci *pci);
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci);

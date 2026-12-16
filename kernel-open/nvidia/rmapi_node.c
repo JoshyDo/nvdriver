@@ -75,6 +75,7 @@
 #include "ioctl_policy.h"
 #include "nv_rs_wq.h"
 #include "pci_adapter.h"
+#include "procfs_params.h"
 #include "registry_adapter.h"
 #include "rmapi_node.h"
 #include "uvm_node.h"
@@ -1249,9 +1250,6 @@ static char *nv_rs_compat_devnode(struct device *dev, umode_t *mode)
 static DEFINE_MUTEX(nv_rs_sysmem_pool_lock);
 
 #ifdef CONFIG_PROC_FS
-#ifndef NV_RS_PCI_TEST_EDU
-extern bool nv_rs_ga10x_gsp_enabled(void);
-#endif
 #ifdef LINUX_COMPILER
 #define NV_RS_COMPILER_STRING LINUX_COMPILER
 #else
@@ -1337,53 +1335,23 @@ static void nv_rs_caps_chrdev_exit(void)
 
 static int nv_rs_proc_params_show(struct seq_file *m, void *v)
 {
-    const char *reg_dwords = NULL;
-    const char *reg_dwords_per_dev = NULL;
-    u32 enable_msi = nv_rs_registry_msi_options(&reg_dwords, &reg_dwords_per_dev);
-#ifndef NV_RS_PCI_TEST_EDU
-    u32 enable_gpu_fw = nv_rs_ga10x_gsp_enabled() ? 1u : 0u;
-#else
-    u32 enable_gpu_fw = 1u;
-#endif
+    struct nv_rs_proc_params_live live = {
+        .unpriv_profiling = nv_rs_unpriv_profiling(),
+        .nvlink = nv_rs_nvlink_enabled(),
+        .enable_resizable_bar = nv_rs_pci_resizable_bar_enabled(),
+    };
 
     (void)v;
-    seq_printf(m,
-               "ResmanDebugLevel: 4294967295\n"
-               "RmLogonRC: 1\n"
-               "ModifyDeviceFiles: 0\n"
-               "DeviceFileUID: 0\n"
-               "DeviceFileGID: 0\n"
-               "DeviceFileMode: 438\n"
-               "InitializeSystemMemoryAllocations: 1\n"
-               "UsePageAttributeTable: 4294967295\n"
-               "EnableMSI: %u\n"
-               "EnablePCIeGen3: 0\n"
-               "EnableStreamMemOPs: 0\n"
-               "EnableUserNUMAManagement: 1\n"
-               "RmProfilingAdminOnly: %u\n"
-               "PreserveVideoMemoryAllocations: 0\n"
-               "EnableS0ixPowerManagement: 0\n"
-               "S0ixPowerManagementVideoMemoryThreshold: 256\n"
-               "DynamicPowerManagement: 3\n"
-               "DynamicPowerManagementVideoMemoryThreshold: 200\n"
-               "RegisterPCIDriver: 1\n"
-               "EnableResizableBar: 1\n"
-               "EnableGpuFirmware: %u\n"
-               "EnableGpuFirmwareLogs: 2\n"
-               "OpenRmEnableUnsupportedGpus: 1\n"
-               "DmaRemapPeerMmio: 1\n"
-               "CoherentGPUMemoryMode: \"\"\n"
-               "RegistryDwords: \"%s\"\n"
-               "RegistryDwordsPerDevice: \"%s\"\n"
-               "RmMsg: \"\"\n"
-               "GpuBlacklist: \"\"\n"
-               "TemporaryFilePath: \"\"\n"
-               "ExcludedGpus: \"\"\n",
-               enable_msi,
-               nv_rs_unpriv_profiling() ? 0u : 1u,
-               enable_gpu_fw,
-               reg_dwords ? reg_dwords : "",
-               reg_dwords_per_dev ? reg_dwords_per_dev : "");
+    live.enable_msi = nv_rs_registry_msi_options(&live.registry_dwords, &live.registry_dwords_per_device);
+    nv_rs_proc_params_render(m, &live);
+    return 0;
+}
+
+/* warnings/README and patches/README (stock nv_procfs_read_text_file). */
+static int nv_rs_proc_text_show(struct seq_file *m, void *v)
+{
+    (void)v;
+    seq_puts(m, m->private);
     return 0;
 }
 
@@ -2105,6 +2073,8 @@ static const struct proc_ops nv_rs_proc_gpu_prio_ops = {
 static void nv_rs_proc_init(void)
 {
     struct path existing;
+    struct proc_dir_entry *dir;
+
     if (!nv_rs_runtime_engines())
         return;
     if (kern_path("/proc/driver/nvidia", LOOKUP_FOLLOW, &existing) == 0) {
@@ -2117,6 +2087,14 @@ static void nv_rs_proc_init(void)
         return;
     proc_create_single("params", 0444, nv_rs_proc_nvidia, nv_rs_proc_params_show);
     proc_create_single("registry", 0444, nv_rs_proc_nvidia, nv_rs_proc_registry_show);
+    dir = proc_mkdir("warnings", nv_rs_proc_nvidia);
+    if (dir)
+        proc_create_single_data("README", 0444, dir, nv_rs_proc_text_show,
+                                (void *)nv_rs_proc_warnings_readme);
+    dir = proc_mkdir("patches", nv_rs_proc_nvidia);
+    if (dir)
+        proc_create_single_data("README", 0444, dir, nv_rs_proc_text_show,
+                                (void *)nv_rs_proc_patches_readme);
     proc_create_single("version", 0444, nv_rs_proc_nvidia, nv_rs_proc_version_show);
     proc_create("gpu-prio", 0666, nv_rs_proc_nvidia, &nv_rs_proc_gpu_prio_ops);
     nv_rs_proc_gpus = proc_mkdir("gpus", nv_rs_proc_nvidia);

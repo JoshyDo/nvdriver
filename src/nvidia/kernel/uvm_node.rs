@@ -40,6 +40,13 @@ unsafe extern "C" {
     fn nv_rs_uvm_alloc_pt_page(phys_out: *mut u64, cpu_out: *mut *mut c_void) -> i32;
     fn nv_rs_uvm_free_pt_page(cpu_ptr: *mut c_void);
     fn nv_rs_uvm_cpu_to_dma(gpu_id: u32, cpu_ptr: *mut c_void) -> u64;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_uvm_cached_dma_prefix(
+        gpu_id: u32,
+        cpu_pages: *const *mut c_void,
+        first_dma: u64,
+        count: u32,
+    ) -> i32;
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_schedule_deferred_drain();
     fn nv_rs_uvm_write64_for_dev(
@@ -4883,17 +4890,43 @@ impl FaultPageMapper for ManagedFaultMapper {
                     if !base_cpu.is_null() {
                         let base_dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, base_cpu) };
                         if base_dma != 0 && (base_dma & (PAGE_2M - 1)) == 0 {
-                            let mut contiguous = true;
-                            for i in 1..512usize {
-                                let c = unsafe { ptr::read(range.cpu_pages.add(base_idx + i)) };
-                                if c.is_null()
-                                    || unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, c) }
-                                        != base_dma + (i as u64) * PAGE_4K
-                                {
-                                    contiguous = false;
-                                    break;
-                                }
-                            }
+                            // Restrict cached batches to the active faulting engine;
+                            // no mapping is created by a probe, and a cache miss
+                            // resumes the original ordered translation path.
+                            let contiguous =
+                                nv_rs_core::rmapi::alloc_registry::check_cached_dma_contiguity(
+                                    base_dma,
+                                    512,
+                                    cfg!(not(nv_rs_edu_guest)) && is_faulting,
+                                    |start, expected, count| {
+                                        #[cfg(not(nv_rs_edu_guest))]
+                                        {
+                                            let matched = unsafe {
+                                                nv_rs_uvm_cached_dma_prefix(
+                                                    tree.gpu_id,
+                                                    range.cpu_pages.add(base_idx + start),
+                                                    expected,
+                                                    count as u32,
+                                                )
+                                            };
+                                            (matched >= 0).then_some(matched as usize)
+                                        }
+                                        #[cfg(nv_rs_edu_guest)]
+                                        {
+                                            let _ = (start, expected, count);
+                                            Some(0)
+                                        }
+                                    },
+                                    |i| {
+                                        let c =
+                                            unsafe { ptr::read(range.cpu_pages.add(base_idx + i)) };
+                                        if c.is_null() {
+                                            None
+                                        } else {
+                                            Some(unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, c) })
+                                        }
+                                    },
+                                );
                             if contiguous {
                                 let pte = mmu_v2::make_pte_4k_kind(
                                     base_dma,

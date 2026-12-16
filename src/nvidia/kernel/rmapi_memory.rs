@@ -56,6 +56,7 @@ unsafe extern "C" {
         token: u64,
         page_index: u64,
         caching: u32,
+        area_size: u64,
     ) -> u32;
     fn nv_rs_rmapi_os_map_register(
         gpu_id: u32,
@@ -590,6 +591,7 @@ impl OsMemory for KernelOs {
                 context.pages,
                 context.page_index,
                 context.caching,
+                context.area_size,
             )
         })
     }
@@ -1762,6 +1764,7 @@ pub unsafe extern "C" fn nv_rs_file_map_insert_alloc(
     page_index: u64,
     protection: u32,
     caching: u32,
+    area_size: u64,
 ) -> i32 {
     insert_file_map(|slots| {
         FileMappingLedger::insert_alloc(
@@ -1771,6 +1774,7 @@ pub unsafe extern "C" fn nv_rs_file_map_insert_alloc(
             page_index,
             protection,
             caching,
+            area_size,
         )
     })
 }

@@ -78,14 +78,18 @@ static uint32_t make(int fd, uint32_t client, uint32_t parent, uint32_t handle, 
     return a.status;
 }
 /* NV_ESC_RM_MAP_MEMORY of [offset, offset + length) with the mapping context on `target`. */
-static uint32_t map(int fd, uint32_t client, uint32_t device, uint32_t memory, uint64_t offset, uint64_t length, int target, struct nvos33 *m)
+static uint32_t map_flags(int fd, uint32_t client, uint32_t device, uint32_t memory, uint64_t offset, uint64_t length, int target, struct nvos33 *m, uint32_t flags)
 {
     memset(m, 0, sizeof *m);
     m->client = client; m->device = device; m->memory = memory; m->offset = offset; m->length = length;
-    m->status = 0xdddddddd; m->fd = target;
+    m->status = 0xdddddddd; m->fd = target; m->flags = flags;
     if (ioctl(fd, ESC(0x4e, sizeof *m), m) != 0)
         return 0xffffffff;
     return m->status;
+}
+static uint32_t map(int fd, uint32_t client, uint32_t device, uint32_t memory, uint64_t offset, uint64_t length, int target, struct nvos33 *m)
+{
+    return map_flags(fd, client, device, memory, offset, length, target, m, 0);
 }
 static uint32_t unmap(int fd, uint32_t client, uint32_t device, uint32_t memory, uint64_t address)
 {
@@ -809,6 +813,15 @@ int main(int argc, char **argv)
         mem = request;
         CHECK(make(fd, client, hdev, spill, 0x40, &mem) == 0);
         CHECK(map(fd, client, hdev, spill, 0, request.size, fd, &m) == 0x1f);
+        mfd = open(GPU_NODE, O_RDWR | O_CLOEXEC);
+        CHECK(mfd >= 0);
+        CHECK(map_flags(fd, client, hdev, spill, 4096, 4096, mfd, &m, 1) == 0);
+        CHECK(mmap(NULL, 8192, PROT_READ, MAP_SHARED, mfd, 0) == MAP_FAILED && errno == ERANGE);
+        big = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+        CHECK(big != MAP_FAILED && big[0] == 0);
+        CHECK(mprotect((void *)big, 4096, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
+        CHECK(munmap((void *)big, 4096) == 0 && close(mfd) == 0);
+        CHECK(unmap(fd, client, hdev, spill, m.address) == 0);
         mfd = open(GPU_NODE, O_RDWR | O_CLOEXEC);
         CHECK(mfd >= 0);
         CHECK(map(fd, client, hdev, spill, 0, request.size, mfd, &m) == 0);

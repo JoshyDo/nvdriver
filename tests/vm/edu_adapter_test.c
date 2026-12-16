@@ -509,7 +509,7 @@ static int rmapi_user_pages_check(void)
  * - with the RM objects freed, the mappings removed and their files released, the pinned record still holds the
  *   source: its pages stay UC- in the linear map, and become write-back only when the record goes. The other
  *   allocation, which no refused range kept, is write-back as soon as its file is released. */
-u32 nv_rs_rmapi_os_add_context(s32 descriptor,u32 protection,u64 token,u64 page_index,u32 caching);
+u32 nv_rs_rmapi_os_add_context(s32 descriptor,u32 protection,u64 token,u64 page_index,u32 caching,u64 area_size);
 u32 nv_rs_rmapi_os_kernel_map(u64 token,u64 size);
 void *nv_rs_rmapi_os_kernel_address(u64 token);
 /* The cache mode of the user area at `address` of the insmod process: the protection nv_rs_rmapi_mmap gave the area,
@@ -557,7 +557,7 @@ static int rmapi_user_pages_memtype_check(u32 cache)
  if(!e&&nv_rs_rmapi_os_kernel_map(source,16*PAGE_SIZE))e=-ENOMEM;
  if(!e&&!rmapi_kernel_map_cache_is(source,_PAGE_CACHE_MODE_UC))e=-EBADMSG;
  /* read-write contexts of the whole allocations (as RmMapMemory hands them to the control file) */
- if(!e&&(nv_rs_rmapi_os_add_context(fd[0],3,source,0,cache)||nv_rs_rmapi_os_add_context(fd[1],3,other,0,other_cache)))e=-EINVAL;
+ if(!e&&(nv_rs_rmapi_os_add_context(fd[0],3,source,0,cache,16*PAGE_SIZE)||nv_rs_rmapi_os_add_context(fd[1],3,other,0,other_cache,16*PAGE_SIZE)))e=-EINVAL;
  if(!e){base=vm_mmap(NULL,0,48*PAGE_SIZE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,0);if(IS_ERR_VALUE(base)){e=(int)(long)base;base=0;}}
  if(!e){mapped=vm_mmap(node[0],base+16*PAGE_SIZE,16*PAGE_SIZE,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_FIXED,0);if(mapped!=base+16*PAGE_SIZE)e=IS_ERR_VALUE(mapped)?(int)(long)mapped:-EFAULT;}
  if(!e){mapped=vm_mmap(node[1],base+32*PAGE_SIZE,16*PAGE_SIZE,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_FIXED,0);if(mapped!=base+32*PAGE_SIZE)e=IS_ERR_VALUE(mapped)?(int)(long)mapped:-EFAULT;}
@@ -572,7 +572,7 @@ static int rmapi_user_pages_memtype_check(u32 cache)
  if(!e&&nv_rs_rmapi_os_kernel_write(0,pin,3*PAGE_SIZE+5,&byte,1))e=-EIO;
  if(!e&&!rmapi_kernel_map_cache_is(pin,kernel_mode))e=-EBADSLT;
  /* a user mapping of the pinned record, and a range pinned through it */
- if(!e&&nv_rs_rmapi_os_add_context(fd[2],3,pin,0,cache))e=-EINVAL;
+ if(!e&&nv_rs_rmapi_os_add_context(fd[2],3,pin,0,cache,16*PAGE_SIZE))e=-EINVAL;
  if(!e){record=vm_mmap(node[2],0,16*PAGE_SIZE,PROT_READ|PROT_WRITE,MAP_SHARED,0);if(IS_ERR_VALUE(record)){e=(int)(long)record;record=0;}}
  if(!e&&!rmapi_user_cache_is(record,mode))e=-EBADRQC;
  byte=0;
@@ -654,7 +654,7 @@ static int rmapi_user_pages_split_check(void)
  for(i=0;i<4&&!e;i++)e=rmapi_ctl_open(&node[i],&fd[i]);
  if(!e&&nv_rs_rmapi_os_alloc_pages(16,PAGE_SIZE,false,1,&source))e=-ENOMEM;
  for(i=0;i<16&&!e;i++)if(nv_rs_rmapi_os_page_phys(source,i,&phys[i]))e=-EPROTO;
- if(!e&&(nv_rs_rmapi_os_add_context(fd[0],3,source,0,1)||nv_rs_rmapi_os_add_context(fd[1],3,source,8,1)))e=-EINVAL;
+ if(!e&&(nv_rs_rmapi_os_add_context(fd[0],3,source,0,1,16*PAGE_SIZE)||nv_rs_rmapi_os_add_context(fd[1],3,source,8,1,8*PAGE_SIZE)))e=-EINVAL;
  if(!e){base=vm_mmap(NULL,0,32*PAGE_SIZE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,0);if(IS_ERR_VALUE(base)){e=(int)(long)base;base=0;}}
  if(!e)e=rmapi_map_fixed(node[0],base,16);
  if(!e)e=rmapi_map_fixed(node[1],base+8*PAGE_SIZE,8);
@@ -662,7 +662,7 @@ static int rmapi_user_pages_split_check(void)
  if(!e&&nv_rs_rmapi_os_lock_user_pages(base,16,true,&pin[0]))e=-ENOMEM;
  if(!e)e=rmapi_holds_once(pin[0],source,1);
  /* record 1's mapping, split the same way, pinned across both of its areas */
- if(!e&&(nv_rs_rmapi_os_add_context(fd[2],3,pin[0],0,1)||nv_rs_rmapi_os_add_context(fd[3],3,pin[0],8,1)))e=-EINVAL;
+ if(!e&&(nv_rs_rmapi_os_add_context(fd[2],3,pin[0],0,1,16*PAGE_SIZE)||nv_rs_rmapi_os_add_context(fd[3],3,pin[0],8,1,8*PAGE_SIZE)))e=-EINVAL;
  if(!e)e=rmapi_map_fixed(node[2],base+16*PAGE_SIZE,16);
  if(!e)e=rmapi_map_fixed(node[3],base+24*PAGE_SIZE,8);
  if(!e&&!rmapi_split_at(base+24*PAGE_SIZE))e=-ENOTUNIQ;

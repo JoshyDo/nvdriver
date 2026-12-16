@@ -316,15 +316,20 @@ class IoctlCaptureTests(unittest.TestCase):
 #include <unistd.h>
 
 ssize_t readlink(const char *path, char *buf, size_t size) {
-    const char name[] = "/dev/nvidiactl";
-    if (strcmp(path, "/proc/self/fd/123") || size < sizeof name)
+    const char *name = "/dev/nvidiactl";
+    if (!strcmp(path, "/proc/self/fd/124"))
+        name = "/dev/nvidia-uvm";
+    else if (strcmp(path, "/proc/self/fd/123"))
         return -1;
-    memcpy(buf, name, sizeof name);
-    return sizeof name - 1;
+    if (size < strlen(name))
+        return -1;
+    memcpy(buf, name, strlen(name));
+    return strlen(name);
 }
 
 int ioctl(int fd, unsigned long req, ...) {
-    (void)fd;
+    if (fd == 124)
+        return 0;
     if (req == 0x1234UL) {
         if (errno != EACCES) {
             fprintf(stderr, "incoming errno clobbered before real_ioctl: got %d expected %d\\n", errno, EACCES);
@@ -363,6 +368,10 @@ int main(int argc, char **argv) {
         alloc[8] = 0;
         alloc[3] = 0x41;
         ioctl(123, 0xc030462bUL, alloc);
+        uint32_t mapping[0x2430 / 4] = { [0x242c / 4] = 0x56 };
+        ioctl(124, 0x49UL, mapping);
+        ioctl(124, 0x21UL, mapping);
+        ioctl(124, 0x21UL, (void *)0);
         return 0;
     }
     errno = EACCES;
@@ -390,11 +399,15 @@ int main(int argc, char **argv) {
             subprocess.run([str(probe_bin)], env=env, check=True)
             self.assertFalse((root / "out.jsonl").exists())
             subprocess.run([str(probe_bin), "alloc"], env=env, check=True)
-            implicit, explicit, other = map(json.loads, (root / "out.jsonl").read_text().splitlines())
+            implicit, explicit, other, create, mapping, unreadable = map(
+                json.loads, (root / "out.jsonl").read_text().splitlines())
             self.assertEqual(implicit["pin"], "00" * 127 + "ab")
             self.assertEqual(implicit["pout"], implicit["pin"])
             self.assertEqual(explicit["pin"], "00" * 4)
             self.assertNotIn("pin", other)
+            self.assertEqual(replay_diff.step_of(create)["rm_status"], 0)
+            self.assertEqual(replay_diff.step_of(mapping)["rm_status"], 0x56)
+            self.assertNotIn("rm_status", unreadable)
 
     def test_controls_cli_reproduces_stock_table(self) -> None:
         capture = ROOT / "captures" / "golden" / "stock-620.73.04.json"

@@ -16253,8 +16253,16 @@ mod pr10_tests {
 
     #[test]
     fn gtt_spills_only_relocatable_local_memory_after_exhaustion() {
+        let ampere = ga106(0, 0x1073);
+        check_gtt_spill(ampere);
+        let mut gb203 = v100(0);
+        gb203.card.gpu_id = 0x1073;
+        gb203.facts = Some(GpuFacts::new(0x1b30_00a1, 0x2c05_10de, 0x5310_1462, 0xa1));
+        check_gtt_spill(gb203);
+    }
+
+    fn check_gtt_spill(mut g: Gpu) {
         let mut node = Box::new(Node::new());
-        let mut g = ga106(0, 0x1073);
         g.facts.as_mut().unwrap().video = Some(VideoRegion {
             base: 0x1000_0000,
             last: 0x1000_ffff,
@@ -16350,7 +16358,16 @@ mod pr10_tests {
             run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut dma, &mut []),
             0
         );
-        assert_eq!(eng.sysmem_maps.last().unwrap().4, 0x06);
+        let &(_, _, _, token, kind, read_only, volatile) = eng.sysmem_maps.last().unwrap();
+        assert_eq!(
+            (token, kind, read_only, volatile),
+            (0x1000_0001, 6, false, true)
+        );
+        // Blackwell: coherent system aperture, uncached RW, generic kind, full DMA address.
+        assert_eq!(
+            crate::gpu::ga10x_gsp::v3_range_pte(0x1_2345_6000, true, kind, read_only, volatile),
+            0x1_2345_668d
+        );
         let mut f = [0u8; 16];
         f[..4].copy_from_slice(&cl.to_le_bytes());
         f[4..8].copy_from_slice(&dev.to_le_bytes());

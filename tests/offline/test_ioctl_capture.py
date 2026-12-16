@@ -312,6 +312,16 @@ class IoctlCaptureTests(unittest.TestCase):
                 """
 #include <errno.h>
 #include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+ssize_t readlink(const char *path, char *buf, size_t size) {
+    const char name[] = "/dev/nvidiactl";
+    if (strcmp(path, "/proc/self/fd/123") || size < sizeof name)
+        return -1;
+    memcpy(buf, name, sizeof name);
+    return sizeof name - 1;
+}
 
 int ioctl(int fd, unsigned long req, ...) {
     (void)fd;
@@ -338,8 +348,23 @@ int ioctl(int fd, unsigned long req, ...) {
 #include <errno.h>
 #include <stdio.h>
 #include <sys/ioctl.h>
+#include <stdint.h>
+#include <string.h>
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1) {
+        unsigned char params[128] = { [127] = 0xab };
+        uint32_t alloc[12] = { [3] = 0x40 };
+        uint64_t address = (uintptr_t)params;
+        memcpy(alloc + 4, &address, sizeof address);
+        ioctl(123, 0xc030462bUL, alloc);
+        alloc[8] = 4;
+        ioctl(123, 0xc030462bUL, alloc);
+        alloc[8] = 0;
+        alloc[3] = 0x41;
+        ioctl(123, 0xc030462bUL, alloc);
+        return 0;
+    }
     errno = EACCES;
     int rc = ioctl(-1, 0x1234UL, (void *)0);
     if (rc != 0 || errno != EACCES) {
@@ -364,6 +389,12 @@ int main(void) {
             )
             subprocess.run([str(probe_bin)], env=env, check=True)
             self.assertFalse((root / "out.jsonl").exists())
+            subprocess.run([str(probe_bin), "alloc"], env=env, check=True)
+            implicit, explicit, other = map(json.loads, (root / "out.jsonl").read_text().splitlines())
+            self.assertEqual(implicit["pin"], "00" * 127 + "ab")
+            self.assertEqual(implicit["pout"], implicit["pin"])
+            self.assertEqual(explicit["pin"], "00" * 4)
+            self.assertNotIn("pin", other)
 
     def test_controls_cli_reproduces_stock_table(self) -> None:
         capture = ROOT / "captures" / "golden" / "stock-620.73.04.json"

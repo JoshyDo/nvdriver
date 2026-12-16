@@ -125,6 +125,13 @@ int ioctl(int fd, unsigned long req, ...) {
                 memcpy(&pptr, top_in + 16, 8);
                 memcpy(&l, top_in + 24, 4);
             }
+            // CUDA 580 sends class 0x40 with implicit NV_MEMORY_ALLOCATION_PARAMS size.
+            if (nr == 0x2b && size == 48 && top_in_n == size && !l && pptr) {
+                uint32_t class_id;
+                memcpy(&class_id, top_in + 12, 4);
+                if (class_id == 0x40)
+                    l = 128;
+            }
             if (pptr != 0) {
                 plen = l > sizeof pin ? sizeof pin : l;
             }

@@ -158,12 +158,18 @@ Neither test verifies NVIDIA hardware or GSP behavior. Existing VRAM allocations
 resident; this path does not implement eviction or promotion.
 
 On GB203 at `e451436f`, 64 × 32 MiB filled a 2048 MiB client heap. A further
-32 MiB passed CPU page probes and retained its charge until `munmap`. This
-does not establish CUDA spill: [AD107GLM reported CUDA status 801](https://github.com/nvdriver/nvdriver/pull/1690#issuecomment-7769960062)
-at the same allocation total as the feature-off control.
+32 MiB passed CPU page probes and retained its charge until `munmap`.
+
+On the same GB203 with a translating IOMMU and libcuda 580.178.04, two
+passes each at 2080 and 2082 MiB verified all bytes. Each pass had four 64 MiB
+noncontiguous class `0x40` replies with zero offset. CUDA context allocations
+also consume the heap: the capture includes 28 and 166 MiB grants. With the
+same 256 MiB GTT cap, a 2112 MiB target stopped at 2082 MiB (CUDA OOM).
+[AD107GLM without an IOMMU reported CUDA status 801](https://github.com/nvdriver/nvdriver/pull/1690#issuecomment-7769960062)
+at the same allocation total as the feature-off control. Its cause is unresolved.
 
 In a dedicated guest with `vram_limit_mb=2048 gtt=1 NVreg_GTTsize=256` and
-the replacement driver selected, run `timeout 90s python3 tools/ioctl_capture/cuda_gtt.py 2112`.
+the replacement driver selected, run `timeout 90s python3 tools/ioctl_capture/cuda_gtt.py 2080`.
 The target must exceed the effective local heap. Both passes must reach it,
 verify GPU memset and host-copy readback, and free all allocations. Only CUDA
 OOM permits a retry with smaller blocks; `801` fails immediately.

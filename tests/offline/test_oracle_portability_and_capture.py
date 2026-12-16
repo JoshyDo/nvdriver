@@ -23,6 +23,42 @@ def _load(rel_path: str, module_name: str):
 
 
 class TestOraclePortabilityAndCapture(unittest.TestCase):
+    def test_cuda_gtt_distinguishes_oom_from_not_supported_and_releases(self):
+        with mock.patch.object(sys, "path", [str(ROOT / "tools/ioctl_capture"), *sys.path]):
+            probe = _load("tools/ioctl_capture/cuda_gtt.py", "cuda_gtt")
+        probe.MIB = 4096
+        cuda = mock.Mock()
+        live = {}
+
+        def allocate(out, size):
+            if fail_after_one and live:
+                return 801
+            if size > probe.MIB:
+                return 2
+            out._obj.value = (1 << 40) + len(live)
+            live[out._obj.value] = ctypes.create_string_buffer(size)
+            return 0
+
+        def success(op):
+            def invoke(*args):
+                op(*args)
+                return 0
+            return invoke
+
+        cuda.cuMemAlloc_v2.side_effect = allocate
+        cuda.cuMemFree_v2.side_effect = success(lambda p: live.pop(p.value))
+        cuda.cuMemsetD8_v2.side_effect = success(lambda p, b, n: ctypes.memset(live[p.value], b, n))
+        cuda.cuMemcpyHtoD_v2.side_effect = success(lambda p, b, n: ctypes.memmove(live[p.value], b, n))
+        cuda.cuMemcpyDtoH_v2.side_effect = success(lambda b, p, n: ctypes.memmove(b, live[p.value], n))
+        cuda.cuCtxSynchronize.return_value = 0
+        fail_after_one = False
+        probe.pressure(cuda, 65)
+        self.assertFalse(live)
+        fail_after_one = True
+        with self.assertRaisesRegex(RuntimeError, "801"):
+            probe.pressure(cuda, 65)
+        self.assertFalse(live)
+
     def test_uvm_ioctl_layout_resolves_env_and_rejects_bad_flag(self):
         mod = _load("tools/check_uvm_ioctl_layout.py", "check_uvm_ioctl_layout")
         with tempfile.TemporaryDirectory() as td:

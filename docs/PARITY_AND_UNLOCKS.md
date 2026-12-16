@@ -157,6 +157,17 @@ The QEMU EDU guest uses a synthetic 64 KiB heap on the INTx pass. It checks
 Neither test verifies NVIDIA hardware or GSP behavior. Existing VRAM allocations stay
 resident; this path does not implement eviction or promotion.
 
+On GB203 at `e451436f`, 64 × 32 MiB filled a 2048 MiB client heap. A further
+32 MiB passed CPU page probes and retained its charge until `munmap`. This
+does not establish CUDA spill: [AD107GLM reported CUDA status 801](https://github.com/nvdriver/nvdriver/pull/1690#issuecomment-7769960062)
+at the same allocation total as the feature-off control.
+
+In a dedicated guest with `vram_limit_mb=2048 gtt=1 NVreg_GTTsize=256` and
+the replacement driver selected, run `timeout 90s python3 tools/ioctl_capture/cuda_gtt.py 2112`.
+The target must exceed the effective local heap. Both passes must reach it,
+verify GPU memset and host-copy readback, and free all allocations. Only CUDA
+OOM permits a retry with smaller blocks; `801` fails immediately.
+
 ## NVIDIA Artificial Restrictions Exposed & Unlocked
 
 Static reverse engineering of NVIDIA's closed-source **580.178.04** kernel binary (`nv-kernel.o_binary`, SHA-256 `5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`) revealed an extensive set of **software-enforced product-tier, architecture-generation, and virtualization restrictions** that intentionally cripple consumer, workstation, and older GPUs independently of hardware capability.

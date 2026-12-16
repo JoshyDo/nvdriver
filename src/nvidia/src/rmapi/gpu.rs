@@ -122,6 +122,7 @@ pub const CLASS_HOPPER_NVJPG: u32 = 0xc9d1;
 pub const CLASS_MEMORY_MULTICAST_FABRIC: u32 = 0x00fd;
 pub const CLASS_SEMAPHORE_SURFACE: u32 = 0x00da;
 pub const CLASS_CONFIDENTIAL_COMPUTE: u32 = 0xcb33;
+pub const CLASS_MPS_COMPUTE: u32 = 0x900e;
 pub const CMD_DEBUG_SET_EXCEPTION_MASK: u32 = 0x83de_0309;
 pub const CMD_DEBUG_READ_ALL_SM_ERROR_STATES: u32 = 0x83de_030c;
 
@@ -2740,6 +2741,9 @@ pub struct GpuFacts {
     pub bios_oem_version: u8,
     /// Per-board P0 / Boost clock ratings parsed from PROM VBIOS (`BIT 'C'` + `BIT 'P'`).
     pub vbios_clocks: Option<crate::rmapi::nvml_ctrl::VbiosP0Clocks>,
+    /// The VBIOS PERF TEST SPEC record (`nvml_ctrl::read_prom_perf_test_spec`) that
+    /// `0x2080a034` returns; `None` keeps the zero fields.
+    pub perf_test_spec: Option<crate::rmapi::nvml_ctrl::PerfTestSpec>,
     /// The VBIOS ECC gate (OBJVBIOS+0x2c2 / +0x53c bit 0 in 580.178.04): `Some(bit)` from
     /// PROM BIT `'i'` v2 data byte `0x43` (`nvml_ctrl::read_prom_vbios_ecc_capable`), `None`
     /// where stock leaves the gate unset or it was not read. `Some(false)` makes
@@ -2773,6 +2777,9 @@ pub struct GpuFacts {
     /// (BIT `'P'` slot `0x2c`, `tgpPolicyIdx`), when available; overrides the static
     /// PCI-ID fallback in `nvml_ctrl::pwr_limits_for_board`.
     pub vbios_pwr_limits: Option<crate::rmapi::nvml_ctrl::PwrLimits>,
+    /// VBIOS-discovered TI INA3221 board power monitor coordinates (`BIT 'P'` `+0x28` + DCB),
+    /// used for live pre-GSP board power telemetry.
+    pub vbios_ina3221: Option<crate::rmapi::nvml_ctrl::VbiosIna3221>,
     pub live_gpu_util_pct: u32,
     pub live_mem_util_pct: u32,
     pub live_volt_uv: u32,
@@ -3056,6 +3063,7 @@ impl GpuFacts {
             bios_version: 0x8800_4300,
             bios_oem_version: 0x03,
             vbios_clocks: None,
+            perf_test_spec: None,
             vbios_ecc_capable: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
@@ -3070,6 +3078,7 @@ impl GpuFacts {
             power_limit_mw: default_pwr_mw,
             locked_gpc_range: crate::gpu::gv100_p0_boost::LockedGpcRange::UNLOCKED,
             vbios_pwr_limits: None,
+            vbios_ina3221: None,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
             live_volt_uv: 830_000, // 0.83 V VBIOS boot voltage
@@ -3195,10 +3204,15 @@ impl GpuFacts {
     /// Pascal GPU, from its PMC_BOOT_0 architecture and implementation through the chip profiles.
     /// `None` for every other GPU, Tegra parts and GV100 included.
     pub fn maxwell_pascal_chip_index(&self) -> Option<u32> {
+        self.maxwell_pascal_chip().map(|profile| profile.hal_index)
+    }
+    /// The chip profile of a Maxwell or Pascal GPU (see `maxwell_pascal_chip_index`).
+    pub fn maxwell_pascal_chip(
+        &self,
+    ) -> Option<&'static crate::gpu::legacy_hal::chip::ChipProfile> {
         let [architecture, implementation, _] = self.arch();
         let architecture = u8::try_from(architecture >> 4).ok()?;
         crate::gpu::legacy_hal::chip::profile_for_arch_impl(architecture, implementation as u8)
-            .map(|profile| profile.hal_index)
     }
     /// The chip the commands of this module were established for (`GV100`, `0x140:0`).
     pub fn is_gv100(&self) -> bool {
@@ -4786,23 +4800,105 @@ fn fill_gr_info(arch: [u32; 3], fs: &GrFloorsweeping, entries: &mut [[u8; 8]]) -
     status::OK
 }
 
-// Stock GV100 table in reports/native-hello-original-580/rea-ioctl-nested-single-gpu.json.
-const GV100_GR_CAPS: [u8; 23] = [
-    0xb0, 0x2e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x01, 0x08, 0x00, 0x10,
-    0x10, 0x00, 0x80, 0x00, 0x04, 0x80, 0x00,
+/// `NV0080_CTRL_GR_CAPS_TBL_SIZE`.
+pub const GR_CAPS_TBL_SIZE: usize = 23;
+
+/// Bits every pre-GSP chip gets from the stock 580.196.07 caps builder `_nv032912rm` [A] (reached
+/// through the physical `0x20800a20`, `_nv057941rm`): the unconditional bits plus the two
+/// properties every Maxwell, Pascal and Volta chip has (Graphics `0x159b`: byte 21 bit 7; the GR
+/// engine's `0x1b1`, set by `_nv005794rm` for every ChipHal index 24..35: byte 20 bit 2).
+const GR_CAPS_PRE_GSP: [u8; GR_CAPS_TBL_SIZE] = [
+    0xb0, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00, 0x08, 0x00, 0x10,
+    0x10, 0x00, 0x00, 0x00, 0x04, 0x80, 0x00,
 ];
 
-// [O] The 23-byte table is from one GTX 850M (10de:1391) running stock 580.196.11,
-// captured through 0x20801227. It is not a parity claim for other GM107 boards or driver versions.
-const GM107_GR_CAPS: [u8; 23] = [
-    0xb0, 0x62, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00, 0x08, 0x00, 0x10,
-    0x10, 0x00, 0x00, 0x00, 0x1c, 0x80, 0x00,
+/// Pre-GSP GR caps table (`0x801102`, `0x801109`, `0x20801227`) of a Maxwell or Pascal chip
+/// (`Some` profile) or of GV100 (`None`). On top of `GR_CAPS_PRE_GSP`:
+/// - chip bits [A]: Graphics properties that the NVOC initializer `_nv005781rm` sets per ChipHal
+///   index (`0x158f`: byte 12 bit 0; `0x15a1`/`0x15aa`/`0x15a9`/`0x15b7`/`0x15be`/`0x15bf`: byte
+///   20; `0x15b8`/`0x15b9`: byte 21), read by emulating the initializer for every index;
+/// - platform bits: `_nv033667rm` sets `0x158b` (byte 1 bit 6) unless the GPU platform property
+///   `0x542b` is set, then `0x1589`/`0x158a` (byte 1 bits 2, 3); `0x542d` sets byte 18 bit 7.
+///
+/// [O] Stock tables match on a GTX 850M (GM107, 580.196.11) and a GTX 1060 3GB (GP106, 580.196.07;
+/// both with the platform properties clear), and on GV100, whose bytes 1 and 18 are what the
+/// builder gives with `0x542b`/`0x542d` set
+/// (reports/native-hello-original-580/rea-ioctl-nested-single-gpu.json).
+/// The other chips are derived only; runtime writers of `0x15a0` (`_nv041978rm`) and `0x18e0`
+/// (`_nv031721rm`) were not traced.
+fn pre_gsp_gr_caps(
+    chip: Option<&crate::gpu::legacy_hal::chip::ChipProfile>,
+) -> [u8; GR_CAPS_TBL_SIZE] {
+    use crate::gpu::legacy_hal::chip::ChipId;
+    // (byte, bits) pairs.
+    let bits: &[(usize, u8)] = match chip.map(|profile| profile.id) {
+        Some(ChipId::Gm107 | ChipId::Gm108) => &[(1, 0x40), (20, 0x18)],
+        Some(ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206) => &[(1, 0x40), (12, 0x01), (20, 0x01)],
+        Some(ChipId::Gp100) => &[(1, 0x40), (12, 0x01), (20, 0xe0)],
+        Some(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106) => &[(1, 0x40), (12, 0x01), (21, 0x03)],
+        Some(ChipId::Gp107 | ChipId::Gp108) => &[(1, 0x40), (12, 0x01), (21, 0x02)],
+        None => &[(1, 0x0c), (12, 0x01), (18, 0x80)],
+    };
+    let mut caps = GR_CAPS_PRE_GSP;
+    for &(byte, mask) in bits {
+        caps[byte] |= mask;
+    }
+    caps
+}
+
+/// Per-bit rule of the stock merge `_nv013959rm` [A] (580.196.07): the GET_CAPS handlers merge a
+/// GPU's table into one already populated (V2 `bCapsPopulated`, or the next GPU of a V1 loop).
+/// A bit in `GR_CAPS_MERGE_AND` stays set only if the GPU has it, a bit in `GR_CAPS_MERGE_OR` is
+/// set if the GPU has it, every other bit is kept. Read by emulating the merge with all-zero and
+/// all-one inputs; [O] it reproduces stock's GTX 1060 answers for four populated input patterns.
+const GR_CAPS_MERGE_AND: [u8; GR_CAPS_TBL_SIZE] = [
+    0xb4, 0x6e, 0x00, 0x00, 0x00, 0x00, 0x40, 0x41, 0x00, 0x00, 0x00, 0x00, 0x01, 0x80, 0x00, 0x10,
+    0x00, 0x00, 0x01, 0x10, 0x04, 0x08, 0x00,
 ];
+const GR_CAPS_MERGE_OR: [u8; GR_CAPS_TBL_SIZE] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00,
+    0x10, 0x46, 0x7e, 0xe7, 0xfb, 0x57, 0x07,
+];
+
+fn gr_caps_merge(table: &mut [u8], caps: &[u8; GR_CAPS_TBL_SIZE]) {
+    for (i, byte) in table.iter_mut().take(GR_CAPS_TBL_SIZE).enumerate() {
+        *byte = *byte & (!GR_CAPS_MERGE_AND[i] | caps[i]) | caps[i] & GR_CAPS_MERGE_OR[i];
+    }
+}
+
+/// 0x801102 `NV0080_CTRL_CMD_GR_GET_CAPS` (16 bytes, table behind `capsTbl`): a null table or a
+/// `capsTblSize` other than 23 is INVALID_ARGUMENT before anything else (580.196.07 `_nv022239rm`
+/// [A][O]); then `ready` (OK, or the status of a GPU without graphics static info); then the copy.
+fn gr_caps_v1(
+    params: &[u8],
+    nested: &mut [u8],
+    ready: NvStatus,
+    caps: &[u8; GR_CAPS_TBL_SIZE],
+) -> NvStatus {
+    let Some(table) = legacy_caps_table(params, nested, GR_CAPS_TBL_SIZE) else {
+        return status::INVALID_ARGUMENT;
+    };
+    if ready != status::OK {
+        return ready;
+    }
+    crate::le::idx::copy(table, caps);
+    status::OK
+}
 
 /// 0x20801227 `NV2080_CTRL_CMD_GR_GET_CAPS_V2` (`_nv058160rm` [D], 48 bytes).
-pub fn gr_caps_v2(table: &[u8; 23], params: &mut [u8]) -> NvStatus {
+pub fn gr_caps_v2(table: &[u8; GR_CAPS_TBL_SIZE], params: &mut [u8]) -> NvStatus {
     crate::le::idx::copy(params, table);
     params[0x28] = 1;
+    status::OK
+}
+
+/// Maxwell/Pascal `0x801109` / `0x20801227` (580.196.07 `_nv022238rm` / `_nv058167rm` [A][O]):
+/// copies the table, or merges it into a table the caller marked populated (`params[0x28]`).
+fn gr_caps_v2_pre_gsp(table: &[u8; GR_CAPS_TBL_SIZE], params: &mut [u8]) -> NvStatus {
+    if params[0x28] == 0 {
+        return gr_caps_v2(table, params);
+    }
+    gr_caps_merge(params, table);
     status::OK
 }
 
@@ -5253,6 +5349,7 @@ pub enum Kind {
     /// 0x00da (`NV_SEMAPHORE_SURFACE`); `instance` holds the `SemSurfEntry::id` (0 if unbound).
     SemaphoreSurface,
     ConfidentialCompute,
+    MpsCompute,
     /// `0xc639` (`AMPERE_SMC_CONFIG_SESSION`) or `0xc640` (`AMPERE_SMC_MONITOR_SESSION`);
     /// its retained `/dev/nvidia-caps` descriptor token lives in `cap_sessions`.
     SmcSession,
@@ -7328,6 +7425,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let entry = self.entries[slot].as_ref()?;
         (entry.kind == Kind::ContextDma && entry.instance != 0)
             .then(|| (entry.instance, self.entry_ids.get(slot)))
+    }
+
+    /// Returns the monotonic instance identity of a live `Kind::ContextDma` entry.
+    pub fn context_dma_object_id(&self, client: u32, handle: u32) -> Option<u64> {
+        let slot = self.entry_slot(client, handle)?;
+        let entry = self.entries[slot].as_ref()?;
+        (entry.kind == Kind::ContextDma).then(|| self.entry_ids.get(slot))
     }
 
     fn mem_mapper_semsurf_id(&self, client: u32, handle: u32) -> Option<u64> {
@@ -10020,7 +10124,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 memory::ADDR_SPACE_FBMEM
             }
             // An object without a GPU behind it.
-            Kind::ConfidentialCompute | Kind::SmcSession => return status::INVALID_OBJECT,
+            Kind::ConfidentialCompute | Kind::MpsCompute | Kind::SmcSession => {
+                return status::INVALID_OBJECT;
+            }
             _ => return status::NOT_SUPPORTED,
         };
         put(params, 8, kind);
@@ -11236,6 +11342,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
             CLASS_CONFIDENTIAL_COMPUTE => self.child(object, Kind::ConfidentialCompute),
+            // `MPS_COMPUTE` (`0x900e`, `MpsApi`, `mps_api.c:35-52`, `resource_list.h:94-103`):
+            // host-side non-privileged root-client tag object (`RS_NONE` params, single-instance).
+            CLASS_MPS_COMPUTE => self.child(object, Kind::MpsCompute),
             CLASS_AMPERE_SMC_CONFIG_SESSION | CLASS_AMPERE_SMC_MONITOR_SESSION => {
                 self.construct_smc_session(object, params, scope)
             }
@@ -13303,17 +13412,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             },
             // On GV100 the live engine is published after GR load and a successful golden save.
             // Attach-time GPC/TPC masks alone do not provide the KernelGraphics static info.
-            ctrl_ext3::CMD_DEV_GR_1102 if gpu.is_gv100() => {
-                let Some(table) = legacy_caps_table(params, self.nested, GV100_GR_CAPS.len())
-                else {
-                    return status::INVALID_ARGUMENT;
-                };
-                if !gpu.gv100_gr_static_info_loaded {
-                    return status::INVALID_STATE;
-                }
-                crate::le::idx::copy(table, &GV100_GR_CAPS);
-                status::OK
-            }
+            ctrl_ext3::CMD_DEV_GR_1102 if gpu.is_gv100() => gr_caps_v1(
+                params,
+                self.nested,
+                if gpu.gv100_gr_static_info_loaded {
+                    status::OK
+                } else {
+                    status::INVALID_STATE
+                },
+                &pre_gsp_gr_caps(None),
+            ),
             ctrl_ext5::CMD_DEV_GR_CAPS_V2 | CMD_GR_CAPS_V2 if gpu.is_gv100() => {
                 // Device V2 (_nv022236rm) skips the copy if a prior subdevice supplied the table.
                 // Subdevice V2 (_nv058160rm) requires static info even in that case.
@@ -13323,17 +13431,30 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else if populated {
                     status::OK
                 } else {
-                    gr_caps_v2(&GV100_GR_CAPS, params)
+                    gr_caps_v2(&pre_gsp_gr_caps(None), params)
                 }
             }
+            // Maxwell/Pascal (580.196.07 `_nv022239rm`, `_nv022238rm`, `_nv058167rm` [A]).
+            ctrl_ext3::CMD_DEV_GR_1102 | ctrl_ext5::CMD_DEV_GR_CAPS_V2 | CMD_GR_CAPS_V2
+                if gpu.maxwell_pascal_chip().is_some() =>
+            {
+                let caps = pre_gsp_gr_caps(gpu.maxwell_pascal_chip());
+                let ready = if gpu.gr_fs.is_some() {
+                    status::OK
+                } else {
+                    status::NOT_SUPPORTED
+                };
+                if method.id == ctrl_ext3::CMD_DEV_GR_1102 {
+                    gr_caps_v1(params, self.nested, ready, &caps)
+                } else if ready != status::OK {
+                    ready
+                } else {
+                    gr_caps_v2_pre_gsp(&caps, params)
+                }
+            }
+            // Any other GPU keeps the GV100 table it answered before.
             CMD_GR_CAPS_V2 => match &gpu.gr_fs {
-                Some(_) => gr_caps_v2(
-                    match gpu.arch() {
-                        [0x110, 7, _] => &GM107_GR_CAPS,
-                        _ => &GV100_GR_CAPS,
-                    },
-                    params,
-                ),
+                Some(_) => gr_caps_v2(&pre_gsp_gr_caps(None), params),
                 None => status::NOT_SUPPORTED,
             },
             CMD_GR_GLOBAL_SM_ORDER => match &gpu.gr_fs {
@@ -13882,6 +14003,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED);
         };
         match method_id {
+            // `_nv058407rm` (`0x2080a034`, 20 bytes): the VBIOS PERF TEST SPEC record.
+            ctrl_ext::CMD_PERF_GET_INFO_A034 => {
+                ctrl_ext::perf_get_info_a034(params, gpu.perf_test_spec.as_ref())
+            }
             // `_nv057886rm` (`0x20808163`, 4 bytes) / `_nv057887rm` (`0x20808164`, 4 bytes):
             // resource lock acquire/release (`kind <= 2`, else 0x1f).
             CMD_GPU_ACQUIRE_RESOURCE_LOCK => resource_lock_control(
@@ -13964,12 +14089,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 params[0] = 0;
                 status::OK
             }
-            // `_nv058539rm` (`0x2080a02f`, 1 byte): `params[0] = *(perf+0x353)` (0 on GV100).
+            // `_nv058539rm` (`0x2080a02f`, 1 byte): `params[0] = *(perf+0x353)`
+            // (`SLI_GPU_BOOST_SYNC`, set to 1 by `_nv005850rm` on discrete Maxwell/Pascal/GV100).
             CMD_PERF_GET_BYTE_353 => {
                 if params.is_empty() {
                     return NvStatus(0x3a);
                 }
-                params[0] = 0;
+                let [architecture, implementation, _] = gpu.arch();
+                params[0] = ctrl_ext::perf_sli_gpu_boost_sync_default(architecture, implementation);
                 status::OK
             }
             // `_nv058385rm` (`0x2080a030`, 4 bytes): `param[0] = (*(perf+0x337) != 0)`.
@@ -14109,6 +14236,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 params[0] = 0;
                 status::OK
             }
+            // `_nv022208rm` -> `_nv030737rm` (`0x0080028c`, 12 bytes):
+            // `NV0080_CTRL_CMD_GPU_GET_SPARSE_TEXTURE_COMPUTE_MODE`.
+            ctrl_ext::CMD_DEV_GPU_GET_VIRTUALIZATION_SWITCH => {
+                let [architecture, implementation, _] = gpu.arch();
+                ctrl_ext::dev_gpu_get_sparse_texture_compute_mode(
+                    params,
+                    architecture,
+                    implementation,
+                    gpu.vram_total_bytes,
+                )
+            }
             // `_nv022162rm` (`0x0080180d`, 12 bytes): the OBJDMA flags `_nv005860rm` sets for
             // the chip index.
             ctrl_ext::CMD_DEV_DMA_GET_CAPS => ctrl_ext::dev_dma_get_caps(
@@ -14185,6 +14323,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     return status::INVALID_PARAMETER;
                 }
                 status::OK
+            }
+            // `_nv058100rm` (`0x20800a80`, 16 bytes): `perf+0x8f1f0`, `perf+0x355`, `perf+0x353`.
+            ctrl_ext::CMD_INTERNAL_PERF_GET_8F1F0 => {
+                let [architecture, implementation, _] = gpu.arch();
+                ctrl_ext::internal_perf_get_8f1f0(
+                    params,
+                    ctrl_ext::perf_sli_gpu_boost_sync_default(architecture, implementation),
+                )
             }
             // `_nv058610rm` (`0x2080a709`, 8 bytes): GPU+0x6b40 as the HAL sets it at PreInit.
             ctrl_ext::CMD_LPWR_GET_FEATURE_A709 => {

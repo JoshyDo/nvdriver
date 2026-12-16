@@ -838,72 +838,122 @@ fn push_scatter_chain_extents<A: RmAlloc>(
     Ok(())
 }
 
+/// Forward-only cursor over a `0x40` video allocation's physical backing (contiguous or scatter
+/// chain) for ordered sub-range visits in O(S + Q) total time across `Q` monotonic queries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoRangeCursor {
+    offset: u64,
+    bytes: u64,
+    /// `0` when contiguous (`scatter_id == 0`) or after advancing past the final scatter segment.
+    seg_id: u32,
+    /// Remaining scatter-chain hops allowed (bounds malformed cyclic chains).
+    guard: usize,
+    contiguous: bool,
+}
+
+impl VideoRangeCursor {
+    fn from_object(object: &Object, scatter_len: usize) -> Result<Self, NvStatus> {
+        let Backing::Video {
+            offset,
+            bytes,
+            scatter_id,
+            ..
+        } = object.backing
+        else {
+            return Err(status::INVALID_ARGUMENT);
+        };
+        Ok(Self {
+            offset,
+            bytes,
+            seg_id: scatter_id,
+            guard: scatter_len,
+            contiguous: scatter_id == 0,
+        })
+    }
+
+    fn visit_in_slab<A: RmAlloc>(
+        &mut self,
+        scatters: &Slab<ScatterSegment, 0, A>,
+        start_off: u64,
+        length: u64,
+        mut visit: impl FnMut(u64, u64, u64) -> Result<(), NvStatus>,
+    ) -> Result<(), NvStatus> {
+        if length == 0 {
+            return Ok(());
+        }
+        let req_end = start_off.checked_add(length).ok_or(status::INVALID_BASE)?;
+        if req_end > self.bytes {
+            return Err(status::INVALID_BASE);
+        }
+        if self.contiguous {
+            let phys = self
+                .offset
+                .checked_add(start_off)
+                .ok_or(status::INVALID_BASE)?;
+            return visit(0, phys, length);
+        }
+        let mut cur_off = start_off;
+        while self.seg_id != 0 && cur_off < req_end && self.guard > 0 {
+            let Some(seg) = scatters
+                .as_slice()
+                .get((self.seg_id - 1) as usize)
+                .and_then(|s| s.as_ref())
+            else {
+                return Err(status::INVALID_STATE);
+            };
+            let seg_len = seg
+                .extent
+                .last
+                .checked_sub(seg.extent.base)
+                .and_then(|d| d.checked_add(1))
+                .ok_or(status::INVALID_STATE)?;
+            let seg_end = seg
+                .logical_offset
+                .checked_add(seg_len)
+                .ok_or(status::INVALID_STATE)?;
+            if cur_off < seg.logical_offset {
+                // Scatter chains are strictly ordered by `logical_offset`; once the cursor has
+                // passed `cur_off` (or a gap exists), no later segment can cover it.
+                return Err(status::INVALID_BASE);
+            }
+            if cur_off < seg_end {
+                let within = cur_off - seg.logical_offset;
+                let phys = seg
+                    .extent
+                    .base
+                    .checked_add(within)
+                    .ok_or(status::INVALID_STATE)?;
+                let chunk = (seg_end - cur_off).min(req_end - cur_off);
+                visit(cur_off - start_off, phys, chunk)?;
+                cur_off += chunk;
+                if cur_off < seg_end {
+                    // The current segment still covers subsequent offsets; keep `seg_id` here so
+                    // the next monotonic query continues without advancing past it.
+                    break;
+                }
+            }
+            self.guard -= 1;
+            self.seg_id = seg.next;
+        }
+        if cur_off != req_end {
+            return Err(status::INVALID_BASE);
+        }
+        Ok(())
+    }
+}
+
 fn visit_video_range_in_slab<A: RmAlloc>(
     scatters: &Slab<ScatterSegment, 0, A>,
     object: &Object,
     start_off: u64,
     length: u64,
-    mut visit: impl FnMut(u64, u64, u64) -> Result<(), NvStatus>,
+    visit: impl FnMut(u64, u64, u64) -> Result<(), NvStatus>,
 ) -> Result<(), NvStatus> {
     if length == 0 {
         return Ok(());
     }
-    let Backing::Video {
-        offset,
-        bytes,
-        scatter_id,
-        ..
-    } = object.backing
-    else {
-        return Err(status::INVALID_ARGUMENT);
-    };
-    let req_end = start_off.checked_add(length).ok_or(status::INVALID_BASE)?;
-    if req_end > bytes {
-        return Err(status::INVALID_BASE);
-    }
-    if scatter_id == 0 {
-        let phys = offset.checked_add(start_off).ok_or(status::INVALID_BASE)?;
-        return visit(0, phys, length);
-    }
-    let mut cur_off = start_off;
-    let mut id = scatter_id;
-    let mut guard = scatters.len();
-    while id != 0 && cur_off < req_end && guard > 0 {
-        guard -= 1;
-        let Some(seg) = scatters
-            .as_slice()
-            .get((id - 1) as usize)
-            .and_then(|s| s.as_ref())
-        else {
-            return Err(status::INVALID_STATE);
-        };
-        let seg_len = seg
-            .extent
-            .last
-            .checked_sub(seg.extent.base)
-            .and_then(|d| d.checked_add(1))
-            .ok_or(status::INVALID_STATE)?;
-        let seg_end = seg
-            .logical_offset
-            .checked_add(seg_len)
-            .ok_or(status::INVALID_STATE)?;
-        if cur_off >= seg.logical_offset && cur_off < seg_end {
-            let within = cur_off - seg.logical_offset;
-            let phys = seg
-                .extent
-                .base
-                .checked_add(within)
-                .ok_or(status::INVALID_STATE)?;
-            let chunk = (seg_end - cur_off).min(req_end - cur_off);
-            visit(cur_off - start_off, phys, chunk)?;
-            cur_off += chunk;
-        }
-        id = seg.next;
-    }
-    if cur_off != req_end {
-        return Err(status::INVALID_BASE);
-    }
-    Ok(())
+    let mut cursor = VideoRangeCursor::from_object(object, scatters.len())?;
+    cursor.visit_in_slab(scatters, start_off, length, visit)
 }
 
 /// Computes whole `frame_page`-aligned bytes available in `[low, high]`, plus the lowest
@@ -3038,6 +3088,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     scatter_segments: Slab<ScatterSegment, 0, A>,
     scratch: DynVec<Extent, A>,
     scatter_id_scratch: DynVec<u32, A>,
+    /// Per-GPU retired 4 KiB physical VRAM page byte addresses (from InfoROM `PBL`, #1683).
+    retired_pages: DynVec<(u32, u64), A>,
     /// Cached sorted, disjoint, maximally-merged occupied video extents for `video_cache_gpu`.
     /// When `video_cache_valid` is true, `video_cache[..video_cache_len]` matches the exact
     /// output of `collect_video_extents + sort_extents_by_base + merge_sorted_extents`.
@@ -3179,6 +3231,7 @@ impl<A: RmAlloc> Table<A> {
             scatter_segments: Slab::new(),
             scratch: DynVec::new(),
             scatter_id_scratch: DynVec::new(),
+            retired_pages: DynVec::new(),
             video_cache_gpu: 0,
             video_cache_valid: false,
             video_cache_len: 0,
@@ -3288,6 +3341,24 @@ impl<A: RmAlloc> Table<A> {
         visit: impl FnMut(u64, u64, u64) -> Result<(), NvStatus>,
     ) -> Result<(), NvStatus> {
         visit_video_range_in_slab(&self.scatter_segments, object, start_off, length, visit)
+    }
+
+    /// Initializes a forward-only cursor over `object`'s physical backing for monotonic sub-range
+    /// queries via [`Self::visit_video_range_cursor`].
+    pub fn video_range_cursor(&self, object: &Object) -> Result<VideoRangeCursor, NvStatus> {
+        VideoRangeCursor::from_object(object, self.scatter_segments.len())
+    }
+
+    /// Advances `cursor` across `[start_off, start_off + length)` in logical order, visiting each
+    /// overlapping physical sub-range without restarting at the scatter-chain head.
+    pub fn visit_video_range_cursor(
+        &self,
+        cursor: &mut VideoRangeCursor,
+        start_off: u64,
+        length: u64,
+        visit: impl FnMut(u64, u64, u64) -> Result<(), NvStatus>,
+    ) -> Result<(), NvStatus> {
+        cursor.visit_in_slab(&self.scatter_segments, start_off, length, visit)
     }
 
     /// Collects every physical sub-range of `object` overlapping `[start_off, start_off + length)`
@@ -3634,12 +3705,94 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    /// Registers InfoROM `PBL` retired 4 KiB physical VRAM page frame numbers for `gpu`
+    /// (`phys_byte_addr = u64::from(pfn) << 12`), excluding `[phys, phys + 0xfff]` from
+    /// all future contiguous and scatter video allocations on `gpu` (#1683).
+    ///
+    /// Reserves storage before mutating the ledger so an OOM error leaves both the
+    /// existing retired-page list and `video_cache` coherent.
+    pub fn set_retired_pfns(&mut self, gpu: u32, pfns: &[u32]) -> Result<(), NvStatus> {
+        let mut kept = 0usize;
+        for &(rgpu, _) in self.retired_pages.as_slice() {
+            if rgpu != gpu {
+                kept += 1;
+            }
+        }
+        let mut add_count = 0usize;
+        for (idx, &raw_pfn) in pfns.iter().enumerate() {
+            let pfn = raw_pfn & 0x0fff_ffff;
+            if pfn == 0 {
+                continue;
+            }
+            let mut dup = false;
+            for &prev in &pfns[..idx] {
+                if (prev & 0x0fff_ffff) == pfn {
+                    dup = true;
+                    break;
+                }
+            }
+            if !dup {
+                add_count += 1;
+            }
+        }
+        if !self
+            .retired_pages
+            .reserve_total(kept.saturating_add(add_count))
+        {
+            return Err(status::NO_MEMORY);
+        }
+        if self.video_cache_gpu == gpu {
+            self.video_cache_valid = false;
+        }
+        let mut write = 0usize;
+        let len = self.retired_pages.len();
+        for read in 0..len {
+            let entry = self.retired_pages.as_slice()[read];
+            if entry.0 != gpu {
+                self.retired_pages.as_mut_slice()[write] = entry;
+                write += 1;
+            }
+        }
+        while self.retired_pages.len() > write {
+            let _ = self.retired_pages.pop();
+        }
+        for (idx, &raw_pfn) in pfns.iter().enumerate() {
+            let pfn = raw_pfn & 0x0fff_ffff;
+            if pfn == 0 {
+                continue;
+            }
+            let mut dup = false;
+            for &prev in &pfns[..idx] {
+                if (prev & 0x0fff_ffff) == pfn {
+                    dup = true;
+                    break;
+                }
+            }
+            if !dup {
+                let base = u64::from(pfn) << 12;
+                let _ = self.retired_pages.try_push((gpu, base));
+            }
+        }
+        Ok(())
+    }
+
     /// Collects all occupied video extents on `gpu` into `self.scratch`, walking each distinct
     /// `scatter_id` chain at most once across both `self.objects` and `self.export_pins`.
     /// Returns `Ok(true)` if any `scatter_id` was referenced more than once (aliased scatter).
     fn collect_video_extents(&mut self, gpu: u32) -> Result<bool, NvStatus> {
         self.scratch.clear();
         self.scatter_id_scratch.clear();
+        for &(rgpu, base) in self.retired_pages.as_slice() {
+            if rgpu == gpu {
+                let ext = Extent {
+                    base,
+                    last: base.saturating_add(0xfff),
+                };
+                if !self.scratch.try_push(ext) {
+                    return Err(status::NO_MEMORY);
+                }
+            }
+        }
         for object in self.objects.iter().flatten() {
             if object.gpu == gpu {
                 collect_backing_extent_or_scatter(
@@ -6422,6 +6575,25 @@ impl<A: RmAlloc> Table<A> {
             self.virt_cache_on_remove(removed.client, space, ext);
         }
         Some(removed)
+    }
+    /// Retires all memory objects owned by `client` on `gpu` (used on GPU removal for
+    /// internal clients such as `MODESET_VRAM_CLIENT` that are not children of a `0x0080`
+    /// device handle, so surviving GEM objects cannot leak VRAM extents across reprobe).
+    pub fn remove_client_gpu(&mut self, os: &mut dyn OsMemory, client: u32, gpu: u32) {
+        let len = self.objects.len();
+        for slot in 0..len {
+            let Some(obj) = self.objects[slot] else {
+                continue;
+            };
+            if obj.client != client || obj.gpu != gpu {
+                continue;
+            }
+            let handle = obj.handle;
+            self.drop_mappings(client, handle, |mapping| {
+                release_video_mapping(os, gpu, mapping);
+            });
+            let _ = self.remove(client, handle);
+        }
     }
     /// Returns `true` if any remaining live memory handle or FD export slot still references
     /// the same OS system-page token, pinned user range or GPU VRAM region, preventing UAF
@@ -9488,6 +9660,136 @@ mod tests {
     }
 
     #[test]
+    fn video_range_cursor_advances_once_per_segment_across_ordered_windows() {
+        // Region [0, 20 MiB) with 2 MiB blockers at [4,6), [8,10), [12,14):
+        //   Hole 0: [0, 4 MiB)   -> 4 MiB (covers two 2 MiB windows)
+        //   Hole 1: [6, 8 MiB)   -> 2 MiB
+        //   Hole 2: [10, 12 MiB) -> 2 MiB
+        //   Hole 3: [14, 16 MiB) -> 2 MiB
+        // Total non-contiguous allocation = 10 MiB across 4 scatter segments.
+        let region = VideoRegion {
+            base: 0,
+            last: 0x013f_ffff,
+        };
+        let mut table: Table = Table::new();
+        for (i, blocker_base) in [0x0040_0000u64, 0x0080_0000, 0x00c0_0000]
+            .into_iter()
+            .enumerate()
+        {
+            table
+                .insert(Object {
+                    client: 1,
+                    handle: 100 + i as u32,
+                    gpu: 7,
+                    size: PAGE_2M,
+                    backing: Backing::Video {
+                        offset: blocker_base,
+                        bytes: PAGE_2M,
+                        page: PAGE_2M,
+                        pte_kind: 0,
+                        scatter_id: 0,
+                    },
+                    p2p: 0,
+                    duped: false,
+                    device_read_only: false,
+                })
+                .unwrap();
+        }
+        let mut blk = make_video_block(5 * PAGE_2M, 3, 0, 0);
+        let granted = table.video_alloc(7, &mut blk, &region).unwrap();
+        assert_ne!(granted.scatter_id, 0);
+        assert_eq!(table.scatter_segment_count(), 4);
+        let scatter_obj = Object {
+            client: 1,
+            handle: 200,
+            gpu: 7,
+            size: granted.size,
+            backing: Backing::Video {
+                offset: granted.offset,
+                bytes: granted.size,
+                page: granted.page,
+                pte_kind: granted.pte_kind,
+                scatter_id: granted.scatter_id,
+            },
+            p2p: 0,
+            duped: false,
+            device_read_only: false,
+        };
+        table.insert(scatter_obj).unwrap();
+
+        // Ordered queries across windows 0, 1 (same 4 MiB segment), 2, skipping 3, then 4:
+        let mut cursor = table.video_range_cursor(&scatter_obj).unwrap();
+        let initial_guard = cursor.guard;
+        let queried = [
+            (0u64, 0x0000_0000u64, 0usize), // stays on seg 0 (still has [2M, 4M))
+            (PAGE_2M, 0x0020_0000, 1),      // finishes seg 0 -> advances to seg 1
+            (2 * PAGE_2M, 0x0060_0000, 2),  // finishes seg 1 -> advances to seg 2
+            (4 * PAGE_2M, 0x00e0_0000, 4),  // skips seg 2, finishes seg 3 -> exhausted
+        ];
+        for (win_off, expected_phys, expected_hops) in queried {
+            let mut got = std::vec::Vec::new();
+            table
+                .visit_video_range_cursor(&mut cursor, win_off, PAGE_2M, |d, p, l| {
+                    got.push((d, p, l));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(got, std::vec![(0, expected_phys, PAGE_2M)]);
+            assert_eq!(initial_guard - cursor.guard, expected_hops);
+        }
+        // Backward query after advancing fails cleanly.
+        assert_eq!(
+            table.visit_video_range_cursor(&mut cursor, 0, PAGE_2M, |_, _, _| Ok(())),
+            Err(status::INVALID_BASE)
+        );
+
+        // Straddling windows (offset shifted by 1 MiB) still match `visit_video_range` exactly
+        // while visiting each scatter segment once.
+        let mut straddle = table.video_range_cursor(&scatter_obj).unwrap();
+        let straddle_guard = straddle.guard;
+        for win_off in [0x0010_0000u64, 0x0030_0000, 0x0050_0000, 0x0070_0000] {
+            let mut cur_out = std::vec::Vec::new();
+            let mut ref_out = std::vec::Vec::new();
+            table
+                .visit_video_range_cursor(&mut straddle, win_off, PAGE_2M, |d, p, l| {
+                    cur_out.push((d, p, l));
+                    Ok(())
+                })
+                .unwrap();
+            table
+                .visit_video_range(&scatter_obj, win_off, PAGE_2M, |d, p, l| {
+                    ref_out.push((d, p, l));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(cur_out, ref_out);
+        }
+        // Ended at 0x0090_0000 (midway through seg 3), so only segs 0, 1, 2 were hopped past.
+        assert_eq!(straddle_guard - straddle.guard, 3);
+
+        // Contiguous video backing (`scatter_id == 0`) works across repeated cursor queries.
+        let contig_obj = table.find(1, 100).unwrap();
+        let mut contig_cursor = table.video_range_cursor(&contig_obj).unwrap();
+        let mut contig_got = std::vec::Vec::new();
+        table
+            .visit_video_range_cursor(&mut contig_cursor, 0, PAGE_4K, |d, p, l| {
+                contig_got.push((d, p, l));
+                Ok(())
+            })
+            .unwrap();
+        table
+            .visit_video_range_cursor(&mut contig_cursor, PAGE_4K, PAGE_4K, |d, p, l| {
+                contig_got.push((d, p, l));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            contig_got,
+            std::vec![(0, 0x0040_0000, PAGE_4K), (0, 0x0040_1000, PAGE_4K)]
+        );
+    }
+
+    #[test]
     fn virt_root_indexed_alloc_dma_and_sparse_ref_semantics() {
         let mut table: Table = Table::new();
         let heap = Heap {
@@ -9784,5 +10086,25 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn retired_pfns_are_excluded_from_video_extents() {
+        let mut table: Table = Table::new();
+        // Retire physical 4 KiB page at 0x0010_0000 (pfn = 0x100) on GPU 7.
+        table.set_retired_pfns(7, &[0x100, 0x100, 0]).unwrap();
+        table.ensure_video_cache(7).unwrap();
+        let cached = &table.video_cache.as_slice()[..table.video_cache_len];
+        assert_eq!(cached.len(), 1);
+        assert_eq!(
+            cached[0],
+            Extent {
+                base: 0x0010_0000,
+                last: 0x0010_0fff,
+            }
+        );
+        // Unrelated GPU 8 sees no retired pages from GPU 7.
+        table.ensure_video_cache(8).unwrap();
+        assert_eq!(table.video_cache_len, 0);
     }
 }

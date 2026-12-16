@@ -108,6 +108,7 @@ void nv_rs_os_sleep_us(u32) {}
 u32 nv_rs_os_tgid(void) { return (u32)getpid(); }
 int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
 void nv_rs_rmapi_engine_events_later(void) {}
+bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
 
 struct nv_rs_fast_nonstall_entry {
@@ -167,6 +168,16 @@ void nv_rs_rmapi_file_post(u64 owner)
 {
     if (fast_nonstall_post_count < NV_RS_TEST_POST_LOG_MAX)
         fast_nonstall_posts[fast_nonstall_post_count++] = owner;
+}
+
+bool nv_rs_rmapi_file_post_data(u64 owner, u32 h_object, u32 notify_index, u32 info32, uint16_t info16)
+{
+    (void)owner;
+    (void)h_object;
+    (void)notify_index;
+    (void)info32;
+    (void)info16;
+    return true;
 }
 
 void nv_rs_rmapi_nonstall_fast_sync(const struct nv_rs_fast_nonstall_entry *entries,
@@ -360,6 +371,18 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_current_comm, uint8_t *, size_t)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_abandon_pci, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_radix3_free, void *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_radix3_alloc, void *, const uint8_t *, size_t, u64 *, void **)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_queue_alloc, void *, u32, u32, u64 *, uint8_t **, size_t *, u32 *, void **)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_sync_write, void *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_sync_write_range, void *, size_t, size_t)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_sync_page, void *, size_t)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_sync_read, void *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_sync_read_range, void *, size_t, size_t)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_free, void *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_gsp_queue_abandon_pci, void *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_pci_info, void *, void *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_gsp_read_vbios, void *, uint8_t *, size_t, size_t *)
+void nv_rs_gsp_log(void *, u32, u32, u32) {}
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_gr_reset, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
@@ -465,6 +488,7 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_dyn_bar1_ready, u32)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_dyn_bar1_is_live, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_rmapi_os_acquire_kms_pages, u64, u64, void **, u32 *, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_page_dma_batch, u32, u64, u64, u64, u64 *)
+UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_page_dma_peek_batch, u32, u64, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_match_offset, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_mem_check_atomic, u32, u64, u64, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_mem_pin_atomic, u32, u64, u64, u64)

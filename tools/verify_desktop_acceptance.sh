@@ -45,11 +45,34 @@ check_log_absent() {
     ! grep -qE -- "${pattern}" <<<"${out}"
 }
 
+nvidia_egl_vendor_json() {
+    # glvnd picks the default EGL vendor; on a hybrid laptop pin the NVIDIA one so the checks test it
+    local j
+    for j in /usr/share/glvnd/egl_vendor.d/10_nvidia.json /etc/glvnd/egl_vendor.d/10_nvidia.json; do
+        [ -r "$j" ] && { printf '%s\n' "$j"; return 0; }
+    done
+    return 0
+}
 run_gl_egl_gbm_probe() {
-    local out
-    out="$(timeout 15 "${PROBE}" /dev/dri/renderD128)" || return $?
+    local out vendor_json
+    vendor_json="$(nvidia_egl_vendor_json)"
+    local node gles_line
+    node="$(find_nvidia_render_node)" && [ -e "${node}" ] || {
+        echo "error: NVIDIA DRM render node not found" >&2
+        return 1
+    }
+    out="$(
+        [ -z "${vendor_json}" ] || export __EGL_VENDOR_LIBRARY_FILENAMES="${vendor_json}"
+        timeout -k 2 15 "${PROBE}" "${node}"
+    )" || return $?
     printf '%s\n' "${out}" >&2
-    grep -qE 'gl_pixel=64,(12[4-9]|13[0-2]),191,255([^0-9]|$)' <<<"${out}"
+    grep -qE 'gl_pixel=64,(12[4-9]|13[0-2]),191,255([^0-9]|$)' <<<"${out}" || return 1
+    # a pixel match alone does not say which GPU rendered it: the probe's gles_result line carries the renderer
+    gles_line="$(grep -E '^gles_result=' <<<"${out}" | head -n 1 || true)"
+    [ -n "${gles_line}" ] || { echo "error: probe printed no gles_result (rebuild ${PROBE})" >&2; return 1; }
+    # match the pattern against the renderer name only (an anchored pattern such as ^NVIDIA must work as it does for Vulkan)
+    grep -qE '^gles_result=PASS renderer=' <<<"${gles_line}" &&
+        grep -qE -- "${EXPECTED_GPU_PATTERN}" <<<"${gles_line#gles_result=PASS renderer=}"
 }
 
 EXPECTED_GPU_PATTERN="${EXPECTED_GPU_PATTERN:-NVIDIA}"
@@ -63,7 +86,8 @@ find_nvidia_drm_card() {
         printf '%s\n' "${EXPECTED_DRM_CARD}"
         return 0
     fi
-    local card base vendor
+    # one card for the mode check AND the render probes: the first NVIDIA card with a render node, else the first NVIDIA card
+    local card base vendor first=""
     for card in "${DRM_SYSFS_ROOT}"/card[0-9]*; do
         [ -e "$card" ] || continue
         base="$(basename -- "$card")"
@@ -72,13 +96,43 @@ find_nvidia_drm_card() {
         esac
         vendor="$(cat "$card/device/vendor" 2>/dev/null || true)"
         if [ "${vendor,,}" = "0x10de" ]; then
-            printf '%s\n' "$base"
-            return 0
+            [ -n "${first}" ] || first="${base}"
+            if compgen -G "${card}/device/drm/renderD*" >/dev/null; then
+                printf '%s\n' "$base"
+                return 0
+            fi
         fi
     done
-    return 1
+    [ -n "${first}" ] || return 1
+    printf '%s\n' "${first}"
 }
 
+nvidia_card_count() {
+    # PCI display-class NVIDIA functions, not DRM cards: a GPU whose DRM registration failed still counts
+    local dev vendor class n=0
+    for dev in "${PCI_SYSFS_ROOT:-/sys/bus/pci/devices}"/*; do
+        [ -e "$dev/vendor" ] || continue
+        vendor="$(cat "$dev/vendor" 2>/dev/null || true)"
+        class="$(cat "$dev/class" 2>/dev/null || true)"
+        if [ "${vendor,,}" = "0x10de" ] && [[ "${class,,}" == 0x03* ]]; then
+            n=$((n + 1))
+        fi
+    done
+    printf '%s\n' "${n}"
+}
+# EGL (4b), Vulkan and CUDA pick their device themselves and are not tied to the card chosen above: with more than one
+# NVIDIA card they cannot say which card they tested, so they do not PASS (the run is not accepted).
+check_one_card() {
+    local name="$1" n
+    [ "$name" != "--gpu" ] || name="$2"
+    n="$(nvidia_card_count)"
+    if [ "${n}" -gt 1 ]; then
+        echo "FAIL: ${name} (${n} NVIDIA cards: the tested card is ambiguous)"
+        FAIL=$((FAIL + 1))
+        return 0
+    fi
+    check "$@"
+}
 run_connected_mode_probe() {
     local card
     card="$(find_nvidia_drm_card)" || return 1
@@ -103,7 +157,7 @@ extract_vulkan_device_names() {
 
 run_vulkan_probe() {
     local out devices
-    out="$(timeout 15 vulkaninfo --summary 2>/dev/null)" || return $?
+    out="$(timeout -k 2 15 vulkaninfo --summary 2>/dev/null)" || return $?
     printf '%s\n' "${out}" >&2
     devices="$(extract_vulkan_device_names <<<"${out}")"
     grep -qE -- "${EXPECTED_GPU_PATTERN}" <<<"${devices}"
@@ -129,13 +183,12 @@ find_nvidia_render_node() {
         return 0
     fi
     local card rnode
-    if card="$(find_nvidia_drm_card)"; then
-        for rnode in "${DRM_SYSFS_ROOT}/${card}/device/drm"/renderD*; do
-            [ -e "$rnode" ] || continue
-            printf '/dev/dri/%s\n' "$(basename -- "$rnode")"
-            return 0
-        done
-    fi
+    card="$(find_nvidia_drm_card)" || return 1
+    for rnode in "${DRM_SYSFS_ROOT}/${card}/device/drm"/renderD*; do
+        [ -e "$rnode" ] || continue
+        printf '/dev/dri/%s\n' "$(basename -- "$rnode")"
+        return 0
+    done
     return 1
 }
 
@@ -146,13 +199,13 @@ driver_health_ok() {
     if [ $((taint & (128 | 512))) -ne 0 ]; then
         return 1
     fi
-    stuck="$(ps -eo stat,comm,wchan:32 2>/dev/null | awk '$1 ~ /^D/ && ($2 ~ /nv_open_q|nvidia/) && !($2 ~ /^nvidia_rs_rt/ && $3 == "nv_rs_runtime_park_wait")')"
+    stuck="$(ps -eLo stat,comm,wchan:32 2>/dev/null | awk '$1 ~ /^D/ && ($2 ~ /nv_open_q|nvidia/) && !($2 ~ /^nvidia_rs_rt/ && $3 == "nv_rs_runtime_park_wait")')"
     [ -z "${stuck}" ]
 }
 
 run_vaapi_probe() {
     local render_node="$1" out
-    out="$(LIBVA_DRIVER_NAME=nvidia NVD_BACKEND=direct timeout 15 vainfo --display drm --device "${render_node}" 2>&1)" || return $?
+    out="$(LIBVA_DRIVER_NAME=nvidia NVD_BACKEND=direct timeout -k 2 15 vainfo --display drm --device "${render_node}" 2>&1)" || return $?
     printf '%s\n' "${out}" >&2
     grep -qE 'VAProfileH264|VAProfileHEVC|VAProfileAV1' <<<"${out}"
 }
@@ -177,7 +230,7 @@ if (( (TAINT & 128) != 0 || (TAINT & 512) != 0 )); then
     echo "STOP: kernel oops/WARN bit set in /proc/sys/kernel/tainted (${TAINT})" >&2
     exit 1
 fi
-STUCK_NV="$(ps -eo pid,stat,comm,wchan:32 | awk '$2 ~ /^D/ && ($3 ~ /nv_open_q|nvidia|rmmod/) && !($3 ~ /^nvidia_rs_rt/ && $4 == "nv_rs_runtime_park_wait")')"
+STUCK_NV="$(ps -eLo pid,stat,comm,wchan:32 | awk '$2 ~ /^D/ && ($3 ~ /nv_open_q|nvidia|rmmod/) && !($3 ~ /^nvidia_rs_rt/ && $4 == "nv_rs_runtime_park_wait")')"
 if [ -n "${STUCK_NV}" ]; then
     echo "STOP: uninterruptible D-state NVIDIA task detected!" >&2
     echo "${STUCK_NV}" >&2
@@ -215,12 +268,13 @@ PROBE="${REPO_ROOT}/target/desktop-gl-vk-probe"
 if [ -x "${PROBE}" ]; then
     check --gpu "gl_egl_gbm_probe" run_gl_egl_gbm_probe
 else
-    echo "SKIP: ${PROBE} not built"
+    echo "SKIP: ${PROBE} not built (mkdir -p target && gcc -O2 -Wall -Wextra -o target/desktop-gl-vk-probe tools/ioctl_capture/desktop_gl_vk_probe.c -ldl)"
 fi
 
 echo "=== 4b. OpenGL ES depth+stencil (S8Z24) clear & readback ==="
-check --gpu "gl_depth_stencil_clear" timeout 15 python3 -c '
-import ctypes
+NV_EGL_VENDOR_JSON="$(nvidia_egl_vendor_json)"
+check_one_card --gpu "gl_depth_stencil_clear" env -u PYTHONOPTIMIZE ${NV_EGL_VENDOR_JSON:+__EGL_VENDOR_LIBRARY_FILENAMES="${NV_EGL_VENDOR_JSON}"} EXPECTED_GPU_PATTERN="${EXPECTED_GPU_PATTERN}" timeout -k 2 15 python3 -c '
+import ctypes, os, subprocess
 
 c_void_p = ctypes.c_void_p
 c_int = ctypes.c_int
@@ -291,6 +345,14 @@ assert surf
 ctx = egl.eglCreateContext(dpy, cfg, None, (c_int * 3)(0x3098, 2, 0x3038))
 assert ctx
 assert egl.eglMakeCurrent(dpy, surf, surf, ctx)
+# the default EGL display may be AMD/llvmpipe on a hybrid laptop: require the expected renderer
+gl.glGetString.argtypes = [c_uint]
+gl.glGetString.restype = c_char_p
+rend = (gl.glGetString(0x1F01) or b"").decode(errors="replace")
+want = os.environ["EXPECTED_GPU_PATTERN"]
+# same regex engine as every other check of this script (grep -E)
+if subprocess.run(["grep", "-qE", "--", want], input=rend.encode(), check=False).returncode != 0:
+    raise SystemExit(f"GL_RENDERER {rend!r} does not match {want!r}")
 
 def read_px():
     px = (c_ubyte * 4)()
@@ -363,7 +425,7 @@ assert gl.glGetError() == 0
 
 echo "=== 5. Vulkan 1.4 enumeration ==="
 if command -v vulkaninfo >/dev/null 2>&1; then
-    check --gpu "vulkan_nvidia_device" run_vulkan_probe
+    check_one_card --gpu "vulkan_nvidia_device" run_vulkan_probe
 else
     echo "SKIP: vulkaninfo not installed"
 fi
@@ -390,7 +452,7 @@ if [ "${REQUIRE_VAAPI}" = "1" ] || {
         else
             echo "FAIL: vaapi_nvdec_profiles (rc=${vaapi_rc}, device=${NV_RENDER_NODE})"
             FAIL=$((FAIL + 1))
-            if [ "${vaapi_rc}" -eq 124 ] || ! driver_health_ok; then
+            if [ "${vaapi_rc}" -eq 124 ] || [ "${vaapi_rc}" -eq 137 ] || ! driver_health_ok; then
                 GPU_PROBE_ABORTED=1
             fi
         fi
@@ -410,7 +472,7 @@ else
 fi
 
 echo "=== 6. CUDA coexistence while GDM/Wayland active ==="
-check --gpu "cuda_coexistence_h2d_d2h" timeout 15 python3 -c '
+check_one_card --gpu "cuda_coexistence_h2d_d2h" env -u PYTHONOPTIMIZE timeout -k 2 15 python3 -c '
 import ctypes
 cu = ctypes.CDLL("libcuda.so.1")
 assert cu.cuInit(0) == 0

@@ -227,6 +227,25 @@ impl<T, H: Heap> KernelVec<T, H> {
         Some(idx)
     }
 
+    /// Reserves one slot and runs `init` to initialize it in place before incrementing `len`,
+    /// avoiding large stack temporaries and LLVM `memset`/`memcpy` libcalls.
+    ///
+    /// # Safety
+    /// `init` must fully initialize the `T` at the provided pointer before returning.
+    #[inline(never)]
+    #[allow(dead_code)]
+    pub unsafe fn push_with(&mut self, init: impl FnOnce(*mut T)) -> Option<usize> {
+        if !self.reserve_one() {
+            return None;
+        }
+        let idx = self.len;
+        // SAFETY: `idx < self.cap` and `self.ptr` is valid for `self.cap` elements.
+        let dst = unsafe { self.ptr.add(idx) };
+        init(dst);
+        self.len += 1;
+        Some(idx)
+    }
+
     /// Appends a new element initialized in place on volatile-zeroed backing storage (no
     /// by-value stack copy, so large structs never lower to `memcpy`/`memset` in kernel objects).
     #[inline(never)]

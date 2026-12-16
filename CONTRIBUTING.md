@@ -75,7 +75,7 @@ changed status, verification or evidence (`semantic`, exit 5).
 
 ## Hardware Testing Safety
 
-- Prefer disposable VFIO QEMU/KVM VMs (`tools/vm/run_vfio_guest.py --bdf <bdf> --driver rust`) over bare-metal testing whenever IOMMU isolation is available.
+- Prefer disposable VFIO QEMU/KVM VMs (`sudo python3 tools/vm/run_vfio_guest.py --bdf <bdf> --driver rust`) over bare-metal testing whenever IOMMU isolation is available.
 - Never issue a sysfs PCI reset (`.../reset`) on a GPU bound to stock `nvidia.ko`, and never run `mmiotrace` across workloads on stock `nvidia.ko`.
 - Check `dmesg` and clean module unload (`rmmod nvidia_rs`) after hardware runs, and report exact commit SHA, kernel version, GPU PCI ID, and logs in your issue or PR.
 

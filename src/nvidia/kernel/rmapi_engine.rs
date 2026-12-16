@@ -13317,14 +13317,39 @@ impl Engine for LiveEnginePool {
         bytes: u64,
         runlists: &dyn RunlistOwner,
     ) -> NvStatus {
+        self.scrub_video_memory_for_kind(gpu, offset, bytes, 0, runlists)
+    }
+
+    fn scrub_video_memory_for_kind(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        bytes: u64,
+        pte_kind: u8,
+        runlists: &dyn RunlistOwner,
+    ) -> NvStatus {
         if bytes == 0 {
             return status::OK;
         }
+        let clear_cbc = nv_rs_core::rmapi::memory::is_turing_compressible_kind(pte_kind);
         #[cfg(not(nv_rs_edu_guest))]
-        match crate::gsp_route::zero_video(gpu, offset, bytes) {
-            Some(true) => return status::OK,
-            Some(false) => return NvStatus(0x65), // NV_ERR_TIMEOUT
-            None => {}
+        if !clear_cbc {
+            match crate::gsp_route::zero_video(gpu, offset, bytes) {
+                Some(true) => return status::OK,
+                Some(false) => return NvStatus(0x65), // NV_ERR_TIMEOUT
+                None => {}
+            }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.by_gpu_mut(gpu).is_none()
+            && crate::gsp_bringup::has_scrub_provider_locked(gpu, clear_cbc)
+        {
+            return crate::gsp_bringup::scrub_video_memory_for_kind_locked(
+                gpu, offset, bytes, clear_cbc,
+            );
+        }
+        if clear_cbc {
+            return status::NOT_SUPPORTED;
         }
         match self.by_gpu_mut(gpu) {
             Some(e) => e.scrub_video_memory(gpu, offset, bytes, runlists),
@@ -13333,6 +13358,20 @@ impl Engine for LiveEnginePool {
             #[cfg(not(nv_rs_edu_guest))]
             None => status::INVALID_STATE,
         }
+    }
+
+    /// Background scrub-on-free hook. Dispatches to the GSP CE scrubber only when the
+    /// session has an active CE channel (`scrub_ce.active`); until follow-up GSP channel
+    /// bring-up activates `SCRUB_CE_CLIENT`, `has_async_scrub_ready_locked` returns `false`.
+    fn async_scrub_video_memory(&mut self, gpu: u32, offset: u64, bytes: u64) {
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.by_gpu_mut(gpu).is_none()
+            && crate::gsp_bringup::has_async_scrub_ready_locked(gpu)
+        {
+            crate::gsp_bringup::async_scrub_video_memory_locked(gpu, offset, bytes);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = (gpu, offset, bytes);
     }
 
     fn video_scrub_active(&mut self, gpu: u32) -> bool {
@@ -24241,6 +24280,44 @@ mod tests {
         for eng in pool.engines.iter_mut() {
             eng.clear_and_free();
         }
+    }
+
+    #[test]
+    fn scrub_video_memory_for_kind_fails_closed_without_provider() {
+        let mut pool = LiveEnginePool::new();
+        let runlists = nv_rs_core::rmapi::channel::Table::new();
+        const UNREGISTERED_GPU: u32 = 0x00fa_0001;
+
+        assert_eq!(
+            Engine::scrub_video_memory_for_kind(&mut pool, UNREGISTERED_GPU, 0x1000, 0, 0, &runlists),
+            status::OK
+        );
+        assert_eq!(
+            Engine::scrub_video_memory_for_kind(
+                &mut pool,
+                UNREGISTERED_GPU,
+                0x1000,
+                0x1000,
+                0,
+                &runlists
+            ),
+            status::INVALID_STATE
+        );
+        assert_eq!(
+            Engine::scrub_video_memory(&mut pool, UNREGISTERED_GPU, 0x1000, 0x1000, &runlists),
+            status::INVALID_STATE
+        );
+        assert_eq!(
+            Engine::scrub_video_memory_for_kind(
+                &mut pool,
+                UNREGISTERED_GPU,
+                0x1000,
+                0x1000,
+                0x08,
+                &runlists
+            ),
+            status::NOT_SUPPORTED
+        );
     }
 
     /// `map_rm_default_sysmem` routes through `map_rm_default_sysmem_with_flags`: the two

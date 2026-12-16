@@ -2179,7 +2179,7 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
     assert_eq!(b1[0], 0);
     b1[0] = 0xff;
     assert_eq!(ctrl(&mut node, CMD_PERF_GET_BYTE_353, &mut b1), 0);
-    assert_eq!(b1[0], 0);
+    assert_eq!(b1[0], 1);
     let mut f337 = std::vec![0xffu8; 4];
     assert_eq!(ctrl(&mut node, CMD_PERF_GET_FLAG_337, &mut f337), 0);
     assert_eq!(word(&f337, 0), 0);
@@ -4070,6 +4070,45 @@ fn nvml_complete_parity_controls() {
     assert_eq!(u32::from_le_bytes(acc[8..12].try_into().unwrap()), 1);
 }
 
+/// `0x2080a034` (`_nv058407rm`) writes bytes 0-5 and 8-19 and never bytes 6-7, with or without
+/// a PERF TEST SPEC record; a buffer under 20 bytes is refused before anything is written.
+#[test]
+fn perf_get_info_a034_keeps_the_padding_bytes() {
+    use super::ctrl_ext;
+    use super::nvml_ctrl::PerfTestSpec;
+
+    let mut reply = [0u8; 20];
+    reply[1] = 0x4c;
+    reply[8..12].copy_from_slice(&0x000f_423fu32.to_le_bytes());
+    reply[12..16].copy_from_slice(&[0x01, 0x82, 0x00, 0x1e]);
+    reply[17] = 0x51;
+    let spec = PerfTestSpec { reply };
+
+    let mut params = [0xa5u8; 20];
+    assert_eq!(
+        ctrl_ext::perf_get_info_a034(&mut params, Some(&spec)),
+        status::OK
+    );
+    let mut expected = reply;
+    expected[6] = 0xa5;
+    expected[7] = 0xa5;
+    assert_eq!(params, expected);
+
+    let mut params = [0xa5u8; 20];
+    assert_eq!(ctrl_ext::perf_get_info_a034(&mut params, None), status::OK);
+    let mut zeros = [0u8; 20];
+    zeros[6] = 0xa5;
+    zeros[7] = 0xa5;
+    assert_eq!(params, zeros);
+
+    let mut short = [0xa5u8; 19];
+    assert_eq!(
+        ctrl_ext::perf_get_info_a034(&mut short, Some(&spec)),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert_eq!(short, [0xa5u8; 19]);
+}
+
 /// `0x2080a709` (`_nv058610rm`) returns GPU+0x6b40 as a u64. Stock's HAL binder sets it to
 /// 8,000,000 on Maxwell and 20,000,000 on Pascal and GV100; other chips keep 0 here.
 #[test]
@@ -4105,6 +4144,129 @@ fn lpwr_get_feature_a709_reports_the_preinit_value() {
         status::INVALID_PARAM_STRUCT
     );
     assert_eq!(short, [0xaau8; 7]);
+}
+
+/// `0x2080a02f` (`_nv058539rm`) and byte 9 of `0x20800a80` (`_nv058100rm`) both read
+/// `perf+0x353` (`SLI_GPU_BOOST_SYNC`), which `_nv005850rm` initializes to 1 across discrete
+/// Maxwell, Pascal, and GV100 chips and leaves 0 on Tegra/GSP-RM/unknown chips (#1383).
+#[test]
+fn perf_sli_gpu_boost_sync_matches_stock_across_chips() {
+    use super::ctrl_ext::{
+        internal_perf_get_8f1f0, perf_sli_gpu_boost_sync_default, CMD_INTERNAL_PERF_GET_8F1F0,
+    };
+
+    for (architecture, implementation, expected) in [
+        (0x110, 7, 1),   // GM107
+        (0x110, 8, 1),   // GM108
+        (0x120, 0, 1),   // GM200
+        (0x120, 4, 1),   // GM204
+        (0x120, 6, 1),   // GM206
+        (0x130, 0, 1),   // GP100
+        (0x130, 2, 1),   // GP102
+        (0x130, 4, 1),   // GP104
+        (0x130, 6, 1),   // GP106
+        (0x130, 7, 1),   // GP107
+        (0x130, 8, 1),   // GP108
+        (0x140, 0, 1),   // GV100
+        (0x140, 0xb, 0), // GV11B (Tegra)
+        (0x160, 2, 0),   // TU102 (GSP-RM)
+        (0x170, 2, 0),   // GA102 (GSP-RM)
+        (0, 0, 0),       // Unknown
+    ] {
+        assert_eq!(
+            perf_sli_gpu_boost_sync_default(architecture, implementation),
+            expected,
+            "arch=0x{architecture:x} impl=0x{implementation:x}"
+        );
+    }
+
+    let mut p = [0xaau8; 16];
+    assert_eq!(internal_perf_get_8f1f0(&mut p, 1), status::OK);
+    assert_eq!(&p[..9], &[0u8; 9]);
+    assert_eq!(p[9], 1);
+    assert_eq!(&p[10..], &[0xaau8; 6]);
+
+    // End-to-end subdevice dispatch on GV100 returns 1 in both controls.
+    // 0x20800a80 has flags 0xc0 (internal/kernel-only), so use KERNEL_MODESET_OWNER.
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut who = caller(0, false, 1);
+    who.owner = crate::rmapi::server::KERNEL_MODESET_OWNER;
+    let h_client = root(&mut node, &who);
+    let block = device_block(h_client);
+    let (res, h_dev) = alloc(&mut node, &who, h_client, CLASS_DEVICE, &block);
+    assert_eq!(res, 0);
+    let (res, h_sub) = alloc(&mut node, &who, h_dev, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(res, 0);
+    let ctrl = |node: &mut Node, cmd: u32, buf: &mut [u8]| -> u32 {
+        let mut req = [0u8; 0x20];
+        req[0..4].copy_from_slice(&h_client.to_le_bytes());
+        req[4..8].copy_from_slice(&h_sub.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(buf.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut vec = buf.to_vec();
+        let (rc, top) = escape_call(node, &call, &req, &mut vec);
+        assert_eq!(rc, 0);
+        buf.copy_from_slice(&vec);
+        word(&top, 28)
+    };
+    let mut b1 = [0xaa];
+    assert_eq!(ctrl(&mut node, CMD_PERF_GET_BYTE_353, &mut b1), 0);
+    assert_eq!(b1[0], 1);
+    let mut b16 = [0xaau8; 16];
+    assert_eq!(ctrl(&mut node, CMD_INTERNAL_PERF_GET_8F1F0, &mut b16), 0);
+    assert_eq!(&b16[..9], &[0u8; 9]);
+    assert_eq!(b16[9], 1);
+    assert_eq!(&b16[10..], &[0xaau8; 6]);
+}
+
+/// `0x0080028c` (`_nv022208rm` -> `_nv030737rm`) returns `[1, 1, 1]` on discrete Maxwell GPUs
+/// with > 250 MiB VRAM (`_nv005825rm` + `_nv040636rm`) and `NOT_SUPPORTED` elsewhere (#1383).
+#[test]
+fn dev_gpu_get_sparse_texture_compute_mode_matches_stock() {
+    use super::ctrl_ext::dev_gpu_get_sparse_texture_compute_mode;
+
+    // Maxwell with >= 251 MiB returns OK + [1, 1, 1].
+    for (arch, imp) in [(0x110, 7), (0x110, 8), (0x120, 0), (0x120, 4), (0x120, 6)] {
+        let mut p = [0xaau8; 12];
+        assert_eq!(
+            dev_gpu_get_sparse_texture_compute_mode(&mut p, arch, imp, 251 * 1024 * 1024),
+            status::OK
+        );
+        assert_eq!((word(&p, 0), word(&p, 4), word(&p, 8)), (1, 1, 1));
+    }
+
+    // Maxwell with <= 250 MiB returns NOT_SUPPORTED without modifying params.
+    let mut small = [0xaau8; 12];
+    assert_eq!(
+        dev_gpu_get_sparse_texture_compute_mode(&mut small, 0x110, 7, 250 * 1024 * 1024),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(small, [0xaau8; 12]);
+
+    // Pascal, Volta, Tegra, and GSP-RM return NOT_SUPPORTED even with large VRAM.
+    for (arch, imp) in [(0x130, 0), (0x130, 4), (0x140, 0), (0x160, 2), (0, 0)] {
+        let mut p = [0xaau8; 12];
+        assert_eq!(
+            dev_gpu_get_sparse_texture_compute_mode(&mut p, arch, imp, 16 * 1024 * 1024 * 1024),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(p, [0xaau8; 12]);
+    }
+
+    // Short buffer returns INVALID_PARAM_STRUCT.
+    let mut short = [0xaau8; 11];
+    assert_eq!(
+        dev_gpu_get_sparse_texture_compute_mode(&mut short, 0x110, 7, 2 * 1024 * 1024 * 1024),
+        status::INVALID_PARAM_STRUCT
+    );
 }
 
 #[test]
@@ -24774,6 +24936,179 @@ fn gm107_graphics_caps_match_stock() {
     assert_eq!(params[0x28], 1);
 }
 
+/// A device and subdevice on a pre-GSP GPU with `boot0` and a GR floorsweeping record.
+fn pre_gsp_caps_node(boot0: u32, pci_id: u32) -> (Box<Node>, Call, u32, u32, u32) {
+    let mut node = Box::new(Node::new());
+    let mut g = v100(0);
+    g.card.pci_info.device_id = (pci_id >> 16) as u16;
+    let mut facts = GpuFacts::new(boot0, pci_id, 0, boot0 as u8);
+    facts.gr_fs = Some(GrFloorsweeping {
+        gpc_mask: 0b11,
+        tpc_masks: [0b11111, 0b1111, 0, 0, 0, 0, 0, 0],
+    });
+    g.facts = Some(facts);
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let owner = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, owner, CLASS_DEVICE, &device_block(owner));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    (node, call, owner, device, subdevice)
+}
+
+/// GR_GET_CAPS on a GTX 1060 3GB (GP106, 10de:1c02) in all three layouts, against stock 580.196.07
+/// on that card [O]. Before, `0x801102` was INVALID_ARGUMENT (the NVIDIA Vulkan ICD then fails
+/// `vkCreateInstance`), `0x801109` gave unrelated bytes and `0x20801227` the GV100 table.
+#[test]
+fn gp106_graphics_caps_match_stock_in_all_three_layouts() {
+    let stock = hex("b062000000000001000000100108001010000000048300");
+    let (mut node, call, owner, device, subdevice) = pre_gsp_caps_node(0x1360_00a1, 0x1c02_10de);
+    let mut engine = super::channel::NoEngine;
+    let mut query = |object, cmd, params: &mut [u8], nested: &mut [u8]| {
+        capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            [owner, object],
+            cmd,
+            params,
+            nested,
+        )
+    };
+
+    let mut legacy = [0; 16];
+    legacy[..4].copy_from_slice(&23u32.to_le_bytes());
+    legacy[8..].copy_from_slice(&0x2000u64.to_le_bytes());
+    let mut table = [0xa5; 23];
+    assert_eq!(
+        query(device, 0x80_1102, &mut legacy, &mut table),
+        status::OK.0
+    );
+    assert_eq!(&table[..], &stock[..]);
+    // Stock: capsTblSize other than 23, or a null table, is INVALID_ARGUMENT.
+    legacy[0] = 22;
+    assert_eq!(
+        query(device, 0x80_1102, &mut legacy, &mut table),
+        status::INVALID_ARGUMENT.0
+    );
+    legacy[0] = 23;
+    legacy[8..].fill(0);
+    assert_eq!(
+        query(device, 0x80_1102, &mut legacy, &mut table),
+        status::INVALID_ARGUMENT.0
+    );
+
+    // Stock answers for an already populated table filled with 0x00, 0xff, 0x55 and 0xaa.
+    let merged = [
+        (0x00, "0000000000000000000000100000000010000000000300"),
+        (0xff, "fbf3ffffffffbfbfffffffffff7ffffffffffeeffff7ff"),
+        (0x55, "5151555555551515555555555555555555555445555755"),
+        (0xaa, "aaa2aaaaaaaaaaaaaaaaaabaaa2aaaaabaaaaaaaaaa3aa"),
+    ];
+    for cmd in [0x80_1109, CMD_GR_CAPS_V2] {
+        let object = if cmd == CMD_GR_CAPS_V2 {
+            subdevice
+        } else {
+            device
+        };
+        let mut inline = [0u8; 48];
+        assert_eq!(query(object, cmd, &mut inline, &mut []), status::OK.0);
+        assert_eq!(&inline[..23], &stock[..]);
+        assert_eq!(inline[0x28], 1);
+        assert!(inline[23..0x28]
+            .iter()
+            .chain(&inline[0x29..])
+            .all(|&b| b == 0));
+        for (fill, expected) in merged {
+            let mut populated = [0u8; 48];
+            populated[..23].fill(fill);
+            populated[0x28] = 1;
+            assert_eq!(query(object, cmd, &mut populated, &mut []), status::OK.0);
+            assert_eq!(
+                &populated[..23],
+                &hex(expected)[..],
+                "{cmd:#x} fill {fill:#x}"
+            );
+            assert_eq!(populated[0x28], 1);
+        }
+    }
+}
+
+/// The Maxwell/Pascal chips not checked on a card: tables derived from the stock 580.196.07 caps
+/// builder and property initializers [A] (see `pre_gsp_gr_caps`), not observed.
+#[test]
+fn maxwell_pascal_graphics_caps_follow_the_chip_properties() {
+    for (boot0, pci_id, expected) in [
+        (
+            0x1180_00a2u32,
+            0x1347_10deu32,
+            "b0620000000000010000001000080010100000001c8000",
+        ),
+        (
+            0x1200_00a1,
+            0x17c8_10de,
+            "b062000000000001000000100108001010000000058000",
+        ),
+        (
+            0x1240_00a1,
+            0x13c2_10de,
+            "b062000000000001000000100108001010000000058000",
+        ),
+        (
+            0x1260_00a1,
+            0x1401_10de,
+            "b062000000000001000000100108001010000000058000",
+        ),
+        (
+            0x1300_00a1,
+            0x15f8_10de,
+            "b062000000000001000000100108001010000000e48000",
+        ),
+        (
+            0x1320_00a1,
+            0x1b06_10de,
+            "b062000000000001000000100108001010000000048300",
+        ),
+        (
+            0x1340_00a1,
+            0x1b80_10de,
+            "b062000000000001000000100108001010000000048300",
+        ),
+        (
+            0x1370_00a1,
+            0x1c82_10de,
+            "b062000000000001000000100108001010000000048200",
+        ),
+        (
+            0x1380_00a1,
+            0x1d01_10de,
+            "b062000000000001000000100108001010000000048200",
+        ),
+    ] {
+        let (mut node, call, owner, device, _) = pre_gsp_caps_node(boot0, pci_id);
+        let mut engine = super::channel::NoEngine;
+        let mut inline = [0u8; 48];
+        let rc = capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            [owner, device],
+            0x80_1109,
+            &mut inline,
+            &mut [],
+        );
+        assert_eq!(rc, status::OK.0);
+        assert_eq!(&inline[..23], &hex(expected)[..], "{boot0:#x}");
+    }
+}
+
 /// Pre-GSP `0x2080_1802` / `0x2080_1823` delegate PCIe link capability and control/status indices
 /// to `cpu_rm_info::bus_info` whenever `GpuFacts::pcie_link_caps` is populated, so cards in
 /// Gen 1/2 or x8 slots report their real physical link instead of hardcoded Gen 3 x16.
@@ -24870,4 +25205,181 @@ fn clk_get_info_v2_populates_result_freq_for_all_domains() {
     assert_eq!(p100.control(CMD_CLK_GET_INFO_V2, &mut p2), 0);
     assert_eq!(word(&p2, 8 + 0x14), 2_379_000);
     assert_eq!(word(&p2, 56 + 0x14), 2_150_000);
+}
+
+/// Pins `Node`'s native answer to `0x0080_180d` (OK, caps byte 0x19) on an AD106-shaped device under the 580 tables and
+/// each GMCAPI profile. It does NOT cover routing: that `gsp_route::pre` no longer forwards the control to GSP-RM is
+/// pinned only by the `gsp_host_side_control` membership assert in `server_tests.rs` (kernel/ is compiled-only here).
+#[test]
+fn node_answers_dma_get_caps_0x19_under_every_abi_table() {
+    use crate::rmapi::channel::NoEngine;
+    use crate::rmapi::memory::NoOs;
+
+    let mut selections: Vec<Option<&'static crate::profile::DriverProfile>> = std::vec![None];
+    selections.extend(crate::profile::PROFILES.iter().copied().map(Some));
+    for (which, selection) in selections.into_iter().enumerate() {
+        crate::profile::set_thread_override(Some(selection));
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        // AD106 PMC_BOOT_0 (arch 0x19, impl 6), device id 0x28a0
+        gpu.facts = Some(GpuFacts::new(0x1960_00a1, 0x28a0_10de, 0x1249_10de, 0xa1));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let c1 = caller(1, false, 1);
+        let client = root(&mut node, &c1);
+
+        let mut dev_req = [0u8; 0x30];
+        dev_req[0..4].copy_from_slice(&client.to_le_bytes());
+        dev_req[4..8].copy_from_slice(&client.to_le_bytes());
+        dev_req[12..16].copy_from_slice(&CLASS_DEVICE.to_le_bytes());
+        dev_req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        let mut dev_params = device_block(client).to_vec();
+        let (rc, reply) = escape_call(
+            &mut node,
+            &Call {
+                caller: c1,
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            },
+            &dev_req,
+            &mut dev_params,
+        );
+        assert_eq!(
+            (rc, word(&reply, 40)),
+            (0, status::OK.0),
+            "profile slot {which}"
+        );
+        let dev = word(&reply, 8);
+
+        let mut p = [0u8; 12];
+        p[0..4].copy_from_slice(&8u32.to_le_bytes());
+        let mut top = [0u8; 32];
+        top[0..4].copy_from_slice(&client.to_le_bytes());
+        top[4..8].copy_from_slice(&dev.to_le_bytes());
+        top[8..12].copy_from_slice(&0x0080_180du32.to_le_bytes());
+        top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        top[24..28].copy_from_slice(&12u32.to_le_bytes());
+        let mut writes = UserWrites::new();
+        let rc = node.execute_full(
+            &mut NoOs,
+            &mut NoEngine,
+            &Call {
+                caller: c1,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            },
+            &mut top,
+            &mut p,
+            &mut [],
+            &mut writes,
+        );
+        assert_eq!(
+            (rc, word(&top, 28)),
+            (0, status::OK.0),
+            "profile slot {which}"
+        );
+        assert_eq!(p[4], 0x19, "profile slot {which}");
+        assert_eq!(&p[5..12], &[0u8; 7], "profile slot {which}");
+    }
+    crate::profile::set_thread_override(None);
+}
+
+/// Legacy `ga10x_gsp=0` path: a forwarded device/subdevice lives only in `classes` (`on_gsp_legacy_object_alloc`).
+/// The host-side controls, no longer forwarded, must resolve it (not `OBJECT_NOT_FOUND`) and answer natively.
+#[test]
+fn host_side_control_resolves_a_classes_only_device_and_subdevice() {
+    use crate::rmapi::channel::NoEngine;
+    use crate::rmapi::memory::NoOs;
+
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    gpu.facts = Some(GpuFacts::new(0x1960_00a1, 0x28a0_10de, 0x1249_10de, 0xa1));
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let c1 = caller(1, false, 1);
+    let client = root(&mut node, &c1);
+    let (dev, sub) = (0x0080_00a1u32, 0x2080_00a1u32);
+    for (handle, parent, kind) in [(dev, client, Kind::Device), (sub, dev, Kind::Subdevice)] {
+        node.classes
+            .insert_entry(crate::rmapi::gpu::Entry {
+                client,
+                handle,
+                parent,
+                kind,
+                gpu_id: 0xb300,
+                instance: 0,
+                cache_instance: None,
+                watchdog: Default::default(),
+                va_mode: 0,
+                va_plain: false,
+                default_va_geometry: false,
+                dma_offset: 0,
+                dma_limit: 0,
+                default_pdb: None,
+                default_space_id: 0,
+                ctxdma_flags: 0,
+                ctxdma_offset: 0,
+                ctxdma_limit: 0,
+                is_notifier: false,
+                resource_locks: [0; 3],
+            })
+            .unwrap();
+    }
+    let mut run = |object: u32, cmd: u32, size: usize| {
+        let mut p = [0u8; 4096];
+        p[0..4].copy_from_slice(&8u32.to_le_bytes());
+        let mut top = [0u8; 32];
+        top[0..4].copy_from_slice(&client.to_le_bytes());
+        top[4..8].copy_from_slice(&object.to_le_bytes());
+        top[8..12].copy_from_slice(&cmd.to_le_bytes());
+        top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        top[24..28].copy_from_slice(&(size as u32).to_le_bytes());
+        let mut writes = UserWrites::new();
+        let rc = node.execute_full(
+            &mut NoOs,
+            &mut NoEngine,
+            &Call {
+                caller: c1,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            },
+            &mut top,
+            &mut p[..size],
+            &mut [],
+            &mut writes,
+        );
+        assert_eq!(rc, 0);
+        (word(&top, 28), p)
+    };
+    let (st, p) = run(dev, 0x0080_180d, 12);
+    assert_eq!((st, p[4]), (status::OK.0, 0x19));
+    // the others: only the target lookup is under test, on every host-side control
+    for cmd in crate::rmapi::server::GSP_HOST_SIDE_CONTROLS {
+        let size = crate::rmapi::server::control_info(cmd).unwrap().param_size as usize;
+        let target = if cmd >> 16 == 0x2080 { sub } else { dev };
+        assert_ne!(
+            run(target, cmd, size).0,
+            status::OBJECT_NOT_FOUND.0,
+            "{cmd:#x}"
+        );
+    }
+}
+
+/// `_nv005860rm`'s Turing+ ChipHal indexes (and the open RM's `bDmaEnforce32BitPointer` set, 580 and 615) all
+/// answer 0x19, so the default chip index the GSP path uses is the same answer for every one of them.
+#[test]
+fn dma_get_caps_is_0x19_for_every_turing_plus_chip_index() {
+    use crate::rmapi::ctrl_ext;
+    for idx in (37..=47)
+        .chain(52..=56)
+        .chain(60..=63)
+        .chain(65..=66)
+        .chain(69..=75)
+    {
+        assert_eq!(ctrl_ext::dma_caps(idx), 0x19, "{idx}");
+    }
+    assert_eq!(
+        ctrl_ext::dma_caps(ctrl_ext::DMA_CAPS_DEFAULT_CHIP_INDEX),
+        0x19
+    );
 }

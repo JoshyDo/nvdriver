@@ -95,6 +95,7 @@ unsafe extern "C" {
         func: *mut u8,
     ) -> bool;
     fn nv_rs_rmapi_engine_events_later();
+    fn nv_rs_rmapi_lock_is_contended() -> bool;
 }
 
 /// Thin `RegisterIo` adapter over the PCI IRQ-safe MMIO helpers for core `gsp_boot` routines.
@@ -285,11 +286,41 @@ pub(crate) fn poll_busy(us: u64, mut cond: impl FnMut() -> bool) -> bool {
     }
 }
 
-/// Sleeping poll for up to `us` microseconds (process context): brief spin for the first 250 us
-/// so fast GSP-RM RPCs complete without scheduler sleep latency, then `sleep_us(20)`.
+/// Uncontended busy-spin ceiling for GSP-RM RPC polling (200 us).
+const RPC_SPIN_NS: u64 = 200_000;
+/// Contended busy-spin ceiling when another thread is waiting on `nv_rs_rmapi_lock` (50 us).
+/// Yielding to `sleep_us(20)` past 50 us under contention stops Linux `mutex_spin_on_owner`
+/// and `osq_lock` from burning multiple cores while the lock owner spins on-CPU.
+const RPC_CONTENDED_SPIN_NS: u64 = 50_000;
+
+#[inline]
+const fn rpc_spin_should_continue(elapsed_ns: u64, lock_contended: bool) -> bool {
+    if elapsed_ns < RPC_CONTENDED_SPIN_NS {
+        true
+    } else if elapsed_ns < RPC_SPIN_NS {
+        !lock_contended
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn keep_rpc_spinning(now: u64, start: u64) -> bool {
+    let elapsed = now.saturating_sub(start);
+    if elapsed < RPC_CONTENDED_SPIN_NS {
+        return true;
+    }
+    if elapsed >= RPC_SPIN_NS {
+        return false;
+    }
+    rpc_spin_should_continue(elapsed, unsafe { nv_rs_rmapi_lock_is_contended() })
+}
+
+/// Sleeping poll for up to `us` microseconds (process context): brief spin for up to 200 us
+/// (capped at 50 us when `nv_rs_rmapi_lock` is contended) so fast GSP-RM RPCs complete without
+/// scheduler sleep latency while contended stalls fall back to `sleep_us(20)`.
 pub(crate) fn poll_sleep(us: u64, mut cond: impl FnMut() -> bool) -> bool {
     let start = now_ns();
-    let spin_end = start + 250_000;
     let end = start + us * 1000;
     loop {
         if cond() {
@@ -299,7 +330,7 @@ pub(crate) fn poll_sleep(us: u64, mut cond: impl FnMut() -> bool) -> bool {
         if now > end {
             return cond();
         }
-        if now < spin_end {
+        if keep_rpc_spinning(now, start) {
             for _ in 0..16 {
                 core::hint::spin_loop();
                 if cond() {
@@ -687,6 +718,8 @@ pub(crate) struct Ga10xGsp {
     logs: [DmaBuf; 8],
     /// 615: `kgspAllocRmStateMonitorBuffer` (4 KiB, `GSP_ARGUMENTS_CACHED.rmStateMonitorBufferArgs`).
     rm_state_monitor: DmaBuf,
+    /// R620 OOMRPT input: retained with the firmware DMA context until quiescence.
+    oom_report: DmaBuf,
     rmargs: DmaBuf,
     shm: DmaBuf,
     /// Direct coherent CPU mapping of `shm` for lockless CMDQ/MSGQ polling and element copies.
@@ -1853,6 +1886,7 @@ impl Ga10xGsp {
             GSP_PAGE,
         )
         .map_err(fw_errno)?;
+        self.append_oom_report(args, LOGS_GMC.len() + 1)?;
         self.libos.write(&mut self.dma, 0, args)?;
         if self.gmc {
             return self.queues_init_gmc();
@@ -1876,6 +1910,45 @@ impl Ga10xGsp {
             u64::from(q.count),
         );
         Ok(())
+    }
+
+    /// `_kgspAllocOomReportMemDesc` / `kgspSetupLibosInitArgs`, exact 620.85.02.
+    /// Keep failures fatal here: this release's Turing RM unconditionally queries
+    /// the normal OOMRPT region. A successful boot without the input is not valid.
+    /// Other release profiles retain their current input contract until reviewed.
+    #[inline(never)]
+    fn append_oom_report(&mut self, args: &mut [u8], index: usize) -> Result<(), i32> {
+        if !self.gmc
+            || !core::ptr::eq(
+                nv_rs_core::profile::current(),
+                &nv_rs_core::profile::v620_85_02::PROFILE,
+            )
+        {
+            return Ok(());
+        }
+        self.oom_report
+            .alloc_into(&mut self.dma, fw::GSP_OOM_REPORT_BYTES)?;
+        // Preserve the argument page while initializing every byte. Publish only
+        // after the coherent backing's full fence succeeds. Partial allocations
+        // remain owned by self.dma and use the existing checked fini path.
+        let zeros = unsafe {
+            core::slice::from_raw_parts_mut(self.elem.add(GSP_PAGE as usize), GSP_PAGE as usize)
+        };
+        fw::zero(zeros);
+        for offset in (0..fw::GSP_OOM_REPORT_BYTES).step_by(GSP_PAGE as usize) {
+            self.oom_report.write(&mut self.dma, offset, zeros)?;
+        }
+        self.dma
+            .flush_backing(&self.oom_report.backing)
+            .map_err(|e| e.0)?;
+        fw::write_libos_arg(
+            args,
+            index,
+            fw::libos_id8(b"OOMRPT"),
+            self.oom_report.addr(),
+            fw::GSP_OOM_REPORT_BYTES,
+        )
+        .map_err(fw_errno)
     }
 
     /// 615: `GspMsgQueuesInit` / `_gspMsgQueueInit` (page table, `msgqTxCreate` on the command queue with
@@ -3008,10 +3081,10 @@ impl Ga10xGsp {
         end: u64,
     ) -> Result<(u32, usize), i32> {
         use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
-        // Spin-poll first (`kgspRecvPoll_IMPL` spins with `osSpinLoop()`) for up to 20 ms so
-        // runtime alloc/control/ctx RPCs complete without scheduler `usleep_range` wakeup
-        // latency, then fall back to `sleep_us(20)` on long stalls/boot waits.
-        let spin_end = now_ns() + 20_000_000;
+        // Spin-poll briefly (`kgspRecvPoll_IMPL` spins with `osSpinLoop()`) for up to 200 us
+        // normally, or 50 us when `nv_rs_rmapi_lock` is contended, then fall back to `sleep_us(20)`
+        // so waiters sleep instead of burning cores in `osq_lock` / `mutex_spin_on_owner`.
+        let start = now_ns();
         loop {
             match self.drain_gmc(function, seq, end, &mut DrainOut::default()) {
                 Ok(true) => break,
@@ -3034,7 +3107,7 @@ impl Ga10xGsp {
                 self.mark_stale(function, seq);
                 return Err(ETIMEDOUT);
             }
-            if now < spin_end {
+            if keep_rpc_spinning(now, start) {
                 for _ in 0..8 {
                     core::hint::spin_loop();
                 }
@@ -4475,6 +4548,7 @@ impl Ga10xGsp {
             b.free(dma);
         }
         self.rm_state_monitor.free(dma);
+        self.oom_report.free(dma);
     }
 
     pub(crate) fn release_os(&mut self) {
@@ -6237,4 +6311,22 @@ pub(crate) fn boot(
         });
     }
     Ok(h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rpc_spin_should_continue;
+
+    #[test]
+    fn rpc_spin_policy_respects_50us_contended_and_200us_uncontended_ceilings() {
+        assert!(rpc_spin_should_continue(0, false));
+        assert!(rpc_spin_should_continue(0, true));
+        assert!(rpc_spin_should_continue(49_999, true));
+        assert!(!rpc_spin_should_continue(50_000, true));
+        assert!(rpc_spin_should_continue(50_000, false));
+        assert!(rpc_spin_should_continue(199_999, false));
+        assert!(!rpc_spin_should_continue(199_999, true));
+        assert!(!rpc_spin_should_continue(200_000, false));
+        assert!(!rpc_spin_should_continue(200_000, true));
+    }
 }

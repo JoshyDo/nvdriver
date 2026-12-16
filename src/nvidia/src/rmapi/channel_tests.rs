@@ -7244,6 +7244,39 @@ fn get_pids_and_pid_info_answer_in_the_callers_pid_namespace() {
 }
 
 #[test]
+fn mps_compute_alloc_and_get_pids_match_stock() {
+    use super::pid_info as pi;
+    const MPS_H1: u32 = 0x5c00_9001;
+    const MPS_H2: u32 = 0x5c00_9002;
+
+    let mut world = World::bare();
+    world.who.pid = 4242;
+    let client = world.root(0x3000);
+    world.client = client;
+    world.who.owner = 0x3000;
+    world.populate(client);
+
+    // Stock MpsApi (0x900e): non-privileged root-client child with zero-byte params.
+    assert_eq!(world.alloc(client, MPS_H1, 0x900e, &[]).0, 0);
+    // Multi-instance is false: a second 0x900e under the same client fails.
+    assert_ne!(world.alloc(client, MPS_H2, 0x900e, &[]).0, 0);
+
+    // GET_PIDS with id == MPS_COMPUTE (0x900e) returns clients holding 0x900e on this GPU.
+    let mut pids = vec![0u8; pi::GET_PIDS_PARAMS];
+    put(&mut pids, 4, 0x900e);
+    let (st, reply) = world.control(SUBDEVICE, pi::CMD_GET_PIDS, &pids);
+    assert_eq!(st, 0);
+    assert_eq!((word(&reply, 8), word(&reply, 12)), (1, 4242));
+
+    // Freeing 0x900e removes the client from GET_PIDS(0x900e) and allows re-allocation.
+    assert_eq!(world.free(MPS_H1), 0);
+    let (st, reply) = world.control(SUBDEVICE, pi::CMD_GET_PIDS, &pids);
+    assert_eq!(st, 0);
+    assert_eq!(word(&reply, 8), 0);
+    assert_eq!(world.alloc(client, MPS_H1, 0x900e, &[]).0, 0);
+}
+
+#[test]
 fn compute_objects_offer_an_empty_mmio_page_for_dma_mapping() {
     const COMPUTE: u32 = 0x5c00_0050;
     const COPY: u32 = 0x5c00_0051;

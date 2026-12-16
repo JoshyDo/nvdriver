@@ -111,6 +111,8 @@ pub(crate) struct Ga10xMem {
     pub regs: Regs,
     /// Hopper and later: MMU format version 3 (`MmuFormat::Ver3`).
     pub v3: bool,
+    /// Per-chip sysmembar flush transport (stock 580.178.04 `kbusSendSysmembarSingle`).
+    pub flush_mode: fw::SysmembarFlush,
     pub info: fw::StaticInfo,
     pub bar1_phys: u64,
     pub bar1_size: u64,
@@ -280,19 +282,25 @@ impl Ga10xMem {
 
     // ---- video memory through the BAR0 window ----
 
-    /// Points the 1 MiB window at `fb` (64 KiB steps); returns the BAR0 offset of `fb`.
-    fn window(&self, fb: u64) -> u32 {
+    /// Points the 1 MiB window at `fb` (64 KiB steps), propagating BAR0 access errors; returns the BAR0 offset of `fb`.
+    fn try_window(&self, fb: u64) -> Result<u32, i32> {
         let want = (fb >> 16) as u32; // TARGET (25:24) 0: video memory
         let reg = if self.v3 {
             XAL_EP_BAR0_WINDOW
         } else {
             PBUS_BAR0_WINDOW
         };
-        if self.regs.rd(reg) != want {
-            self.regs.wr(reg, want);
-            let _ = self.regs.rd(reg);
+        if self.regs.try_rd(reg)? != want {
+            self.regs.try_wr(reg, want)?;
+            let _ = self.regs.try_rd(reg)?;
         }
-        PRAMIN + (fb & 0xffff) as u32
+        Ok(PRAMIN + (fb & 0xffff) as u32)
+    }
+
+    /// Points the 1 MiB window at `fb` (64 KiB steps); returns the BAR0 offset of `fb`.
+    fn window(&self, fb: u64) -> u32 {
+        self.try_window(fb)
+            .unwrap_or(PRAMIN + (fb & 0xffff) as u32)
     }
 
     pub fn rd32(&self, fb: u64) -> u32 {
@@ -301,7 +309,7 @@ impl Ga10xMem {
     }
 
     pub fn try_rd32(&self, fb: u64) -> Result<u32, i32> {
-        let a = self.window(fb);
+        let a = self.try_window(fb)?;
         self.regs.try_rd(a)
     }
 
@@ -311,7 +319,7 @@ impl Ga10xMem {
     }
 
     pub fn try_wr32(&self, fb: u64, v: u32) -> Result<(), i32> {
-        let a = self.window(fb);
+        let a = self.try_window(fb)?;
         self.regs.try_wr(a, v)
     }
 
@@ -334,25 +342,42 @@ impl Ga10xMem {
         }
     }
 
-    /// Drains any posted BAR1 WC page-table writes (matching `kbusFlushSingle_GV100` BAR1 readback)
-    /// and pulses `NV_UFLUSH_FB_FLUSH` (`BAR0 + 0x70000`) so Display FE and GPU engines observe
-    /// updated instance memory and page tables immediately before `tlb_invalidate()`.
-    /// Returns `Err(ETIMEDOUT)` if the flush busy bits remain set after polling.
-    pub fn fb_flush(&self) -> Result<(), i32> {
+    /// Drains any posted BAR1 WC page-table writes (matching `kbusFlushSingle_GV100` BAR1 readback).
+    pub fn drain_bar1_wc(&self) {
         if self.pt_wc {
             let mut dummy = 0u64;
             let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
         }
-        self.regs.wr(fw::UFLUSH_FB_FLUSH, 1);
-        if fw::fb_flush_wait(
-            || self.regs.rd(fw::UFLUSH_FB_FLUSH),
-            crate::ga10x_gsp::now_ns,
-            || crate::ga10x_gsp::busy_us(1),
-        ) {
-            Ok(())
-        } else {
-            Err(ETIMEDOUT)
-        }
+    }
+
+    /// Drains any posted BAR1 WC page-table writes and pulses the direct-MMIO sysmembar flush
+    /// (`NV_XAL_EP_ZB_UFLUSH_FB_FLUSH` `0x10f800`/`0x10f804` for [`fw::SysmembarFlush::XalUflush`]
+    /// or `NV_UFLUSH_FB_FLUSH` `0x70000` for [`fw::SysmembarFlush::LegacyUflush`]). Chips that
+    /// require GSP control `0x2080_0a70` ([`fw::SysmembarFlush::GspControl`], GH100/GB100/GB102)
+    /// must call [`crate::ga10x::Ga10x::fb_flush`] and fail closed here with `EOPNOTSUPP`.
+    pub fn fb_flush(&self) -> Result<(), i32> {
+        self.drain_bar1_wc();
+        let ok = match self.flush_mode {
+            fw::SysmembarFlush::XalUflush => {
+                let start = self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH);
+                fw::xal_fb_flush_wait(
+                    start,
+                    || self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH_COMPLETED),
+                    crate::ga10x_gsp::now_ns,
+                    || crate::ga10x_gsp::busy_us(1),
+                )
+            }
+            fw::SysmembarFlush::LegacyUflush => {
+                self.regs.wr(fw::UFLUSH_FB_FLUSH, 1);
+                fw::fb_flush_wait(
+                    || self.regs.rd(fw::UFLUSH_FB_FLUSH),
+                    crate::ga10x_gsp::now_ns,
+                    || crate::ga10x_gsp::busy_us(1),
+                )
+            }
+            fw::SysmembarFlush::GspControl => return Err(-95), // -EOPNOTSUPP
+        };
+        if ok { Ok(()) } else { Err(ETIMEDOUT) }
     }
 
     pub fn rd64(&self, fb: u64) -> u64 {
@@ -969,12 +994,6 @@ impl Ga10xMem {
         let (dirs, _) = self.dirs(va);
         for i in 0..n - 1 {
             self.wr64(pd[i] + dirs[i], self.pde(pd[i + 1]));
-        }
-        if let Err(e) = self.fb_flush() {
-            for &p in pd[..n].iter() {
-                self.free(p, 0x1000);
-            }
-            return Err(e);
         }
         fw::zero(&mut params[..0xb8]);
         let w = |p: &mut [u8], o: usize, v: u64| fw::wr64(p, o, v).map_err(|_| EINVAL);

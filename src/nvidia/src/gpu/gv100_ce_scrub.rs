@@ -650,17 +650,37 @@ impl AsyncScrubTracker {
         }
     }
 
+    fn find_completed_victim(&self, skip_idx: Option<usize>) -> Option<usize> {
+        let mut victim: Option<usize> = None;
+        let mut min_len = u64::MAX;
+        let mut i = 0usize;
+        while i < self.len {
+            if skip_idx != Some(i) && !self.entries[i].pending && self.entries[i].len <= min_len {
+                if victim.is_none() || self.entries[i].len < min_len {
+                    min_len = self.entries[i].len;
+                    victim = Some(i);
+                }
+            }
+            i += 1;
+        }
+        victim
+    }
+
     /// Removes `[base, base + len)` from all tracked intervals, splitting or trimming
     /// partially overlapping entries.
+    ///
+    /// Returns `true` when every remaining pending fragment was preserved, or `false` if a
+    /// pending extent had to be split at full capacity with no completed entry to evict.
     #[inline(never)]
-    pub fn remove_range(&mut self, base: u64, len: u64) {
+    pub fn remove_range(&mut self, base: u64, len: u64) -> bool {
         if len == 0 {
-            return;
+            return true;
         }
         let Some(end) = base.checked_add(len) else {
             self.clear();
-            return;
+            return true;
         };
+        let mut all_pending_preserved = true;
         let mut i = 0usize;
         while i < self.len {
             let e = self.entries[i];
@@ -691,7 +711,18 @@ impl AsyncScrubTracker {
                     self.entries[i] = left;
                     self.insert_at(i + 1, right);
                     i += 2;
+                } else if let Some(victim) = self.find_completed_victim(Some(i)) {
+                    self.entries[i] = left;
+                    self.delete_at(victim);
+                    if victim < i {
+                        i -= 1;
+                    }
+                    self.insert_at(i + 1, right);
+                    i += 2;
                 } else {
+                    if e.pending {
+                        all_pending_preserved = false;
+                    }
                     // Preserve the larger leftover fragment when at capacity.
                     self.entries[i] = if left.len >= right.len { left } else { right };
                     i += 1;
@@ -705,19 +736,26 @@ impl AsyncScrubTracker {
                 i += 1;
             }
         }
+        all_pending_preserved
     }
 
     /// Records that `[base, base + len)` is scrubbed once the CE semaphore reaches `seq`,
     /// given the latest observed hardware semaphore value `done_seq`.
+    ///
+    /// Returns `true` when the extent was tracked (or was already completed so dropping it
+    /// cannot lose an in-flight fence) without dropping any pending extent. Returns `false`
+    /// when the tracker is full of pending extents and cannot record the new pending extent
+    /// without evicting another pending extent — callers must then wait synchronously for
+    /// `seq` (or retire the channel) so `overlapping_pending_seq` never misses in-flight work.
     #[inline(never)]
-    pub fn insert(&mut self, base: u64, len: u64, seq: u32, done_seq: u32) {
+    pub fn insert(&mut self, base: u64, len: u64, seq: u32, done_seq: u32) -> bool {
         self.retire_completed(done_seq);
         if len == 0 || base.checked_add(len).is_none() {
-            return;
+            return true;
         }
         let pending = !scrub_seq_reached(done_seq, seq);
         let stored_seq = if pending { seq } else { 0 };
-        self.remove_range(base, len);
+        let preserved = self.remove_range(base, len);
         let end = base + len;
         let mut pos = 0usize;
         while pos < self.len && self.entries[pos].base < base {
@@ -741,30 +779,25 @@ impl AsyncScrubTracker {
                 .saturating_add(len)
                 .saturating_add(right_len);
             self.delete_at(pos);
-            return;
+            return preserved;
         }
         if merge_left {
             self.entries[pos - 1].len = self.entries[pos - 1].len.saturating_add(len);
-            return;
+            return preserved;
         }
         if merge_right {
             self.entries[pos].base = base;
             self.entries[pos].len = self.entries[pos].len.saturating_add(len);
-            return;
+            return preserved;
         }
         if self.len == ASYNC_SCRUB_CAPACITY {
-            let mut victim = 0usize;
-            let mut min_len = self.entries[0].len;
-            let mut i = 1usize;
-            while i < self.len {
-                if self.entries[i].len < min_len {
-                    min_len = self.entries[i].len;
-                    victim = i;
-                }
-                i += 1;
-            }
-            if len < min_len {
-                return;
+            let Some(victim) = self.find_completed_victim(None) else {
+                // Never evict or silently drop a pending extent; completed extents may be
+                // omitted safely since re-scrubbing is only a performance miss.
+                return !pending && preserved;
+            };
+            if !pending && len < self.entries[victim].len {
+                return preserved;
             }
             self.delete_at(victim);
             if victim < pos {
@@ -780,6 +813,7 @@ impl AsyncScrubTracker {
                 pending,
             },
         );
+        preserved
     }
 
     /// If `[base, base + len)` is completely covered by tracked scrubbed intervals,
@@ -833,6 +867,48 @@ impl AsyncScrubTracker {
             None => ScrubCoverage::Completed,
             Some(seq) => ScrubCoverage::Pending(seq),
         })
+    }
+
+    /// Retires any completed fences against `done_seq` and returns the farthest-ahead pending
+    /// fence among all tracked extents that overlap `[base, base + len)`, if any.
+    ///
+    /// Used on the synchronous scrub fallback path when `[base, base + len)` is only partially
+    /// covered so callers wait for (or retire) any in-flight overlapping CE clear before
+    /// permitting CPU/BAR1 fallback.
+    #[inline(never)]
+    pub fn overlapping_pending_seq(&mut self, base: u64, len: u64, done_seq: u32) -> Option<u32> {
+        self.retire_completed(done_seq);
+        if len == 0 {
+            return None;
+        }
+        let end = base.checked_add(len)?;
+        let mut max_pending: Option<u32> = None;
+        let mut i = 0usize;
+        while i < self.len {
+            let e = self.entries[i];
+            let e_end = e.base.saturating_add(e.len);
+            if e_end <= base {
+                i += 1;
+                continue;
+            }
+            if e.base >= end {
+                break;
+            }
+            if let Some(seq) = e.pending_seq() {
+                max_pending = Some(match max_pending {
+                    None => seq,
+                    Some(m) => {
+                        if seq.wrapping_sub(done_seq) > m.wrapping_sub(done_seq) {
+                            seq
+                        } else {
+                            m
+                        }
+                    }
+                });
+            }
+            i += 1;
+        }
+        max_pending
     }
 }
 
@@ -1540,6 +1616,41 @@ mod tests {
         assert!(scrub_seq_reached(0, u32::MAX));
         assert!(scrub_seq_reached(5, u32::MAX - 2));
         assert!(!scrub_seq_reached(u32::MAX - 2, 5));
+    }
+
+    #[test]
+    fn async_scrub_tracker_full_never_drops_or_evicts_pending_extents() {
+        let mut t = AsyncScrubTracker::new();
+        // Fill all 64 slots with disjoint pending extents.
+        for i in 0..ASYNC_SCRUB_CAPACITY {
+            let base = ((i as u64) + 1) * 0x10_0000;
+            let seq = (i as u32) + 1;
+            assert!(t.insert(base, 0x4_0000, seq, 0));
+        }
+        assert_eq!(t.len(), ASYNC_SCRUB_CAPACITY);
+
+        // 65th pending extent (even if much larger than existing ones) must fail insert
+        // rather than evicting an existing pending extent or silently dropping itself.
+        let extra_base = ((ASYNC_SCRUB_CAPACITY as u64) + 2) * 0x10_0000;
+        assert!(!t.insert(extra_base, 0x100_0000, 100, 0));
+        assert_eq!(t.len(), ASYNC_SCRUB_CAPACITY);
+        for i in 0..ASYNC_SCRUB_CAPACITY {
+            let base = ((i as u64) + 1) * 0x10_0000;
+            assert_eq!(
+                t.overlapping_pending_seq(base, 0x4_0000, 0),
+                Some((i as u32) + 1)
+            );
+        }
+
+        // Splitting a pending extent in the middle when all 64 slots are pending must
+        // report `false` so callers know a pending fragment could not be kept.
+        assert!(!t.remove_range(0x11_0000, 0x1_0000));
+
+        // Once fence 1 completes (`done_seq = 1`), slot 0 is retired and may be evicted to
+        // track a new (even smaller) pending extent.
+        assert!(t.insert(extra_base, 0x1000, 100, 1));
+        assert_eq!(t.len(), ASYNC_SCRUB_CAPACITY);
+        assert_eq!(t.overlapping_pending_seq(extra_base, 0x1000, 1), Some(100));
     }
 
     #[test]

@@ -63,20 +63,30 @@ pub fn gsp_debug_mode(
 
 /// Whether the GPU can have a display engine, so the driver may send display controls such as
 /// `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM`. Stock `kdispStatePreInitLocked` returns
-/// NOT_SUPPORTED when `gpuFuseSupportsDisplay_HAL` is false, and the HAL entry for GA100 (and
-/// GH100) is `gpuFuseSupportsDisplay_d69453`, a constant NV_FALSE. The other families read
-/// NV_FUSE_STATUS_OPT_DISPLAY (see `display_fused_off`). GH100 is not changed here.
+/// NOT_SUPPORTED when `gpuFuseSupportsDisplay_HAL` is false, and the HAL entry for GA100, GH100,
+/// and GB100/GB102/GB110/GB112 (`Gb10x`) is `gpuFuseSupportsDisplay_d69453`, a constant NV_FALSE
+/// (`g_gpu_nvoc.c:2129-2151`, `_nv005980rm` in `nv-kernel.o_binary`). GB20B/GB20C (`Gb20y`) use
+/// `gpuFuseSupportsDisplay_e661f0` (constant NV_TRUE); the other families read
+/// NV_FUSE_STATUS_OPT_DISPLAY (see `display_fused_off`).
 pub const fn has_display(family: GspFirmwareChipFamily) -> bool {
-    !matches!(family, GspFirmwareChipFamily::Ga100)
+    !matches!(
+        family,
+        GspFirmwareChipFamily::Ga100 | GspFirmwareChipFamily::Gh100 | GspFirmwareChipFamily::Gb10x
+    )
 }
 
 /// Whether display is absent, so `kgspPopulateWprMeta_TU102` does not read
 /// NV_PDISP_VGA_WORKSPACE_BASE (0x625f04) and the VGA workspace is the last MiB of FB.
-/// NV_FUSE_STATUS_OPT_DISPLAY is 0x21c04 on Turing and 0x820c04 on Ampere and later; bit 0 set
-/// (and not a PRI error) is fused off. GA100 reads no fuse: stock `gpuFuseSupportsDisplay_d69453`.
+/// NV_FUSE_STATUS_OPT_DISPLAY is 0x21c04 on Turing and 0x820c04 on GA10x/AD10x/GB10B/GB20x; bit 0
+/// set (and not a PRI error) is fused off. GA100/GH100/GB10x read no fuse (constant fused-off:
+/// stock `gpuFuseSupportsDisplay_d69453`); GB20B/GB20C (`Gb20y`) read no fuse (constant present:
+/// stock `gpuFuseSupportsDisplay_e661f0`).
 pub fn display_fused_off(family: GspFirmwareChipFamily, mut read: impl FnMut(u32) -> u32) -> bool {
     if !has_display(family) {
         return true;
+    }
+    if matches!(family, GspFirmwareChipFamily::Gb20y) {
+        return false;
     }
     let reg = if is_turing(family) {
         crate::gpu::display::REG_FUSE_STATUS_OPT_DISPLAY
@@ -672,6 +682,107 @@ pub fn fb_flush_wait(
         }
         if now_ns() > end {
             return read() & FB_FLUSH_BUSY == 0;
+        }
+        pause();
+    }
+}
+
+/// Hopper+ `NV_XAL_EP_ZB_UFLUSH_FB_FLUSH` (`XAL_BASE 0x10f000 + 0x800`) and
+/// `NV_XAL_EP_ZB_UFLUSH_FB_FLUSH_COMPLETED` (`0x10f000 + 0x804`), derived from stock 580.178.04
+/// `kbusSendSysmembarSingleWithXalUflush_GH100` (`kern_bus_gh100.c:3100-3160`,
+/// `dev_nv_xal_ep_zb.h:36-44`, `dev_nv_xal_zb_addendum.h:29`).
+pub const XAL_UFLUSH_FB_FLUSH: u32 = 0x10_f800;
+pub const XAL_UFLUSH_FB_FLUSH_COMPLETED: u32 = 0x10_f804;
+pub const XAL_UFLUSH_TOKEN_MASK: u32 = 0x7fff_ffff;
+pub const XAL_UFLUSH_STATUS_BUSY: u32 = 1 << 31;
+pub const XAL_UFLUSH_MAX_OUTSTANDING: u32 = 140;
+/// `NV2080_CTRL_CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR` (0-byte payload), sent by stock 580.178.04
+/// `kbusSendSysmembarSingle_KERNEL` (`kern_bus.c:433-447`) on GH100, GB100, and GB102.
+pub const CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR: u32 = 0x2080_0a70;
+
+/// Per-chip sysmembar flush mechanism matching stock 580.178.04 `kbusSendSysmembarSingle`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SysmembarFlush {
+    /// Turing, Ampere, Ada (`NV_UFLUSH_FB_FLUSH` `0x70000`).
+    LegacyUflush = 0,
+    /// GB10B, GB10C, GB110, GB112, GB20x, GB20B, GB20C, Rubin (`0x10f800`/`0x10f804`).
+    XalUflush = 1,
+    /// GH100, GB100, GB102 (`kbusSendSysmembarSingle_KERNEL` -> GSP control `0x2080_0a70`).
+    GspControl = 2,
+}
+
+impl SysmembarFlush {
+    /// Selects the stock 580.178.04 `kbusSendSysmembarSingle` transport for `boot`.
+    pub const fn for_boot(boot: crate::gpu::chip_arch::BootId) -> Self {
+        use crate::gpu::chip_arch::ArchFamily;
+        match (boot.arch_family(), boot.implementation) {
+            // GH100 (0x18:0), GB100 (0x1a:0), GB102 (0x1a:2): kbusSendSysmembarSingle_KERNEL.
+            (Some(ArchFamily::Hopper), 0x0) | (Some(ArchFamily::Blackwell1), 0x0 | 0x2) => {
+                Self::GspControl
+            }
+            // GB10B/GB10C/GB110/GB112, GB20x/GB20B/GB20C, Rubin: direct XAL UFLUSH 0x10f800/0x10f804.
+            (
+                Some(
+                    ArchFamily::Hopper
+                    | ArchFamily::Blackwell1
+                    | ArchFamily::Blackwell2
+                    | ArchFamily::Rubin,
+                ),
+                _,
+            ) => Self::XalUflush,
+            _ => Self::LegacyUflush,
+        }
+    }
+}
+
+/// Returns `true` when `completed_raw` (read from [`XAL_UFLUSH_FB_FLUSH_COMPLETED`]) indicates
+/// the flush started by `start_token` has completed (status bit 31 clear, or token distance
+/// past [`XAL_UFLUSH_MAX_OUTSTANDING`]). Bus-loss (`u32::MAX`) is never treated as done.
+pub const fn xal_uflush_completed(start_token: u32, completed_raw: u32) -> bool {
+    if completed_raw == u32::MAX {
+        return false;
+    }
+    if completed_raw & XAL_UFLUSH_STATUS_BUSY == 0 {
+        return true;
+    }
+    let completed = completed_raw & XAL_UFLUSH_TOKEN_MASK;
+    (start_token.wrapping_sub(completed) & XAL_UFLUSH_TOKEN_MASK) > XAL_UFLUSH_MAX_OUTSTANDING
+}
+
+/// Hopper/Blackwell sysmembar wait (`kbusSendSysmembarSingleWithXalUflush_GH100`):
+/// takes `start_raw` read from [`XAL_UFLUSH_FB_FLUSH`], then polls [`XAL_UFLUSH_FB_FLUSH_COMPLETED`]
+/// until [`xal_uflush_completed`], timeout, or bus loss (`u32::MAX`).
+pub fn xal_fb_flush_wait(
+    start_raw: u32,
+    mut read_completed: impl FnMut() -> u32,
+    mut now_ns: impl FnMut() -> u64,
+    mut pause: impl FnMut(),
+) -> bool {
+    if start_raw == u32::MAX {
+        return false;
+    }
+    let start_token = start_raw & XAL_UFLUSH_TOKEN_MASK;
+    for _ in 0..FB_FLUSH_FAST_READS {
+        let raw = read_completed();
+        if raw == u32::MAX {
+            return false;
+        }
+        if xal_uflush_completed(start_token, raw) {
+            return true;
+        }
+    }
+    let end = now_ns() + FB_FLUSH_TIMEOUT_US * 1000;
+    loop {
+        let raw = read_completed();
+        if raw == u32::MAX {
+            return false;
+        }
+        if xal_uflush_completed(start_token, raw) {
+            return true;
+        }
+        if now_ns() > end {
+            return xal_uflush_completed(start_token, read_completed());
         }
         pause();
     }
@@ -1774,6 +1885,9 @@ impl Radix3 {
 
 pub const LIBOS_ARG_BYTES: usize = 0x20;
 pub const LIBOS_LOG_BYTES: u64 = 0x1_0000;
+/// R620 `GSP_OOM_REPORT_BUFFER_SIZE` (`gsp_oom_report.h`); an independent
+/// contiguous SYSMEM LibOS argument, not WPR partition metadata.
+pub const GSP_OOM_REPORT_BYTES: u64 = 16 * 1024;
 
 /// LibOS region names as `id8` (big-endian ASCII packed into a u64, as `LIBOS_MEMORY_REGION_ID8`).
 pub const fn libos_id8(name: &[u8]) -> u64 {
@@ -3258,6 +3372,13 @@ pub mod static_info {
     /// 0x66c ... `bIsTesla` 0x673, `bIsMobile` 0x674). [A] `_nv041368rm` (kgspInitRm)
     /// reads `+0x674` into GPU+0x94c (`PDB_PROP_GPU_IS_MOBILE`), `+0x675..0x677` into the RTD3 properties, in header order.
     pub const IS_MOBILE: usize = 0x674;
+    /// `bIsGc6Rtd3Allowed`, `bIsGcOffRtd3Allowed` and `bIsGcoffLegacyAllowed`. [D] 580.196.07 `_nv041376rm`
+    /// (`_kgspInitGpuProperties` inlined, 0x716d5e..0x716da6) stores `+0x675` in GPU+0x94e
+    /// (`PDB_PROP_GPU_RTD3_GC6_SUPPORTED`), `+0x677` in GPU+0x959 (`_RTD3_GCOFF_SUPPORTED`) and `+0x678` in GPU+0x958
+    /// (`_LEGACY_GCOFF_SUPPORTED`); `rm_get_power_info` tests +0x94e and the halfword at +0x958.
+    pub const GC6_RTD3: usize = 0x675;
+    pub const GCOFF_RTD3: usize = 0x677;
+    pub const GCOFF_LEGACY: usize = 0x678;
     pub const SPLIT_VAS: usize = 0x69d;
     pub const INTERNAL_CLIENT: usize = 0x6c0;
     pub const INTERNAL_DEVICE: usize = 0x6c4;
@@ -3287,6 +3408,29 @@ pub struct StaticInfo {
     pub is_tesla: bool,
     /// `BRANDING_IS_MOBILE` of the static config (`bIsMobile`, `PDB_PROP_GPU_IS_MOBILE`).
     pub is_mobile: bool,
+    /// The GC6 / GC-OFF properties of the static config (`_kgspInitGpuProperties`).
+    pub gcx: GcxSupport,
+}
+
+/// `PDB_PROP_GPU_RTD3_GC6_SUPPORTED`, `_RTD3_GCOFF_SUPPORTED` and `_LEGACY_GCOFF_SUPPORTED`, as GSP-RM reports them
+/// in its static config. All false when not known (no GSP-RM static config).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GcxSupport {
+    pub gc6_rtd3: bool,
+    pub gcoff_rtd3: bool,
+    pub gcoff_legacy: bool,
+}
+
+impl GcxSupport {
+    /// `RmGetGpuGcxSupport(pGpu, NV_TRUE)`: the "Video Memory Self Refresh" line of `/proc/.../power`.
+    pub const fn gc6(self) -> bool {
+        self.gc6_rtd3
+    }
+
+    /// `RmGetGpuGcxSupport(pGpu, NV_FALSE)`: the "Video Memory Off" line, GC-OFF by RTD3 or the legacy path.
+    pub const fn gcoff(self) -> bool {
+        self.gcoff_rtd3 || self.gcoff_legacy
+    }
 }
 
 fn hex_digit(c: u8) -> Option<u8> {
@@ -3351,6 +3495,11 @@ pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
         bar2_pde: rd64(b, BAR2_PDE)?,
         split_vas: rd8(b, SPLIT_VAS)? != 0,
         is_mobile: rd8(b, IS_MOBILE)? != 0,
+        gcx: GcxSupport {
+            gc6_rtd3: rd8(b, GC6_RTD3)? != 0,
+            gcoff_rtd3: rd8(b, GCOFF_RTD3)? != 0,
+            gcoff_legacy: rd8(b, GCOFF_LEGACY)? != 0,
+        },
         client: rd32(b, INTERNAL_CLIENT)?,
         device: rd32(b, INTERNAL_DEVICE)?,
         subdevice: rd32(b, INTERNAL_SUBDEVICE)?,
@@ -3530,6 +3679,136 @@ pub fn resolve_disp_stall_vector(table: &[u8], gmc: bool) -> u32 {
     }
 }
 
+/// `NVA06F_CTRL_CMD_SET_ERROR_NOTIFIER` (`0xa06f_0108`, 1 B: `NvBool bNotifyEachChannelInTSG`).
+pub const CMD_CHANNEL_SET_ERROR_NOTIFIER: u32 = 0xa06f_0108;
+/// `NVA06F_CTRL_CMD_GET_CONTEXT_ID` (`0xa06f_0113`, 4 B: `NvU32 contextId`).
+pub const CMD_CHANNEL_GET_CONTEXT_ID: u32 = 0xa06f_0113;
+/// `sizeof(NvNotification)` (`nvgputypes.h:57-64`).
+pub const NV_NOTIFICATION_BYTES: usize = 16;
+/// `ROBUST_CHANNEL_GR_EXCEPTION` (`nverror.h:37`), written to `info32` by `SET_ERROR_NOTIFIER`.
+pub const ROBUST_CHANNEL_GR_EXCEPTION: u32 = 13;
+/// `notifierStatus` (`0xffff`) written by `krcErrorSetNotifier_IMPL`.
+pub const ERROR_NOTIFIER_STATUS: u16 = 0xffff;
+
+/// Encodes a 16-byte `NvNotification` record matching stock `notifyFillNvNotification`
+/// (`method_notification.c:154-186` in 580.178.04 & 620.73.04):
+/// - `+0..+4`: `timeStamp.nanoseconds[0]` = high 32 bits of `time_ns`
+/// - `+4..+8`: `timeStamp.nanoseconds[1]` = low 32 bits of `time_ns`
+/// - `+8..+12`: `info32`
+/// - `+12..+14`: `info16`
+/// - `+14..+16`: `status` (callers must write bytes `0..14` before `14..16` with a release fence).
+pub const fn encode_nv_notification(
+    time_ns: u64,
+    info32: u32,
+    info16: u16,
+    status: u16,
+) -> [u8; NV_NOTIFICATION_BYTES] {
+    let hi = (time_ns >> 32) as u32;
+    let lo = time_ns as u32;
+    [
+        hi as u8,
+        (hi >> 8) as u8,
+        (hi >> 16) as u8,
+        (hi >> 24) as u8,
+        lo as u8,
+        (lo >> 8) as u8,
+        (lo >> 16) as u8,
+        (lo >> 24) as u8,
+        info32 as u8,
+        (info32 >> 8) as u8,
+        (info32 >> 16) as u8,
+        (info32 >> 24) as u8,
+        info16 as u8,
+        (info16 >> 8) as u8,
+        status as u8,
+        (status >> 8) as u8,
+    ]
+}
+
+/// Formats slot 0 of a channel's error notifier for `NVA06F_CTRL_CMD_SET_ERROR_NOTIFIER`
+/// (`ROBUST_CHANNEL_GR_EXCEPTION`, `NV2080_ENGINE_TYPE_*` in `info16`, status `0xffff`).
+pub const fn error_notifier_record(
+    time_ns: u64,
+    engine_nv2080: u32,
+) -> [u8; NV_NOTIFICATION_BYTES] {
+    encode_nv_notification(
+        time_ns,
+        ROBUST_CHANNEL_GR_EXCEPTION,
+        engine_nv2080 as u16,
+        ERROR_NOTIFIER_STATUS,
+    )
+}
+
+/// Returns `(prefix_len, tail_len)` for writing a 16-byte `NvNotification` at `addr` so that
+/// `status` (`+14..+16`) is never published before `info16` (`+12..+14`): 4-byte-aligned addresses
+/// publish `info16 + status` together (`12 + 4`), while unaligned addresses write `info16` in the
+/// 14-byte prefix and `status` in the 2-byte tail (`14 + 2`).
+pub const fn notifier_prefix_tail(addr: u64) -> (usize, usize) {
+    if addr.is_multiple_of(4) {
+        (12, 4)
+    } else {
+        (14, 2)
+    }
+}
+
+/// Writes `bytes` to VRAM starting at `addr` using checked 4-byte-aligned `rd32`/`wr32` accesses.
+/// Returns the last written 4-byte-aligned address when `bytes` is non-empty.
+pub fn write_vram_bytes<E>(
+    mut rd32: impl FnMut(u64) -> core::result::Result<u32, E>,
+    mut wr32: impl FnMut(u64, u32) -> core::result::Result<(), E>,
+    addr: u64,
+    bytes: &[u8],
+) -> core::result::Result<Option<u64>, E> {
+    let mut cur = addr;
+    let mut pos = 0usize;
+    let mut last_word = None;
+    while pos < bytes.len() {
+        let word_addr = cur & !3;
+        let byte_in_word = (cur & 3) as usize;
+        let take = (4 - byte_in_word).min(bytes.len() - pos);
+        let word = if take == 4 {
+            crate::le::idx::u32(bytes, pos)
+        } else {
+            let mut buf = [0u8; 4];
+            crate::le::idx::put_u32(&mut buf, 0, rd32(word_addr)?);
+            crate::le::idx::copy(
+                &mut buf[byte_in_word..byte_in_word + take],
+                &bytes[pos..pos + take],
+            );
+            crate::le::idx::u32(&buf, 0)
+        };
+        wr32(word_addr, word)?;
+        last_word = Some(word_addr);
+        cur = cur.saturating_add(take as u64);
+        pos += take;
+    }
+    Ok(last_word)
+}
+
+/// Writes a 16-byte `NvNotification` record to VRAM at `addr` (aligned or unaligned) using
+/// checked 4-byte-aligned `rd32`/`wr32` accesses, ordering `info16` strictly before `status`
+/// with a release fence and performing a same-device readback of the final written word so
+/// posted PCI writes are drained before reporting success.
+pub fn write_vram_notification_ordered<E>(
+    mut rd32: impl FnMut(u64) -> core::result::Result<u32, E>,
+    mut wr32: impl FnMut(u64, u32) -> core::result::Result<(), E>,
+    addr: u64,
+    rec: &[u8; NV_NOTIFICATION_BYTES],
+) -> core::result::Result<(), E> {
+    let (prefix_len, _) = notifier_prefix_tail(addr);
+    write_vram_bytes(&mut rd32, &mut wr32, addr, &rec[..prefix_len])?;
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    if let Some(last_word) = write_vram_bytes(
+        &mut rd32,
+        &mut wr32,
+        addr + prefix_len as u64,
+        &rec[prefix_len..],
+    )? {
+        let _ = rd32(last_word)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -3620,6 +3899,90 @@ mod tests {
     }
 
     #[test]
+    fn xal_fb_flush_wait_matches_gh100_token_and_bus_loss_rules() {
+        // Bit 31 clear = idle -> immediate completion.
+        assert!(xal_uflush_completed(500, 490));
+        // Bit 31 set, distance <= 140 -> still busy.
+        assert!(!xal_uflush_completed(500, XAL_UFLUSH_STATUS_BUSY | 500));
+        assert!(!xal_uflush_completed(500, XAL_UFLUSH_STATUS_BUSY | 360));
+        // Bit 31 set, completed advanced past start (unsigned wrap > 140) -> completed.
+        assert!(xal_uflush_completed(500, XAL_UFLUSH_STATUS_BUSY | 501));
+        assert!(xal_uflush_completed(
+            XAL_UFLUSH_TOKEN_MASK,
+            XAL_UFLUSH_STATUS_BUSY
+        ));
+        // Bus loss (0xffff_ffff) is never treated as completed.
+        assert!(!xal_uflush_completed(500, u32::MAX));
+        assert!(!xal_fb_flush_wait(u32::MAX, || 0, || 0, || {}));
+        assert!(!xal_fb_flush_wait(500, || u32::MAX, || 0, || {}));
+        let mut step = 0u32;
+        let ok = xal_fb_flush_wait(
+            500,
+            || {
+                step += 1;
+                if step < 3 {
+                    XAL_UFLUSH_STATUS_BUSY | 495
+                } else {
+                    XAL_UFLUSH_STATUS_BUSY | 501
+                }
+            },
+            || 0,
+            || {},
+        );
+        assert!(ok);
+        assert_eq!(step, 3);
+    }
+
+    #[test]
+    fn sysmembar_flush_selection_matches_stock_580_per_chip() {
+        use crate::gpu::chip_arch::BootId;
+        let id = |arch: u32, imp: u32| BootId::decode(0, (arch << 24) | (imp << 20));
+        // Turing, Ampere, Ada -> LegacyUflush (0x70000)
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x16, 0x2)),
+            SysmembarFlush::LegacyUflush
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x17, 0x0)),
+            SysmembarFlush::LegacyUflush
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x19, 0x2)),
+            SysmembarFlush::LegacyUflush
+        );
+        // GH100, GB100, GB102 -> GspControl (0x2080_0a70)
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x18, 0x0)),
+            SysmembarFlush::GspControl
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1a, 0x0)),
+            SysmembarFlush::GspControl
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1a, 0x2)),
+            SysmembarFlush::GspControl
+        );
+        // GB10B, GB110, GB112, GB20x, GB20B -> XalUflush (0x10f800/0x10f804)
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1a, 0xb)),
+            SysmembarFlush::XalUflush
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1a, 0x6)),
+            SysmembarFlush::XalUflush
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1b, 0x2)),
+            SysmembarFlush::XalUflush
+        );
+        assert_eq!(
+            SysmembarFlush::for_boot(id(0x1b, 0xb)),
+            SysmembarFlush::XalUflush
+        );
+    }
+
+    #[test]
     fn ga100_uses_the_turing_falcon_path() {
         use GspFirmwareChipFamily::*;
         for (f, tu) in [
@@ -3644,8 +4007,8 @@ mod tests {
             (Ga10x, true),
             (Ad10x, true),
             (Null, true),
-            (Gh100, true),
-            (Gb10x, true),
+            (Gh100, false),
+            (Gb10x, false),
             (Gb20x, true),
             (Gb10y, true),
             (Gb20y, true),
@@ -3657,8 +4020,15 @@ mod tests {
     #[test]
     fn display_fused_off_reads_no_fuse_on_ga100() {
         use GspFirmwareChipFamily::*;
-        // stock gpuFuseSupportsDisplay_d69453: GA100 reads no fuse and has no display
-        assert!(display_fused_off(Ga100, |r| panic!("GA100 read {r:#x}")));
+        // stock gpuFuseSupportsDisplay_d69453: GA100, GH100, GB10x read no fuse and have no display
+        for f in [Ga100, Gh100, Gb10x] {
+            assert!(
+                display_fused_off(f, |r| panic!("{f:?} read {r:#x}")),
+                "{f:?}"
+            );
+        }
+        // stock gpuFuseSupportsDisplay_e661f0: GB20B/GB20C (Gb20y) read no fuse and always have display
+        assert!(!display_fused_off(Gb20y, |r| panic!("Gb20y read {r:#x}")));
         let fuse = |reg: u32, v: u32| {
             move |r: u32| {
                 assert_eq!(r, reg);
@@ -3669,7 +4039,7 @@ mod tests {
         assert!(!display_fused_off(Tu10x, fuse(0x2_1c04, 0xbadf_1101)));
         assert!(display_fused_off(Tu10x, fuse(0x2_1c04, 1)));
         assert!(display_fused_off(Tu11x, fuse(0x2_1c04, 1)));
-        for f in [Ga10x, Ad10x, Gh100, Gb20x] {
+        for f in [Ga10x, Ad10x, Gb20x, Gb10y] {
             assert!(display_fused_off(f, fuse(0x82_0c04, 1)), "{f:?}");
             assert!(!display_fused_off(f, fuse(0x82_0c04, 0)), "{f:?}");
             // a PRI error with bit 0 set is not fused off
@@ -7937,5 +8307,134 @@ mod tests {
         assert_eq!(walk(&f, target), (5, 0, 0));
         assert_eq!(walk(&f, target - 0x1000), (5, 0, 0));
         assert_eq!(walk(&f, partial + 0x1000), (5, 0, 0));
+    }
+
+    #[test]
+    fn nva06f_error_notifier_and_context_id_match_openrm() {
+        // Export table sizes & CPU-side (non-ROUTE_TO_PHYSICAL) flags in both 580 and GMC ABIs
+        // (`RMCTRL_FLAGS_ROUTE_TO_PHYSICAL = 0x40` in stock 580/620 `control.h`).
+        const ROUTE_TO_PHYSICAL: u32 = 0x40;
+        for abi in [crate::rmapi::abi::Abi::R580, crate::rmapi::abi::Abi::Gmc] {
+            let get_cid =
+                crate::rmapi::server::control_info_in(abi, CMD_CHANNEL_GET_CONTEXT_ID).unwrap();
+            assert_eq!(get_cid.param_size, 4);
+            assert_eq!(get_cid.flags & ROUTE_TO_PHYSICAL, 0);
+
+            let set_err =
+                crate::rmapi::server::control_info_in(abi, CMD_CHANNEL_SET_ERROR_NOTIFIER).unwrap();
+            assert_eq!(set_err.param_size, 1);
+            assert_eq!(set_err.flags & ROUTE_TO_PHYSICAL, 0);
+        }
+
+        // `notifyFillNvNotification` places TimeHi in nanoseconds[0] (+0) and TimeLo in
+        // nanoseconds[1] (+4), then info32 (+8), info16 (+12), status (+14).
+        let rec = error_notifier_record(0x0123_4567_89ab_cdef, 0x0009);
+        assert_eq!(rd32(&rec, 0).unwrap(), 0x0123_4567);
+        assert_eq!(rd32(&rec, 4).unwrap(), 0x89ab_cdef);
+        assert_eq!(rd32(&rec, 8).unwrap(), ROBUST_CHANNEL_GR_EXCEPTION);
+        assert_eq!(rd16(&rec, 12).unwrap(), 0x0009);
+        assert_eq!(rd16(&rec, 14).unwrap(), ERROR_NOTIFIER_STATUS);
+
+        // Confirm `gsp_route` handles both controls host-side and `ga10x_objects` provides
+        // `set_error_notifier` with write-status propagation and host-retired channel gating.
+        let route = include_str!("../../kernel/gsp_route.rs");
+        assert!(route.contains("fw::CMD_CHANNEL_GET_CONTEXT_ID"));
+        assert!(route.contains("fw::CMD_CHANNEL_SET_ERROR_NOTIFIER"));
+        assert!(route.contains("objs::retire_channels_host("));
+        let objs = include_str!("../../kernel/ga10x_objects.rs");
+        assert!(objs.contains("pub(crate) fn set_error_notifier("));
+        assert!(objs.contains("pub(crate) fn retire_channels_host("));
+        assert!(objs.contains("fn write_notifier_slot("));
+    }
+
+    #[test]
+    fn write_vram_notification_ordered_preserves_info16_before_status_at_every_alignment() {
+        assert_eq!(notifier_prefix_tail(0), (12, 4));
+        assert_eq!(notifier_prefix_tail(51), (14, 2));
+
+        let rec = error_notifier_record(0x1122_3344_5566_7788, 0x0009);
+        for off in [0u64, 1, 2, 3, 4, 51] {
+            let vram = std::cell::RefCell::new([0xaau8; 96]);
+            let mut writes: std::vec::Vec<(u64, u32, [u8; 2], [u8; 2])> = std::vec::Vec::new();
+            let ops = std::cell::RefCell::new(std::vec::Vec::<(bool, u64)>::new());
+            let base = 16 + off;
+            write_vram_notification_ordered::<i32>(
+                |addr| {
+                    assert_eq!(addr & 3, 0, "rd32 must be 4-byte aligned");
+                    ops.borrow_mut().push((false, addr));
+                    let i = addr as usize;
+                    let b = vram.borrow();
+                    Ok(u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]))
+                },
+                |addr, word| {
+                    assert_eq!(addr & 3, 0, "wr32 must be 4-byte aligned");
+                    ops.borrow_mut().push((true, addr));
+                    let i = addr as usize;
+                    let mut v = vram.borrow_mut();
+                    v[i..i + 4].copy_from_slice(&word.to_le_bytes());
+                    let b = base as usize;
+                    let info16 = [v[b + 12], v[b + 13]];
+                    let status = [v[b + 14], v[b + 15]];
+                    writes.push((addr, word, info16, status));
+                    Ok(())
+                },
+                base,
+                &rec,
+            )
+            .unwrap();
+
+            let vram = vram.into_inner();
+            let b = base as usize;
+            // Exact record written and every neighboring sentinel byte untouched.
+            assert_eq!(&vram[b..b + NV_NOTIFICATION_BYTES], &rec);
+            assert!(vram[..b].iter().all(|&x| x == 0xaa));
+            assert!(vram[b + NV_NOTIFICATION_BYTES..].iter().all(|&x| x == 0xaa));
+
+            // Before `status` moves off the sentinel `[0xaa, 0xaa]`, `info16` must already equal `rec[12..14]`.
+            let first_status_change = writes
+                .iter()
+                .position(|(_, _, _, status)| *status != [0xaa, 0xaa])
+                .expect("status must be written");
+            assert_eq!(writes[first_status_change].2, [rec[12], rec[13]]);
+
+            // The final operation must be a same-device readback of the final written word to drain posted PCI writes.
+            let ops = ops.into_inner();
+            let last_written_word = writes.last().unwrap().0;
+            assert_eq!(ops.last(), Some(&(false, last_written_word)));
+        }
+
+        // Write and readback failures must propagate immediately without continuing writes.
+        let mut wr_calls = 0usize;
+        let err = write_vram_notification_ordered::<i32>(
+            |_| Ok(0),
+            |_, _| {
+                wr_calls += 1;
+                if wr_calls == 2 {
+                    Err(-19)
+                } else {
+                    Ok(())
+                }
+            },
+            16,
+            &rec,
+        );
+        assert_eq!(err, Err(-19));
+        assert_eq!(wr_calls, 2);
+
+        let mut rd_calls = 0usize;
+        let err = write_vram_notification_ordered::<i32>(
+            |_| {
+                rd_calls += 1;
+                Err(-19)
+            },
+            |_, _| Ok(()),
+            16,
+            &rec,
+        );
+        assert_eq!(err, Err(-19));
+        assert_eq!(
+            rd_calls, 1,
+            "readback failure after aligned writes must propagate"
+        );
     }
 }

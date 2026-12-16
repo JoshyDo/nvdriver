@@ -287,7 +287,11 @@ pub fn write_4k<E: Pde0Entry>(entry: &mut E, index: u16, pte: u64) -> Write4k {
             entry.set_pending_invalidate(false);
         }
         entry.write_pte(table, index, pte);
-        return Write4k::Written;
+        return if entry.stores_ok() {
+            Write4k::Written
+        } else {
+            Write4k::StoreFailed
+        };
     }
     let Some(pte_2m) = entry.low() else {
         return Write4k::Unreadable;
@@ -297,18 +301,85 @@ pub fn write_4k<E: Pde0Entry>(entry: &mut E, index: u16, pte: u64) -> Write4k {
             return Write4k::NoMemory;
         };
         entry.write_pde(table);
+        if !entry.stores_ok() {
+            return Write4k::StoreFailed;
+        }
         entry.write_pte(table, index, pte);
-        return Write4k::Written;
+        return if entry.stores_ok() {
+            Write4k::Written
+        } else {
+            Write4k::StoreFailed
+        };
     }
+    let table = match split_valid_2m(entry, pte_2m) {
+        Ok(table) => table,
+        Err(result) => return result,
+    };
+    entry.write_pte(table, index, pte);
+    entry.end_split();
+    if !entry.stores_ok() {
+        return Write4k::StoreFailed;
+    }
+    Write4k::Split
+}
+
+/// The result of [`split_2m`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Split2m {
+    /// The entry holds no valid 2 MiB PTE (a 4 KiB table, or nothing): nothing was written.
+    NotNeeded,
+    /// The 2 MiB PTE was split into a 4 KiB table that translates every page as the 2 MiB PTE did.
+    Split,
+    /// As [`Write4k::InvalidateFailed`]: every page of the window translates as before the call.
+    InvalidateFailed,
+    /// No memory for the 4 KiB table: nothing was written.
+    NoMemory,
+    /// As [`Write4k::SplitUnavailable`]: nothing was written.
+    SplitUnavailable,
+    /// As [`Write4k::UnmappedUnknown`]: nothing was written.
+    UnmappedUnknown,
+}
+
+/// Splits the valid 2 MiB PTE of `entry`, if it holds one, with no page changed: [`write_4k`]'s split without the new
+/// PTE. Every page gets the 4 KiB PTE of the 2 MiB mapping, 0 for a page [`unmap_4k`] recorded, in the same order of
+/// table writes, clear, TLB invalidate, PDE and TLB invalidate (`block_gpu_pte_finish_split_2m`,
+/// uvm_va_block.c:6636-6677). A caller that must not fail on a page-table allocation after it changed a mapping
+/// splits first, as stock's `block_gpu_unmap_split_2m` (:7314) splits before it unmaps part of a 2 MiB PTE.
+pub fn split_2m<E: Pde0Entry>(entry: &mut E) -> Split2m {
+    if entry.table().is_some() {
+        return Split2m::NotNeeded;
+    }
+    let Some(pte_2m) = entry.low() else {
+        return Split2m::UnmappedUnknown;
+    };
+    if pte_2m & mmu_v2::PTE_VALID_TRUE == 0 {
+        return Split2m::NotNeeded;
+    }
+    match split_valid_2m(entry, pte_2m) {
+        Ok(_) => {
+            entry.end_split();
+            Split2m::Split
+        }
+        Err(Write4k::InvalidateFailed) => Split2m::InvalidateFailed,
+        Err(Write4k::NoMemory | Write4k::StoreFailed) => Split2m::NoMemory,
+        Err(Write4k::SplitUnavailable) => Split2m::SplitUnavailable,
+        Err(_) => Split2m::UnmappedUnknown,
+    }
+}
+
+/// The split of [`write_4k`] for an entry holding the valid 2 MiB PTE `pte_2m`, up to and including the second TLB
+/// invalidate. On success the entry points at the returned table and the caller ends the split
+/// ([`Pde0Entry::end_split`]); on failure the split has ended and the error is [`write_4k`]'s result.
+fn split_valid_2m<E: Pde0Entry>(entry: &mut E, pte_2m: u64) -> Result<E::Table, Write4k> {
     if !entry.unmapped_known() {
-        return Write4k::UnmappedUnknown;
+        return Err(Write4k::UnmappedUnknown);
     }
     if !entry.begin_split() {
-        return Write4k::SplitUnavailable;
+        return Err(Write4k::SplitUnavailable);
     }
     let Some(table) = entry.alloc_table() else {
         entry.end_split();
-        return Write4k::NoMemory;
+        return Err(Write4k::NoMemory);
     };
     let unmapped = entry.unmapped();
     for i in 0..512u16 {
@@ -323,14 +394,14 @@ pub fn write_4k<E: Pde0Entry>(entry: &mut E, index: u16, pte: u64) -> Write4k {
         // A child-table store failed while the 2 MiB PTE is still valid: leave the 2 MiB entry untouched.
         entry.free_table(table);
         entry.end_split();
-        return Write4k::StoreFailed;
+        return Err(Write4k::StoreFailed);
     }
     entry.clear();
     if !entry.stores_ok() {
         entry.write_2m(pte_2m);
         entry.free_table(table);
         entry.end_split();
-        return Write4k::StoreFailed;
+        return Err(Write4k::StoreFailed);
     }
     if !entry.invalidate() {
         // the TLB may still hold the 2 MiB PTE: the entry gets it back, so that it says what the GPU may use, and the
@@ -338,26 +409,21 @@ pub fn write_4k<E: Pde0Entry>(entry: &mut E, index: u16, pte: u64) -> Write4k {
         entry.write_2m(pte_2m);
         entry.free_table(table);
         entry.end_split();
-        return Write4k::InvalidateFailed;
+        return Err(Write4k::InvalidateFailed);
     }
     entry.write_pde(table);
     if !entry.stores_ok() {
         entry.write_2m(pte_2m);
         entry.free_table(table);
         entry.end_split();
-        return Write4k::StoreFailed;
+        return Err(Write4k::StoreFailed);
     }
     entry.forget_unmapped();
     if !entry.invalidate() {
         entry.set_pending_invalidate(true);
         entry.end_split();
-        return Write4k::InvalidateFailed;
+        return Err(Write4k::InvalidateFailed);
     }
     entry.set_pending_invalidate(false);
-    entry.write_pte(table, index, pte);
-    entry.end_split();
-    if !entry.stores_ok() {
-        return Write4k::StoreFailed;
-    }
-    Write4k::Split
+    Ok(table)
 }

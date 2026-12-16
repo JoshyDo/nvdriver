@@ -3188,6 +3188,7 @@ static void nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost);
 static void nv_rs_rmapi_revoke_gpu_dyn_bar1(int minor, unsigned int generation, u32 gpu_id);
 static void nv_rs_rmapi_dyn_bar1_release_file(struct nv_rs_rmapi_file *context);
 static bool nv_rs_dyn_bar1_file_busy(struct nv_rs_rmapi_file *context);
+static bool nv_rs_gpu_file_map_busy(struct nv_rs_rmapi_file *context);
 static void nv_rs_rmapi_dyn_bar1_exit_drain(void);
 u32 nv_rs_rmapi_os_kernel_map_va(u64 token, u64 offset, u64 length, u64 *address);
 u32 nv_rs_rmapi_os_kernel_map_register(u32 gpu_id, u64 offset, u64 length, u64 *address);
@@ -8821,7 +8822,7 @@ u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 pa
     context = target->private_data;
     if (!context || (target->f_op != &nv_rs_rmapi_operations && !nv_rs_is_gpu_file(target))) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
-    } else if (nv_rs_is_gpu_file(target) && nv_rs_dyn_bar1_file_busy(context)) {
+    } else if (nv_rs_is_gpu_file(target) && nv_rs_gpu_file_map_busy(context)) {
         status = NV_RS_STATUS_STATE_IN_USE;
     } else {
         struct nv_rs_rmapi_alloc *retained = NULL;
@@ -11339,14 +11340,15 @@ static bool nv_rs_dyn_bar1_file_busy(struct nv_rs_rmapi_file *context)
     return busy;
 }
 
-static bool nv_rs_userd_file_busy(struct nv_rs_rmapi_file *context)
+static bool nv_rs_gpu_file_map_busy(struct nv_rs_rmapi_file *context)
 {
     bool busy;
 
+    /* mmap still dispatches to USERD after its last mapping is revoked. */
     mutex_lock(&nv_rs_rmapi_userd_lock);
     busy = context->userd_file;
     mutex_unlock(&nv_rs_rmapi_userd_lock);
-    return busy;
+    return busy || nv_rs_dyn_bar1_file_busy(context);
 }
 
 static bool nv_rs_rmapi_dyn_bar1_admitted(int gpu, unsigned int generation)
@@ -11477,7 +11479,7 @@ u32 nv_rs_rmapi_os_map_video_dyn(u32 gpu_id, const struct nv_rs_extent *extents,
         fput(target);
         return 0x56; /* NV_ERR_NOT_SUPPORTED */
     }
-    if (nv_rs_userd_file_busy(context) || nv_rs_dyn_bar1_file_busy(context)) {
+    if (nv_rs_gpu_file_map_busy(context)) {
         fput(target);
         return NV_RS_STATUS_STATE_IN_USE;
     }

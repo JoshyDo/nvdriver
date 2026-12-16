@@ -5,7 +5,7 @@ import json
 import re
 
 # Assertions of tests/vm/rmapi_user_test.c.
-RMAPI_USER_CHECKS = (460, 469)  # No heap (MSI), then GTT spill and VMA lifetime (INTx).
+RMAPI_USER_CHECKS = (460, 476)  # No heap (MSI), then GTT spill, mmap grants and VMA lifetime (INTx).
 RMAPI_BATCH_EXTRA_CHECKS = 2
 
 

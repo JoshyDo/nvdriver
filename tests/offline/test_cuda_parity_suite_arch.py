@@ -102,9 +102,10 @@ class CudaParitySuiteArchTests(unittest.TestCase):
         self.assertEqual(quiet.stdout, '{"passed":false,"failed_call":"calls++","status":1}\n')
         self.assertEqual(traced.stdout, quiet.stdout)
         self.assertEqual(quiet.stderr, "FAIL calls++: status=1\n")
-        self.assertEqual(traced.stderr.count(" begin calls++"), 2)
-        self.assertEqual(traced.stderr.count(" done calls++"), 1)
-        self.assertTrue(traced.stderr.endswith(quiet.stderr))
+        lines = traced.stderr.splitlines()
+        self.assertEqual([line.split(maxsplit=3)[3] for line in lines[:-1]],
+                         ["begin calls++", "done calls++", "begin calls++", "failed calls++"])
+        self.assertEqual(lines[-1], quiet.stderr.rstrip("\n"))
 
     def test_ptx_retargeting(self) -> None:
         run = self._build_and_run()

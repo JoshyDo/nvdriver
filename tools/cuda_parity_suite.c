@@ -289,6 +289,7 @@ static void parity_progress(int line, const char *phase, const char *operation) 
     parity_progress(__LINE__, "begin", #expr); \
     CUresult _r = (expr); \
     if (_r != 0) { \
+        parity_progress(__LINE__, "failed", #expr); \
         fprintf(stderr, "FAIL %s: status=%d\n", #expr, _r); \
         printf("{\"passed\":false,\"failed_call\":\"%s\",\"status\":%d}\n", #expr, _r); \
         return 1; \
@@ -420,6 +421,7 @@ int main(int argc, char **argv) {
                         c_cd(c);
                     }
                 }
+                parity_progress(__LINE__, "returned", "IPC child CUDA");
             }
             parity_progress(__LINE__, "send", "IPC status");
             if (write(c2p[1], &status, 1) != 1) {}

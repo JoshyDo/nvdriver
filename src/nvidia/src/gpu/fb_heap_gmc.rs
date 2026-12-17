@@ -248,6 +248,9 @@ impl PmaRegions {
     }
 
     /// Remove the CPU-RM's top carves from a matching single-region GSP reply.
+    /// If the client heap reaches into the carve (e.g. a bottom-placed internal
+    /// pool), keep the raw GSP bounds for UVM. In that case the region span and
+    /// `HEAP_SIZE` can differ: the latter reports capacity, not an address bound.
     pub fn patch_single_region_reply(&self, reply: &mut [u8], pma_total: u64, client_last: u64) {
         use crate::le;
 

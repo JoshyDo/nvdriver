@@ -123,7 +123,10 @@ fn rtx4090_total_is_stocks() {
 
 #[test]
 fn r580_rtx5070_ti_pma_total_matches_stock() {
-    use crate::gpu::ga10x_gsp::{parse_static_info, static_info, wr32, wr64};
+    use crate::gpu::ga10x_gsp::{
+        bar1_usable_and_pt_bytes, parse_static_info, plan_internal_vram_split, static_info, wr32,
+        wr64, InternalVramSpec,
+    };
 
     let mut reply = [0; static_info::BYTES];
     wr32(&mut reply, static_info::FB_REGIONS, 2).unwrap();
@@ -157,8 +160,35 @@ fn r580_rtx5070_ti_pma_total_matches_stock() {
     let mut expected = raw;
     wr64(&mut expected, 0x10, 0x3_ddfc_ffff).unwrap();
     let uncarved = raw;
-    pma.patch_single_region_reply(&mut raw, total, 0x3_e5f1_ffff);
+    // A 512 MiB BAR1 can fit the internal pool below the client heap.
+    let mib = 1 << 20;
+    let (bar1_usable, bar1_pt_bytes) =
+        bar1_usable_and_pt_bytes(512 * mib, 16 * 1024 * mib, true).unwrap();
+    let bottom = plan_internal_vram_split(InternalVramSpec {
+        heap_base: 0x30_0000,
+        heap_limit: 0x3_e5f1_ffff,
+        bar1_usable,
+        vram_limit_mb: 0,
+        gr_global_bytes: 55 * mib,
+        gr_global_max_align: 50 * mib,
+        gr_ctx_bytes: 2 * mib,
+        bar1_pt_bytes,
+        has_display: true,
+    })
+    .unwrap();
+    assert_eq!(bottom.client_base, bottom.int_top);
+    assert_eq!(bottom.client_last, 0x3_e5f1_ffff);
+    pma.patch_single_region_reply(&mut raw, total, bottom.client_last);
     assert_eq!(raw, uncarved);
+    let client_bytes = bottom.client_last - bottom.client_base + 1;
+    let mut fb_info = [0; 12];
+    wr32(&mut fb_info, 0, 1).unwrap();
+    wr32(&mut fb_info, 4, 0x09).unwrap();
+    crate::rmapi::gpu::patch_fb_info_v2_gsp_reply(&mut fb_info, 0, client_bytes.max(total), 0, 0);
+    let heap_kib = u64::from(crate::le::u32(&fb_info, 8));
+    assert_eq!(heap_kib, total / 1024);
+    assert!(heap_kib < pma.usable / 1024);
+
     pma.patch_single_region_reply(&mut raw, total, 0x3_d7df_ffff);
     assert_eq!(raw, expected);
 

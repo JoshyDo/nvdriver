@@ -3720,10 +3720,11 @@ impl Ga10xGsp {
             // attach arguments): 0, as for 615's GPU_PHYS_IO_ADDR
             io: 0,
             bdf,
-            console_mem_size: gsp_gmc::reserved_console_size(
-                info.console_fb_size,
-                info.primary_vga != 0,
-            ),
+            console_mem_size: if self.display_fused_off {
+                0
+            } else {
+                gsp_gmc::reserved_console_size(info.console_fb_size, info.primary_vga != 0)
+            },
             max_user_va: info.max_user_va,
             pci_config_mirror_base: mirror_base,
             pci_config_mirror_size: mirror_size,

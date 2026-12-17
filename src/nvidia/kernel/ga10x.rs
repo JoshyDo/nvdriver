@@ -1066,12 +1066,12 @@ impl Ga10xGpu {
     /// (gpu.c:2187, `NV_ASSERT_OK_OR_RETURN(gpuConstructUserRegisterAccessMap(pGpu))`); so does this: the error is
     /// returned to `boot_rm`, whose caller tears the GPU down. Zero is kept only for a successful zero-size reply.
     #[inline(never)]
-    fn user_register_access_map(&mut self) -> Result<u64, i32> {
+    fn user_register_access_map(&mut self, info: &fw::StaticInfo) -> Result<u64, i32> {
         const CMD: u32 = 0x2080_0a41;
         // R580 has two 4 KiB arrays; the GMC layout expands the compressed map.
         let len = if self.gmc() { 20492 } else { 8204 };
         match self
-            .scratch_subdev_control_status(CMD, len, |_| {})
+            .scratch_control_status(info.client, info.subdevice, CMD, len, |_| {})
             .map(|b| fw::rd32(b, 0).map(|n| u64::from(n).next_multiple_of(4)))
         {
             Ok(Ok(size)) => {
@@ -1111,8 +1111,19 @@ impl Ga10xGpu {
         len: usize,
         fill: impl FnOnce(&mut [u8]),
     ) -> Result<&[u8], SubdevCtrlErr> {
-        let h = RM_CONTROL_HEADER_BYTES;
         let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
+        self.scratch_control_status(client, subdev, cmd, len, fill)
+    }
+
+    fn scratch_control_status(
+        &mut self,
+        client: u32,
+        subdev: u32,
+        cmd: u32,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<&[u8], SubdevCtrlErr> {
+        let h = RM_CONTROL_HEADER_BYTES;
         let b = self
             .scratch(h + len)
             .map_err(|_| SubdevCtrlErr::Transport)?;
@@ -2037,6 +2048,13 @@ impl Ga10xGpu {
         let ga100 = self.boot_id().profile().is_some_and(|p| {
             p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Ampere && p.boot42_impl == 0
         });
+        let has_pma = info.pma != Default::default();
+        let r580_pma = has_pma && !self.gmc();
+        let r580_access_map = if r580_pma {
+            self.user_register_access_map(&info)?
+        } else {
+            0
+        };
         self.query_gr_buffer_info(&info)?;
         let arch = self.boot_id().arch_family();
         let v3 = arch.map(|f| f.mmu_format()) == Some(nv_rs_core::gpu::chip_arch::MmuFormat::Ver3);
@@ -2055,12 +2073,12 @@ impl Ga10xGpu {
         self.mem
             .init(self.pci, info, pci.bar[1], pci.bar_len[1], v3, &pool)?;
         self.mem.flush_mode = fw::SysmembarFlush::for_boot(self.boot_id());
-        if self.mem.info.pma != Default::default() {
-            self.mem.access_map = self.user_register_access_map()?;
-            if !self.gmc() {
-                self.mem.pma_extra_context =
-                    nv_rs_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE;
-            }
+        if r580_pma {
+            self.mem.access_map = r580_access_map;
+            self.mem.pma_extra_context =
+                nv_rs_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE;
+        } else if has_pma {
+            self.mem.access_map = self.user_register_access_map(&info)?;
         }
         // GA100 too: after the PCE-LCE update GSP-RM's stubbed mask decides its copy engines, as on stock
         self.mem.ce_class_db = ga100

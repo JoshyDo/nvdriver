@@ -49,6 +49,8 @@
 use crate::gpu::gsp_gmc::FbRegion;
 
 const MIB: u64 = 1 << 20;
+/// `memmgrGetMaxContextSize_GB202` adds 50 MiB on the default GSP client.
+pub const GB20X_CLIENT_CONTEXT_RESERVE: u64 = 50 * MIB;
 const PAGE_64K: u64 = 0x1_0000;
 /// `kgmmuGetMaxBigPageSize_GM107` -> `defaultBigPageSize` (AD10x, per-VA-space big pages off).
 const BIG_PAGE: u64 = 0x1_0000;
@@ -60,13 +62,13 @@ const fn round_up(x: u64, a: u64) -> u64 {
 /// `memmgrCalcReservedFbSpaceHal_GM107` for an AD10x GSP client on Linux: the CPU-RM reserved heap (fast + slow)
 /// for `usable` bytes of non-reserved video memory and a user register access map of `access_map` bytes
 /// (`pGpu->userRegisterAccessMapSize`, 0 when GSP-RM reports none), capped at half of `usable`.
-pub const fn reserved_heap(usable: u64, access_map: u64) -> u64 {
+pub const fn reserved_heap(usable: u64, access_map: u64, extra_context: u64) -> u64 {
     let fast = MIB; // circular buffer & fudge
     let small_pte = round_up(usable / 0x1000 * 8, 0x1000);
     let big_pte = round_up(usable / BIG_PAGE * 8, 0x1000);
     let userd = 2 * MIB;
     let runlist = 4096 * 8 * 7 * 2;
-    let max_context = 32 * MIB + 7 * MIB;
+    let max_context = 32 * MIB + 7 * MIB + extra_context;
     let uvm = MIB;
     let fault_buffers = 0;
     // the access map is added last, before the capping (`kgraphicsDoesUcodeSupportPrivAccessMap`: true on every GSP
@@ -82,10 +84,6 @@ pub const fn reserved_heap(usable: u64, access_map: u64) -> u64 {
     };
     // !bPreferSlowRegion: everything in the fast region, rounded to 64 KiB
     round_up(fast + slow, PAGE_64K)
-}
-
-fn size(r: &FbRegion) -> u64 {
-    r.limit.saturating_sub(r.base).saturating_add(1)
 }
 
 /// `GF100_BUS_INSTANCEBLOCK_SIZE`
@@ -161,7 +159,7 @@ pub const fn cpu_rm_reserved(display: bool, mmu_v3: bool) -> u64 {
 /// The numbers of GSP-RM's region table that `pmaGetTotalMemory` depends on: the size of the non-reserved regions
 /// (`fbUsableMemSize`), the last of them that is not protected (where the CPU-RM reserved memory goes) and the largest
 /// of the others that may hold the reserved heap (not protected). Kept instead of the total because the access map
-/// that the reserved heap includes is only known once GSP-RM answers controls. All zero: no region table (580).
+/// that the reserved heap includes is only known once GSP-RM answers controls. All zero: no usable region.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PmaRegions {
     pub usable: u64,
@@ -176,34 +174,32 @@ pub struct PmaRegions {
 impl PmaRegions {
     /// `None` without a usable region.
     pub fn of(regions: &[FbRegion]) -> Option<Self> {
-        // GSP-RM's region table: a sum past u64 is a table the RM never builds, not a panic in the kernel
-        let usable: u64 = regions
-            .iter()
-            .filter(|r| r.reserved == 0 && r.limit > r.base)
-            .map(size)
-            .try_fold(0u64, |acc, n| acc.checked_add(n))?;
-        if usable == 0 {
-            return None;
+        let mut pma = Self::default();
+        for r in regions {
+            pma.add_region(r.base, r.limit, r.reserved, r.protected)?;
         }
-        let holds = |r: &&FbRegion| r.reserved == 0 && !r.protected && r.limit > r.base;
-        let last = regions.iter().rposition(|r| holds(&r));
-        let largest_other = regions
-            .iter()
-            .enumerate()
-            .filter(|(i, r)| Some(*i) != last && holds(r))
-            .map(|(_, r)| size(r))
-            .max()
-            .unwrap_or(0);
-        let (last, last_top) = match last {
-            Some(i) => (size(&regions[i]), regions[i].limit.saturating_add(1)),
-            None => (0, 0),
-        };
-        Some(Self {
-            usable,
-            last,
-            last_top,
-            largest_other,
-        })
+        (pma.usable != 0).then_some(pma)
+    }
+
+    /// Accumulates a region in GSP-RM table order.
+    pub(crate) fn add_region(
+        &mut self,
+        base: u64,
+        limit: u64,
+        reserved: u64,
+        protected: bool,
+    ) -> Option<()> {
+        if reserved != 0 || limit <= base {
+            return Some(());
+        }
+        let size = (limit - base).checked_add(1)?;
+        self.usable = self.usable.checked_add(size)?;
+        if !protected {
+            self.largest_other = self.largest_other.max(self.last);
+            self.last = size;
+            self.last_top = limit.saturating_add(1);
+        }
+        Some(())
     }
 
     /// What `memmgrInitReservedMemory_GM107` takes off the top of the last usable region for `reserved` bytes of
@@ -226,7 +222,7 @@ impl PmaRegions {
     /// region and `fbUsableMemSize`; then the reserved heap, sized for what is left, which `memmgrCalcReservedFbSpace`
     /// books on the fastest non-reserved, non-protected region that holds it (so it is carved whenever the largest
     /// such region does); nothing is carved when none does. 0 without a region table.
-    pub const fn total(&self, access_map: u64, cpu_rm_reserved: u64) -> u64 {
+    pub const fn total(&self, access_map: u64, cpu_rm_reserved: u64, extra_context: u64) -> u64 {
         if self.usable == 0 {
             return 0;
         }
@@ -242,12 +238,36 @@ impl PmaRegions {
         } else {
             self.largest_other
         };
-        let reserve = reserved_heap(usable, access_map);
+        let reserve = reserved_heap(usable, access_map, extra_context);
         if largest >= reserve {
             // `largest` (`last - carve`) can be up to a page above `usable` (the carve comes off it page rounded)
             usable.saturating_sub(reserve)
         } else {
             usable
+        }
+    }
+
+    /// Remove the CPU-RM's top carves from a matching single-region GSP reply.
+    pub fn patch_single_region_reply(&self, reply: &mut [u8], pma_total: u64) {
+        use crate::le;
+
+        // shortcut: the aggregate does not identify which region to carve on multi-region boards.
+        if reply.len() != 0x388
+            || le::u32(reply, 0) != 1
+            || le::u64(reply, 0x18) != 0
+            || reply[0x26] != 0
+            || self.usable != self.last
+            || pma_total == 0
+            || pma_total >= self.usable
+        {
+            return;
+        }
+        let base = le::u64(reply, 8);
+        let limit = le::u64(reply, 0x10);
+        if limit.checked_add(1) == Some(self.last_top)
+            && self.last_top.checked_sub(base) == Some(self.usable)
+        {
+            le::set::u64(reply, 0x10, limit - (self.usable - pma_total));
         }
     }
 }

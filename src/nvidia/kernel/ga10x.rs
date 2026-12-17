@@ -1068,9 +1068,10 @@ impl Ga10xGpu {
     #[inline(never)]
     fn user_register_access_map(&mut self) -> Result<u64, i32> {
         const CMD: u32 = 0x2080_0a41;
-        const LEN: usize = 20492;
+        // R580 has two 4 KiB arrays; the GMC layout expands the compressed map.
+        let len = if self.gmc() { 20492 } else { 8204 };
         match self
-            .scratch_subdev_control_status(CMD, LEN, |_| {})
+            .scratch_subdev_control_status(CMD, len, |_| {})
             .map(|b| fw::rd32(b, 0).map(|n| u64::from(n).next_multiple_of(4)))
         {
             Ok(Ok(size)) => {
@@ -1677,7 +1678,10 @@ impl Ga10xGpu {
             return Err(EIO);
         }
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        let s = fw::parse_static_info(&b[..fw::static_info::BYTES]).map_err(|_| EIO)?;
+        let mut s = fw::parse_static_info(&b[..fw::static_info::BYTES]).map_err(|_| EIO)?;
+        if !self.is_gb20x() {
+            s.pma = Default::default();
+        }
         ga10x_gsp::note(
             self.pci,
             b"static info: FB length, heap base, limit, BAR1 root\0",
@@ -2053,6 +2057,10 @@ impl Ga10xGpu {
         self.mem.flush_mode = fw::SysmembarFlush::for_boot(self.boot_id());
         if self.mem.info.pma != Default::default() {
             self.mem.access_map = self.user_register_access_map()?;
+            if !self.gmc() {
+                self.mem.pma_extra_context =
+                    nv_rs_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE;
+            }
         }
         // GA100 too: after the PCE-LCE update GSP-RM's stubbed mask decides its copy engines, as on stock
         self.mem.ce_class_db = ga100
@@ -2075,7 +2083,7 @@ impl Ga10xGpu {
         if self.mem.pma_total() != 0 {
             ga10x_gsp::note(
                 self.pci,
-                b"heap split: stock CPU-RM heap size (GMCAPI release)\0",
+                b"heap split: stock CPU-RM heap size\0",
                 self.mem.pma_total(),
                 0,
                 0,

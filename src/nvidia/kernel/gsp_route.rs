@@ -3215,6 +3215,17 @@ pub(crate) fn pre(
             wr(top, 28, st);
             return Some(0);
         }
+    } else if copied_back
+        && cmd == nv_rs_core::rmapi::ctrl_ext3::CMD_FB_1320
+        && m.class == 0x2080
+        && !g.gmc()
+        && g.is_gb20x()
+        && g.mem.vram_limit_bytes == 0
+    {
+        g.mem
+            .info
+            .pma
+            .patch_single_region_reply(params, g.mem.pma_total());
     } else if cmd == 0x0080_1307 && params.len() >= 3 {
         patch_fb_caps_gsp(params);
     } else if mirror_hwmon
@@ -4007,7 +4018,7 @@ fn patch_fb_info_v2_heap(
         (0, 0)
     };
     // HEAP_SIZE: the stock CPU-RM's PMA total for GSP-RM's region table (CUDA's total memory) where the boot decoded
-    // one (615: `Ga10xMem::pma_total`; 0 otherwise). The kernel-side pool counts as in use, as the stock RM's own
+    // a modeled region table. The kernel-side pool counts as in use, as the stock RM's own
     // PMA allocations do: HEAP_FREE stays what the client allocator can still hand out. A VRAM limit (`vram_limit_mb`)
     // caps it as it caps RAM_SIZE and the client region.
     let pma_total = match g.mem.vram_limit_bytes {

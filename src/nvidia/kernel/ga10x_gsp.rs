@@ -1664,7 +1664,7 @@ impl Ga10xGsp {
         // before GSP-RM reports the user register access map: the stock heap size without it and without the CPU-RM
         // reserved memory
         self.note(b"provenance v2 limits (attempt, pma bytes, max user va, split vas)\0",
-                  id, info.pma.total(0, 0), pci.max_user_va, u64::from(info.split_vas));
+                  id, info.pma.total(0, 0, 0), pci.max_user_va, u64::from(info.split_vas));
     }
 
     #[inline(never)]
@@ -3720,6 +3720,10 @@ impl Ga10xGsp {
             // attach arguments): 0, as for 615's GPU_PHYS_IO_ADDR
             io: 0,
             bdf,
+            console_mem_size: gsp_gmc::reserved_console_size(
+                info.console_fb_size,
+                info.primary_vga != 0,
+            ),
             max_user_va: info.max_user_va,
             pci_config_mirror_base: mirror_base,
             pci_config_mirror_size: mirror_size,

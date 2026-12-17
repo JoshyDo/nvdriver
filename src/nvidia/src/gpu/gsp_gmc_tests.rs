@@ -838,7 +838,7 @@ fn static_info_for_ga10x_matches_the_580_parser() {
     // the 615 path adds the stock CPU-RM heap size of the region table, which the 580 parser does not know
     want.pma = crate::gpu::fb_heap_gmc::PmaRegions::of(&s.fb_regions[..s.num_fb_regions as usize])
         .unwrap();
-    assert_ne!(want.pma.total(0, 0), 0);
+    assert_ne!(want.pma.total(0, 0, 0), 0);
     assert_eq!(static_info_for_ga10x(&s), Some(want));
     assert_eq!(want.heap_base, 0x2_0000_0000);
     // the 580 layout: bIsMobile 0x674 (kgspInitRm reads +0x674 into PDB_PROP_GPU_IS_MOBILE)

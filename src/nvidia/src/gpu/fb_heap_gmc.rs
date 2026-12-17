@@ -248,7 +248,7 @@ impl PmaRegions {
     }
 
     /// Remove the CPU-RM's top carves from a matching single-region GSP reply.
-    pub fn patch_single_region_reply(&self, reply: &mut [u8], pma_total: u64) {
+    pub fn patch_single_region_reply(&self, reply: &mut [u8], pma_total: u64, client_last: u64) {
         use crate::le;
 
         // shortcut: the aggregate does not identify which region to carve on multi-region boards.
@@ -267,7 +267,11 @@ impl PmaRegions {
         if limit.checked_add(1) == Some(self.last_top)
             && self.last_top.checked_sub(base) == Some(self.usable)
         {
-            le::set::u64(reply, 0x10, limit - (self.usable - pma_total));
+            let carved_limit = limit - (self.usable - pma_total);
+            // UVM uses this bound for addresses the client allocator can return.
+            if client_last <= carved_limit {
+                le::set::u64(reply, 0x10, carved_limit);
+            }
         }
     }
 }

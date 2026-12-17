@@ -156,7 +156,10 @@ fn r580_rtx5070_ti_pma_total_matches_stock() {
     raw[0x24..=0x25].fill(1);
     let mut expected = raw;
     wr64(&mut expected, 0x10, 0x3_ddfc_ffff).unwrap();
-    pma.patch_single_region_reply(&mut raw, total);
+    let uncarved = raw;
+    pma.patch_single_region_reply(&mut raw, total, 0x3_e5f1_ffff);
+    assert_eq!(raw, uncarved);
+    pma.patch_single_region_reply(&mut raw, total, 0x3_d7df_ffff);
     assert_eq!(raw, expected);
 
     for (offset, value) in [(0, 2), (8, 1), (0x18, 1), (0x26, 1)] {
@@ -164,7 +167,7 @@ fn r580_rtx5070_ti_pma_total_matches_stock() {
         wr64(&mut unrelated, 0x10, 0x3_e5f1_ffff).unwrap();
         unrelated[offset] = value;
         let unmodified = unrelated;
-        pma.patch_single_region_reply(&mut unrelated, total);
+        pma.patch_single_region_reply(&mut unrelated, total, 0x3_d7df_ffff);
         assert_eq!(unrelated, unmodified);
     }
 }

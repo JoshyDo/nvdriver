@@ -3225,7 +3225,7 @@ pub(crate) fn pre(
         g.mem
             .info
             .pma
-            .patch_single_region_reply(params, g.mem.pma_total());
+            .patch_single_region_reply(params, g.mem.pma_total(), g.mem.client_last);
     } else if cmd == 0x0080_1307 && params.len() >= 3 {
         patch_fb_caps_gsp(params);
     } else if mirror_hwmon

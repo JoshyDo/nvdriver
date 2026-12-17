@@ -666,8 +666,11 @@ int main(void)
     CHECK(control(fd, client, hbin, 0x20801701, words, 16, &status) == 0 && status == 0x56 && words[0] == 0xa5a5a5a5);
     CHECK(control(fd, client, hsub, 0x20801701, words, 12, &status) == 0 && status == 0x1f);
     /* Priority 2B information controls. */
+    /* TESLA_GRID_VWS_CAPABILITY is false for the unbranded EDU fixture. */
     memset(block, 0, 564); block[0] = 1; block[4] = 0x11;
-    CHECK(control(fd, client, hsub, 0x20800102, block, 564, &status) == 0 && status == 0 && block[8] == 1);
+    memset(block + 8, 0xa5, 4);
+    CHECK(control(fd, client, hsub, 0x20800102, block, 564, &status) == 0 && status == 0 &&
+          block[8] == 0 && block[9] == 0 && block[10] == 0 && block[11] == 0);
     memset(block, 0, 420); block[0] = 1; block[4] = 0;
     CHECK(control(fd, client, hsub, 0x20801823, block, 420, &status) == 0 && status == 0 && block[8] == 3);
     CHECK(graphics_caps_match(fd, client, hdev, hsub));

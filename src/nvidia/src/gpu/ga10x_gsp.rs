@@ -654,6 +654,30 @@ impl VfTlbInvalidate {
     }
 }
 
+/// GB20x PF: sysmembar, dirty writeback, then invalidate clean sysmem lines.
+/// The request read starts each operation. Stock memdescFlushGpuCaches ignores
+/// operation status, including a timeout, but attachment loss ends MMIO.
+pub fn gb20x_evict_sysmem(
+    mut read: impl FnMut(u32) -> Option<u32>,
+    mut expired: impl FnMut() -> bool,
+) {
+    for request in [0x10_f800, 0x10_f810, 0xb8_0f10] {
+        let Some(start) = read(request) else { return };
+        let mut last = false;
+        loop {
+            let Some(done) = read(request + 4) else {
+                return;
+            };
+            // A newer completion also finishes our token, including across wrap.
+            if done >> 31 == 0 || (start.wrapping_sub(done) & 0x7fff_ffff) > 140 || last {
+                break;
+            }
+            last = expired();
+            core::hint::spin_loop();
+        }
+    }
+}
+
 /// `NV_UFLUSH_FB_FLUSH`: writing 1 starts an FB flush, which is busy while bits 1:0 are set.
 pub const UFLUSH_FB_FLUSH: u32 = 0x7_0000;
 const FB_FLUSH_BUSY: u32 = 0b11;
@@ -3875,6 +3899,31 @@ mod tests {
             || now.set(now.get() + 1000),
         );
         (done, reads.get(), now.get() - 1_000_000)
+    }
+
+    #[test]
+    fn gb20x_evict_sysmem_token_order() {
+        let mut reads = [
+            (0x10_f800, 0),
+            (0x10_f804, 0xffff_ff74), // 140 behind, still pending
+            (0x10_f804, 0xffff_ff73), // 141 behind
+            (0x10_f810, 0x7fff_ffff),
+            (0x10_f814, 0x8000_0000), // newer token after wrap
+            (0xb8_0f10, 7),
+            (0xb8_0f14, 0x8000_0007),
+            (0xb8_0f14, 7), // final sample after timeout
+        ]
+        .into_iter();
+        let mut timeouts = [false, true].into_iter();
+        gb20x_evict_sysmem(
+            |reg| {
+                let (expected, value) = reads.next().unwrap();
+                assert_eq!(reg, expected);
+                Some(value)
+            },
+            || timeouts.next().unwrap(),
+        );
+        assert_eq!((reads.len(), timeouts.len()), (0, 0));
     }
 
     #[test]

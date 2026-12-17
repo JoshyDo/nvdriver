@@ -197,8 +197,8 @@ const GMC_RX_STALL_RETRIES: u8 = 8;
 /// 100 us apart, before the transport is stopped. A read that keeps failing then costs well under a millisecond
 /// under the RM lock instead of the poll deadline (stock does not retry it at all).
 const GMC_HEAD_READ_RETRIES: u32 = 3;
-/// `GPU_TIMEOUT_DEFAULT` for the falcon waits.
-const GPU_TIMEOUT_US: u64 = 4_000_000;
+/// `GPU_TIMEOUT_DEFAULT` on bare-metal graphics GPUs.
+pub(crate) const GPU_TIMEOUT_US: u64 = 4_000_000;
 /// `kgspRecvPoll` without a slow RPC: 1.5 times the default timeout (`gpuRpcConditionWait` in `GSP_SUSPEND`).
 const RPC_POLL_TIMEOUT_US: u64 = GPU_TIMEOUT_US + GPU_TIMEOUT_US / 2;
 /// `NV_ERR_TIMEOUT`

@@ -661,15 +661,15 @@ pub fn gb20x_evict_sysmem(
     mut read: impl FnMut(u32) -> Option<u32>,
     mut expired: impl FnMut() -> bool,
 ) {
-    for request in [0x10_f800, 0x10_f810, 0xb8_0f10] {
+    let mut read = |reg| read(reg).filter(|&value| value != u32::MAX);
+    for request in [XAL_UFLUSH_FB_FLUSH, 0x10_f810, 0xb8_0f10] {
         let Some(start) = read(request) else { return };
         let mut last = false;
         loop {
             let Some(done) = read(request + 4) else {
                 return;
             };
-            // A newer completion also finishes our token, including across wrap.
-            if done >> 31 == 0 || (start.wrapping_sub(done) & 0x7fff_ffff) > 140 || last {
+            if xal_uflush_completed(start, done) || last {
                 break;
             }
             last = expired();
@@ -3899,6 +3899,18 @@ mod tests {
             || now.set(now.get() + 1000),
         );
         (done, reads.get(), now.get() - 1_000_000)
+    }
+
+    #[test]
+    fn gb20x_evict_sysmem_stops_on_bus_loss() {
+        for start in [u32::MAX, 201] {
+            let mut reads = [start, u32::MAX].into_iter();
+            gb20x_evict_sysmem(
+                |_| Some(reads.next().unwrap()),
+                || panic!("polled after bus loss"),
+            );
+            assert_eq!(reads.len(), usize::from(start == u32::MAX));
+        }
     }
 
     #[test]

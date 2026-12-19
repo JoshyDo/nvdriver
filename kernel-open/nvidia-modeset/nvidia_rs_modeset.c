@@ -2762,6 +2762,13 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		mutex_unlock(&nv_rs_kms_open_lock);
 		return -ENOMEM;
 	}
+	dev->remove_retention = kzalloc(sizeof(*dev->remove_retention), GFP_KERNEL);
+	if (!dev->remove_retention) {
+		kfree(dev->session_retention);
+		kfree(dev);
+		mutex_unlock(&nv_rs_kms_open_lock);
+		return -ENOMEM;
+	}
 
 	INIT_LIST_HEAD(&dev->closing_link);
 	mutex_init(&dev->conn_probe_lock);
@@ -2810,7 +2817,8 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				kms_unmap_disp_bar0(dev);
 				ida_destroy(&dev->fb_slot_ida);
 				mutex_destroy(&dev->scanout_bind_lock);
-	mutex_destroy(&dev->commit_lock);
+				mutex_destroy(&dev->commit_lock);
+				kfree(dev->remove_retention);
 				kfree(dev->session_retention);
 				kfree(dev);
 				kms_creating_drop();
@@ -3252,11 +3260,6 @@ static void kms_release_detached_sysmem_dma(struct nv_rs_kms_device *dev)
 	mutex_unlock(&nv_rs_kms_lock);
 }
 
-static void *kms_alloc_remove_retention(void)
-{
-	return kzalloc(sizeof(struct nv_rs_kms_retained_session), GFP_KERNEL);
-}
-
 static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 					   bool release_vram_entries)
 {
@@ -3669,10 +3672,12 @@ static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 			if (has_unconfirmed) {
 				struct nv_rs_kms_retained_session *ret = dev->session_retention;
 
-				dev->session_retention = NULL;
 				if (!ret && release_vram_entries) {
 					ret = dev->remove_retention;
-					dev->remove_retention = NULL;
+					if (ret)
+						dev->remove_retention = NULL;
+				} else if (ret) {
+					dev->session_retention = NULL;
 				}
 				pr_warn("nvidia_rs_modeset: root RM FREE failed for client 0x%x; retaining channel DMA and unquiesced DSC mask 0x%x\n",
 					effective_client, unquiesced_mask);
@@ -3703,6 +3708,12 @@ static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 					mutex_lock(&nv_rs_kms_lock);
 					list_add_tail(&ret->link, &nv_rs_retained_session_list);
 					mutex_unlock(&nv_rs_kms_lock);
+				} else if (!list_empty(&retained_mem)) {
+					/* No retention owner available: return entries to the
+					 * device list rather than dropping them off-list. */
+					spin_lock_irqsave(&dev->retained_mem_lock, flags);
+					list_splice_init(&retained_mem, &dev->retained_mem_list);
+					spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
 				}
 			}
 			dev->dsc_teardown_sink_mask = 0U;
@@ -3719,12 +3730,6 @@ static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 			dev->session_retention = NULL;
 			kfree(dev->remove_retention);
 			dev->remove_retention = NULL;
-		} else if (dev->unconfirmed_client_on_remove != 0U &&
-			   !dev->remove_retention) {
-			/* Preallocate a retention record for final close in case
-			 * surviving GEM objects park sysmem_dma_sgt entries after
-			 * synchronous removal failed to confirm the RM client free. */
-			dev->remove_retention = kms_alloc_remove_retention();
 		}
 	}
 	if (!release_vram_entries) {
@@ -12646,9 +12651,11 @@ static long nv_rs_modeset_set_dpy_attribute(struct nv_rs_modeset_file *f,
 			return -EINVAL;
 	}
 	if (req.attr == 29u) {
-		/* NV_KMS_DPY_ATTRIBUTE_DPMS (29): hold owner_lock across authorization,
-		 * hardware power control, and readable-state update (lock order:
-		 * nv_rs_modeset_owner_lock -> f->lock -> nv_rs_kms_lock). */
+		/* NV_KMS_DPY_ATTRIBUTE_DPMS (29): authorize under owner_lock + f->lock
+		 * and take a kms_dev reference, then release f->lock and owner_lock
+		 * before taking commit_lock.  This avoids a lock inversion against
+		 * kms_teardown_gpu_display() -> commit_lock -> cancel_delayed_work_sync(vblank)
+		 * -> nv_rs_modeset_signal_unicast_file() -> f->lock on a unicast-event fd. */
 		struct nv_rs_kms_device *kms_dev = NULL;
 		struct nv_rs_kms_device_slot *dev_slot;
 		bool authorized = false;
@@ -12661,20 +12668,16 @@ static long nv_rs_modeset_set_dpy_attribute(struct nv_rs_modeset_file *f,
 		     nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev_slot->rm_device_id, 2u) ||
 		     nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev_slot->rm_device_id, 3u))) {
 			authorized = true;
-			kms_dev = dev_slot->kms_dev;
+			kms_dev = kms_dev_get(dev_slot->kms_dev);
 		}
-		if (!authorized) {
-			mutex_unlock(&f->lock);
-			mutex_unlock(&nv_rs_modeset_owner_lock);
+		mutex_unlock(&f->lock);
+		mutex_unlock(&nv_rs_modeset_owner_lock);
+		if (!authorized)
 			return -EPERM;
-		}
-		if (!kms_dev) {
-			mutex_unlock(&f->lock);
-			mutex_unlock(&nv_rs_modeset_owner_lock);
+		if (!kms_dev)
 			return -ENODEV;
-		}
 		/* Serialize DPMS ON/OFF + cancellation with kms_hw_commit_head()
-		 * pending power-off cleanups (lock order: owner -> f->lock -> commit_lock -> kms_lock). */
+		 * pending power-off cleanups (lock order: commit_lock -> kms_lock). */
 		mutex_lock(&kms_dev->commit_lock);
 		/* Explicit DPMS on a DP sink is not SET_MONITOR_POWER and this
 		 * driver does not yet apply DPLib D0/D3. Leave the attribute and
@@ -12691,11 +12694,10 @@ static long nv_rs_modeset_set_dpy_attribute(struct nv_rs_modeset_file *f,
 			}
 		}
 		mutex_unlock(&kms_dev->commit_lock);
-		mutex_unlock(&f->lock);
-		if (rc) {
-			mutex_unlock(&nv_rs_modeset_owner_lock);
+		kms_close_device(kms_dev);
+		if (rc)
 			return rc;
-		}
+		mutex_lock(&nv_rs_modeset_owner_lock);
 		(void)nv_rs_nvkms_dpy_attr_set(rm_dev_id, req.dpy_id, 29u, req.value);
 		mutex_unlock(&nv_rs_modeset_owner_lock);
 		if (copy_to_user((u8 __user *)(uintptr_t)p->address + 24u, &zero, sizeof(zero)))

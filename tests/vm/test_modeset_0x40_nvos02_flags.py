@@ -204,6 +204,7 @@ struct nv_rs_kms_device {
     spinlock_t retained_mem_lock;
     struct list_head retained_mem_list;
     u64 bar1_revoke_epoch;
+    bool client_freed_on_remove;
     struct ida fb_slot_ida;
 };
 

@@ -2245,8 +2245,15 @@ CLOSE_CHANNEL_FIELDS = r"""
 
 
 def close_device(source):
+    # The teardown first: `kms_put_device_locked` (and master's `kms_close_device` through it)
+    # call it, and the harnesses that record channel detaches emit their push-buffer mock before
+    # this string so the teardown's detach calls bind to it, not to close_dependencies' abort macro.
     signature = "static void kms_put_device_locked(struct nv_rs_kms_device *dev)\n{"
-    return extract_function(source, signature) + "\n" + extract_function(source, "static void kms_close_device(")
+    return (
+        extract_function(source, "static void kms_teardown_display_hw_locked(")
+        + "\n" + extract_function(source, signature)
+        + "\n" + extract_function(source, "static void kms_close_device(")
+    )
 
 
 def close_dependencies(source):
@@ -2286,9 +2293,6 @@ static void kms_detach_mem_list_gpu_locked(struct nv_rs_kms_device *dev) {
 static void kms_release_detached_sysmem_dma(struct nv_rs_kms_device *dev) {
     (void)dev;
 }
-static void *kms_alloc_remove_retention(void) {
-    return calloc(1, sizeof(struct nv_rs_kms_retained_session));
-}
 static u32 released_client;
 static void nv_rs_modeset_dma_release_client(u32 gpu, u32 client) {
     assert(gpu == 0x10U);
@@ -2298,7 +2302,6 @@ static void nv_rs_modeset_dma_release_client(u32 gpu, u32 client) {
         extract_function(source, "static void kms_dma_release("),
         extract_function(source, "static void kms_retained_session_release("),
         extract_function(source, "static void kms_retire_retained_sessions("),
-        extract_function(source, "static void kms_teardown_display_hw_locked("),
     ))
 
 
@@ -3496,12 +3499,12 @@ int main(void) {{
         close_fn = close_device(source)
         set_dpy_attr_fn = extract_function(source, "static long nv_rs_modeset_set_dpy_attribute(")
         # the removal table and the in-creation mark kms_open_device consults (nv_rs_ms_cb_remove sets them), up to
-        # kms_gpu_removing_locked: kms_dev_removing_locked after it has no caller here (-Wunused-function)
+        # kms_set_gpu_removing: the extracted kms_dev_get consults kms_dev_removing_locked, so it stays with the table
         removal_state = extract_block(
             source,
             "static u32 nv_rs_kms_removing_gpus[NV_RS_KMS_MAX_GPUS];",
-            "static bool kms_dev_removing_locked(",
-        ).removesuffix("static bool kms_dev_removing_locked(")
+            "static void kms_set_gpu_removing(",
+        ).removesuffix("static void kms_set_gpu_removing(")
         harness = f"""
 #include <assert.h>
 #include <errno.h>
@@ -3842,6 +3845,7 @@ static u32 nv_rs_modeset_gsp_detach_pushbuf(u32 gpu, u32 client, u32 cls, u32 he
 }}
 {close_fn}
 {open_fn}
+{extract_function(source, "static struct nv_rs_kms_device *kms_dev_get(")}
 {set_dpy_attr_fn}
 
 static void *closer_thread(void *arg) {{

@@ -2237,7 +2237,7 @@ CLOSE_CHANNEL_FIELDS = r"""
     void __iomem *disp_bar0, *disp_fe;
     struct nv_rs_modeset_dma_buf core_pb, notify_pb, win_pb[NV_RS_KMS_MAX_HEADS];
     u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
-    bool rm_disp_ready, core_ch_ready;
+    bool rm_disp_ready, core_ch_ready, client_freed_on_remove;
     bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
 """
 
@@ -2278,6 +2278,12 @@ static void list_splice_init(struct list_head *from, struct list_head *to) {
 static void kms_release_retained_mem_list(struct list_head *list) {
     assert(list_empty(list));
 }
+static void kms_detach_mem_list_gpu_locked(struct nv_rs_kms_device *dev) {
+    (void)dev;
+}
+static void kms_release_detached_sysmem_dma(struct nv_rs_kms_device *dev) {
+    (void)dev;
+}
 static u32 released_client;
 static void nv_rs_modeset_dma_release_client(u32 gpu, u32 client) {
     assert(gpu == 0x10U);
@@ -2287,6 +2293,7 @@ static void nv_rs_modeset_dma_release_client(u32 gpu, u32 client) {
         extract_function(source, "static void kms_dma_release("),
         extract_function(source, "static void kms_retained_session_release("),
         extract_function(source, "static void kms_retire_retained_sessions("),
+        extract_function(source, "static void kms_teardown_display_hw_locked("),
     ))
 
 

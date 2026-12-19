@@ -177,6 +177,35 @@ paths. Kernel release strings (`running_kernel`, `target_kernel` and
 hostname or other identifying build label. Review these fields and the rest
 of the report before sharing.
 
+#### Pop!\_OS / `linux-system76` graphics modes
+
+On systems managed by `system76-power`, **integrated** graphics mode can
+remove the NVIDIA dGPU from the PCI bus entirely. An empty
+`pci.nvidia_functions` list and no ownership warning in the preflight report
+then mean there is no visible NVIDIA device to test, not that replacement is
+safe.
+
+Choose a mode that exposes the dGPU, such as `hybrid`, and reboot before
+checking again:
+
+```sh
+sudo system76-power graphics hybrid
+sudo reboot
+```
+
+Mode changes rebuild the initramfs and require a reboot; they are not a hot
+switch. After reboot, use `lspci -nnk` and rerun the preflight. In hybrid
+mode, if the stock driver owns the GPU, the expected warning is
+`Stock NVIDIA owns PCI functions; assess active desktop/workloads before replacement`.
+Do not replace an active driver without planning for loss of the desktop and
+a recovery path. PCI visibility alone does not establish driver compatibility.
+
+`/etc/modprobe.d/system76-power.conf` is generated and rewritten on graphics
+mode changes. Do not edit it or add your own stock NVIDIA options or
+blacklist lines there; let `system76-power` manage it. In integrated mode its
+`alias ... off` entries can make stock `modprobe nvidia*` requests resolve to
+`off`, which is easy to misread. These aliases do not apply to `nvidia_rs`.
+
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
 
 If you want to verify the build first without loading anything on your host:

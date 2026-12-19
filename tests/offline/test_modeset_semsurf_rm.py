@@ -104,7 +104,7 @@ static void *kzalloc(size_t sz, int gfp) { (void)gfp; live_allocs++; return call
 static void kfree(void *p) { if (p) { live_allocs--; free(p); } }
 static void kvfree(void *p) { free(p); }
 
-struct nv_rs_kms_device { int dummy; };
+struct nv_rs_kms_device { u32 h_client; };
 struct nv_rs_rm_kernel_cb_ex {
     void (*func)(void *arg, void *data, u32 h_event, u32 data_val, u32 status);
     void *arg;
@@ -189,7 +189,7 @@ static void test_cb(void *ctx) { cb_fired++; cb_ctx_seen = ctx; }
 
 int main(void)
 {
-    struct nv_rs_kms_device dev = { 0 };
+    struct nv_rs_kms_device dev = { .h_client = 0xc1d00001U };
     struct nv_rs_kms_semsurf *ss = kzalloc(sizeof(*ss), GFP_KERNEL);
     ss->values = calloc(4, sizeof(u64));
     ss->count = 4;

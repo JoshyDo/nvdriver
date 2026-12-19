@@ -1044,7 +1044,10 @@ struct nv_rs_kms_device {
 	struct list_head retained_mem_list;
 	struct nv_rs_modeset_dma_buf notify_pb;
 	u64 bar1_revoke_epoch;
+	bool gpu_removed;
 	bool client_freed_on_remove;
+	u32 unconfirmed_client_on_remove;
+	struct nv_rs_kms_retained_session *remove_retention;
 	struct ida fb_slot_ida;
 	struct mutex scanout_bind_lock;
 	/* Serializes hardware head commits per GPU so a slow commit / Core wait
@@ -3249,6 +3252,11 @@ static void kms_release_detached_sysmem_dma(struct nv_rs_kms_device *dev)
 	mutex_unlock(&nv_rs_kms_lock);
 }
 
+static void *kms_alloc_remove_retention(void)
+{
+	return kzalloc(sizeof(struct nv_rs_kms_retained_session), GFP_KERNEL);
+}
+
 static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 					   bool release_vram_entries)
 {
@@ -3393,13 +3401,20 @@ static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 	nv_rs_irq_stats_dump();
 
 	if (dev->disp_fe) {
-		iounmap(dev->disp_fe);
+		void __iomem *fe_io;
+
+		mutex_lock(&nv_rs_kms_lock);
+		fe_io = dev->disp_fe;
 		dev->disp_fe = NULL;
+		mutex_unlock(&nv_rs_kms_lock);
+		if (fe_io)
+			iounmap(fe_io);
 	}
 	{
 		u32 unquiesced_mask = 0U;
 		u32 h_client = dev->h_client;
-		bool root_freed = true;
+		bool root_freed = (dev->unconfirmed_client_on_remove == 0U);
+		u32 effective_client = h_client ? h_client : dev->unconfirmed_client_on_remove;
 
 		if (h_client != 0U) {
 			u32 pending_mask, pwr_off_mask;
@@ -3424,9 +3439,17 @@ static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 					dev->heads[i].hw_dsc_enabled = false;
 				}
 			}
-			if (dev->disp_bar0) {
-				iounmap(dev->disp_bar0);
+			{
+				void __iomem *bar0_io;
+
+				mutex_lock(&nv_rs_kms_lock);
+				bar0_io = dev->disp_bar0;
 				dev->disp_bar0 = NULL;
+				if (!release_vram_entries)
+					dev->gpu_removed = true;
+				mutex_unlock(&nv_rs_kms_lock);
+				if (bar0_io)
+					iounmap(bar0_io);
 			}
 			/* Unbind every display channel from its push buffer while both the
 			 * channel and the display instance memory it reads still exist, then
@@ -3541,17 +3564,44 @@ static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 					      root_st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */);
 				if (root_freed) {
 					unquiesced_mask = 0U;
+					dev->unconfirmed_client_on_remove = 0U;
 					if (!release_vram_entries)
 						dev->client_freed_on_remove = true;
+				} else if (!release_vram_entries) {
+					/* Remember the unconfirmed RM client handle so final
+					 * kms_close_device() never mistakes a cleared h_client
+					 * for a confirmed client free when surviving GEM objects
+					 * park their sysmem_dma_sgt entries on retained_mem_list. */
+					dev->unconfirmed_client_on_remove = h_client;
 				}
 				client_freed = root_freed;
 				client_h = h_client;
 			}
 			dev->h_client = 0;
 			dev->hw_channels_ready = false;
-		} else if (dev->disp_bar0) {
-			iounmap(dev->disp_bar0);
+		} else {
+			void __iomem *bar0_io;
+
+			mutex_lock(&nv_rs_kms_lock);
+			bar0_io = dev->disp_bar0;
 			dev->disp_bar0 = NULL;
+			dev->hw_channels_ready = false;
+			if (!release_vram_entries)
+				dev->gpu_removed = true;
+			mutex_unlock(&nv_rs_kms_lock);
+			if (bar0_io)
+				iounmap(bar0_io);
+			if (effective_client != 0U && release_vram_entries) {
+				/* Final close after synchronous GPU-remove whose client free
+				 * was unconfirmed: re-check RM (or firmware stop verdict) before
+				 * deciding whether surviving retained_mem_list entries may unmap. */
+				u32 st = kms_rm_free_status(effective_client, 0, effective_client);
+
+				root_freed = (st == 0U ||
+					      st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */);
+				if (root_freed)
+					dev->unconfirmed_client_on_remove = 0U;
+			}
 		}
 		/* Already-quiesced displays remain eligible for successor adoption; any
 		 * displays still unquiesced after a failed root FREE stay gated until RM
@@ -3560,15 +3610,25 @@ static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 		kms_retire_retained_sessions(dev->gpu_id, true);
 		if (root_freed) {
 			LIST_HEAD(retained_mem);
+			struct nv_rs_modeset_dma_buf crc_to_free[NV_RS_KMS_MAX_HEADS];
 			unsigned long flags;
+
+			memset(crc_to_free, 0, sizeof(crc_to_free));
+			mutex_lock(&nv_rs_kms_lock);
+			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+				dev->heads[i].crc_notifier_ready = false;
+				dev->heads[i].crc_notifier_ctxdma = 0;
+				crc_to_free[i] = dev->heads[i].crc_notifier_buf;
+				memset(&dev->heads[i].crc_notifier_buf, 0,
+				       sizeof(dev->heads[i].crc_notifier_buf));
+			}
+			mutex_unlock(&nv_rs_kms_lock);
 
 			if (dev->core_pb.os_handle)
 				nv_rs_modeset_dma_free(&dev->core_pb);
 			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-				dev->heads[i].crc_notifier_ready = false;
-				dev->heads[i].crc_notifier_ctxdma = 0;
-				if (dev->heads[i].crc_notifier_buf.os_handle)
-					nv_rs_modeset_dma_free(&dev->heads[i].crc_notifier_buf);
+				if (crc_to_free[i].os_handle)
+					nv_rs_modeset_dma_free(&crc_to_free[i]);
 				if (dev->win_pb[i].os_handle)
 					nv_rs_modeset_dma_free(&dev->win_pb[i]);
 			}
@@ -3578,8 +3638,20 @@ static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 			kms_release_retained_mem_list(&retained_mem);
 		} else {
 			LIST_HEAD(retained_mem);
+			struct nv_rs_modeset_dma_buf crc_to_park[NV_RS_KMS_MAX_HEADS];
 			unsigned long flags;
 			bool has_unconfirmed;
+
+			memset(crc_to_park, 0, sizeof(crc_to_park));
+			mutex_lock(&nv_rs_kms_lock);
+			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+				dev->heads[i].crc_notifier_ready = false;
+				dev->heads[i].crc_notifier_ctxdma = 0;
+				crc_to_park[i] = dev->heads[i].crc_notifier_buf;
+				memset(&dev->heads[i].crc_notifier_buf, 0,
+				       sizeof(dev->heads[i].crc_notifier_buf));
+			}
+			mutex_unlock(&nv_rs_kms_lock);
 
 			spin_lock_irqsave(&dev->retained_mem_lock, flags);
 			list_splice_init(&dev->retained_mem_list, &retained_mem);
@@ -3590,9 +3662,7 @@ static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 					  !list_empty(&retained_mem);
 
 			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-				dev->heads[i].crc_notifier_ready = false;
-				dev->heads[i].crc_notifier_ctxdma = 0;
-				if (dev->heads[i].crc_notifier_buf.os_handle ||
+				if (crc_to_park[i].os_handle ||
 				    dev->win_pb[i].os_handle)
 					has_unconfirmed = true;
 			}
@@ -3600,8 +3670,12 @@ static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 				struct nv_rs_kms_retained_session *ret = dev->session_retention;
 
 				dev->session_retention = NULL;
+				if (!ret && release_vram_entries) {
+					ret = dev->remove_retention;
+					dev->remove_retention = NULL;
+				}
 				pr_warn("nvidia_rs_modeset: root RM FREE failed for client 0x%x; retaining channel DMA and unquiesced DSC mask 0x%x\n",
-					h_client, unquiesced_mask);
+					effective_client, unquiesced_mask);
 				if (ret) {
 					INIT_LIST_HEAD(&ret->link);
 					INIT_LIST_HEAD(&ret->retiring_link);
@@ -3609,7 +3683,7 @@ static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 					list_splice_init(&retained_mem, &ret->retained_mem_list);
 					ret->seq = (u64)atomic64_inc_return(&nv_rs_retire_seq_gen);
 					ret->gpu_id = dev->gpu_id;
-					ret->h_client = h_client;
+					ret->h_client = effective_client;
 					ret->unquiesced_sink_mask =
 						dev->dsc_teardown_sink_mask & unquiesced_mask;
 					ret->unquiesced_fec_mask =
@@ -3621,10 +3695,7 @@ static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 					ret->core_pb = dev->core_pb;
 					memset(&dev->core_pb, 0, sizeof(dev->core_pb));
 					for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-						ret->crc_notifier_buf[i] =
-							dev->heads[i].crc_notifier_buf;
-						memset(&dev->heads[i].crc_notifier_buf, 0,
-						       sizeof(dev->heads[i].crc_notifier_buf));
+						ret->crc_notifier_buf[i] = crc_to_park[i];
 						ret->win_pb[i] = dev->win_pb[i];
 						memset(&dev->win_pb[i], 0,
 						       sizeof(dev->win_pb[i]));
@@ -3643,8 +3714,18 @@ static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 		 * reaches it through a ctxdma of the client that is going away, so it
 		 * is parked when the client free is unconfirmed and freed when it is. */
 		kms_dma_release(&dev->notify_pb, dev->gpu_id, client_h, client_freed);
-		kfree(dev->session_retention);
-		dev->session_retention = NULL;
+		if (release_vram_entries) {
+			kfree(dev->session_retention);
+			dev->session_retention = NULL;
+			kfree(dev->remove_retention);
+			dev->remove_retention = NULL;
+		} else if (dev->unconfirmed_client_on_remove != 0U &&
+			   !dev->remove_retention) {
+			/* Preallocate a retention record for final close in case
+			 * surviving GEM objects park sysmem_dma_sgt entries after
+			 * synchronous removal failed to confirm the RM client free. */
+			dev->remove_retention = kms_alloc_remove_retention();
+		}
 	}
 	if (!release_vram_entries) {
 		/* If synchronous GPU-remove teardown failed to confirm the RM
@@ -3779,6 +3860,10 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 
 	if (!dev || !out_conns || !out_count || max_conns == 0)
 		return -EINVAL;
+	if (READ_ONCE(dev->gpu_removed)) {
+		*out_count = 0;
+		return -ENODEV;
+	}
 
 	head_mask = (dev->num_heads >= 32) ? 0xffffffffU : ((1U << dev->num_heads) - 1U);
 
@@ -8611,19 +8696,32 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 	if (out_crc)
 		*out_crc = 0;
 	hs = &dev->heads[head];
-	if (!dev->disp_bar0 || !dev->hw_channels_ready)
-		return -ENODEV;
-	if (nvdisp_core_is_c9_plus(dev))
-		return READ_ONCE(hs->hw_active) ? -EOPNOTSUPP : -ENODEV;
-	if (!hs->crc_notifier_ready || !hs->crc_notifier_buf.cpu_va)
-		return -ENODEV;
 	words = kmalloc_array(336u, sizeof(u32), GFP_KERNEL);
 	if (!words)
 		return -ENOMEM;
+	mutex_lock(&nv_rs_kms_lock);
+	if (dev->gpu_removed || !dev->disp_bar0 || !dev->hw_channels_ready) {
+		mutex_unlock(&nv_rs_kms_lock);
+		kfree(words);
+		return -ENODEV;
+	}
+	if (nvdisp_core_is_c9_plus(dev)) {
+		bool active = READ_ONCE(hs->hw_active);
+
+		mutex_unlock(&nv_rs_kms_lock);
+		kfree(words);
+		return active ? -EOPNOTSUPP : -ENODEV;
+	}
+	if (!hs->crc_notifier_ready || !hs->crc_notifier_buf.cpu_va) {
+		mutex_unlock(&nv_rs_kms_lock);
+		kfree(words);
+		return -ENODEV;
+	}
 	src = (const u32 *)hs->crc_notifier_buf.cpu_va;
 	rmb();
 	for (i = 0; i < 336; i++)
 		words[i] = READ_ONCE(src[i]);
+	mutex_unlock(&nv_rs_kms_lock);
 	rc = nv_rs_nvkms_decode_crc32_notifier(words, comp_crc, rg_crc, out_crc);
 	kfree(words);
 	return rc;
@@ -10337,6 +10435,11 @@ static long nv_rs_modeset_query_disp(struct nv_rs_modeset_file *f,
 				dev->conns_valid = true;
 				if (num_conns > 0)
 					memcpy(dev->conns, conns, num_conns * sizeof(*conns));
+			} else if (qrc == -ENODEV) {
+				/* GPU was permanently removed: invalidate cached connectors
+				 * rather than replaying stale ones or fabricating a virtual display. */
+				dev->num_conns = 0;
+				dev->conns_valid = false;
 			} else if (dev->conns_valid) {
 				/* Keep previously cached connectors (including a confirmed empty
 				 * result) on transient RM probe failure. */
@@ -10849,7 +10952,7 @@ static long nv_rs_modeset_move_cursor(struct nv_rs_modeset_file *f,
 		return -EOPNOTSUPP;
 	}
 	mutex_lock(&nv_rs_kms_lock);
-	if (kms_dev->disp_bar0 && kms_dev->cursor_ready[req.head] &&
+	if (!kms_dev->gpu_removed && kms_dev->disp_bar0 && kms_dev->cursor_ready[req.head] &&
 	    kms_dev->caps.cursor_channel_class != 0) {
 		void __iomem *cur_ctrl = kms_dev->disp_bar0 + 0x58000U +
 					 req.head * NV_UDISP_CHANNEL_STRIDE;
@@ -10970,7 +11073,7 @@ static long nv_rs_modeset_check_lut_notifier(struct nv_rs_modeset_file *f,
 	if (!nv_rs_modeset_get_device_info(f, req[0], NULL, NULL, NULL, &kms_dev) || !kms_dev)
 		return -ENODEV;
 	mutex_lock(&nv_rs_kms_lock);
-	if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready) {
+	if (kms_dev->gpu_removed || !kms_dev->disp_bar0 || !kms_dev->hw_channels_ready) {
 		mutex_unlock(&nv_rs_kms_lock);
 		kms_close_device(kms_dev);
 		return -ENODEV;
@@ -11061,7 +11164,7 @@ static long nv_rs_modeset_idle_base_channel(struct nv_rs_modeset_file *f,
 		memset(stop, 0, sizeof(stop));
 		mutex_lock(&nv_rs_kms_lock);
 		/* Stock reports success with an empty reply when there is no display hardware to poll. */
-		if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready) {
+		if (kms_dev->gpu_removed || !kms_dev->disp_bar0 || !kms_dev->hw_channels_ready) {
 			mutex_unlock(&nv_rs_kms_lock);
 			break;
 		}

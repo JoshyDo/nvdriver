@@ -102,6 +102,7 @@ def nvml_cases():
     must(not m.memory_v2_consistent(0, 0, 0, 0), "zero total accepted")
     # the other reading (used contains reserved): 274 reserved inside 274 used, free 32494
     must(m.memory_v2_consistent(32768 * MiB, 274 * MiB, 274 * MiB, 32494 * MiB), "used-includes-reserved reading rejected")
+    must(not m.memory_v2_consistent(32768 * MiB, 274 * MiB, 274 * MiB, 32494 * MiB + 1), "used + free above total accepted")
     must(not m.memory_v2_consistent(32768 * MiB, 274 * MiB, 4096 * MiB, 32494 * MiB), "over-reported used (reading 2) accepted")
     must(not m.memory_v2_consistent(32768 * MiB, 40000 * MiB, 0, 32768 * MiB), "reserved above total accepted")
     # neither reading: free too small, or free not reduced by reserved (round-11 bug of the first either-sum form)

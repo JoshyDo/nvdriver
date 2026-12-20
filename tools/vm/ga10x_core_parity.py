@@ -923,7 +923,8 @@ MEM_V2_TOLERANCE = 2 << 20
 
 
 def memory_v2_consistent(total, reserved, used, free):
-    if total <= 0 or reserved > total:
+    # Under either reading, used and free are disjoint byte counts.
+    if total <= 0 or reserved > total or used + free > total:
         return False
     near = lambda v: abs(v - total) <= MEM_V2_TOLERANCE
     # reading 1: total = reserved + used + free; reading 2: used already includes reserved (so used >= reserved)

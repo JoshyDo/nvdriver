@@ -1,0 +1,127 @@
+--- a/docs/TURING_CLOCK_VF_CONTROL.md
++++ b/docs/TURING_CLOCK_VF_CONTROL.md
+@@ -11,8 +11,8 @@
+ 
+ - nvdriver already has two GSP-RM VF offset module parameters, `gpc_clk_offset_mhz` and
+   `mem_clk_offset_mhz`, and they are **not chip-gated**: on the default `ga10x_gsp=1` path (which TU102 uses)
+-  they run the same GSP-RM control sequence used on Ada. Whether Turing's 580.178.04 `gsp_tu10x` firmware
+-  and this card's VBIOS expose programmable GPCCLK/MCLK domains is **not yet observed on TU102**.
++  they use the same GSP-RM controls as Ada. On this TU102, 580.178.04 exposed both GPCCLK and MCLK
++  with `[0, 0]` kHz bounds, so both tested offsets clamped to zero `[O]`.
+ - The `disable_cuda_p2=1` opt-in (#1059) is a separate, already-proven TU102 gain: stock and nvdriver
+   default hold P2 / 6500 MHz under CUDA; `disable_cuda_p2=1` keeps P0 / 7000 MHz and raises `cudaload`
+   read from 610.6 to 658.7 GB/s (+7.9 %) and copy from 511.2 to 545.1 GB/s (+6.6 %) on this card `[O]`.
+@@ -22,7 +22,7 @@
+   control trio plus ordinary routed device controls.
+ - Under the 220 W board cap the card is power-bound on fp32 GEMM (214–223 W observed), so core V/F offsets
+   are expected to have little or no effect on compute-bound work; memory offsets act on a much smaller
+-  power share and could still improve decode/bandwidth-bound work if the domains exist.
++  power share but would require nonzero MCLK headroom to improve bandwidth.
+ 
+ ## What is already implemented for GSP-RM
+ 
+@@ -42,8 +42,8 @@
+ 
+ ### Where the offsets are applied `[A]`
+ 
+-`Ga10xGpu::apply_boot_clock_offsets_locked()` (`src/nvidia/kernel/ga10x.rs:454-540`) runs once per GSP-RM
+-session from `publish_facts()` (`ga10x.rs:3052-3060`) — i.e. the `ga10x*.rs` path that TU102 uses with
++`Ga10xGpu::apply_boot_clock_offsets_locked()` (`src/nvidia/kernel/ga10x.rs:454-540`) skips completed
++sessions when called from `publish_facts()` (`ga10x.rs:3052-3060`) on the path that TU102 uses with
+ default `ga10x_gsp=1` (`kernel-open/nvidia/ga10x_adapter.c:34-36`). There is **no chip-family or GSP-release
+ gate**; the only conditions are:
+ - both offsets zero → skip before any RPC (`ga10x.rs:461-465`), so the default path sends nothing;
+@@ -61,10 +61,14 @@
+    GPC is MHz × 1000 kHz, MCLK is offset × 500 kHz per the NVML effective-offset semantics);
+ 3. `0x2080_d031` SET_CONTROL (`ga10x.rs:492-533`).
+ 
+-If GSP-RM rejects `0x2080_9029` (or returns an empty `progMask` / lacks the GPCCLK or MCLK domain), the
+-code silently leaves the "applied" flag set and skips SET_CONTROL — i.e. on firmware/card without the
+-domains the parameters are a silent no-op. Audit hooks exist: `ga10x.rs:499-500` logs
+-`GSP clock VBIOS bounds gpc (min_khz, max_khz, index)` and `... mclk ...`, and `:526` logs
++Failed GET_INFO or GET_CONTROL skips SET_CONTROL and leaves `boot_clk_offsets_applied` unset.
++After a successful GET_CONTROL, the driver checks each requested domain independently. A missing
++domain does not block the other if its control masks allow a nonzero clamped delta. An empty
++`progMask` or no eligible delta yields `patched_mask = 0`: the driver marks the attempt complete
++without SET_CONTROL. Otherwise it sets the flag only if SET_CONTROL succeeds.
++
++For each parsed domain, `ga10x.rs:499-500` logs
++`GSP clock VBIOS bounds gpc (min_khz, max_khz, index)` or `... mclk ...`. Each SET_CONTROL attempt logs
+ `GSP clock offsets (gpc_khz, mclk_khz, mask, status)`.
+ 
+ ### Other GSP-RM clock/perf controls in this tree `[A]`
+@@ -94,20 +98,20 @@
+ ## What TU102 measurements already show `[O]` `[T]`
+ 
+ On the Quadro RTX 6000 in a VFIO guest, matched 580.178.04 userspace and GSP-RM `580.178.04` (held 6.12.122
+-kernel, 220 W cap, fan 98–100 %; see `docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio.md`):
++kernel, 220 W cap, fan 98–100 %; see the [TU102 field report][tu102]):
+ - stock 580 default: `cudaload` read **610.5 GB/s**, copy **511.5 GB/s**, fp32 **15927.6 GFLOPS**,
+   P2 / 6500 MHz; stock 620 default: 610.7 / 511.4 / 16058, P2 / 6500.
+ - nvdriver default (`disable_cuda_p2=0`): 610.6 / 511.2 / 15996.1, P2 / 6500 in-kernel.
+ - nvdriver `disable_cuda_p2=1`: steady **P0 / 7000 MHz**, read **658.7 GB/s** (+7.9 %), copy
+   **545.1 GB/s** (+6.6 %), fp32 15857.2 at the 220 W cap (66–72 °C), no Xid. Stock 620 with application
+   profile key `0x166c5e=0` gave 659.1 / 545.5.
+-- The CUDA matrix additionally showed the CUDA limit control dominates the stock default P2 behaviour; the
+-  offset parameters have not been tested on TU102 yet.
++- The CUDA matrix showed the CUDA limit control dominates the stock default P2 behaviour. The separate
++  live probe below tested +500 MHz effective MCLK and +100 MHz GPCCLK individually; both clamped to 0 kHz.
+ 
+ Why power cap matters: fp32 GEMM already draws 214–223 W at P0, so the board is power-bound and GSP-RM
+ backs clocks off to stay inside the cap; a GPC V/F offset moves the target curve but is expected to yield
+ ≈0 on compute-bound work. GDDR6 clock power is a small share of 220 W and read/copy are bandwidth-bound,
+-so a memory offset can still convert to GB/s if the MCLK domain is exposed and the card tolerates it.
++so a memory offset could improve throughput only if the card permits a positive MCLK delta.
+ 
+ ## Test plan for the VFIO guest (proposed; approval-gated live experiments)
+ 
+@@ -120,29 +124,30 @@
+ `Invalid Argument`, run `cudaload read/copy/fp32` (4–6 s each, fan 100 %, cap verified) and record
+ P-state, memory/gfx/SM clocks, power, temperature, throttle reasons, and dmesg error scan.
+ 
+-The first live step is **Probe 1 — does TU102 expose the clock domains at all?** (arm 2 below): dmesg must
+-show `GSP clock VBIOS bounds gpc ...` and `... mclk ...` (`ga10x.rs:499-500`) and
+-`GSP clock offsets (gpc_khz, mclk_khz, mask, status)` (`ga10x.rs:526`) with status 0 and the mask bits set.
+-If those lines are absent/zero, the 580.178.04 Turing firmware does not expose the domains; all offset arms
+-are no-ops and should be reported as such, without further negative experiments.
++**Probe 1 (plan arm 2):** read each domain's bounds separately. `[0, 0]` means the domain is present
++but accepts only zero. Missing bounds are inconclusive: check GET_INFO before inferring absence.
++With bounds but no offsets line, check GET_CONTROL and the clamped deltas. Only an attempted SET_CONTROL
++produces an offsets line; check status 0 and the corresponding mask bit (1 for GPC, 2 for MCLK).
++The recorded zero bounds rule out gains from further offset arms on this configuration.
+ 
+ | Arm | Parameters (in addition to defaults above) | Expected | Risk / note |
+ |---|---|---|---|
+ | 0 | none (baseline, already have) | 610.6 / 511.2 / 15996 | none |
+ | 1 | `disable_cuda_p2=1` | P0/7000, 658.7 / 545.1 (re-verify) | low; proven |
+-| 2 | `disable_cuda_p2=1 mem_clk_offset_mhz=500` | +~2–4 % bandwidth **iff** domains exposed; check `GSP clock offsets` log | low–med; probe 1 |
++| 2 | `disable_cuda_p2=1 mem_clk_offset_mhz=500` | Check MCLK bounds; zero headroom means no gain | low–med; probe 1 |
+ | 3 | `disable_cuda_p2=1 mem_clk_offset_mhz=1000` | further bandwidth if stable, watch temp/power and Xid | med |
+ | 4 | `disable_cuda_p2=1 gpc_clk_offset_mhz=100` | fp32 ≈0 at 220 W; check whether gfx clock rises under load | med; stability |
+ | 5 | `disable_cuda_p2=1 gpc_clk_offset_mhz=100 mem_clk_offset_mhz=500` | combined conservative step | med |
+-| 6 | `gpc_clk_offset_mhz=100000` (negative control) | applied value equals VBIOS max, no fault (clamp proof) | low |
+-| 7 | live NVML `-lgc/-lmc` on a running session (no reload) | informational: whether 580 GSP-RM Turing accepts live controls | low |
++| 6 | live NVML `-lgc/-lmc` on a running session (no reload) | informational: whether 580 GSP-RM Turing accepts live controls | low |
+ 
++Test upper-bound clamping offline with `DomainRange::clamp_khz` and a synthetic positive maximum.
++
+ Caveats from other Turing/Ada reports: the VBIOS clamp is not a safety guarantee — on AD106 the bounds
+ read `[-1000000,+1000000]` kHz GPC / `[-1000000,+3000000]` kHz MCLK and `+400` MHz GPC alone caused an MMU
+ fault + RC (`docs/FIELD-REPORT-rtx-4070-mobile-ad106.md:51-56`). Start with one small memory step, never
+ combine a large GPC and memory step, and watch dmesg after each arm. Known pre-existing nvdriver gaps
+ (managed allocation >256 MiB error 999; second context in one process `RM_MAP_MEMORY 0x1f`; 620 GSP-RM
+-not wired on Turing) are documented in `docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio.md` and are out of
++not wired on Turing) are documented in the [TU102 field report][tu102] and are out of
+ scope for this clock note.
+ 
+ ## Live probe result (approved live probe, VFIO guest, 2026-12-17) `[O]`
+@@ -186,6 +191,8 @@
+ - `kernel-open/nvidia/gpu_owner.c` (`disable_cuda_p2`, `gpc_clk_offset_mhz`, `mem_clk_offset_mhz`,
+   `v100_hbm_ndiv`, `v100_p0_gpc_ndiv`, `v100_pmu_power`), `src/nvidia/kernel/pmu_bringup.rs`
+ - `src/nvidia/src/gpu/hbm_clock.rs`, `docs/PARITY_AND_UNLOCKS.md`, `docs/v100-notes.md`
+-- `docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio.md` (TU102 bring-up, matched 580, CUDA matrix),
++- [TU102 field report, PR #1879][tu102] (TU102 bring-up, matched 580, CUDA matrix),
+   `docs/FIELD-REPORT-rtx-4060-ad107-desktop-video.md`, `docs/FIELD-REPORT-rtx-4070-mobile-ad106.md`
+   (clock offset precedent and 220 W/power-cap caveats)
++
++[tu102]: https://github.com/nvdriver/nvdriver/blob/b24192c615f2a5ea737485e71d6c65ee00924f2b/docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio.md

@@ -633,9 +633,10 @@ def compare_artifacts(
             if len(ids) != want or not want:  # one SMI GPU per selected card, in every arm
                 smi_strict.append({"field": f"smi.coverage.{arm}", "problem": f"{len(ids)} GPU(s) in nvidia-smi for {want} selected card(s)"})
         for arm, smi in (("stock", stock_smi), ("rust", rust_smi)):
-            dv = smi.get("driver_version")  # "missing in both", or "N/A" in both, must not read as "equal"
-            if not isinstance(dv, str) or not re.fullmatch(r"\d+(?:\.\d+)+", dv.strip()):
-                smi_strict.append({"field": f"smi.driver_version.{arm}", "problem": f"nvidia-smi reported no driver version number ({dv!r})"})
+            for field, label in (("driver_version", "driver"), ("cuda_version", "CUDA")):
+                version = smi.get(field)  # missing or N/A in both arms must not read as equal
+                if not isinstance(version, str) or not re.fullmatch(r"\d+(?:\.\d+)+", version.strip()):
+                    smi_strict.append({"field": f"smi.{field}.{arm}", "problem": f"nvidia-smi reported no {label} version number ({version!r})"})
         if ids_ok:
             # The ids are guest PCI addresses; config.guest_devices (compared in config_problems) says both arms gave
             # the same slot to the same card, so GPUs are matched by id, not by their order in the XML.

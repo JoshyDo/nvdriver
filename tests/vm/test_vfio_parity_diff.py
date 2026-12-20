@@ -548,10 +548,13 @@ class VfioParityDiffTests(unittest.TestCase):
         res = _compare(ok, a, ok, a.replace("<cuda_version>12.9", "<cuda_version>13.0"))
         self.assertFalse(res["passed"])
         self.assertIn("smi.cuda_version", [d["field"] for d in res["strict_diffs"]])
-        gone = a.replace("<driver_version>580.178.04</driver_version>", "")
-        res = _compare(ok, gone, ok, gone)  # missing in both arms is unknown, not equal
-        self.assertFalse(res["passed"])
-        self.assertIn("smi.driver_version.stock", [d["field"] for d in res["strict_diffs"]])
+        for field, value in (("driver_version", "580.178.04"), ("cuda_version", "12.9")):
+            for replacement in ("", f"<{field}>N/A</{field}>"):
+                log = a.replace(f"<{field}>{value}</{field}>", replacement)
+                res = _compare(ok, log, ok, log)  # missing in both arms is unknown, not equal
+                self.assertFalse(res["passed"], (field, replacement))
+                for arm in ("stock", "rust"):
+                    self.assertIn(f"smi.{field}.{arm}", [d["field"] for d in res["strict_diffs"]])
 
     def test_power_state_timestamp_and_pstate_range_value_lists(self) -> None:
         for group in ("gpu_power_readings", "power_readings"):
@@ -925,7 +928,7 @@ class VfioParityDiffTests(unittest.TestCase):
                 self.assertIn("same experiment", err, key)
                 self.assertIn(f"'config.{key}'", err, key)  # the difference named, not some other problem with the baseline
     def test_comparison_with_no_recognised_workload_evidence_fails(self) -> None:
-        base = (f"{vdiff.SMI_XML_START}\n<nvidia_smi_log><driver_version>580.178.04</driver_version><gpu id=\"g0\"><x>1</x></gpu></nvidia_smi_log>\n{vdiff.SMI_XML_END}\nNV_PARITY_SMI_RC=0\n"
+        base = (f"{vdiff.SMI_XML_START}\n<nvidia_smi_log><driver_version>580.178.04</driver_version><cuda_version>12.9</cuda_version><gpu id=\"g0\"><x>1</x></gpu></nvidia_smi_log>\n{vdiff.SMI_XML_END}\nNV_PARITY_SMI_RC=0\n"
                 f"{vdiff.HWMON_START}\nnvdriver:temp1_input=1\n{vdiff.HWMON_END}\nNV_PARITY_HWMON_TIMEOUTS=0\n")
         ok = {"state": "passed", "passed": True}
         res = _compare(ok, base, ok, base)  # nothing but telemetry: proves nothing
@@ -1150,7 +1153,7 @@ class VfioParityDiffTests(unittest.TestCase):
 
     @staticmethod
     def _two_gpu_log(entries, *, before: str = "") -> str:
-        xml = "<nvidia_smi_log><driver_version>580.178.04</driver_version>" + "".join(
+        xml = "<nvidia_smi_log><driver_version>580.178.04</driver_version><cuda_version>12.9</cuda_version>" + "".join(
             f'<gpu id="{i}"><product_name>{n}</product_name></gpu>' for i, n in entries) + "</nvidia_smi_log>"
         return f"PASS a ok\n{before}{vdiff.SMI_XML_START}\n{xml}\n{vdiff.SMI_XML_END}\nNV_PARITY_SMI_RC=0\n"
 
@@ -1588,7 +1591,7 @@ class FinalRoundTests(unittest.TestCase):
     def _smi(gpus, driver="580.178.04"):
         body = "".join(f'<gpu id="{i}"><fb_memory_usage><reserved>{r}</reserved><total>8188 MiB</total></fb_memory_usage>'
                        f"<gpu_power_readings><power_draw>N/A</power_draw><average_power_draw>{w}</average_power_draw></gpu_power_readings></gpu>" for i, r, w in gpus)
-        return f"{vdiff.SMI_XML_START}\n<nvidia_smi_log><driver_version>{driver}</driver_version>{body}</nvidia_smi_log>\n{vdiff.SMI_XML_END}\nNV_PARITY_SMI_RC=0\n"
+        return f"{vdiff.SMI_XML_START}\n<nvidia_smi_log><driver_version>{driver}</driver_version><cuda_version>12.9</cuda_version>{body}</nvidia_smi_log>\n{vdiff.SMI_XML_END}\nNV_PARITY_SMI_RC=0\n"
 
     def _cmp(self, s_log, r_log, *, bdfs=("0000:01:00.0",), s_cfg=None, r_cfg=None):
         def rep(cfg):

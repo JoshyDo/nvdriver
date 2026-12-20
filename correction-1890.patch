@@ -1,0 +1,60 @@
+diff --git a/docs/TURING_GUIDE.md b/docs/TURING_GUIDE.md
+index 84a9969..73196d8 100644
+--- a/docs/TURING_GUIDE.md
++++ b/docs/TURING_GUIDE.md
+@@ -18,9 +18,9 @@ per-card status, and this guide is limited to behaviour verified on real hardwar
+ |---|---|---|
+ | **TU117** | GeForce GTX 1650, GTX 1630 (also MX450/MX550 laptops) | GTX 1650 (`10de:1f82`, 4 GiB, 256 MiB BAR1) in a VFIO guest on GSP-RM `580.178.04` and `580.196.07`: cold boot, `nvidia-smi`, `hwmon`, 10/10 warm reloads, hard-stop/FLR recovery, 25/25 CUDA parity digests equal to stock on the same VM, H.264/HEVC NVENC/NVDEC bitstream parity, and a 30-minute mixed soak. See [the TU117 field report](FIELD-REPORT-gtx1650-tu117-vfio.md). |
+ | **TU116** | GeForce GTX 1660 / 1660 SUPER / 1660 Ti, GTX 1650 SUPER, Turing mining parts | GTX 1660 SUPER (`10de:21c4`) reported GSP-RM boot, native CUDA kernel checks and clean unload in a VFIO guest in [#845](https://github.com/nvdriver/nvdriver/pull/845). |
+-| **TU106** | GeForce RTX 2060 / 2070 / 2080, Quadro RTX 3000 | RTX 2060 reported GSP-RM boot and CUDA parity checks (25/25 equal digests) in [#436](https://github.com/nvdriver/nvdriver/issues/436). Separate RTX 2070 field reports cover compute, media and display on stacked integration branches, not bare `master`: [compute/display](FIELD-REPORT-rtx-2070-tu106-580-display-compute.md), [R13.2 follow-up](FIELD-REPORT-rtx-2070-tu106-580-r13-2.md). |
++| **TU106** | GeForce RTX 2060 / 2070, Quadro RTX 3000 | RTX 2060 reported GSP-RM boot and CUDA parity checks (25/25 equal digests) in [#436](https://github.com/nvdriver/nvdriver/issues/436). Separate RTX 2070 field reports cover compute, media and display on stacked integration branches, not bare `master`: [compute/display](FIELD-REPORT-rtx-2070-tu106-580-display-compute.md), [R13.2 follow-up](FIELD-REPORT-rtx-2070-tu106-580-r13-2.md). |
+ | **TU102** | Quadro RTX 6000 / 8000, TITAN RTX, RTX 2080 Ti | Quadro RTX 6000 (`10de:1e30`, 24 GiB, 256 MiB BAR1) in a VFIO guest on bare `master` with GSP-RM `580.178.04`: first open through the Turing FWSEC-FRTS / SEC2 booter / GSP-RM sequence, full 24 GiB and 256 MiB BAR1 visible, `nvidia-smi`/`-q` enumeration, CUDA context and kernel execution, read/copy bandwidth equal to stock `580.178.04` on the same guest, clean unload and stock restore without a reboot. Matched `580.178.04` userspace removed the cross-version telemetry errors. Evidence is in the open TU102 field-report PR [#1861](https://github.com/nvdriver/nvdriver/pull/1861). |
+-| **TU104** | Tesla T4, Quadro RTX 4000 / 5000 | Bring-up only in this project's current reports (see the README matrix, #3 and #544); no CUDA parity result is claimed in this guide. |
++| **TU104** | GeForce RTX 2080, Tesla T4, Quadro RTX 4000 / 5000 | Bring-up only in this project's current reports (see the README matrix, #3 and #544); no CUDA parity result is claimed in this guide. |
+ | **Turing mining** | CMP 50HX / 40HX / 30HX | Admitted in the unlocked product list with the Turing booters; offline coverage only in the README matrix. |
+ 
+ Notes:
+@@ -151,7 +151,8 @@ signing, firmware copy, `MODPROBE_ARGS` persistence and `AUTOLOAD` behaviour are
+ 
+ ### Option B — manual load for development or a single test
+ 
+-After stopping GPU users and unloading the stock modules (`sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset
++First build `kernel-open/nvidia_rs.ko` using the build-only steps in [docs/INSTALL.md](INSTALL.md#L180-L186).
++Then stop GPU users and unload the stock modules (`sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset
+ nvidia`):
+ 
+ ```sh
+@@ -174,7 +175,7 @@ modprobe.d file while doing manual loads (direct `insmod` is unaffected).
+ echo 0000:01:00.0 | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null
+ sudo rmmod nvidia_rs
+ # restore the stock driver:
+-sudo modprobe nvidia nvidia_uvm nvidia_modeset nvidia_drm
++sudo modprobe -a nvidia nvidia_uvm nvidia_modeset nvidia_drm
+ ```
+ 
+ Unbind first: the runtime worker keeps a module reference while a GPU is bound.
+@@ -276,10 +277,11 @@ python3 tools/ioctl_capture/cuda_basic.py
+ ```
+ 
+ It performs `cuInit`, context creation, a host-to-device and device-to-host copy, and destroy. For a fuller
+-side-by-side comparison, build the CUDA parity suite from `tools/cuda_parity_suite.c` (its header gives the
+-build and run lines; it takes a cubin/PTX and the GPU's PCI address, and `sm_70` is valid on Turing) and
+-compare its JSON output against the stock driver on the same guest. The TU117 field report records 25/25
+-parity digests equal to stock on both R580 releases; the TU102 VFIO runs matched stock read/copy bandwidth.
++side-by-side comparison, first create the build directory with `mkdir -p target/hardware-hello`, then follow
++the build and run lines in the header of `tools/cuda_parity_suite.c`, including the cubin build step. The
++suite takes a cubin/PTX and the GPU's PCI address; `sm_70` is valid on Turing. Compare its JSON output
++against the stock driver on the same guest. The TU117 field report records 25/25 parity digests equal to
++stock on both R580 releases; the TU102 VFIO runs matched stock read/copy bandwidth.
+ 
+ ### 6.4 Clean unload check
+ 
+@@ -358,7 +360,7 @@ hung-task lines from the run, and that the stock modules load and enumerate the
+ | Symptom | Likely cause and fix |
+ |---|---|
+ | `nvidia-smi`: `No devices found`, or first open fails with `-ENOENT` for `gsp_tu10x.bin` | The chosen release's `gsp_tu10x.bin` is missing or in the wrong version directory. Install `/lib/firmware/nvidia/<release>/gsp_tu10x.bin` (or the retained `nvdriver/<release>/` store) for the release selected by `driver_version`. Do not rename a different release's file into the directory. |
+-| `nvidia-smi -q` shows `Invalid Argument` for temperature/power/fan/clocks, summary shows `ERR!` for power, and `dmesg` has lines like `rt RM_CONTROL cmd=0x2080014b status=0x57` | **Userspace/GSP-RM release mismatch.** Install NVIDIA userspace for the same release as the booted GSP-RM (`580.178.04` or `580.196.07`) and pin `driver_version`, or set `driver_version=auto` on a single-version host. |
++| `nvidia-smi -q` shows `Invalid Argument` for temperature/power/fan/clocks, summary shows `ERR!` for power, and `dmesg` has lines like `rt RM_CONTROL cmd=0x2080014b status=0x57` | **Userspace/GSP-RM release mismatch.** Install NVIDIA userspace for the same release as the booted GSP-RM (`580.178.04` or `580.196.07`) and pin `driver_version` to that release. Do not rely on `driver_version=auto` for this fix. |
+ | `cuInit` returns 999 while `nvidia-smi` works, especially as root in a VFIO guest | CUDA's UVM sysfs probe could not find `/sys/module/nvidia_uvm/initstate`. Load `nvidia_rs` with `uvm_sysfs_compat=1` (when it owns major 195), or run the workload through `tools/rmapi_namespace_launcher.py` per [docs/INSTALL.md](INSTALL.md) Troubleshooting. |
+ | `Failed to initialize NVML: GPU access blocked by the operating system` | The NVIDIA userspace library did not see `/sys/module/nvidia/initstate == "live"`, usually because `nvidia_rs` does not own `/dev/nvidia*` or stock `nvidia` reloaded. Follow the namespace-launcher / modprobe steps in [docs/INSTALL.md](INSTALL.md) Troubleshooting. |
+ | Manual `insmod nvidia_rs.ko` fails with `File exists`, or your parameters were ignored | A `/dev/nvidia*` open auto-modprobed `nvidia_rs` with default options (after `install.sh` wrote the char-major alias). Stop holders, use `tools/dev_reload.sh` with `NV_RS_DEV_RELOAD_BDF`, check `/sys/module/nvidia_rs/parameters/`, or temporarily add `install nvidia_rs /bin/false` to modprobe.d for manual loads. |

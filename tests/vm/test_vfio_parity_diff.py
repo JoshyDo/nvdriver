@@ -324,7 +324,9 @@ class VfioParityDiffTests(unittest.TestCase):
     def test_live_mode_runs_each_arm_in_its_own_directory_inside_the_parity_directory(self) -> None:
         rvg = vdiff._rvg()
         with tempfile.TemporaryDirectory() as td:
-            out = Path(td) / "o"
+            alias = Path(td) / "alias"
+            alias.symlink_to(".", target_is_directory=True)  # Like macOS /var -> /private/var.
+            out = alias / "o"
             seen = []
 
             def arm(driver, *a, **k):
@@ -333,7 +335,7 @@ class VfioParityDiffTests(unittest.TestCase):
             with mock.patch.object(vdiff, "run_vfio_arm", arm), mock.patch.object(rvg, "root_refusal", return_value=None):
                 with self.assertRaises(RuntimeError):
                     vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)])
-                self.assertEqual(seen, [("stock", out / "stock")])
+                self.assertEqual(seen, [("stock", Path(td).resolve() / "o" / "stock")])
                 r = json.loads((out / "parity.json").read_text())
                 self.assertEqual((r["state"], r["passed"], r["error"]), ("refused", False, "child refused"))
                 with self.assertRaises(SystemExit):  # a second run can never reuse or overwrite the first one's files

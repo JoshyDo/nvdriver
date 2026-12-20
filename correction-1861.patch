@@ -1,0 +1,37 @@
+diff --git a/docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio.md b/docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio.md
+index 77ba4a1..84bd7f2 100644
+--- a/docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio.md
++++ b/docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio.md
+@@ -80,7 +80,7 @@ Redacted: hostnames, user names, LAN addresses, local paths, GPU UUID, filesyste
+ - [x] Static heap sees the full 24 GiB (`FB length 0x600000000`), a 256 MiB BAR1 window, GR0/CE/NVDEC/NVENC
+       runlists, and the `COPY2` (`0xc5b5`) CE scrubber.
+ - [x] `nvidia-smi -L`, `nvidia-smi`, `nvidia-smi -q` and `nvidia-smi -q -x` enumerate the Quadro RTX 6000
+-      through unmodified 620.73.04 userspace (telemetry fields affected by 620-vs-580 are itemized below).
++      through unmodified 620.73.04 userspace (telemetry errors observed with 620-vs-580 are itemized below).
+ - [x] CUDA context and kernels work through `libcuda.so.1` 620.73.04; `cudaload` read and copy bandwidth
+       match stock on the same guest.
+ - [x] Clean unbind + `rmmod nvidia_rs`, then stock 620.73.04 modules re-load and report the card; no reboot
+@@ -120,7 +120,7 @@ nvidia_rs 0000:01:00.0: ga10x: CE scrubber: client heap zero queued, allocs wait
+ nvidia_rs 0000:01:00.0: ga10x: RUSD buffer linked (DMA address, status, default poll interval ms, 620 shadow) 1ac7000 0 1f4 1
+ ```
+ 
+-- GSP-RM up **502 ms** after booter-load; WPR2 hi was 0 at attach; `fwsec-frts` result/error 0 0;
++- GSP-RM up **1282 ms** (`0x502`) after booter-load; WPR2 hi was 0 at attach; `fwsec-frts` result/error 0 0;
+   `booter-load` halted 1, mbox0/1 0 0.
+ - FB sees the full 24 GiB: `FB length 0x600000000`; user heap `0x8f40000..0x5ec3fffff`; BAR1 window
+   256 MiB (`0x10000000`) with the identity check passing both ways.
+@@ -178,9 +178,11 @@ rt RM_CONTROL cmd=0x208f1105 status=0x56 size=8
+ rt RM_CONTROL cmd=0x2080853a status=0x1f size=17392
+ ```
+ 
+-This is the same class of 620-userspace-vs-580-GSP-RM mismatch documented on GA102GL and GA10x; the 580
+-userspace build was not available here to repeat a same-release telemetry arm. CUDA (`libcuda.so.1` 620.73.04)
+-still initialises and runs, so the memory-bandwidth parity above is unaffected.
++A 620-userspace-vs-580-GSP-RM mismatch may contribute to these errors; the GA102GL report documents size
++mismatches for different controls. The TU102 log also includes `NOT_SUPPORTED` and `OBJECT_NOT_FOUND` statuses,
++and 580 userspace was unavailable here to test a same-release telemetry arm, so the cause of all 14 field
++errors is not established. CUDA (`libcuda.so.1` 620.73.04) still initialises and runs, so the
++memory-bandwidth parity above is unaffected.
+ 
+ ## What fails
+ 

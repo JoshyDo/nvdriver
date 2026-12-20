@@ -1,0 +1,13 @@
+diff --git a/docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio.md b/docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio.md
+index 105ff00..64bb894 100644
+--- a/docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio.md
++++ b/docs/FIELD-REPORT-quadro-rtx6000-tu102-vfio.md
+@@ -275,7 +275,7 @@ kernel upgrades disabled) so the test kernel stops moving.
+   fields (**0 `Invalid Argument`, 68 `: N/A`** — the same count as stock 580). `-pm 1` + `-pl 220` then
+   showed Current/Requested Power Limit 220 W, and `nvmlDeviceSetFanSpeed_v2` works under nvdriver with 580
+   userspace (fan ramps to 98 %, slow under 580). The 620-userspace-only `0x1f` size-reject controls
+-  (`0x2080a613`, `0x2080853a`, `0x2080a647`) are gone. During the `-L`/`-q` enumeration 10 non-fatal
++  (`0x2080a613`, `0x2080853a`) are gone. `0x2080a647` (status `0x56`) is also gone. During the `-L`/`-q` enumeration 10 non-fatal
+   `rt RM_CONTROL` lines are still logged: `0x2080014b` status `0x57` ×4, `0x20801357` `0x56` ×2,
+   `0x208f1105` `0x56`, `0x90e70113` `0x55`, `0x20808546` `0x56` ×2 (object-not-found / not-supported /
+   not-ready); the `-q` output is complete and shows no `Invalid Argument`, so these are optional-query status

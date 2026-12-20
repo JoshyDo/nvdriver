@@ -344,6 +344,7 @@ def unsupported_rows_cases():
                           (m.check_nvml_thermal, ("nvmlDeviceGetTemperatureThreshold",), "shutdown_threshold"),
                           (m.check_nvml_memory, ("nvmlDeviceGetBAR1MemoryInfo",), "bar1"),
                           (m.check_nvml_memory, ("nvmlDeviceGetMemoryInfo_v2",), "memory_v2"),
+                          (m.check_nvml_clocks_pstate_util, ("nvmlDeviceGetMaxClockInfo",), "max_graphics_clock"),
                           (m.check_nvml_clocks_pstate_util, ("nvmlDeviceGetPerformanceState",), "pstate")):
         nv = Nv(off)
         try:
@@ -388,6 +389,21 @@ def unsupported_rows_cases():
         must("P0..P15" in str(e), e)
     else:
         raise AssertionError("NVML_PSTATE_UNKNOWN accepted")
+    class Idle(Nv):
+        maximum = 50
+        def uint(self, name, *pre, required=True):
+            if name == "nvmlDeviceGetMaxClockInfo":
+                return self.maximum
+            return 0
+    idle = Idle()
+    must("graphics=0/50MHz" in m.check_nvml_clocks_pstate_util(idle, {}))
+    idle.maximum = 0
+    try:
+        m.check_nvml_clocks_pstate_util(idle, {})
+    except RuntimeError as e:
+        must("graphics max clock" in str(e), e)
+    else:
+        raise AssertionError("zero maximum clock passed")
     # clocks: the video clock NOT_SUPPORTED skips (names it); a missing graphics clock FAILs
     for off, want in (("video", m.Skip), ("graphics", RuntimeError)):
         class Ck(Nv):

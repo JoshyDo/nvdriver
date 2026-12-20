@@ -960,7 +960,9 @@ def check_nvml_clocks_pstate_util(nv, st):
     for nm, t in (("graphics", 0), ("sm", 1), ("mem", 2), ("video", 3)):
         cur = nv.uint("nvmlDeviceGetClockInfo", ctypes.c_int(t), required=False)
         mx = nv.uint("nvmlDeviceGetMaxClockInfo", ctypes.c_int(t), required=False)
-        if cur is not None and mx and cur > mx + 50:
+        if mx == 0:
+            raise RuntimeError(f"{nm} max clock is 0 MHz")
+        if cur is not None and mx is not None and cur > mx + 50:
             raise RuntimeError(f"{nm} clock {cur} MHz above max {mx} MHz")
         parts.append(f"{nm}={cur}/{mx}MHz")
         if cur is None and nm != "video":

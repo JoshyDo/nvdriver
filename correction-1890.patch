@@ -1,5 +1,5 @@
 diff --git a/docs/TURING_GUIDE.md b/docs/TURING_GUIDE.md
-index 84a9969..73196d8 100644
+index 84a9969b7b9864a2b172aca7004261a5358cd0c1..a005bd7c3209224c386a1b9dbac4389ed1a5d742 100644
 --- a/docs/TURING_GUIDE.md
 +++ b/docs/TURING_GUIDE.md
 @@ -18,9 +18,9 @@ per-card status, and this guide is limited to behaviour verified on real hardwar
@@ -19,7 +19,7 @@ index 84a9969..73196d8 100644
  ### Option B — manual load for development or a single test
  
 -After stopping GPU users and unloading the stock modules (`sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset
-+First build `kernel-open/nvidia_rs.ko` using the build-only steps in [docs/INSTALL.md](INSTALL.md#L180-L186).
++First build `kernel-open/nvidia_rs.ko` using [Option B: Build-only / Safe Offline Verification](INSTALL.md#option-b-build-only--safe-offline-verification-does-not-touch-your-running-gpu).
 +Then stop GPU users and unload the stock modules (`sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset
  nvidia`):
  
@@ -33,7 +33,7 @@ index 84a9969..73196d8 100644
  ```
  
  Unbind first: the runtime worker keeps a module reference while a GPU is bound.
-@@ -276,10 +277,11 @@ python3 tools/ioctl_capture/cuda_basic.py
+@@ -276,10 +277,12 @@ python3 tools/ioctl_capture/cuda_basic.py
  ```
  
  It performs `cuInit`, context creation, a host-to-device and device-to-host copy, and destroy. For a fuller
@@ -41,15 +41,16 @@ index 84a9969..73196d8 100644
 -build and run lines; it takes a cubin/PTX and the GPU's PCI address, and `sm_70` is valid on Turing) and
 -compare its JSON output against the stock driver on the same guest. The TU117 field report records 25/25
 -parity digests equal to stock on both R580 releases; the TU102 VFIO runs matched stock read/copy bandwidth.
-+side-by-side comparison, first create the build directory with `mkdir -p target/hardware-hello`, then follow
-+the build and run lines in the header of `tools/cuda_parity_suite.c`, including the cubin build step. The
-+suite takes a cubin/PTX and the GPU's PCI address; `sm_70` is valid on Turing. Compare its JSON output
++side-by-side comparison, run `make native-hello` from the repository root. This creates `target/hardware-hello/`
++and builds `native_hello.sm70.cubin` with `nvcc`. Follow the build and run commands in the header of
++`tools/cuda_parity_suite.c`, passing `target/hardware-hello/native_hello.sm70.cubin` and the GPU's PCI
++address. Compare its JSON output
 +against the stock driver on the same guest. The TU117 field report records 25/25 parity digests equal to
 +stock on both R580 releases; the TU102 VFIO runs matched stock read/copy bandwidth.
  
  ### 6.4 Clean unload check
  
-@@ -358,7 +360,7 @@ hung-task lines from the run, and that the stock modules load and enumerate the
+@@ -358,7 +361,7 @@ hung-task lines from the run, and that the stock modules load and enumerate the
  | Symptom | Likely cause and fix |
  |---|---|
  | `nvidia-smi`: `No devices found`, or first open fails with `-ENOENT` for `gsp_tu10x.bin` | The chosen release's `gsp_tu10x.bin` is missing or in the wrong version directory. Install `/lib/firmware/nvidia/<release>/gsp_tu10x.bin` (or the retained `nvdriver/<release>/` store) for the release selected by `driver_version`. Do not rename a different release's file into the directory. |

@@ -1,0 +1,12 @@
+diff --git a/docs/FIELD-REPORT-ad107-multi-distro.md b/docs/FIELD-REPORT-ad107-multi-distro.md
+index fc9c5fa..2a3f410 100644
+--- a/docs/FIELD-REPORT-ad107-multi-distro.md
++++ b/docs/FIELD-REPORT-ad107-multi-distro.md
+@@ -62,6 +62,7 @@ Exit code, with the seconds in parentheses.
+        --rm-object <pkg>/kernel-open/nvidia/nv-kernel.o_binary \
+        --chip ad102 --out-dir <dir>
+    sudo install -D -m 0644 <dir>/ad102/gsp/*.bin -t /lib/firmware/nvidia/ad102/gsp/
++   sudo install -D -m 0644 <pkg>/firmware/gsp_ga10x.bin /lib/firmware/nvidia/580.196.07/gsp_ga10x.bin
+    ```
+    In this test the firmware files already present on the Ubuntu guest were copied into `/lib/firmware/nvidia` of the other four guests. Firmware is not part of the repository or of this report.
+ 4. `[O]` **Fedora 45: the NVIDIA `.run` does not self-extract**: `Error : incorrect library version (expecting : 1.5.7 ; actual : 1.6.0)`, the zstd binary and libzstd of the distro do not match. Workaround: `sh NVIDIA-Linux-x86_64-580.196.07.run --extract-decompress` (uses the zstd bundled in the `.run`), then `./nvidia-installer --silent --no-kernel-modules ...` from the extracted directory. Unrelated to the module.

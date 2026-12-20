@@ -9,6 +9,8 @@ import io
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -46,6 +48,22 @@ class BuildProductAndLiveTimerToolsTest(unittest.TestCase):
             ):
                 mod.main(["--receipt", str(receipt)])
             self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_live_timer_init_rejects_unmatched_default(self):
+        mod = _load("check_original_live_timer_init", "tools/check_original_live_timer_init.py")
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = shutil.copytree(ROOT / "reports/original-live-timer-init", Path(tmp) / "capture")
+            self.assertEqual(mod.main([str(root)]), 0)
+
+            # Orphan the last repeated default without disturbing any initial sequence.
+            script = root / "perf-script.txt"
+            prefix, symbol, tail = script.read_text().rpartition("_nv059507rm")
+            self.assertTrue(symbol)
+            script.write_text(prefix + symbol + re.sub(r"SI:0x[0-9a-f]+", "SI:0x1", tail, count=1))
+            self.assertEqual(mod.main([str(root)]), 1)
+            checks = json.loads((root / "validation.json").read_text())["checks"]
+            self.assertTrue(checks["all_28_samples_parsed"])
+            self.assertFalse(checks["all_samples_grouped_by_load_owner"])
 
     def test_live_timer_init_handles_empty_timeout_us_without_index_error(self):
         mod = _load("check_original_live_timer_init", "tools/check_original_live_timer_init.py")

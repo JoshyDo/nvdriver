@@ -8854,12 +8854,20 @@ static void kms_semsurf_destroy(struct nv_rs_kms_device *dev,
 
 	/* Free the RM 0x00da object BEFORE freeing waiters/ss: kms_rm_free()
 	 * purges queued kernel callbacks and waits for any in-flight callback
-	 * on this handle to return, preventing use-after-free.  Skip RM frees
-	 * if `dev->h_client` was already torn down during synchronous GPU
-	 * remove (whose client destroy already released the duplicated handles
-	 * and cancelled callbacks), while still freeing host-side waiters and
-	 * `ss->values`/`ss`. */
-	if (dev && dev->h_client != 0 && ss->rm_client == dev->h_client) {
+	 * on this handle to return, preventing use-after-free.  After the
+	 * synchronous GPU remove cleared `dev->h_client`, keep issuing the
+	 * per-handle frees while the recorded client free is still
+	 * UNCONFIRMED (`unconfirmed_client_on_remove`): the RM client can
+	 * still exist in GSP-RM and deliver waiter callbacks registered on
+	 * this handle, so only those frees purge and drain an in-flight
+	 * callback before host-side waiters and `ss->values`/`ss` are freed.
+	 * Skip the frees only when the remove path CONFIRMED the RM client
+	 * destroy (`client_freed_on_remove`): the client destroy already
+	 * released the duplicated handles and cancelled callbacks. */
+	if (dev && ss->rm_client != 0 &&
+	    ((dev->h_client != 0 && ss->rm_client == dev->h_client) ||
+	     (dev->h_client == 0 && !dev->client_freed_on_remove &&
+	      ss->rm_client == dev->unconfirmed_client_on_remove))) {
 		if (ss->rm_semsurf_handle)
 			kms_rm_free(ss->rm_client, NV_KMS_H_SUBDEVICE, ss->rm_semsurf_handle);
 		if (ss->rm_max_mem_handle &&

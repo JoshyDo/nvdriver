@@ -104,7 +104,7 @@ static void *kzalloc(size_t sz, int gfp) { (void)gfp; live_allocs++; return call
 static void kfree(void *p) { if (p) { live_allocs--; free(p); } }
 static void kvfree(void *p) { free(p); }
 
-struct nv_rs_kms_device { u32 h_client; };
+struct nv_rs_kms_device { u32 h_client; bool client_freed_on_remove; u32 unconfirmed_client_on_remove; };
 struct nv_rs_rm_kernel_cb_ex {
     void (*func)(void *arg, void *data, u32 h_event, u32 data_val, u32 status);
     void *arg;
@@ -332,6 +332,41 @@ int main(void)
     kms_semsurf_destroy(&dev, ss);
     assert(free_count == 3);
     assert(free_order[0] == 0x000b0001U);
+    assert(live_allocs == 0);
+
+    /* 7. Post-GPU-remove destroy: an UNCONFIRMED root RM free keeps issuing the
+     *    per-handle frees (the client can still exist in GSP-RM and deliver waiter
+     *    callbacks registered on the semsurf handle); a CONFIRMED client destroy
+     *    skips them (the client destroy already purged callbacks and freed handles). */
+    free_count = 0;
+    memset(free_order, 0, sizeof(free_order));
+    struct nv_rs_kms_device removed = { .h_client = 0U };
+    struct nv_rs_kms_semsurf *surv = kzalloc(sizeof(*surv), GFP_KERNEL);
+    surv->values = calloc(4, sizeof(u64));
+    surv->count = 4;
+    surv->rm_client = 0xc1d00001U;
+    surv->rm_semsurf_handle = 0x000b0001U;
+    surv->rm_sem_mem_handle = 0x000b0002U;
+    surv->rm_max_mem_handle = 0x000b0003U;
+    INIT_LIST_HEAD(&surv->waiters);
+    removed.unconfirmed_client_on_remove = 0xc1d00001U;
+    kms_semsurf_destroy(&removed, surv);
+    assert(free_count == 3);
+    assert(free_order[0] == 0x000b0001U);
+
+    free_count = 0;
+    struct nv_rs_kms_semsurf *gone = kzalloc(sizeof(*gone), GFP_KERNEL);
+    gone->values = calloc(4, sizeof(u64));
+    gone->count = 4;
+    gone->rm_client = 0xc1d00001U;
+    gone->rm_semsurf_handle = 0x000b0001U;
+    gone->rm_sem_mem_handle = 0x000b0002U;
+    gone->rm_max_mem_handle = 0x000b0003U;
+    INIT_LIST_HEAD(&gone->waiters);
+    removed.client_freed_on_remove = true;
+    removed.unconfirmed_client_on_remove = 0U;
+    kms_semsurf_destroy(&removed, gone);
+    assert(free_count == 0);
     assert(live_allocs == 0);
     return 0;
 }

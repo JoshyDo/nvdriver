@@ -1,0 +1,52 @@
+diff --git a/docs/FIELD-REPORT-cmp-50hx-tu102.md b/docs/FIELD-REPORT-cmp-50hx-tu102.md
+index f75ded3..4dd9916 100644
+--- a/docs/FIELD-REPORT-cmp-50hx-tu102.md
++++ b/docs/FIELD-REPORT-cmp-50hx-tu102.md
+@@ -205,19 +205,17 @@ restore_stock() {
+     done
+     return "$fail"
+ }
+-fw_installed=0
+ fw_stage=""
+-# Remove the staged file and the firmware file this block created (fw_installed is set only
+-# after an exclusive `ln` created FW_DST; a pre-existing file or link is never deleted).
++# Keep the stage as an ownership reference until cleanup. The identity check is not atomic
++# with removal, so another process must not replace FW_DST concurrently with cleanup.
+ cleanup_firmware() {
+     if [ -n "$fw_stage" ]; then
++        if [ ! -L "$FW_DST" ] && [ "$FW_DST" -ef "$fw_stage" ]; then
++            rm -f "$FW_DST"
++        fi
+         rm -f "$fw_stage"
+         fw_stage=""
+     fi
+-    if [ "$fw_installed" -eq 1 ]; then
+-        rm -f "$FW_DST"
+-        fw_installed=0
+-    fi
+     return 0
+ }
+ on_interrupt() {
+@@ -298,12 +296,17 @@ exec 8>&-; rm -f "$probe"
+ #    removed again by cleanup_firmware on every exit path.
+ if [ ! -e "$FW_DST" ] && [ ! -L "$FW_DST" ]; then
+     mkdir -p "${FW_DST%/*}" || { restore_services; exit 1; }
+-    fw_stage="${FW_DST}.tmp.$$"
+-    install -m 0644 "$FIRMWARE" "$fw_stage" || { cleanup_firmware; restore_services; exit 1; }
++    # Defer signals until the exclusively created stage path has been recorded.
++    fw_pending=0
++    trap 'fw_pending=1' INT TERM HUP
++    fw_stage=$(mktemp "${FW_DST}.tmp.XXXXXXXXXX")
++    trap on_interrupt INT TERM HUP
++    if [ "$fw_pending" -eq 1 ]; then on_interrupt; fi
++    [ -n "$fw_stage" ] || { restore_services; exit 1; }
++    cat "$FIRMWARE" > "$fw_stage" && chmod 0644 "$fw_stage" \
++        || { cleanup_firmware; restore_services; exit 1; }
+     if ln "$fw_stage" "$FW_DST" 2>/dev/null; then
+-        fw_installed=1
+-        rm -f "$fw_stage"
+-        fw_stage=""
++        : # Keep the stage until cleanup so its inode identifies our link.
+     else
+         cleanup_firmware
+         if [ -e "$FW_DST" ] || [ -L "$FW_DST" ]; then

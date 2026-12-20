@@ -175,6 +175,7 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
     suite_jsons = rvg.parse_suite_summaries(log_text)
     suite_json = suite_jsons[-1] if suite_jsons else None
     checks: dict[str, dict[str, str]] = {}
+    occurrences: dict[str, int] = {}
     for raw_line in log_text.splitlines():
         s = raw_line.strip()
         m = PARITY_LINE_RE.match(s)
@@ -187,22 +188,16 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
         unparsed = not (m or sm) and re.match(r"FAIL\b", s) is not None  # a FAIL line of any other shape is still a failure
         dm = DEVICE_LINE_RE.match(s)
         if dm and not (m or sm):
-            m, sm = None, None
-            checks["DEVICE" if "DEVICE" not in checks else f"DEVICE#{sum(k.startswith('DEVICE') for k in checks) + 1}"] = {
-                "status": "INFO", "detail": dm.group(1).strip()}
-            continue
-        if m or sm or unparsed:
+            name, status, detail = "DEVICE", "INFO", dm.group(1).strip()
+        if m or sm or unparsed or dm:
             # Every occurrence is its own instance (per-GPU repeats of one check name must not
             # overwrite each other): name, name#2, name#3 ... in log order.
             if m:
                 name, status, detail = m.group(2), m.group(1), (m.group(3) or "").strip()
             elif unparsed:
                 name, status, detail = "FAIL_UNPARSED", "FAIL", s
-            key = name
-            n = 1
-            while key in checks:
-                n += 1
-                key = f"{name}#{n}"
+            n = occurrences[name] = occurrences.get(name, 0) + 1
+            key = name if n == 1 else f"{name}#{n}"
             checks[key] = {"status": status, "detail": detail}
     gsp_match = GSP_UP_RE.search(log_text)
     gsp_init_ms = int(gsp_match.group(1), 16) if gsp_match else None

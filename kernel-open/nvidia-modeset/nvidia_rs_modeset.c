@@ -2498,11 +2498,18 @@ static bool kms_release_stopped_retained_sessions(u32 gpu_id)
 	}
 }
 
-static void kms_retire_retained_sessions(u32 gpu_id, bool filter_gpu)
+/* Retries the root FREE of every retained session (filtered to `gpu_id` when
+ * `filter_gpu` is true), releasing the records whose client destruction
+ * GSP-RM confirms.  Returns true when the record whose `h_client` equals
+ * `match_client` was confirmed destroyed (0 never matches), so a final close
+ * can adopt a confirmation its direct client-free re-check missed. */
+static bool kms_retire_retained_sessions(u32 gpu_id, bool filter_gpu,
+					 u32 match_client)
 {
 	u64 cursor_seq = 0ULL;
 	u64 limit_seq = 0ULL;
 	bool have_limit = false;
+	bool match_confirmed = false;
 
 	for (;;) {
 		struct nv_rs_kms_retained_session *s, *target = NULL;
@@ -2547,6 +2554,8 @@ static void kms_retire_retained_sessions(u32 gpu_id, bool filter_gpu)
 
 		st = kms_rm_free_status(h_client, 0, h_client);
 		if (st == 0U || st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */) {
+			if (match_client != 0U && h_client == match_client)
+				match_confirmed = true;
 			kms_retained_session_release(target);
 		} else {
 			unsigned long flags;
@@ -2560,6 +2569,7 @@ static void kms_retire_retained_sessions(u32 gpu_id, bool filter_gpu)
 		}
 		wake_up_all(&nv_rs_kms_close_wq);
 	}
+	return match_confirmed;
 }
 
 static bool kms_has_retiring_session_locked(u32 gpu_id)
@@ -2702,7 +2712,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		}
 		mutex_unlock(&nv_rs_kms_lock);
 
-		kms_retire_retained_sessions(gpu_id, true);
+		kms_retire_retained_sessions(gpu_id, true, 0U);
 		if (kms_has_closing_device(gpu_id) || kms_has_retiring_session(gpu_id)) {
 			wait_event(nv_rs_kms_close_wq,
 				   !kms_has_closing_device(gpu_id) &&
@@ -3610,7 +3620,20 @@ static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 		 * displays still unquiesced after a failed root FREE stay gated until RM
 		 * confirms teardown of h_client. */
 		kms_dp_retain_pending_cleanups(dev, root_freed ? 0U : unquiesced_mask);
-		kms_retire_retained_sessions(dev->gpu_id, true);
+		if (!root_freed && effective_client != 0U) {
+			/* The direct re-check above can miss a destroy that the
+			 * removal-time record's retry confirms a moment later:
+			 * propagate that confirmation so the surviving mappings
+			 * release instead of re-parking into another retention
+			 * record.  Keep them pinned when neither attempt
+			 * confirms destruction. */
+			root_freed = kms_retire_retained_sessions(dev->gpu_id, true,
+								  effective_client);
+			if (root_freed)
+				dev->unconfirmed_client_on_remove = 0U;
+		} else {
+			kms_retire_retained_sessions(dev->gpu_id, true, 0U);
+		}
 		if (root_freed) {
 			LIST_HEAD(retained_mem);
 			struct nv_rs_modeset_dma_buf crc_to_free[NV_RS_KMS_MAX_HEADS];
@@ -13974,7 +13997,7 @@ static void __exit nv_rs_modeset_exit(void)
 		sysfs_remove_link(THIS_MODULE->mkobj.kobj.parent, "nvidia_modeset");
 		nv_rs_sysfs_nvidia_modeset_linked = false;
 	}
-	kms_retire_retained_sessions(0U, false);
+	kms_retire_retained_sessions(0U, false, 0U);
 	/* A session whose root free never confirmed still owns buffers the firmware may be writing
 	 * through.  Upstream leaves them on this module's list, which the unload then destroys while
 	 * their retention slots stay consumed in the core module.  Parking hands them to that module

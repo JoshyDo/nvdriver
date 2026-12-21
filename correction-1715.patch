@@ -1,0 +1,23 @@
+diff --git a/docs/GPU_BRINGUP_GUIDE.md b/docs/GPU_BRINGUP_GUIDE.md
+index 7ef030e..8162e0b 100644
+--- a/docs/GPU_BRINGUP_GUIDE.md
++++ b/docs/GPU_BRINGUP_GUIDE.md
+@@ -246,12 +246,14 @@ sudo rmmod nvidia_rs
+ 
+ > [!WARNING]
+ > Unbind before `rmmod`. A bare `sudo rmmod nvidia_rs` while the card is still bound fails with
+-> `Module nvidia_rs is in use` and cannot be recovered without a reboot: the driver holds module
++> `Module nvidia_rs is in use`. Unbind the card, then retry `rmmod`. The driver holds module
+ > references while the device is bound (`__module_get(THIS_MODULE)` in
+ > `nv_rs_pci_retain_devinit_dma`, plus `try_module_get` pins in the GPU-owner / DMA / IRQ paths),
+-> and `rmmod` checks `module_refcount` and refuses without calling `nv_rs_remove`, which is the
+-> only place those pins are dropped (`nv_rs_pci_release`) and retained DMA is drained. The
+-> `unbind` above runs `nv_rs_remove` first; only then does `rmmod` succeed.
++> and `rmmod` checks `module_refcount` and refuses without calling `nv_rs_remove`. The `unbind`
++> above runs `nv_rs_remove` first, releasing device module pins and draining retained DMA.
++> A GV100 card with unrestored P0 clock or PMU VOLT recovery state keeps its module pin after
++> unbind, so `rmmod` still fails until that state is restored, a verified cold reset retires
++> the recovery record, or the host reboots.
+ 
+ ### Stage 3b — Persistent Runtime Engines (Only After `bringup=0..9` All Succeed)
+ 

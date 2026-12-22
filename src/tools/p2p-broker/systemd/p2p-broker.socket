@@ -1,0 +1,18 @@
+[Unit]
+Description=NVMe to VRAM peer-to-peer read broker (nvidia_rs)
+# After a reboot, and regularly
+Wants=p2p-broker-cleanup.service p2p-broker-cleanup.timer
+
+[Socket]
+ListenSequentialPacket=/run/p2p-broker.sock
+# Who may use it. A client can only read files it can open itself.
+SocketGroup=video
+SocketMode=0660
+Accept=yes
+# An idle client keeps its slot; the limit per user leaves slots for the others.
+MaxConnections=128
+MaxConnectionsPerSource=16
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

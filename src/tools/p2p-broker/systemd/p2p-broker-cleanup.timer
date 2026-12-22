@@ -1,0 +1,6 @@
+[Unit]
+Description=Look for immutable flags that NVMe to VRAM read brokers left behind
+PartOf=p2p-broker.socket
+
+[Timer]
+OnCalendar=*:0/10

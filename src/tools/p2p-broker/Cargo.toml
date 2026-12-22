@@ -1,0 +1,12 @@
+[package]
+name = "p2p-broker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Privileged helper that reads a client's file from NVMe straight into the client's VRAM dma-buf"
+
+[lints]
+workspace = true
+
+[dependencies]

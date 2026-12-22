@@ -1,0 +1,36 @@
+[Unit]
+Description=NVMe to VRAM peer-to-peer read broker, one client (nvidia_rs)
+CollectMode=inactive-or-failed
+# Whichever way it ended: undo what it could not. A request that comes just as a cleanup ends can get lost; then the
+# timer starts another one.
+OnSuccess=p2p-broker-cleanup.service
+OnFailure=p2p-broker-cleanup.service
+
+[Service]
+# P2P_BROKER_DEVICE=/dev/disk/by-uuid/<uuid> (names such as nvme0n1p1 can change at boot), the partition whose ext4 file system holds the files
+EnvironmentFile=/etc/default/p2p-broker
+ExecStart=/usr/local/sbin/p2p-broker ${P2P_BROKER_DEVICE}
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+
+StateDirectory=p2p-broker
+
+# Lease files of other users, reopen files the client has open, and make a file immutable if the drive hangs.
+CapabilityBoundingSet=CAP_LEASE CAP_DAC_READ_SEARCH CAP_LINUX_IMMUTABLE CAP_FOWNER
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=block-blkext r
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

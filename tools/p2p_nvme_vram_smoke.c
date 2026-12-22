@@ -7,7 +7,8 @@
  * driver maps the dma-buf's BAR1 pages, no sysmem bounce). With -f the source is a file: its blocks are found
  * with FIEMAP and read from the block device it lives on (the 7.4 dma-buf I/O context exists only for block
  * devices). Bounce (-b, needs -f): O_DIRECT reads of the file into pinned host memory, uploaded with
- * cuMemcpyHtoDAsync, double-buffered (read batch n+1 while batch n is copied).
+ * cuMemcpyHtoDAsync, double-buffered (read batch n+1 while batch n is copied). Broker (-s, needs -f): the P2P path
+ * without root, through p2p-broker (src/tools/p2p-broker); give its socket in place of the block device.
  *
  *   1. cuMemAlloc <mib> MiB, fill it with 0xA5 (so a read that never landed shows)
  *   2. move <mib> MiB from <offset> into it, -q reads of 4 MiB in flight; print GB/s and CPU seconds
@@ -19,6 +20,7 @@
  * Build: gcc -O2 -Wall -Wextra -o target/p2p_nvme_vram_smoke tools/p2p_nvme_vram_smoke.c -ldl
  * Run:   p2p_nvme_vram_smoke <libcuda.so.1> <block device> [-f file] [-m mib=64] [-o offset_mib=0|1024]
  *                            [-q depth=1] [-b]
+ *        p2p_nvme_vram_smoke <libcuda.so.1> /run/p2p-broker.sock -s -f file [-m mib] [-o offset_mib]
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -43,6 +45,7 @@
 #include <unistd.h>
 
 #include "nv_rs_dmabuf.h"
+#include "p2p_broker_client.h"
 
 /* Linux 7.4 uapi values. IORING_RSRC_UPDATE_EXTENDED is an enum there, not a
  * macro, so a #ifndef guard cannot see the header's struct. Private names
@@ -322,7 +325,7 @@ int main(int argc, char **argv)
     struct rsrc_update2 up = { .offset = 0, .flags = NV_RSRC_UPDATE_EXTENDED, .nr = 1 };
     const char *file = NULL, *what;
     unsigned qd = 1, nseg = 0, max_segs, i, sent, inflight;
-    int bounce = 0, dev, blk = -1, src, dmabuf, res, opt;
+    int bounce = 0, broker = 0, sock, dev, blk = -1, src, dmabuf = -1, res = 0, opt;
     struct seg *segs;
     struct ring r;
     CUdeviceptr d;
@@ -331,7 +334,7 @@ int main(int argc, char **argv)
     void *lib, *ctx;
     double t0, c0, dt, cpu;
 
-    while ((opt = getopt(argc, argv, "f:m:o:q:b")) != -1) {
+    while ((opt = getopt(argc, argv, "f:m:o:q:bs")) != -1) {
         if (opt == 'f')
             file = optarg;
         else if (opt == 'm') {
@@ -349,13 +352,16 @@ int main(int argc, char **argv)
         }
         else if (opt == 'b')
             bounce = 1;
+        else if (opt == 's')
+            broker = 1;
         else
             goto usage;
     }
-    if (argc - optind != 2 || !qd || qd > 32 || !size || size / 1024 >= UINT32_MAX || (bounce && !file)) {
+    if (argc - optind != 2 || !qd || qd > 32 || !size || size / 1024 >= UINT32_MAX ||
+        ((bounce || broker) && !file) || (bounce && broker)) {
 usage:
         fprintf(stderr, "usage: %s <libcuda.so.1> <block device> [-f file] [-m mib] [-o offset_mib] [-q 1..32] "
-                        "[-b (bounce, needs -f)]\n", argv[0]);
+                        "[-b (bounce, needs -f)] [-s (block device is the p2p-broker socket, needs -f)]\n", argv[0]);
         return 2;
     }
     if (off == UINT64_MAX)
@@ -381,14 +387,14 @@ usage:
     CK(p_cuMemsetD8_v2(d, 0xA5, size));
     CK(p_cuCtxSynchronize());
 
-    if (!bounce)
+    if (!bounce && !broker)
         SYS(blk = open(argv[optind + 1], O_RDONLY | O_DIRECT));
     SYS(src = file ? open(file, O_RDONLY | O_DIRECT) : blk);
     max_segs = size / 1024 + 1; /* ext4 blocks are at least 1 KiB */
     segs = calloc(max_segs, sizeof(*segs));
     if (!segs)
         return 1;
-    if (file && !bounce) {
+    if (file && !bounce && !broker) {
         watchdog();
         if (map_file(src, blk, off, size, segs, max_segs, &nseg))
             return 1;
@@ -399,7 +405,8 @@ usage:
             segs[nseg].len = size - done < CHUNK ? size - done : CHUNK;
         }
     }
-    SYS(ring_init(&r));
+    if (!broker)
+        SYS(ring_init(&r));
 
     if (!bounce) {
         watchdog();
@@ -408,6 +415,30 @@ usage:
             fprintf(stderr, "FAIL: export: %s (NV_STATUS %#x)\n", strerror(errno), nv_status);
             return 1;
         }
+    }
+    if (broker) {
+        watchdog();
+        sock = p2p_broker_connect(argv[optind + 1]);
+        if (sock < 0) {
+            fprintf(stderr, "FAIL: broker connect: %s\n", strerror(-sock));
+            return 1;
+        }
+        watchdog();
+        res = p2p_broker_set_buffer(sock, dmabuf);
+        if (res < 0) {
+            fprintf(stderr, "FAIL: broker set buffer: %s\n", strerror(-res));
+            return 1;
+        }
+        t0 = now();
+        c0 = cpu_seconds();
+        watchdog();
+        res = p2p_broker_read(sock, src, off, 0, size);
+        if (res < 0) {
+            fprintf(stderr, "FAIL: broker read: %s\n", strerror(-res));
+            return 1;
+        }
+        what = "P2P broker";
+    } else if (!bounce) {
         SYS(syscall(__NR_io_uring_register, r.fd, IORING_REGISTER_BUFFERS2, &reg, sizeof(reg)));
         desc.dmabuf_fd = dmabuf;
         desc.target_fd = blk;
@@ -465,8 +496,12 @@ usage:
     }
     dt = now() - t0;
     cpu = cpu_seconds() - c0;
-    printf("%s %s: %llu MiB in %.3f s = %.2f GB/s, CPU %.3f s, QD%u, %u reads\n", what, file ? file : argv[optind + 1],
-           (unsigned long long)(size / MiB), dt, size / dt / 1e9, cpu, qd, nseg);
+    printf("%s %s: %llu MiB in %.3f s = %.2f GB/s, CPU %.3f s", what, file ? file : argv[optind + 1],
+           (unsigned long long)(size / MiB), dt, size / dt / 1e9, cpu);
+    if (broker)
+        printf("\n"); /* its queue depth and read count are its own */
+    else
+        printf(", QD%u, %u reads\n", qd, nseg);
 
     if (posix_memalign((void **)&host, 4096, size) || posix_memalign((void **)&vram, 4096, size)) {
         fprintf(stderr, "FAIL: host alloc\n");

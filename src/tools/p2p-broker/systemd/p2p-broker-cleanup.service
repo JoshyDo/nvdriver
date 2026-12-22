@@ -1,0 +1,23 @@
+[Unit]
+Description=Undo immutable flags that NVMe to VRAM read brokers left behind
+ConditionPathExists=/var/lib/p2p-broker/markers
+After=local-fs.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/default/p2p-broker
+ExecStart=/usr/local/sbin/p2p-broker --cleanup ${P2P_BROKER_DEVICE}
+# It waits for reads that the drive still has.
+TimeoutStartSec=infinity
+StateDirectory=p2p-broker
+
+# No ProtectSystem: it has to change files on the served file system.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_LINUX_IMMUTABLE CAP_FOWNER
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=block-blkext r
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native

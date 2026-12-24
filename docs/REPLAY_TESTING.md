@@ -729,6 +729,11 @@ Leaving it unset keeps the generic capture behavior. When the stock trace
 includes `rm_status`, a missing status in an aligned successful candidate
 call counts as a divergence. An absent field does not establish RM success.
 
+The same setting selects the limits for nested RM lists. With `620`, the shim
+records up to 63 `GR_GET_INFO` entries and 73 `GPU_GET_INFO` entries. With `580`
+or no setting, the limits are 58 and 70. It omits `pin2` and `pout2` for an
+oversized list, a parameter block of the wrong size, or an incomplete read.
+
 The shim records at most 512 bytes per UVM parameter block. For a known
 layout such as `MAP_EXTERNAL_ALLOCATION`, it can read the trailing status
 word separately after a successful ioctl. Range-group create and destroy

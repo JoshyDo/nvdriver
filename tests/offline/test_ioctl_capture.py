@@ -193,10 +193,9 @@ static int reply(int fd, unsigned long req, ...) {
     if (asym_mode == 2 && mprotect(asym_page, asym_len, PROT_READ | PROT_WRITE) != 0) return -1;
     return 0;
 }
-static void run_control(uint64_t nested_ptr) {
+static void run_list(uint32_t cmd, uint32_t count, uint64_t nested_ptr, uint32_t len) {
     unsigned char top[32] = {0};
-    unsigned char params[16] = {0};
-    uint32_t cmd = 0x801104, count = 2, len = sizeof params;
+    unsigned char params[24] = {0};
     uint64_t ptr = (uintptr_t)params;
     memcpy(top + 8, &cmd, 4);
     memcpy(top + 16, &ptr, 8);
@@ -207,6 +206,9 @@ static void run_control(uint64_t nested_ptr) {
         fputs("nested control ioctl failed", stderr);
         exit(5);
     }
+}
+static void run_control(uint64_t nested_ptr) {
+    run_list(0x801104, 2, nested_ptr, 16);
 }
 int main(void) {
     pthread_once(&ioctl_once, resolve_real_ioctl);
@@ -237,6 +239,13 @@ int main(void) {
     if (mprotect(asym_page, page, PROT_NONE) != 0) return 4;
     asym_mode = 2;
     run_control((uintptr_t)asym_page);
+    asym_mode = 0;
+    unsigned char list[0x4a * 8] = {0};
+    run_list(0x801104, 1, (uintptr_t)list, 24);
+    run_list(0x801104, 0x3f, (uintptr_t)list, 16);
+    run_list(0x801104, 0x40, (uintptr_t)list, 16);
+    run_list(0x20800101, 0x49, (uintptr_t)list, 16);
+    run_list(0x20800101, 0x4a, (uintptr_t)list, 16);
     return 0;
 }
 """)
@@ -244,17 +253,23 @@ int main(void) {
             subprocess.run(["gcc", "-Wall", "-Wextra", "-Werror", "-I",
                             str(ROOT / "tools/ioctl_capture"), "-o", str(probe),
                             str(source), "-ldl", "-pthread"], check=True)
-            trace = root / "nested.jsonl"
-            subprocess.run([str(probe)], env=dict(os.environ, NV_CAPTURE_OUT=str(trace)),
-                           check=True)
-            rows = [json.loads(line) for line in trace.read_text().splitlines()]
-            self.assertEqual(len(rows), 5)
-            full, null, partial, unreadable_after, unreadable_before = rows
-            self.assertEqual(full["pin2"], "11" * 16)
-            self.assertEqual(full["pout2"], "22" + "11" * 15)
-            for row in (null, partial, unreadable_after, unreadable_before):
-                self.assertNotIn("pin2", row)
-                self.assertNotIn("pout2", row)
+            for abi in ("", "580", "620"):
+                trace = root / f"nested-{abi}.jsonl"
+                env = dict(os.environ, NV_CAPTURE_OUT=str(trace), NV_CAPTURE_UVM_ABI=abi)
+                subprocess.run([str(probe)], env=env, check=True)
+                rows = [json.loads(line) for line in trace.read_text().splitlines()]
+                self.assertEqual(len(rows), 10)
+                full, null, partial, after, before, wrong_size, gr, gr_over, gpu, gpu_over = rows
+                self.assertEqual(full["pin2"], "11" * 16)
+                self.assertEqual(full["pout2"], "22" + "11" * 15)
+                for key in ("pin2", "pout2"):
+                    for row in (null, partial, after, before, wrong_size, gr_over, gpu_over):
+                        self.assertNotIn(key, row)
+                    for row, count in ((gr, 0x3f), (gpu, 0x49)):
+                        if abi == "620":
+                            self.assertEqual(row[key], "00" * (8 * count))
+                        else:
+                            self.assertNotIn(key, row)
 
     def test_multi_gpu_node_kind_and_step_decoding(self) -> None:
         self.assertEqual(replay_diff.node_kind("/dev/nvidiactl"), "ctl")

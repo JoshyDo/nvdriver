@@ -14,9 +14,9 @@
 // If a requested parameter buffer exceeds MAX_PARAM_BYTES, cannot be allocated, or cannot be read
 // in full, the record sets "param_truncated":true with "param_size", "param_kept_in", and
 // "param_kept_out" instead of silently cutting the payload.
-// Nested pointers inside a parameter buffer are not followed. Set NV_CAPTURE_UVM_ABI
-// to 580 or 620 to capture known UVM blocks and rm_status. Otherwise keep the
-// original 512-byte fallback for unencoded requests.
+// No other nested pointers are followed. Set NV_CAPTURE_UVM_ABI to 580 or 620 for
+// the corresponding RM list limits and known UVM blocks with rm_status. By default
+// use the smaller 580 limits and the 512-byte fallback for unencoded requests.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -220,24 +220,22 @@ int ioctl(int fd, unsigned long req, ...) {
             pout = malloc(plen);
             if (pin && pout) {
                 pin_n = safe_read((void *)(uintptr_t)pptr, pin, plen);
-                if (pin_n >= 16 && is_rm && nr == 0x2a && top_in_n >= 16) {
+                if (is_rm && nr == 0x2a && req_plen == 16 && pin_n == 16) {
                     uint32_t ncmd = 0, ncnt = 0;
                     memcpy(&ncmd, top_in + 8, 4);
                     memcpy(&ncnt, pin + 0, 4);
                     memcpy(&nested_ptr, pin + 8, 8);
                     if (ncmd == 0x801104) {
-                        if (ncnt > 0 && ncnt <= 0x3a)
+                        if (ncnt > 0 && ncnt <= (uvm_abi == 620 ? 0x3fU : 0x3aU))
                             nested_len = (size_t)ncnt * 8;
                     } else if (ncmd == 0x801102 || ncmd == 0x801301 ||
                                ncmd == 0x801401 || ncmd == 0x801701) {
                         if (ncnt > 0 && ncnt <= 64)
                             nested_len = ncnt;
                     } else if (ncmd == 0x20800101) {
-                        if (ncnt > 0 && ncnt <= 0x46)
+                        if (ncnt > 0 && ncnt <= (uvm_abi == 620 ? 0x49U : 0x46U))
                             nested_len = (size_t)ncnt * 8;
                     }
-                    if (nested_len > 4096)
-                        nested_len = 4096;
                     if (nested_len && nested_ptr) {
                         nin = malloc(nested_len);
                         nout = malloc(nested_len);

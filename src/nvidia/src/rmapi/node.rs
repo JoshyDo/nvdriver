@@ -1738,6 +1738,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Ok(flags) => flags,
                     Err(status) => return status,
                 };
+                // MEM_SPACE_USER asks for the BAR1 physical address, which spilled pages do not have.
+                if is_kernel && spilled && sent & 0x4000 != 0 {
+                    return status::NOT_SUPPORTED;
+                }
                 if is_kernel {
                     let address = match os.kernel_map_va(object.gpu, pages, offset, length) {
                         Ok(address) => address,

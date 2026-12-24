@@ -10495,6 +10495,42 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         other => panic!("expected Video backing for 0x205, got {other:?}"),
     };
     assert_eq!(phys, 0x60_0000_0000 + vid_off);
+    // Spilled to host memory there is no BAR1 address to return.
+    let resident = node.classes.memory.find(kclient, 0x205).unwrap().backing;
+    node.classes
+        .memory
+        .find_mut(kclient, 0x205)
+        .unwrap()
+        .backing = memory::Backing::System {
+        pages: 1,
+        contiguous: false,
+        cache: 0,
+        gpu_cacheable: false,
+        kernel_mapped: false,
+        shared: false,
+        pte_kind: 0,
+        spilled: true,
+    };
+    let mut spilled_top = map_top;
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        kern,
+        escape::RM_MAP_MEMORY,
+        &mut spilled_top,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(
+        u32::from_le_bytes(spilled_top[40..44].try_into().unwrap()),
+        status::NOT_SUPPORTED.0
+    );
+    node.classes
+        .memory
+        .find_mut(kclient, 0x205)
+        .unwrap()
+        .backing = resident;
 
     let mut unmap_top = [0u8; 32];
     unmap_top[0..4].copy_from_slice(&kclient.to_le_bytes());

@@ -330,17 +330,18 @@ If stock `nvidia.ko` previously initialized your GPU during the current boot, **
 
 ### Trial mode (`AUTOLOAD=0`, the default)
 
-With `CONFIGURE_MODPROBE=1` (the default), the installer loads `nvidia_rs` for the current boot only and removes the boot-time policy it manages. A reboot returns the GPU to stock `nvidia` only if no other configuration blocks it. The installer verifies both of its files and aborts if either still sets the old policy. If a run was interrupted, rerun `./install.sh` or check by hand:
+By default the installer loads `nvidia_rs` for the current boot only. If you previously enabled `AUTOLOAD=1`, run `CONFIGURE_MODPROBE=1 AUTOLOAD=0 ./install.sh` to remove `/etc/modules-load.d/nvdriver.conf` and rewrite `/etc/modprobe.d/nvdriver.conf` without the stock blacklist. The installer aborts if either policy remains. If interrupted, rerun the same command or check by hand:
 
 ```sh
 ls /etc/modules-load.d/nvdriver.conf 2>/dev/null             # must print nothing
 grep -E '^(blacklist|install) nvidia' /etc/modprobe.d/nvdriver.conf   # must match nothing
 ```
 
-**Before rebooting into the stock driver**, undo any manual blacklists or autoload entries, even with `CONFIGURE_MODPROBE=1`. With `CONFIGURE_MODPROBE=0` the installer leaves all boot-time policy in place.
+**Before rebooting into the stock driver:**
 
+- Undo any manual blacklists, `install` overrides and `nvidia_rs` autoload entries. With `CONFIGURE_MODPROBE=0`, the installer leaves all modprobe and autoload files in place, including those from previous installs.
 - If you created `/etc/modprobe.d/nvidia-blacklist.conf` in [Volta step 2](#volta-gv100-on-bare-metal), delete it. If the file already existed, remove only the two `install` lines you added. Neither `./install.sh` nor `./uninstall.sh` removes this file.
-- If the initramfs contains that file or a blacklist from an earlier `AUTOLOAD=1` install, **rebuild it after removing the overrides** using the command for your distribution above.
+- If the initramfs contains **any** stock-driver blacklist, override or `nvidia_rs` autoload entry, **rebuild it after removing the overrides** using the command for your distribution above. This also applies to files you manage yourself with `CONFIGURE_MODPROBE=0`.
 
 To run the trial again after that reboot, rerun `./install.sh`; to switch to boot-time autoloading, run `AUTOLOAD=1 ./install.sh` and follow the opt-in section above.
 
@@ -386,7 +387,8 @@ done
    install nvidia /bin/false
    install nvidia_uvm /bin/false
    ```
-   **To return to stock**, delete `/etc/modprobe.d/nvidia-blacklist.conf` if you created it here, or remove only the two lines you added. If the initramfs includes the file, rebuild it before rebooting (Step 5). `AUTOLOAD=0` leaves this file in place.
+   **To return to stock**, first undo any earlier `AUTOLOAD=1` install with `CONFIGURE_MODPROBE=1 AUTOLOAD=0 ./install.sh`. This removes `/etc/modules-load.d/nvdriver.conf` and clears the blacklist in `/etc/modprobe.d/nvdriver.conf`.
+   Then delete `/etc/modprobe.d/nvidia-blacklist.conf` if you created it here, or remove only the two lines you added. The installer leaves this file in place. If the initramfs contains any of these files or other stock-driver overrides, rebuild it before rebooting (Step 5).
 3. **Load `nvidia_rs` with live runtime engines** (for example via `./install.sh` with `MODPROBE_ARGS="pci_target=* runtime_engines=1"`), and run unmodified `nvidia-smi` / CUDA workloads through `tools/rmapi_namespace_launcher.py` (which bind-mounts `/sys/module/nvidia_rs` -> `/sys/module/nvidia` so NVML sees `/sys/module/nvidia/initstate` == `live`).
 
 ---

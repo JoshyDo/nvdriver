@@ -551,10 +551,7 @@ def cmd_offline(args) -> int:
 
     probe = {"manifest": str(PROBE_MANIFEST), "ok": None}
     if PROBE_MANIFEST.is_file():
-        # Always build to PROBE_BIN, the path the bring-up plan and the README name.
-        env = {k: v for k, v in os.environ.items() if k != "CARGO_BUILD_TARGET"}
-        build = run_cmd(["cargo", "build", "--target-dir", "target", "-p", "nv-rs-rmapi-probe"],
-                        timeout=args.probe_timeout, env=env)
+        build = run_cmd(["cargo", "build", "-p", "nv-rs-rmapi-probe"], timeout=args.probe_timeout)
         probe.update({"rc": build["rc"], "timed_out": build["timed_out"],
                       "stderr": build["stderr"][-2000:], "binary": str(PROBE_BIN),
                       "ok": build["rc"] == 0 and PROBE_BIN.is_file()})

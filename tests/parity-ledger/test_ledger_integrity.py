@@ -651,6 +651,8 @@ fn copy(&self, out: &mut [u32; 64]) -> Result<(), NvStatus> {
             (read + "if is_pri_fault_word(st) { break; }", False),
             (f"if {helper}(st) {{ break; }} " + read, False),
             (read + f"last = st; if {helper}(st) {{ failed = true; break; }}", True),
+            (read + f"if {helper}(st) {{ return continue; }}", False),
+            (read + "if other::bar0_poll::is_pri_fault_word(st) { break; }", False),
             (read + f"let st = st & 1; if {helper}(st) {{ break; }}", False),
             (f"let st = rd32(REG) & 1; if {helper}(st) {{ break; }}", False),
             (read + f"if {helper}(st) {{ loop {{ break; }} }}", False),

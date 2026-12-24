@@ -968,8 +968,8 @@ _PRI_FAULT_EXIT = re.compile(
     r"(?:\w+(?:\.|::))*(?:read32|rd32|bar0_read)\(\s*[\w:]+\s*,?\s*\)\s*"
     r"(?(ok)else\s*\{[^{}]*\b(?:break|return\b[^;{}]*);\s*\}\s*);\s*"
     r"(?:\w+\s*=\s*(?:(?P=ok)|(?P=raw));\s*)?"
-    r"if\s+(?:\w+::)*bar0_poll::is_pri_fault_word\(\s*(?:(?P=ok)|(?P=raw))\s*,?\s*\)\s*"
-    r"\{\s*(?:\w+\s*=\s*\w+;\s*)?(?:break|return\b[^;{}]*);\s*\}"
+    r"if\s+(?:(?:nv_rs_core|crate)::)?gpu::bar0_poll::is_pri_fault_word\(\s*(?:(?P=ok)|(?P=raw))\s*,?\s*\)\s*"
+    r"\{\s*(?:\w+\s*=\s*\w+;\s*)?(?:break|return\b(?![^;{}]*\b(?:continue|break)\b)[^;{}]*);\s*\}"
 )
 _PRI_FAULT_HELPER = re.compile(
     r"\bfn\s+is_pri_fault_word\(v: u32\)\s*->\s*bool\s*\{\s*v == u32::MAX"

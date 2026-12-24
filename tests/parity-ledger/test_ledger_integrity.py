@@ -638,6 +638,27 @@ fn copy(&self, out: &mut [u32; 64]) -> Result<(), NvStatus> {
             with self.subTest(name):
                 self.assertEqual(self.scan(_poll_fixture(source)), [guarded])
 
+    def test_shared_pri_fault_helper_is_a_guard_only_on_the_word_read_in_the_loop(self):
+        helper = "nv_rs_core::gpu::bar0_poll::is_pri_fault_word"
+        read = "let Ok(st) = regs.read32(REG) else { break; }; "
+        cases = (
+            (read + f"if {helper}(\n st,\n) {{ failed = true; break; }}", True),
+            (f"let st = rd32(REG); if {helper}(st) {{ return Err(EIO); }}", True),
+            (read + f"if {helper}(other) {{ break; }}", False),
+            (read + f"if {helper}(st) && flag {{ break; }}", False),
+            (read + f"if !{helper}(st) {{ break; }}", False),
+            (read + f"if {helper}(st) {{ failed = true; }}", False),
+            (read + "if is_pri_fault_word(st) { break; }", False),
+            (f"if {helper}(st) {{ break; }} " + read, False),
+        )
+        for body, guarded in cases:
+            with self.subTest(body=body):
+                source = "fn poll() {\n    for _ in 0..10_000 {\n" + body + "\n    }\n}\n"
+                self.assertEqual(self.scan(source), [guarded])
+        source = "fn poll() {\n    for _ in 0..10_000 {\n" + cases[0][0] + "\n    }\n}\n"
+        with mock.patch.object(self.module, "_shared_pri_fault_helper_ok", return_value=False):
+            self.assertEqual(self.scan(source), [False])
+
     def test_loops_outside_the_inventory_stay_outside(self):
         for name, source in self.NOT_INVENTORIED.items():
             with self.subTest(name):

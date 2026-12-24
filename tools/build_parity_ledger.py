@@ -961,6 +961,40 @@ def _has_canonical_checked_read_exit(loop_header: str, loop_body: str) -> bool:
     )
 
 
+_PRI_FAULT_IF = re.compile(
+    r"\bif\s+(?:\w+::)*bar0_poll::is_pri_fault_word\(\s*(?P<word>\w+)\s*,?\s*\)\s*\{"
+)
+
+
+def _shared_pri_fault_helper_ok() -> bool:
+    """`gpu::bar0_poll::is_pri_fault_word` still returns true for u32::MAX on its own."""
+    path = ROOT / "src" / "nvidia" / "src" / "gpu" / "bar0_poll.rs"
+    if not path.is_file():
+        return False
+    clean = strip_rust_comments(path.read_text())
+    return bool(
+        re.search(
+            r"\bfn\s+is_pri_fault_word\(v: u32\)\s*->\s*bool\s*\{\s*v == u32::MAX\s*(?:\|\||\})",
+            clean,
+        )
+    )
+
+
+def _has_pri_fault_word_exit(loop_body: str) -> bool:
+    """An `if` whose whole condition is the shared helper, applied to a word read in this loop,
+    and whose body exits."""
+    for m in _PRI_FAULT_IF.finditer(loop_body):
+        read = rf"\blet\s+(?:Ok\(\s*)?{m['word']}\b[^;]*?\b(?:read32|rd32|bar0_read)\("
+        then_body = _extract_balanced_brace_body(loop_body, m.end() - 1)
+        if (
+            then_body
+            and re.search(r"\b(?:return|break)\b", then_body)
+            and re.search(read, loop_body[: m.start()])
+        ):
+            return _shared_pri_fault_helper_ok()
+    return False
+
+
 def _has_verified_bus_loss_exit(loop_body: str, pri_helper_ok: bool) -> bool:
     """Verify the comment-stripped loop body checks an MMIO read against u32::MAX / 0xffff_ffff and exits."""
     # 1. Explicit comparison against u32::MAX / 0xffff_ffff / 0xffffffff inside an `if`
@@ -985,7 +1019,8 @@ def _has_verified_bus_loss_exit(loop_body: str, pri_helper_ok: bool) -> bool:
             loop_body,
         ):
             return True
-    return False
+    # 3. The shared helper gpu::bar0_poll::is_pri_fault_word().
+    return _has_pri_fault_word_exit(loop_body)
 
 
 MMIO_POLL_HINTS = (

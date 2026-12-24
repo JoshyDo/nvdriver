@@ -1508,6 +1508,8 @@ pub fn gtt_request(
     }
     let grant =
         video_request::<DefaultAlloc>(&mut params, region, None, None, None, turing_plus, geom)?;
+    // The spilled pages are mapped GPU-uncached: GPU_CACHEABLE (attr2 3:2) answers NO.
+    params.attr2 = params.attr2 & !(3 << 2) | 2 << 2;
     params.write(block);
     Ok(grant)
 }

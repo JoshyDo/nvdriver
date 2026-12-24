@@ -689,6 +689,7 @@ static u64 g_ledger_memory_max;
 static bool g_ledger_underflow;
 
 struct nv_rs_rmapi_alloc {
+    bool gtt_backing;
     u64 token;
     u64 count;
     u32 cache;
@@ -799,6 +800,7 @@ static void unpin_user_pages_dirty_lock(struct page **p, u64 n, bool w)
 }
 static void nv_rs_rmapi_put_sources(void *s, u64 n) { (void)s; (void)n; }
 static void nv_rs_rmapi_shared_release(void *e) { (void)e; }
+static void nv_rs_gtt_release(u64 count) { (void)count; abort(); /* no spilled allocation here */ }
 static void nv_rs_ext_release_work_fn(struct work_struct *w) { (void)w; }
 static int nv_rs_sysmem_make_wc(struct page **p, u64 n)
 {

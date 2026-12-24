@@ -18682,6 +18682,12 @@ mod pr10_tests {
             if expected != status::OK {
                 assert_eq!(p, original);
                 assert!(node.classes.memory.find(cl, 0x4101).is_none());
+            } else {
+                // Uncached backing: the reply says GPU_CACHEABLE = NO.
+                assert_eq!(
+                    u32::from_le_bytes(p[28..32].try_into().unwrap()) >> 2 & 3,
+                    2
+                );
             }
         }
         let obj = node.classes.memory.find(cl, 0x4101).unwrap();

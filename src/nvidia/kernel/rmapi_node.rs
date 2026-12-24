@@ -7041,6 +7041,7 @@ pub(crate) fn check_uvm_kinds(
         kernel_mapped: false,
         shared: false,
         pte_kind,
+        spilled: false,
     };
     let video = |pte_kind| Backing::Video {
         offset: 0x1_0000,
@@ -12714,6 +12715,7 @@ mod dmabuf_hybrid_bar1_tests {
                         kernel_mapped: false,
                         shared: false,
                         pte_kind: kind as u8,
+                        spilled: false,
                     }
                 };
                 unsafe { &mut *node.node }

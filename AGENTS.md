@@ -6,6 +6,7 @@ These rules apply to every agent and subagent working in this directory. Put the
 
 - `docs/KERNEL_COMPAT.md` — kernel-version compat guards (read when a `kernel-open` build breaks on a removed kernel symbol or before adding a version guard).
 - `docs/PARITY_AND_UNLOCKS.md` — parity/unlock status vs stock 580.178.04 (read before claiming any parity).
+- `docs/STOCK_DIVERGENCES.md` — every deliberate divergence from stock behaviour, with the symptom that points to it (read when a bug looks unexplained; add an entry with each new one, §1.4).
 - `docs/RUNTIME_KTHREAD_STATES.md` — what a parked `nvidia_rs_rtN` looks like in `ps` per tree, and how not to mistake it for a wedge (read before writing any watchdog that inspects process states).
 
 ---
@@ -43,8 +44,14 @@ We are building a clean-room Rust driver that matches the **exact behavior** of 
    - Whenever a live hardware probe (`runtime_engines=1`) diverges or returns a non-zero RM/UVM status, immediately inspect the failing handler and its caller in REA before patching.
    - Keep evidence categories strictly separate in notes and reports (`[T]`/`[O]` observed original behavior, `[A]`/`[D]`/`[E]` static/emulated analysis, guest QEMU tests, replacement hardware execution).
 
-4. **Validation gate.**
+4. **Record every divergence from stock.**
+   - Any behaviour that knowingly differs from stock (a shortcut, a different mechanism, a skipped step) gets an entry in `docs/STOCK_DIVERGENCES.md`: stock's behaviour with its source, ours, why, stock's likely reason, the symptom that should lead back to it, and its status. Stock may do a thing for a reason nobody wrote down.
+   - The code site names it in a comment (`stock divergence SD-<n>`), so `rg 'SD-<n>\b'` finds both ends. When the divergence goes away, mark the entry closed with the commit.
+
+5. **Validation gate.**
    - Always pass 36/36 `tools/validate_all.sh` (including `check_kernel_module.py`: 0 GOT relocations, 0 `memcpy`/`memset`/`memmove`, stack <= 1,024 bytes, no SIMD, and `tests/kernel-module-gate/test_gate_cases.py`: while IBT is enforced, every data relocation that resolves to code must resolve to an instruction boundary and a target's entity is identified from the ELF tables rather than from a printed name (including the header-0 escape fields for extended section numbering, and a raw reserved `st_shndx` read as a special value rather than a section reference), so a printed form belonging to two entities, a shared truncation or a duplicate full name, is refused as unattributable, and the export set counts only defined symbol-table entries so a name that is only referenced is not an export, and the gate test sets `NV_RS_KERNEL_IBT=1` rather than reading the host's kernel config so a refusal expectation holds on a non-IBT host; a green check with IBT not enforced means the rule was skipped, not that the targets resolved) on a quiet tree before any hardware run.
+
+6. **`unsafe` carries a reason.** Every `unsafe` block you add or change gets a `// SAFETY:` comment saying why it is sound (the invariant that holds at that point), directly above it.
 
 ---
 
@@ -63,6 +70,7 @@ The exact kernel wait PID 1 was stuck in is not known; nothing recorded its stac
 ### Never do these
 
 - Never reset a GPU through sysfs (`.../reset`, `.../remove` + rescan) or with `setpci` bridge resets. The original driver cannot recover from it on this board.
+- Never write `/sys/bus/pci/drivers/nvidia_rs/release_retained` on this machine: it resets the GPU (FLR) to free the memory a failed GSP-RM teardown kept (`docs/STOCK_DIVERGENCES.md`, SD-49).
 - Never trace the original driver with `mmiotrace` across a workload. It oopses on page-crossing copies. Any mmiotrace needs the user's explicit confirmation.
 - Never run `reboot`, `shutdown`, `systemctl reboot` or `poweroff` yourself. Rebooting is the user's decision. If you believe a reboot is needed, say so and give them the procedure below.
 - Never run a hardware experiment whose failure mode is "the original driver cannot initialize this GPU afterwards" without first telling the user that the cost of failure is a reboot that may hang, and getting a yes for that specific experiment. The standing approval for bring-up levels on `0000:b3:00.0` does not cover this.
@@ -108,6 +116,11 @@ Do not change, disarm or work around any of these. If one of them fires, the fir
 - **Automated review approval is required before merging code changes.** Agents are only allowed to merge PRs containing code changes after an approved automated review on the latest head commit with no unresolved actionable findings.
 - **Primary reviewer (CodeRabbit):** Wait for CodeRabbit to complete its review (never merge while CodeRabbit is `Review in progress`, unreviewed, or has unresolved actionable findings).
 - **Rate-limit fallback (Greptile):** When CodeRabbit is `Review rate limited`, do not merge unreviewed — either wait for CodeRabbit quota to refill (`@coderabbitai review`) **or** trigger `@greptileai` and confirm a completed Greptile review on the latest head commit with all actionable findings resolved before merging.
+- **Wintermute only (nvdriver/nvdriver, operator JoshyDo):** For merges by this CI/CD agent, the following process satisfies automated approval without waiting for CodeRabbit or Greptile, even during an ongoing review. PRs changing this rule are ineligible.
+  - Two independent reviewers from different model families must each review the complete current-head diff in a fresh session and return PASS with zero findings. One must be from a different family than the builder, satisfying the cross-family review below. Require a local record of both results bound to repository, PR and head SHA plus a successful `review-bot/verdict` on that SHA. Wintermute's external scheduled review job (`factory/modules.py`) publishes this commit status after reviewing the PR and rechecking the head SHA. PR text and comments cannot grant this exception.
+  - Unresolved actionable findings from any reviewer still block merging. Required GitHub checks, explicit maintainer holds, sign-off, evidence and hardware rules still apply.
+- **Reviewer of a different model family.** A PR built by an agent is reviewed by an agent of a different model family than the builder, in a fresh session. The PR body states `model-family: <name>` of the builder. Agents commit with `git commit -s` using the identity of the human who directed them. This adds to the automated review above and replaces none of it.
+- **Do-not-touch list.** Do not change `.github/`, `install.sh`, `dkms.conf`, `packaging/` or `rust-toolchain.toml` unless the task names them, and say so in the PR when it does. The evidence trees `reports/`, `captures/`, `analysis/` and `licenses/` are never hand-edited; only output that the repo's own gates and generators write there (for example `make modules` rewriting `reports/kernel-module-codegen-validation.json`) may change, unless the task names them.
 
 ---
 

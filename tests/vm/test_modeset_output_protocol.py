@@ -89,3 +89,7 @@ static bool setup_link(u32 port, u64 tmds_hz) {
             subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                            input="\n".join(parts), text=True, check=True)
             subprocess.run([probe], cwd=tmp, check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

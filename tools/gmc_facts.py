@@ -197,6 +197,36 @@ FACTS = {
     "chan.gpFifoEntries": "offsetof(NV_CHANNEL_ALLOC_PARAMS, gpFifoEntries)",
     # RM_USER_SHARED_DATA (cl00de.h, ctrl2080internal.h, ctrl2080gpu.h, nvrm_registry.h)
     "rusd.sizeof": "sizeof(NV00DE_SHARED_DATA)",
+    # the polled sections nvdriver's hwmon reads (RusdReadData: the section's lastModifiedTimestamp, then the whole
+    # section, then the timestamp again; each section starts with its timestamp, checked as an invariant)
+    "rusd.hwmon_poll_mask":
+        "(NV00DE_RUSD_POLL_CLOCK | NV00DE_RUSD_POLL_PERF | NV00DE_RUSD_POLL_POWER | NV00DE_RUSD_POLL_THERMAL)",
+    "rusd.clk": "offsetof(NV00DE_SHARED_DATA, clkPublicDomainInfos.lastModifiedTimestamp)",
+    "rusd.clk.sizeof": "sizeof(RUSD_CLK_PUBLIC_DOMAIN_INFOS)",
+    "rusd.clk.graphics_khz":
+        "offsetof(NV00DE_SHARED_DATA, clkPublicDomainInfos.info[RUSD_CLK_PUBLIC_DOMAIN_GRAPHICS].actualClkKHz)",
+    "rusd.clk.memory_khz":
+        "offsetof(NV00DE_SHARED_DATA, clkPublicDomainInfos.info[RUSD_CLK_PUBLIC_DOMAIN_MEMORY].actualClkKHz)",
+    "rusd.pstate": "offsetof(NV00DE_SHARED_DATA, perfCurrentPstate.lastModifiedTimestamp)",
+    "rusd.pstate.sizeof": "sizeof(RUSD_PERF_CURRENT_PSTATE)",
+    "rusd.pstate.current": "offsetof(NV00DE_SHARED_DATA, perfCurrentPstate.currentPstate)",
+    "rusd.power_limit": "offsetof(NV00DE_SHARED_DATA, powerLimitGpu.lastModifiedTimestamp)",
+    "rusd.power_limit.sizeof": "sizeof(RUSD_POWER_LIMITS)",
+    "rusd.power_limit.enforced_mw": "offsetof(NV00DE_SHARED_DATA, powerLimitGpu.info.enforcedmW)",
+    "rusd.temp_gpu": "offsetof(NV00DE_SHARED_DATA, temperatures[RUSD_TEMPERATURE_TYPE_GPU].lastModifiedTimestamp)",
+    "rusd.temp_gpu.sizeof": "sizeof(RUSD_TEMPERATURE)",
+    "rusd.temp_gpu.value": "offsetof(NV00DE_SHARED_DATA, temperatures[RUSD_TEMPERATURE_TYPE_GPU].temperature)",
+    "rusd.inst_power": "offsetof(NV00DE_SHARED_DATA, instPowerUsage.lastModifiedTimestamp)",
+    "rusd.inst_power.sizeof": "sizeof(RUSD_INST_POWER_USAGE)",
+    "rusd.inst_power.gpu_mw": "offsetof(NV00DE_SHARED_DATA, instPowerUsage.info.instGpuPower)",
+    "rusd.ts_first": ("(offsetof(RUSD_CLK_PUBLIC_DOMAIN_INFOS, lastModifiedTimestamp)"
+                      " | offsetof(RUSD_PERF_CURRENT_PSTATE, lastModifiedTimestamp)"
+                      " | offsetof(RUSD_POWER_LIMITS, lastModifiedTimestamp)"
+                      " | offsetof(RUSD_TEMPERATURE, lastModifiedTimestamp)"
+                      " | offsetof(RUSD_INST_POWER_USAGE, lastModifiedTimestamp))"),
+    "RUSD_SEQ_START": "RUSD_SEQ_START",
+    "RUSD_TIMESTAMP_INVALID": "RUSD_TIMESTAMP_INVALID",
+    "RUSD_TIMESTAMP_WRITE_IN_PROGRESS": "RUSD_TIMESTAMP_WRITE_IN_PROGRESS",
     "NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA": "NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA",
     "NV2080_CTRL_CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL":
         "NV2080_CTRL_CMD_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL",
@@ -239,6 +269,10 @@ INVARIANTS = {
     "wpr.sizeof": None, "wpr.revision": None, "wpr.pagingConfig": None, "wpr.flags": None,
     "GSP_FW_WPR_META_REVISION": None,
     "static.sizeof": None,
+    # rmapi::rusd::read_section (RusdReadData): every section nvdriver reads starts with its timestamp, and the
+    # timestamp encoding
+    "rusd.ts_first": 0, "RUSD_SEQ_START": 0xFF00000000000000, "RUSD_TIMESTAMP_INVALID": 0,
+    "RUSD_TIMESTAMP_WRITE_IN_PROGRESS": 0xFFFFFFFFFFFFFFFF,
 }
 
 PRELUDE_SOURCE = "src/kernel/gpu/gsp/message_queue_cpu.c"
@@ -317,6 +351,17 @@ PROFILE_FACTS = {
     "rusd.poll_interval_default_ms": "NV_REG_STR_RM_RUSD_POLLING_INTERVAL_DEFAULT",
     "rusd.poll_interval_tesla_ms": "NV_REG_STR_RM_RUSD_POLLING_INTERVAL_TESLA",
     "rusd.poll_interval_min_ms": "NV_REG_STR_RM_RUSD_POLLING_INTERVAL_MIN",
+    "rusd.telemetry.poll_mask": "rusd.hwmon_poll_mask",
+    "rusd.telemetry.clk": "rusd.clk", "rusd.telemetry.clk_bytes": "rusd.clk.sizeof",
+    "rusd.telemetry.clk_graphics_khz": "rusd.clk.graphics_khz", "rusd.telemetry.clk_memory_khz": "rusd.clk.memory_khz",
+    "rusd.telemetry.pstate": "rusd.pstate", "rusd.telemetry.pstate_bytes": "rusd.pstate.sizeof",
+    "rusd.telemetry.pstate_current": "rusd.pstate.current",
+    "rusd.telemetry.power_limit": "rusd.power_limit", "rusd.telemetry.power_limit_bytes": "rusd.power_limit.sizeof",
+    "rusd.telemetry.power_limit_enforced_mw": "rusd.power_limit.enforced_mw",
+    "rusd.telemetry.temp_gpu": "rusd.temp_gpu", "rusd.telemetry.temp_gpu_bytes": "rusd.temp_gpu.sizeof",
+    "rusd.telemetry.temp_gpu_value": "rusd.temp_gpu.value",
+    "rusd.telemetry.inst_power": "rusd.inst_power", "rusd.telemetry.inst_power_bytes": "rusd.inst_power.sizeof",
+    "rusd.telemetry.inst_power_gpu_mw": "rusd.inst_power.gpu_mw",
 }
 
 # Values that are local to a .c function (or a registry default), read from the source text:
@@ -356,6 +401,18 @@ PROFILE_SOURCE_EXPR = {
                                    r"queueElementAlign\s*=\s*RM_PAGE_SHIFT;", "RM_PAGE_SHIFT"),
     "layout.gmc.gsp_init_max_response": ("src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c",
                                          r"NvU32 maxStaticInfoDataSize = 48 \* 1024;", "48 * 1024"),
+}
+
+# Behaviour a release has in one of a few known code shapes: profile field -> (file, [(regex, value), ...]). Exactly
+# one of the regexes must match, exactly once; anything else is missing (the code changed and needs a new look).
+PROFILE_SOURCE_CHOICE = {
+    # `is_fatal` of a fetched replayable fault (`fetch_fault_buffer_entries`): 615 makes every fatal type fatal,
+    # 620 and later never a prefetch (uvm_gpu_replayable_faults.c, 615:900, 620:905-906)
+    "uvm_faults.prefetch_fatal": (
+        "kernel-open/nvidia-uvm/uvm_gpu_replayable_faults.c",
+        [(r"current_entry->is_fatal\s*=\s*\(current_entry->fault_type\s*>=\s*UVM_FAULT_TYPE_FATAL\);", True),
+         (r"current_entry->is_fatal\s*=\s*\(current_entry->fault_type\s*>=\s*UVM_FAULT_TYPE_FATAL\)\s*&&\s*"
+          r"\(current_entry->fault_access_type\s*!=\s*UVM_FAULT_ACCESS_TYPE_PREFETCH\);", False)]),
 }
 
 
@@ -401,6 +458,15 @@ def profile_values(root: Path, facts: dict) -> tuple:
             values[field] = int(found[0], base)
         else:
             missing[field] = f"{rel}: /{pattern}/ matches {len(found)} times ({found}), used in {use_rel}"
+    for field, (rel, choices) in PROFILE_SOURCE_CHOICE.items():
+        path = root / rel
+        live = _live_source(path) if path.is_file() else ""
+        hits = [(value, len(re.findall(pattern, live))) for pattern, value in choices]
+        found = [value for value, n in hits if n == 1]
+        if len(found) == 1 and sum(n for _, n in hits) == 1:
+            values[field] = found[0]
+        else:
+            missing[field] = f"{rel}: {[n for _, n in hits]} matches of the known shapes: none or ambiguous"
     for field, (rel, pattern, expr) in PROFILE_SOURCE_EXPR.items():
         path = root / rel
         n = len(re.findall(pattern, _live_source(path))) if path.is_file() else 0

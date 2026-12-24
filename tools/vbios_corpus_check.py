@@ -38,6 +38,10 @@ Steps:
 3. Parsers. src/nvidia/tests/vbios_corpus.rs runs, on each view at offset 0: the PROM DCB
    reader (display_outputs::read_prom_dcb_board_info_checked_into), BoardOutputs::enumerate,
    rom_bit::locate_validated and the BIT token directory, and parse_bit_perf_ptrs.
+   It also calls parsers that have no reference here, among them the CPU-image path: prefix strip,
+   image list, chain validation and the GV100 PMU tables. A view's "chain" in the report says how
+   far that path got ("valid", number of "images", "pmu_groups" of 9 that were built): a parser that
+   refuses its input at once has not been exercised.
    --tree selects the source tree (default: this repository).
 4. References, which do not use nv-rs-core:
    - dcb:  envytools nvbios text (DCB entries and connector table), DIR/<sha256>.txt, named by
@@ -73,8 +77,9 @@ Steps:
    unsupported-format (no such structure, or a version the check does not compare), or
    no-reference. Different views of one image are reported separately.
 7. Malformed inputs (--fuzz N, default 3000 attempts per image and region, --seed, default
-   0x1426, non-zero): the harness changes 1-4 bytes or truncates after the DCB pointer and after
-   the BIT header of each "image" view, calls every parser and accessor, and counts panics.
+   0x1426, non-zero): the harness changes 1-4 bytes, sets one structure field to a boundary value
+   (with the BIT header checksum corrected) or truncates after the DCB pointer and after the BIT
+   header of each "image" view, calls every parser and accessor, and counts panics.
    The report gives attempts and distinct mutated inputs (attempts that left the input
    unchanged or repeated an earlier mutant of the same image and region are not counted).
    No panic is not semantic correctness: mutated inputs have no reference. A run repeats
@@ -146,7 +151,7 @@ FAMILIES = ((0x0090, 0x009f, "G70"), (0x0290, 0x029f, "G71"), (0x0400, 0x042f, "
             (0x1d00, 0x1d7f, "GP108"), (0x15f0, 0x15ff, "GP100"), (0x1db0, 0x1dbf, "GV100"))
 # parse_bit_perf_ptrs field -> BIT 'P' dword offset, per data version (rom_bit.rs)
 PERF_FIELDS = {2: {"perf": 0x00, "memory_clock": 0x04, "voltage": 0x0c, "thermal": 0x10,
-                   "power_sensors": 0x24, "power_capping": 0x28},
+                   "power_sensors": 0x28, "power_capping": 0x2c},
                1: {"perf": 0x00, "memory_clock": 0x04, "voltage": 0x10, "thermal": 0x0c}}
 
 
@@ -407,7 +412,10 @@ def cmp_dcb(p, envy):
         iss.append(f"entry count envytools {len(ev)}, parser {d['count']}")
     for i, (e, o) in enumerate(zip(ev, outs)):
         for k in ("type", "i2c", "heads", "conn", "ctype", "bus", "loc", "links"):
-            if e[k] != o[k] and not (k == "links" and e["type"] in NO_LINKS):
+            # A 0xff CONN record is the documented skip sentinel; the parser correctly
+            # represents that connector as absent (-1) rather than as a physical connector.
+            skip_connector = k == "ctype" and e[k] == 0xff and o[k] == -1
+            if e[k] != o[k] and not skip_connector and not (k == "links" and e["type"] in NO_LINKS):
                 iss.append(f"out{i} {k}: envytools {e[k]}, parser {o[k]}")
         if e["type"] != 8 and e["or"] != o["or"]:      # envytools prints OR 0 for WFD
             iss.append(f"out{i} or: envytools {e['or']}, parser {o['or']}")
@@ -490,6 +498,8 @@ def compare(c, p, v, rec, t, frame, ed, eb, spec):
     if shift:
         return "no-reference", [("envytools text made on the prefixed file: it reads the DCB pointer and "
                                  "the 'P' pointers in file coordinates; make it from the image")]
+    if c == "perf" and 0 not in v["image_bases"]:
+        return "no-reference", ["P pointer values are image-relative, but this view has no image at offset 0"]
     return cmp_dcb(p, ed) if c == "dcb" else cmp_perf(p, eb)
 
 
@@ -862,6 +872,8 @@ def main(argv=None):
                 row[cat] += 1
             if p is not None and "PANIC" in json.dumps(p):
                 v["panic"] = True
+            if p is not None and "chain" in p:
+                v["chain"] = p["chain"]
         if a.no_paths:
             rec.pop("paths")
     # ---- report

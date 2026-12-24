@@ -91,3 +91,55 @@ loop from the ledger; a line-only change among them is reported as
 - **Stay in sync with `master`:** Fetch and rebase on `origin/master` before pushing.
 - **Add unit tests:** Every bug fix or new subsystem behavior should include host unit tests (`cargo test` or `tests/` Python tests) that fail without the fix and pass with it.
 - **Kernel compatibility:** Read [docs/KERNEL_COMPAT.md](docs/KERNEL_COMPAT.md) before adding any Linux kernel version guard.
+
+## Sign-off (DCO)
+
+We recommend signing off every commit: `git commit -s` adds a `Signed-off-by:` line with your name and email, saying you wrote the change or have the right to submit it under the project license. No sign-off check blocks a PR today.
+
+- Add it to commits you already made: `git rebase --signoff origin/master`, then `git push --force-with-lease` to **your own** branch.
+- An AI agent never signs off for itself. The person who directed the agent signs off with their own identity. `Co-authored-by:` is optional and does not replace the sign-off.
+
+## Your first pull request
+
+GitHub may hold the first workflow run of a first-time contributor until a maintainer approves it, so `build-gate` can show as pending or missing for a while. This is not a rejection. Maintainers also look more closely at changes to `.github/`, `install.sh`, `dkms.conf`, `packaging/` and the scripts in `tools/`, because these run on other people's machines or in CI.
+
+## Triage, labels and drafts
+
+- Pull requests get `size/XS`..`size/XL` and `area/*` labels automatically after the Build gate has run. Changed lines in `reports/`, `captures/`, `analysis/`, `licenses/`, `HANDOFF.md`, `Cargo.lock` and `*.bin` files are not counted.
+- A maintainer may ask you to split a large PR (one topic per PR) or point out that another open PR touches the same files (`duplicate-candidate`). That is a question, not a verdict.
+- Open a PR as **Draft** while it is work in progress. Mark it ready when `build-gate` is green and you want a review.
+- Nothing closes pull requests automatically at the moment.
+
+## Run the gate locally
+
+The `Build gate` workflow runs these; run them before you push (Python 3.10 or newer):
+
+```sh
+make check                                           # cargo fmt, clippy, lib tests and generated-file checks
+make modules KERNEL_OUTPUT=/path/to/kernel/headers   # builds nvidia_rs.ko; needs Linux kernel headers
+pip install -r requirements-ci.txt                   # pinned ruff, actionlint and pyyaml
+python3 -m unittest discover -s tests/offline
+SHELLCHECK_OPTS='-e SC2012' actionlint               # same shellcheck option as CI
+```
+
+CI also runs the `ruff` error subset below (the `lint` job in `.github/workflows/build.yml` is the authority for the exclusion list; the 12 `tools/` files in it still fail on master and are a baseline):
+
+```sh
+ruff check --select E9,F63,F7,F82 \
+  --extend-exclude reports \
+  --extend-exclude analysis \
+  --extend-exclude tools/check_gpu_acr_construct_binary.py \
+  --extend-exclude tools/check_gpu_acr_load_binary.py \
+  --extend-exclude tools/check_gpu_acr_unload_binary.py \
+  --extend-exclude tools/check_gpu_bar1_setup_binary.py \
+  --extend-exclude tools/check_gpu_falcon_ls_start_binary.py \
+  --extend-exclude tools/check_gpu_falcon_vaspace_binary.py \
+  --extend-exclude tools/check_gpu_pmu_fbq_binary.py \
+  --extend-exclude tools/check_gpu_pmu_level_binary.py \
+  --extend-exclude tools/check_gpu_pmu_ls_start_binary.py \
+  --extend-exclude tools/check_gpu_pmu_service_binary.py \
+  --extend-exclude tools/check_gpu_pmu_unbind_binary.py \
+  --extend-exclude tools/pmu_original_environment.py
+```
+
+**Do not run `tools/validate_all.sh` on a shared or personal machine.** It has a live step (`sudo -n python3 tools/run_live_control.py`) that runs `insmod` on `nvidia_rs.ko` and opens `/dev/nvidia-rsctl`; `--offline` or `NV_RS_SKIP_LIVE=1` skips it. Run it live only on a dedicated test machine, as described in [Local Validation Gate](#local-validation-gate).

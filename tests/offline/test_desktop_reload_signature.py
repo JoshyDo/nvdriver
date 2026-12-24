@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
+from desktop_profile_sandbox import profile_registry_binds
 from test_uninstall_unbind_order import sandbox_works
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,6 +21,7 @@ done
 mokutil() { echo "SecureBoot disabled"; }
 modinfo() {
     case "$*" in
+        *"-F nv_rs_profiles"*) echo 615.71.09 620.85.02 621.73.03 ;;
         *"-F version"*) echo 615.71.09 ;;
         *"-F depends"*) echo ;;
         *nvidia-modeset*) echo /work/stock/nvidia-modeset.ko ;;
@@ -66,7 +68,7 @@ class ReloadSignaturePolicyTests(unittest.TestCase):
                  "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
                  "--tmpfs", "/usr/local/sbin",
                  "--dir", "/run/systemd/system",
-                 "--bind", tmp, "/work", "--bind", str(work / "boot"), "/boot",
+                 "--bind", tmp, "/work", *profile_registry_binds(), "--bind", str(work / "boot"), "/boot",
                  "--ro-bind", str(work / "lockdown"), "/sys/kernel/security/lockdown",
                  "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
                  "--setenv", "NV_RS_DRIVER_VERSION", RELEASE,

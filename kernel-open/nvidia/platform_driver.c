@@ -1038,8 +1038,19 @@ struct nv_rs_hwmon_sample {
     u32 gpu_util_pct;
     u32 mem_util_pct;
     u32 pstate;
+    s32 temp_hotspot_mc;
+    s32 temp_mem_mc;
+    u8 pin_valid_mask;
+    u8 pin_source;
+    u8 pin_guard_flags;
+    u8 _pin_pad;
+    u32 curr_pin_ma[6];
+    u32 in_pin_mv[6];
+    u32 _tail_pad;
+    u32 source_time_ms;
+    u32 source_deadline_ms;
 };
-_Static_assert(sizeof(struct nv_rs_hwmon_sample) == 56,
+_Static_assert(sizeof(struct nv_rs_hwmon_sample) == 128,
                "nv_rs_hwmon_sample ABI mismatch");
 typedef int (*nv_rs_hwmon_poll_fn)(void *cookie, struct nv_rs_hwmon_sample *out);
 static int nv_rs_mock_hwmon_registered;

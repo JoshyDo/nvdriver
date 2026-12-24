@@ -27,6 +27,88 @@ fn unload_refuses_a_state_it_does_not_know() {
     assert!(model.trace.is_empty());
 }
 
+#[test]
+fn cleanup_may_release_mappings_truth_table() {
+    // Independent expected outcomes: confirmed `pmu_stopped` AND `!fan_stop_unconfirmed`
+    // are both required; `!pmu_stopped` never authorizes `Space::release()`.
+    for (stopped, fan_unconfirmed, want) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        assert_eq!(cleanup_may_release_mappings(stopped, fan_unconfirmed), want);
+    }
+}
+
+/// Pre-arming `reset_pending` before `unload` defers all three unmap hooks even when
+/// `PMU_DETACH` succeeds (`detached && !reset`), preserves the deferred mask and DMA across
+/// a failed ACR PMU reset (`!pmu_stopped`), and drains only once `pmu_stopped` is confirmed.
+#[test]
+fn pre_armed_reset_pending_defers_unmaps_until_pmu_stop_confirmed() {
+    let (mut m, mut t) = Model::started(1, 1);
+    let mut msg = [
+        0x0f, 0x18, 0, 1, 0, 0x0f, 0x04, 0, 0, 0, 0x14, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+    ];
+    let sum = msg
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .fold(0u16, |a, w| a.wrapping_add(u16::from_le_bytes(*w)));
+    msg[0xe..0x10].copy_from_slice(&0u16.wrapping_sub(sum).to_le_bytes());
+    let slot1 = (pmu_fbq::MSGQ_OFFSET + pmu_fbq::MESSAGE_ELEMENT) as usize;
+    m.deliveries = std::vec![(1, 2, std::vec![(slot1, msg.to_vec())])];
+    m.checks = std::vec![0, 0x65];
+    m.reset_pending = true;
+
+    let inp = Inputs {
+        kernel_state: STATE_INIT_DONE,
+        pmu_9a2: false,
+        buffer_mapped: true,
+    };
+    let out = unload(&mut m, &mut t, &inp).unwrap();
+    let any_unmap = |m: &Model| {
+        m.trace
+            .iter()
+            .any(|e| e.starts_with("u:") || e.starts_with("vu:"))
+    };
+    assert!(out.detached && !out.reset && !m.trace.iter().any(|e| e == "rst"));
+    assert!(!any_unmap(&m) && m.deferred_unmaps == 0b111);
+
+    let drain = |m: &mut Model, stopped: bool, fan_unconfirmed: bool| {
+        if cleanup_may_release_mappings(stopped, fan_unconfirmed) {
+            m.reset_pending = false;
+            let mask = core::mem::take(&mut m.deferred_unmaps);
+            let hooks: [fn(&mut Model) -> Result<(), NvStatus>; 3] =
+                [Io::surface_cpu_unmap, Io::surface_unmap, Io::buffer_unmap];
+            for (bit, hook) in hooks.into_iter().enumerate() {
+                if mask & (1 << bit) != 0 {
+                    hook(m).unwrap();
+                }
+            }
+        }
+    };
+    drain(&mut m, false, true);
+    drain(&mut m, false, false);
+    assert!(!any_unmap(&m) && m.deferred_unmaps == 0b111);
+    use crate::gpu::level_guard::{dma_release, Reach, Release};
+    let reach = Reach {
+        mastering_off: false,
+        falcons_stopped: false,
+        unmapped: false,
+    };
+    assert_eq!(dma_release(reach), Release::Leak);
+
+    drain(&mut m, true, false);
+    assert_eq!(m.deferred_unmaps, 0);
+    let tail = &m.trace[m.trace.len() - 3..];
+    assert!(
+        tail[0].starts_with("u:")
+            && tail[1].starts_with("vu:4000000:")
+            && tail[2].starts_with("vu:5000000:")
+    );
+}
+
 /// Kind U of the service oracle: _nv052517rm executed.
 #[test]
 #[ignore = "needs NV_RS_PMU_SERVICE_ORACLE"]

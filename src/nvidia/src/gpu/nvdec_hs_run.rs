@@ -481,8 +481,9 @@ fn mc_reset<S: Io>(io: &mut S, listed: Option<u32>, enable: bool) -> Result<(), 
 }
 
 /// _nv055400rm: the condition _nv028785rm waits for.
-pub(super) fn scrub_done<S: Io>(io: &mut S, falcon: &Falcon) -> Result<bool, Error> {
-    Ok(rd(io, falcon, DMACTL)? & 6 == 0)
+pub(super) fn scrub_readback<S: Io>(io: &mut S, falcon: &Falcon) -> Result<(u32, bool), Error> {
+    let word = rd(io, falcon, DMACTL)?;
+    Ok((word, word & 6 == 0))
 }
 
 /// The two functions of the engine's interface vtable that _nv028467rm
@@ -519,11 +520,11 @@ pub(super) fn scrub_wait<S: Io>(io: &mut S, falcon: &Falcon, gpu: GpuFlags) -> R
     let mailbox = rd(io, falcon, MAILBOX0)?;
     wr(io, falcon, MAILBOX0, mailbox)?;
     let mut timeout = io.timeout_start(0, 0)?;
-    while !scrub_done(io, falcon)? {
+    while !scrub_readback(io, falcon)?.1 {
         let status = io.timeout_check(&mut timeout, SCRUB_CHECK_LINE)?;
         if status != NvStatus::OK {
             if status == TIMEOUT {
-                scrub_done(io, falcon)?;
+                scrub_readback(io, falcon)?;
             }
             break;
         }

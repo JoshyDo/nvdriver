@@ -280,7 +280,8 @@ class TestVfioGuestHelpers(unittest.TestCase):
     def test_fuser_runs_directly_and_live_run_requires_root(self) -> None:
         with mock.patch.object(vfio.os, "geteuid", return_value=1000):
             why = vfio.root_refusal()
-        self.assertIn("sudo python3 tools/vm/run_vfio_guest.py", why)
+        self.assertEqual(why, "the live run must be root: sudo python3 tools/vm/run_vfio_guest.py ... "
+                              "(--self-check works without root)")
         with mock.patch.object(vfio.os, "geteuid", return_value=0):
             self.assertIsNone(vfio.root_refusal())
         src = Path(vfio.__file__).read_text()
@@ -810,6 +811,19 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
             self.assertEqual(rec, {"source": "override", "dir": str(src_dir), "version": "580.1", "uvm_loaded": True,
                                    "modules": {"nvidia.ko": hashlib.sha256(b"NVKO").hexdigest(),
                                                "nvidia-uvm.ko": hashlib.sha256(b"UVMKO").hexdigest()}})
+    def test_unreadable_staged_stock_module_is_refused(self) -> None:
+        real_hash = vfio.file_sha256
+        for name in ("nvidia.ko", "nvidia-uvm.ko"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as td:
+                src = Path(td) / "src"
+                src.mkdir()
+                (src / "nvidia.ko").write_bytes(b"NV")
+                (src / "nvidia-uvm.ko").write_bytes(b"UVM")
+                with mock.patch.object(vfio, "module_version", return_value="580.1"), \
+                        mock.patch.object(vfio, "file_sha256", side_effect=lambda p: None if Path(p).name == name else real_hash(p)):
+                    with self.assertRaisesRegex(ValueError, re.escape(name) + ": cannot hash staged stock module"):
+                        vfio.stage_stock_modules(src, "x", Path(td) / "dst")
+
     def test_stage_stock_modules_requires_nvidia_ko_and_never_falls_back_from_an_override(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             src_dir = Path(td) / "src"
@@ -847,6 +861,25 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
                 x.rmdir()
         import inspect
         self.assertNotIn('"reports/vfio-guest-', inspect.getsource(vfio._main))
+
+    def test_streaming_does_not_forward_host_stdin(self) -> None:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryFile() as inherited:
+            inherited.write(b"host input must not reach the guest")
+            inherited.seek(0)
+            real_popen = subprocess.Popen
+
+            def popen_with_host_input(*args, **kwargs):
+                # Model a caller with readable stdin without changing the test process's fd 0.
+                kwargs.setdefault("stdin", inherited)
+                return real_popen(*args, **kwargs)
+
+            log = Path(td) / "serial.log"
+            cmd = [sys.executable, "-c", "import sys; print(repr(sys.stdin.buffer.read()))"]
+            with mock.patch.object(vfio.subprocess, "Popen", side_effect=popen_with_host_input):
+                out, rc, timed_out = vfio.run_qemu_streaming(cmd, log, 5.0)
+            self.assertEqual((rc, timed_out), (0, False))
+            self.assertEqual(out, "b''\n")
+            self.assertEqual(log.read_text(), out)
 
     def test_stream_log_is_created_exclusively(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -914,6 +947,33 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
                     vfio.lock_pci("0000:00:00.0", sysroot)
             finally:
                 os.close(fd)
+
+    def test_pci_lock_survives_redirected_standard_descriptors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            device = root / "bus/pci/devices/0000:00:00.0"
+            device.mkdir(parents=True)
+            # Close stdio only in a disposable subprocess, never in the test runner.
+            for closed in (0, 1, 2):
+                with self.subTest(closed=closed):
+                    log = root / f"serial-{closed}.log"
+                    code = (
+                        "import os, sys; sys.path.insert(0, sys.argv[1]); "
+                        "import run_vfio_guest as v; from pathlib import Path; "
+                        "os.close(int(sys.argv[2])); "
+                        "fd = v.lock_pci('0000:00:00.0', Path(sys.argv[3])); "
+                        "child = 'import os,sys; print(os.fstat(int(sys.argv[1])).st_ino)'; "
+                        "out, rc, timed = v.run_qemu_streaming("
+                        "[sys.executable, '-c', child, str(fd)], Path(sys.argv[4]), 5, pass_fds=[fd]); "
+                        "assert (rc, timed) == (0, False); "
+                        "assert out.strip() == str(os.stat(Path(sys.argv[3]) / 'bus/pci/devices/0000:00:00.0').st_ino); "
+                        "assert fd >= 3 and not os.get_inheritable(fd); os.close(fd)"
+                    )
+                    result = subprocess.run(
+                        [sys.executable, "-c", code, str(ROOT / "tools/vm"),
+                         str(closed), td, str(log)], capture_output=True, timeout=15,
+                    )
+                    self.assertEqual(result.returncode, 0, (result.stderr, log.read_text()))
 
     def test_qemu_inherits_the_lock_after_the_runner_is_killed(self) -> None:
         import time as _t
@@ -1040,6 +1100,980 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
         self.assertTrue(vfio.suites_passed([]))
         self.assertTrue(vfio.suites_passed([{"passed": True}, {"passed": True}]))
         self.assertFalse(vfio.suites_passed([{"passed": None}]))
+
+
+# ---- decoding and executing the emitted AML -----------------------------------------------------
+#
+# `build_acpi_rom_ssdt_aml()` writes the table as raw bytes, so a Python replay of the fw_cfg walk
+# proves the replay and not the table. Everything between here and `class AcpiRomTests` decodes the
+# emitted AML (opcodes, operand widths, PkgLengths) and runs it against a synthetic QEMU legacy
+# fw_cfg port pair, which is what lets a stride error, a swapped operand or a wrong bound fail in
+# this file instead of in a guest. The decoder covers exactly the operators that function emits and
+# raises `_AmlError` on anything else: an opcode added to the generator without a decoder here is a
+# test failure, never a path that silently stops being checked. `iasl -d` is used as well on a
+# machine that has it (see the last test in AcpiRomTests); this decoder is the part that always
+# runs, because keeping `iasl` optional is a stated property of the generator.
+
+_MASK64 = (1 << 64) - 1
+_AML_TERM_LIMIT = 400_000  # a While that does not terminate is a table bug, not a test to wait for
+_AML_ACCESS_WIDTH = {0: 1, 1: 1, 2: 2, 3: 4, 4: 8}  # AnyAcc, ByteAcc, WordAcc, DWordAcc, QWordAcc
+_AML_ONE_OPERAND = {0x75: "inc", 0x87: "sizeof", 0x92: "lnot", 0xA4: "return"}
+_AML_VALUE_ONE = {0x87: "sizeof", 0x92: "lnot"}  # an AML predicate is a TermArg, so operators appear
+_AML_VALUE_TWO = {0x90: "land", 0x93: "lequal", 0x94: "lgreater", 0x95: "lless"}  # wherever one is due
+_AML_TWO_OPERAND = {0x90: "land", 0x93: "lequal", 0x94: "lgreater", 0x95: "lless"}
+_AML_THREE_OPERAND = {0x72: "add", 0x79: "shl"}
+
+
+class _AmlError(Exception):
+    """The table is not AML this decoder covers, or running it did not finish sanely."""
+
+
+class _AmlReturn(Exception):
+    """Carries the operand of a Return() out of a method body."""
+
+    def __init__(self, value) -> None:
+        super().__init__(repr(value))
+        self.value = value
+
+
+class _AmlDecoder:
+    """AML bytes -> term tuples. Package lengths are checked against the bytes, never trusted."""
+
+    def __init__(self, blob: bytes, start: int = 0, methods: "dict | None" = None) -> None:
+        self.blob = blob
+        self.pos = start
+        self.end = len(blob)
+        self.methods: "dict[str, int]" = {} if methods is None else methods
+
+    def _peek(self) -> int:
+        if self.pos >= self.end:
+            raise _AmlError("the package ended where an operand was due")
+        return self.blob[self.pos]
+
+    def _take(self, count: int) -> bytes:
+        if self.pos + count > self.end:
+            raise _AmlError(f"{count} byte(s) were due at {self.pos}, the package ends at {self.end}")
+        raw = self.blob[self.pos:self.pos + count]
+        self.pos += count
+        return raw
+
+    def _nameseg(self) -> str:
+        raw = self._take(4)
+        if not all(0x30 <= b <= 0x39 or 0x41 <= b <= 0x5A or b == 0x5F for b in raw):
+            raise _AmlError(f"not a NameSeg: {raw!r}")
+        return raw.decode("ascii")
+
+    def _pkg_length(self) -> int:
+        first = self._take(1)[0]
+        if first < 0x40:
+            return first
+        extra = first >> 6  # bits [7:6] of the first byte count the length bytes that follow
+        return (first & 0x0F) + sum(b << (4 + 8 * i) for i, b in enumerate(self._take(extra)))
+
+    def _package(self, read):
+        """Enter a package at its PkgLength, hand `read` the offset its payload must end at."""
+        at = self.pos
+        end = at + self._pkg_length()
+        if end <= self.pos or end > self.end:
+            raise _AmlError(f"PkgLength {end - at} at {at} does not fit its enclosing package")
+        saved, self.end = self.end, end
+        try:
+            out = read(end)
+        finally:
+            self.end = saved
+        if self.pos != end:
+            raise _AmlError(f"a term stopped at {self.pos} inside a package that ends at {end}")
+        return out
+
+    def _name(self) -> str:
+        if self._peek() != 0x5C:
+            return self._nameseg()
+        self.pos += 1
+        if self._peek() != 0x2F:
+            raise _AmlError("only a root-anchored name path (ParentPrefixCount 0, RootChar 0x2F) is covered")
+        self.pos += 1
+        return "\\" + ".".join(self._nameseg() for _ in range(self._take(1)[0]))
+
+    def _operand(self):
+        op = self._peek()
+        if op in (0x00, 0x01):  # Zero, One
+            self.pos += 1
+            return ("const", op)
+        if op in (0x0A, 0x0B, 0x0C, 0x0E):
+            self.pos += 1
+            width = {0x0A: 1, 0x0B: 2, 0x0C: 4, 0x0E: 8}[op]
+            return ("const", int.from_bytes(self._take(width), "little"))
+        if 0x60 <= op <= 0x67:
+            self.pos += 1
+            return ("local", op - 0x60)
+        if 0x68 <= op <= 0x6F:
+            self.pos += 1
+            return ("arg", op - 0x68)
+        if op == 0x11:
+            return self._buffer()
+        if op in _AML_VALUE_ONE:
+            self.pos += 1
+            return (_AML_VALUE_ONE[op], self._operand())
+        if op in _AML_VALUE_TWO:
+            self.pos += 1
+            return (_AML_VALUE_TWO[op], self._operand(), self._operand())
+        if op in (0x9E, 0x88):
+            return self._bit_op()
+        return self._reference()
+
+    def _reference(self, statement: bool = False):
+        # a Method declared earlier in the same Scope is a call with its argument count; anything else
+        # is a name reference. The table only ever calls a method after declaring it, so this resolves
+        # the same way ACPICA does at runtime instead of hard-coding the operand count anywhere.
+        name = self._name()
+        arity = self.methods.get(name)
+        if arity is None:
+            if statement:
+                raise _AmlError(f"{name} stands as a statement but is no Method declared before it")
+            return ("ref", name)
+        return ("call", name, [self._operand() for _ in range(arity)])
+
+    def _bit_op(self):
+        """Mid(source, index, length, bit offset) / Index(object, index, bit index)."""
+        op = self._take(1)[0]
+        kind = "mid" if op == 0x9E else "index"
+        head = [kind, self._operand(), self._operand()]
+        if kind == "mid":
+            head.append(self._operand())
+        if self._take(1)[0]:
+            raise _AmlError(f"{kind} with a non-zero bit offset is not covered by this decoder")
+        return tuple(head)
+
+    def _buffer(self):
+        self.pos += 1  # 0x11
+
+        def read(end):
+            size = self._operand()
+            if size[0] != "const":
+                raise _AmlError("a Buffer size must be an integer constant")
+            return ("buffer", size[1], self._take(end - self.pos))
+
+        return self._package(read)
+
+    def _terms(self):
+        out = []
+        while self.pos < self.end:
+            out.append(self._term())
+        return out
+
+    def _extended(self):
+        sub = self._take(1)[0]
+        if sub == 0x80:  # OperationRegion: the one term here with no PkgLength
+            name = self._nameseg()
+            space = self._take(1)[0]
+            address, length = self._operand(), self._operand()
+            if space != 0x01 or address[0] != "const" or length[0] != "const":
+                raise _AmlError("only a SystemIO region at a constant address and length is covered")
+            return ("opregion", name, address[1], length[1])
+        if sub == 0x81:  # Field
+
+            def read(end):
+                region = self._nameseg()
+                entries = []
+                access = self._take(1)[0]
+                while self.pos < end:
+                    entries.append((self._nameseg(), self._take(1)[0]))
+                return ("field", region, access, tuple(entries))
+
+            return self._package(read)
+        raise _AmlError(f"extended opcode 0x5B 0x{sub:02X} is not covered by this decoder")
+
+    def _term(self):
+        op = self._peek()
+        if op == 0x08:
+            self.pos += 1
+            return ("name", self._nameseg(), self._operand())
+        if op == 0x10:
+            self.pos += 1
+            return self._package(lambda end: ("scope", self._name(), self._terms()))
+        if op == 0x14:
+            self.pos += 1
+
+            def method(end):
+                name = self._nameseg()
+                flags = self._take(1)[0]
+                self.methods[name] = flags & 0x07  # declared before the body, which may call it
+                return ("method", name, flags & 0x07, bool(flags & 0x08), self._terms())
+
+            return self._package(method)
+        if op in (0xA0, 0xA2):
+            self.pos += 1
+            kind = "if" if op == 0xA0 else "while"
+            return self._package(lambda end: (kind, self._operand(), self._terms()))
+        if op == 0x5B:
+            self.pos += 1
+            return self._extended()
+        if op == 0x70:  # Store(source, target): AML puts the source operand first
+            self.pos += 1
+            return ("store", self._operand(), self._operand())
+        if op in _AML_ONE_OPERAND:
+            self.pos += 1
+            return (_AML_ONE_OPERAND[op], self._operand())
+        if op in _AML_TWO_OPERAND:
+            self.pos += 1
+            return (_AML_TWO_OPERAND[op], self._operand(), self._operand())
+        if op in _AML_THREE_OPERAND:
+            self.pos += 1
+            return (_AML_THREE_OPERAND[op], self._operand(), self._operand(), self._operand())
+        if op in (0x9E, 0x88):
+            return self._bit_op()
+        if op in (0x00, 0x01, 0x0A, 0x0B, 0x0C, 0x0E) or 0x60 <= op <= 0x6F:
+            raise _AmlError("a lone constant, Local or Arg is not a term")
+        return self._reference(statement=True)
+
+
+def aml_decode(table: bytes, header_length: int = 36):
+    """Decode an ACPI table: the standard header, then the terms that fill the rest of the bytes."""
+    decoder = _AmlDecoder(table, start=header_length)
+    scope = decoder._term()
+    if scope[0] != "scope":
+        raise _AmlError(f"the table body starts with {scope[0]!r}, not a Scope")
+    if decoder.pos != len(table):
+        raise _AmlError(f"{len(table) - decoder.pos} byte(s) are left over after the last term")
+    return scope
+
+
+def aml_declared(scope) -> dict:
+    """What a decoded Scope declares, so structure can be asserted on instead of on byte offsets."""
+    out = {"path": scope[1], "methods": {}, "names": [], "regions": {}, "fields": {}}
+    for node in scope[2]:
+        if node[0] == "method":
+            out["methods"][node[1]] = (node[2], node[3])  # arity, Serialized
+        elif node[0] == "name":
+            out["names"].append(node[1])
+        elif node[0] == "opregion":
+            out["regions"][node[1]] = (node[2], node[3])  # base address, length
+        elif node[0] == "field":
+            out["fields"].update({seg: (node[1], bits) for seg, bits in node[3]})
+    return out
+
+
+class _FwCfgPorts:
+    """QEMU's legacy fw_cfg interface as the table sees it: a 16-bit write to 0x510 selects an entry
+    and rewinds that entry's stream, and every read of 0x511 returns one byte and advances it."""
+
+    def __init__(self, files: "dict[int, bytes]") -> None:
+        self.files = {int(sel): bytes(data) for sel, data in files.items()}
+        self.selected: "list[int]" = []
+        self.offset = 0
+        self.reads = 0
+        self.overreads = 0  # reads past the selected entry: how a walk that drifts out of step shows up
+
+    def select(self, value: int) -> None:
+        self.selected.append(value & 0xFFFF)
+        self.offset = 0
+
+    def read_byte(self) -> int:
+        data = self.files.get(self.selected[-1], b"") if self.selected else b""
+        self.reads += 1
+        if self.offset >= len(data):
+            self.overreads += 1
+            return 0
+        value = data[self.offset]
+        self.offset += 1
+        return value
+
+
+class _AmlMachine:
+    """Runs a decoded table: namespace objects, per-call Locals/Args, and the two IO ports."""
+
+    def __init__(self, scope, ports: _FwCfgPorts) -> None:
+        if scope[0] != "scope":
+            raise _AmlError("the table body is not a Scope")
+        self.path = scope[1]
+        self.ports = ports
+        self.ints: "dict[str, int]" = {}
+        self.buffers: "dict[str, bytearray]" = {}
+        self.methods: "dict[str, tuple]" = {}
+        self.regions: "dict[str, int]" = {}
+        self.fields: "dict[str, tuple]" = {}
+        self.locals: "list" = [None] * 8
+        self.args: "list" = [None] * 7
+        self.steps = 0
+        for node in scope[2]:
+            self._declare(node)
+
+    def _declare(self, node) -> None:
+        kind = node[0]
+        if kind == "opregion":
+            self.regions[node[1]] = node[2]
+        elif kind == "field":
+            _k, region, access, entries = node
+            if access not in _AML_ACCESS_WIDTH:
+                raise _AmlError(f"unknown field access type {access}")
+            for name, bits in entries:
+                if bits != _AML_ACCESS_WIDTH[access] * 8:
+                    raise _AmlError(f"field {name} is {bits} bits behind a {access} access type")
+                self.fields[name] = (region, _AML_ACCESS_WIDTH[access])
+        elif kind == "name":
+            _k, seg, value = node
+            if value[0] == "const":
+                self.ints[seg] = value[1]
+            elif value[0] == "buffer":
+                self.buffers[seg] = self._new_buffer(value[1], value[2])
+            else:
+                raise _AmlError(f"a Name holding {value[0]!r} is not covered here")
+        elif kind == "method":
+            _k, seg, arity, serialized, body = node
+            self.methods[seg] = (arity, serialized, body)
+        else:
+            raise _AmlError(f"{kind!r} does not belong at the top level of a Scope")
+
+    @staticmethod
+    def _new_buffer(size: int, init: bytes) -> bytearray:
+        # ACPICA zero-fills whatever the initializer does not cover; more bytes than the size is an error
+        if len(init) > size:
+            raise _AmlError(f"a {len(init)}-byte initializer does not fit Buffer ({size})")
+        buf = bytearray(size)
+        buf[:len(init)] = init
+        return buf
+
+    def _tick(self) -> None:
+        self.steps += 1
+        if self.steps > _AML_TERM_LIMIT:
+            raise _AmlError(f"the table took more than {_AML_TERM_LIMIT} steps: a loop does not terminate")
+
+    @staticmethod
+    def _as_int(value) -> int:
+        if isinstance(value, int):
+            return value & _MASK64
+        if isinstance(value, (bytes, bytearray)) and 0 < len(value) <= 8:
+            return int.from_bytes(bytes(value), "little") & _MASK64
+        raise _AmlError(f"cannot use {type(value).__name__} where AML wants an integer")
+
+    def num(self, name: str) -> int:
+        if name not in self.ints:
+            raise _AmlError(f"{name} is not an integer object in the table")
+        return self.ints[name]
+
+    def buf(self, name: str) -> bytearray:
+        if name not in self.buffers:
+            raise _AmlError(f"{name} is not a Buffer object in the table")
+        return self.buffers[name]
+
+    def _field_io(self, name):
+        region, width = self.fields[name]
+        if region not in self.regions:
+            raise _AmlError(f"field {name} lives in the undeclared region {region!r}")
+        return self.regions[region], width
+
+    def _read_field(self, name) -> int:
+        address, width = self._field_io(name)
+        if address == 0x0511 and width == 1:
+            return self.ports.read_byte()
+        raise _AmlError(f"no synthetic device answers a {width}-byte read at IO 0x{address:03X}")
+
+    def _write_field(self, name, value) -> None:
+        address, width = self._field_io(name)
+        if address == 0x0510 and width == 2:
+            self.ports.select(self._as_int(value))
+            return
+        raise _AmlError(f"no synthetic device answers a {width}-byte write at IO 0x{address:03X}")
+
+    def _eval(self, node):
+        self._tick()
+        kind = node[0]
+        if kind == "const":
+            return node[1]
+        if kind == "local":
+            return self._read_slot(self.locals, node[1], f"Local{node[1]}")
+        if kind == "arg":
+            return self._read_slot(self.args, node[1], f"Arg{node[1]}")
+        if kind == "buffer":
+            return self._new_buffer(node[1], node[2])
+        if kind == "ref":
+            name = node[1]
+            if name in self.ints:
+                return self.ints[name]
+            if name in self.buffers:
+                return self.buffers[name]
+            if name in self.fields:
+                return self._read_field(name)
+            raise _AmlError(f"{name} is read but never declared")
+        if kind == "call":
+            return self.call(node[1], *(self._eval(operand) for operand in node[2]))
+        if kind == "mid":
+            source = self._eval(node[1])
+            if not isinstance(source, (bytes, bytearray)):
+                raise _AmlError("Mid() over an integer is not covered here")
+            at = self._as_int(self._eval(node[2]))
+            length = self._as_int(self._eval(node[3]))
+            return bytearray(source[at:at + length])
+        if kind == "index":  # only ever a destination in this table; reading an element is unused
+            raise _AmlError("Index() is not a value operand in this table")
+        if kind == "sizeof":
+            value = self._eval(node[1])
+            return len(value) if isinstance(value, (bytes, bytearray)) else 64
+        if kind == "lnot":
+            return int(self._as_int(self._eval(node[1])) == 0)
+        if kind == "land":
+            left = self._as_int(self._eval(node[1]))
+            return int(left != 0 and self._as_int(self._eval(node[2])) != 0)
+        if kind in _AML_TWO_OPERAND.values():
+            left, right = self._eval(node[1]), self._eval(node[2])
+            if isinstance(left, (bytes, bytearray)) or isinstance(right, (bytes, bytearray)):
+                if kind != "lequal":
+                    raise _AmlError("ordering two buffers is not covered here")
+                return int(bytes(left) == bytes(right))
+            left, right = self._as_int(left), self._as_int(right)
+            return int({"lequal": left == right, "lgreater": left > right, "lless": left < right}[kind])
+        raise _AmlError(f"{kind!r} is not an operator this machine evaluates")
+
+    @staticmethod
+    def _read_slot(slots, index, label):
+        value = slots[index]
+        if value is None:
+            raise _AmlError(f"{label} is read before anything was stored into it")
+        return value
+
+    def _assign(self, target, value) -> None:
+        kind = target[0]
+        if kind == "local":
+            self.locals[target[1]] = value
+        elif kind == "arg":
+            self.args[target[1]] = value
+        elif kind == "ref":
+            name = target[1]
+            if name in self.fields:
+                self._write_field(name, value)
+            elif name in self.ints:
+                self.ints[name] = self._as_int(value)
+            elif name in self.buffers:
+                raise _AmlError("storing over a whole Buffer object is not covered here")
+            else:
+                raise _AmlError(f"{name} is stored to but never declared")
+        elif kind == "index":
+            obj, at = self._eval(target[1]), self._as_int(self._eval(target[2]))
+            if not isinstance(obj, bytearray):
+                raise _AmlError("Index() as a destination needs a Buffer")
+            if at >= len(obj):
+                # ACPICA would drop the write; refusing turns a drifted stride into a failed test
+                raise _AmlError(f"Index() writes at {at}, past the end of a {len(obj)}-byte Buffer")
+            obj[at] = self._as_int(value) & 0xFF
+        else:
+            raise _AmlError(f"{kind!r} is not something a Store() can write to")
+
+    def _apply(self, node) -> None:
+        self._tick()
+        kind = node[0]
+        if kind == "store":
+            self._assign(node[2], self._eval(node[1]))
+        elif kind == "inc":
+            self._assign(node[1], self._as_int(self._eval(node[1])) + 1)
+        elif kind in _AML_THREE_OPERAND.values():
+            left = self._as_int(self._eval(node[1]))
+            right = self._as_int(self._eval(node[2]))
+            summed = (left + right) if kind == "add" else (left << min(right, 64))
+            self._assign(node[3], summed & _MASK64)  # AML integers wrap at 64 bits, they do not raise
+        elif kind == "return":
+            raise _AmlReturn(self._eval(node[1]))
+        elif kind == "if":
+            if self._as_int(self._eval(node[1])):
+                self._exec(node[2])
+        elif kind == "while":
+            while self._as_int(self._eval(node[1])):
+                self._exec(node[2])
+        elif kind == "call":
+            self.call(node[1], *(self._eval(operand) for operand in node[2]))
+        else:
+            self._eval(node)  # a bare reference term is evaluated and dropped, as ACPICA does
+
+    def _exec(self, terms) -> None:
+        for node in terms:
+            self._apply(node)
+
+    def call(self, name: str, *argv):
+        if name not in self.methods:
+            raise _AmlError(f"{name} is called but no Method of that name is declared")
+        arity, _serialized, body = self.methods[name]
+        if len(argv) != arity:
+            raise _AmlError(f"{name} is declared with {arity} argument(s) and called with {len(argv)}")
+        saved = self.locals, self.args
+        self.locals, self.args = [None] * 8, list(argv) + [None] * (7 - len(argv))
+        try:
+            self._exec(body)
+        except _AmlReturn as ret:
+            return ret.value
+        finally:
+            self.locals, self.args = saved
+        return 0  # a method that falls off the end returns Zero, as ACPICA does
+
+
+def aml_rom_guest(table: bytes, directory: bytes, files: "dict[int, bytes] | None" = None) -> _AmlMachine:
+    """Decode `table` and wire it to a synthetic fw_cfg: `directory` is what FW_CFG_FILE_DIR (0x19)
+    returns and `files` maps a selector to the bytes that entry serves."""
+    entries = {vfio.ACPI_ROM_DIR_SELECTOR: directory}
+    entries.update(files or {})
+    return _AmlMachine(aml_decode(table), _FwCfgPorts(entries))
+
+
+class AcpiRomTests(unittest.TestCase):
+    """--acpi-rom: the guest ACPI name, the fw_cfg record layout, the generated table, the image checks."""
+
+    ROM_IMAGE = bytes((i * 31 + (i >> 8) * 7 + (i >> 16) * 13) & 0xFF for i in range(300))
+
+    def _rom_table(self, max_size: int = 4096) -> bytes:
+        """The table as it ships, with a small cache so the executed tests stay quick."""
+        return vfio.build_acpi_rom_ssdt_aml("\\_SB_.PCI0.S08_.S00_", max_size=max_size)
+
+    @staticmethod
+    def _plan(*devices: str) -> list:
+        return ["qemu", "-machine", "q35,accel=kvm", *(x for d in devices for x in ("-device", d))]
+
+    # ---- the ACPI path is read back from the device plan, so no laptop's topology is baked in
+    def test_the_path_names_the_port_address_and_the_mirrored_function(self) -> None:
+        cmd = self._plan("pcie-root-port,id=rp0,slot=1,chassis=1,bus=pcie.0,addr=01.0",
+                         "vfio-pci,host=0000:01:00.0,bus=rp0,addr=0x00.0,rombar=0")
+        self.assertEqual(vfio.guest_acpi_path(cmd, "0000:01:00.0"), "\\_SB_.PCI0.S08_.S00_")
+
+    def test_the_path_moves_with_the_stated_address_instead_of_assuming_one(self) -> None:
+        cmd = self._plan("pcie-root-port,id=rp2,slot=4,chassis=4,bus=pcie.0,addr=04.0",
+                         "vfio-pci,host=0000:01:00.0,bus=rp2,addr=0x00.0")
+        self.assertEqual(vfio.guest_acpi_path(cmd, "0000:01:00.0"), "\\_SB_.PCI0.S20_.S00_")
+
+    def test_an_endpoint_the_plan_does_not_place_is_refused(self) -> None:
+        # the host BDF is not the guest devfn: QEMU puts an unplaced device at the first free devfn, so
+        # 0000:05:02.0 becomes S00_ in the guest while the host says S10_. A _ROM under a node that is not
+        # there is simply never found, so the runner refuses to guess instead of shipping a dead table.
+        cmd = self._plan("pcie-root-port,id=rp0,slot=1,chassis=1,bus=pcie.0,addr=01.0",
+                         "vfio-pci,host=0000:05:02.0,bus=rp0,rombar=0")
+        with self.assertRaisesRegex(ValueError, "no addr="):
+            vfio.guest_acpi_path(cmd, "0000:05:02.0")
+
+    def _rom_plan(self, *bdfs: str, **kw) -> list:
+        return vfio.build_qemu_cmd(list(bdfs), ram_mb=4096, hole64_gb=32, root=Path("/repo"), extra_args=[],
+                                   vmlinuz=Path("/v"), initramfs=Path("/i"), rombar_off=True, **kw)
+
+    def test_the_rom_plan_places_what_it_names(self) -> None:
+        # --acpi-rom on a card that sits on host slot 5, function 0, with no companions: the endpoint and
+        # the root port both get an explicit address, and the derived path is S00_ (guest) not S10_ (host)
+        cmd = self._rom_plan("0000:05:02.0", acpi_rom=True)
+        self.assertIn("vfio-pci,host=0000:05:02.0,bus=rp0,addr=0x00.0,rombar=0", cmd)
+        self.assertIn("pcie-root-port,id=rp0,slot=1,chassis=1,bus=pcie.0,addr=01.0", cmd)
+        self.assertEqual(vfio.guest_acpi_path(cmd, "0000:05:02.0"), "\\_SB_.PCI0.S08_.S00_")
+
+    def test_the_rom_plan_keeps_the_multifunction_placement_for_companions(self) -> None:
+        cmd = self._rom_plan("0000:05:02.0", acpi_rom=True, companions={"0000:05:02.0": ["0000:05:02.1"]})
+        self.assertIn("vfio-pci,host=0000:05:02.0,bus=rp0,addr=0x00.0,multifunction=on,rombar=0", cmd)
+        self.assertIn("vfio-pci,host=0000:05:02.1,bus=rp0,addr=0x00.1", cmd)
+        self.assertEqual(vfio.guest_acpi_path(cmd, "0000:05:02.0"), "\\_SB_.PCI0.S08_.S00_")
+
+    def test_a_standalone_endpoint_is_pinned_to_guest_function_zero(self) -> None:
+        # a non-.0 host function passed alone must not be named at 0x00.1: standard PCI enumeration
+        # skips a slot with no function 0, so the node _ROM would name is one the guest never gets
+        cmd = self._rom_plan("0000:05:02.1", acpi_rom=True)
+        self.assertIn("vfio-pci,host=0000:05:02.1,bus=rp0,addr=0x00.0,rombar=0", cmd)
+        self.assertNotIn("addr=0x00.1", cmd)
+        self.assertEqual(vfio.guest_acpi_path(cmd, "0000:05:02.1"), "\\_SB_.PCI0.S08_.S00_")
+
+    def test_every_root_port_in_a_plan_gets_a_stated_address(self) -> None:
+        # the CLI keeps --acpi-rom to a single --bdf, so the multi-port shape is this branch with the
+        # virtual switch off: whichever port the plan adds, one that only slot= locates is not nameable
+        cmd = self._rom_plan("0000:05:02.0", "0000:06:00.0", acpi_rom=True, pcie_switch=False)
+        self.assertIn("pcie-root-port,id=rp0,slot=1,chassis=1,bus=pcie.0,addr=01.0", cmd)
+        self.assertIn("pcie-root-port,id=rp1,slot=2,chassis=2,bus=pcie.0,addr=02.0", cmd)
+        self.assertEqual(vfio.guest_acpi_path(cmd, "0000:06:00.0"), "\\_SB_.PCI0.S10_.S00_")
+        # without the pinning neither port is placed, so no device behind either can be named
+        unpinned = self._rom_plan("0000:05:02.0", "0000:06:00.0", pcie_switch=False)
+        self.assertNotIn("addr=", " ".join(x for x in unpinned if x.startswith("pcie-root-port")))
+        with self.assertRaisesRegex(ValueError, "has no addr="):
+            vfio.guest_acpi_path(unpinned, "0000:06:00.0")
+
+    def test_a_plan_without_the_rom_table_leaves_the_placing_to_qemu(self) -> None:
+        # the pinning belongs to --acpi-rom alone: nothing else's command line changes
+        self.assertIn("vfio-pci,host=0000:05:02.0,bus=rp0,rombar=0", self._rom_plan("0000:05:02.0"))
+        self.assertIn("pcie-root-port,id=rp0,slot=1,chassis=1", self._rom_plan("0000:05:02.0"))
+
+    def test_the_path_uses_a_pinned_address_and_a_second_function(self) -> None:
+        cmd = self._plan("pcie-root-port,id=rp0,bus=pcie.0,addr=1c.0",
+                         "vfio-pci,host=0000:01:00.1,bus=rp0,addr=0x00.1")
+        self.assertEqual(vfio.guest_acpi_path(cmd, "0000:01:00.1"), "\\_SB_.PCI0.SE0_.S01_")
+
+    def test_the_path_of_a_device_on_the_root_bus_stops_at_pci0(self) -> None:
+        cmd = self._plan("vfio-pci,host=0000:01:00.0,bus=pcie.0,addr=0x1.0")
+        self.assertEqual(vfio.guest_acpi_path(cmd, "0000:01:00.0"), "\\_SB_.PCI0.S08_")
+
+    def test_a_plan_that_does_not_fix_a_bridge_address_is_refused(self) -> None:
+        # guessing a bridge address would name a node that may not exist; the runner refuses instead
+        cmd = self._plan("pcie-root-port,id=rp0,slot=1,chassis=1", "x3130-upstream,id=sw_up,bus=rp0",
+                         "xio3130-downstream,id=sw_dn0,bus=sw_up,slot=1,chassis=2",
+                         "vfio-pci,host=0000:01:00.0,bus=sw_dn0")
+        with self.assertRaisesRegex(ValueError, "has no addr="):
+            vfio.guest_acpi_path(cmd, "0000:01:00.0")
+
+    def test_an_unknown_device_or_bus_is_refused(self) -> None:
+        cmd = self._plan("pcie-root-port,id=rp0,slot=1,chassis=1", "vfio-pci,host=0000:01:00.0,bus=rp0")
+        with self.assertRaisesRegex(ValueError, "no -device with host="):
+            vfio.guest_acpi_path(cmd, "0000:03:00.0")
+        with self.assertRaisesRegex(ValueError, "not the id of any -device"):
+            vfio.guest_acpi_path(self._plan("vfio-pci,host=0000:01:00.0,bus=ghost"), "0000:01:00.0")
+
+    def test_a_bus_that_sits_behind_itself_is_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "behind itself"):
+            vfio.guest_acpi_path(self._plan("pcie-root-port,id=rp0,bus=rp0,slot=1",
+                                            "vfio-pci,host=0000:01:00.0,bus=rp0"), "0000:01:00.0")
+
+    def test_qemu_option_splitting_keeps_an_escaped_comma_in_a_value(self) -> None:
+        # build_vfio_device_arg doubles a comma inside a path; a naive split would invent an option
+        self.assertEqual(vfio._qemu_opts("vfio-pci,host=0000:01:00.0,romfile=/a,,b/c"),
+                         {"host": "0000:01:00.0", "romfile": "/a,b/c"})
+
+    def test_devfn_comes_from_addr_and_never_from_a_slot_guess(self) -> None:
+        self.assertEqual(vfio._qemu_devfn({"addr": "0x00.1"}), 0x01)
+        self.assertEqual(vfio._qemu_devfn({"slot": "4", "addr": "0x01.0"}), 0x08)  # addr wins
+        # slot= on a bridge is the physical slot the hotplug and ACPI machinery report, not where the
+        # bridge sits on its parent bus, so it must never be read back as a devfn
+        self.assertIsNone(vfio._qemu_devfn({"slot": "4"}))
+        self.assertIsNone(vfio._qemu_devfn({}))  # nothing fixes it: the caller refuses rather than assumes
+        for opts in ({"addr": "zz"}, {"addr": "0x20.0"}):
+            with self.subTest(opts=opts), self.assertRaises(ValueError):
+                vfio._qemu_devfn(opts)
+
+    # ---- struct fw_cfg_file: the record the walk steps over, and the stride error it must not make
+    def test_the_record_layout_is_the_kernel_struct(self) -> None:
+        import struct
+        record = struct.pack(">IH", 169472, 0x1234) + b"\x00\x00" + b"opt/nvdriver/vbios".ljust(56, b"\x00")
+        self.assertEqual(len(record), 64)  # __be32 size, __be16 select, __u16 reserved, char name[56]
+        self.assertEqual(vfio.FW_CFG_FILE_SIZE, len(record))
+        self.assertEqual(vfio.FW_CFG_FILE_FIELDS, (("size", 4), ("select", 2), ("reserved", 2), ("name", 56)))
+        self.assertEqual(vfio.ACPI_ROM_DIR_SELECTOR, 0x19)  # FW_CFG_FILE_DIR
+
+    @staticmethod
+    def _directory(entries, stride: int = 64) -> bytes:
+        import struct
+        blob = struct.pack(">I", len(entries))
+        for selector, size, name in entries:
+            blob += struct.pack(">IH", size, selector) + b"\x00\x00" + name.encode().ljust(stride - 8, b"\x00")
+        return blob
+
+    def _walk(self, blob: bytes, target: str):
+        """The AML walk replayed in Python: records consumed in FW_CFG_FILE_FIELDS order, every field
+        big-endian. This proves the record *layout* is what the kernel struct says; it is not evidence
+        about the table's behaviour, which is what the `test_the_executed_*` tests below get from running
+        the emitted AML itself over directories of the same shape."""
+        count = int.from_bytes(blob[:4], "big")
+        pos = 4
+        for _ in range(min(count, vfio.ACPI_ROM_DIR_ENTRIES_MAX)):
+            record = blob[pos:pos + vfio.FW_CFG_FILE_SIZE]
+            pos += vfio.FW_CFG_FILE_SIZE
+            at, fields = 0, {}
+            for name, width in vfio.FW_CFG_FILE_FIELDS:
+                fields[name] = record[at:at + width]
+                at += width
+            if fields["name"].split(b"\x00")[0].decode() == target:
+                return int.from_bytes(fields["select"], "big"), int.from_bytes(fields["size"], "big")
+        return None  # NVSX stays 0xFFFF and the table answers a zero-length buffer
+
+    def test_the_walk_reads_the_entry_out_of_the_directory(self) -> None:
+        blob = self._directory([(0x0000, 1, "etc/boot-fail-wait"), (0x0001, 4096, "opt/other/file"),
+                                (0x1234, 169472, vfio.ACPI_ROM_FW_CFG_NAME), (0x0005, 64, "opt/nvdriver/other")])
+        self.assertEqual(self._walk(blob, vfio.ACPI_ROM_FW_CFG_NAME), (0x1234, 169472))
+
+    def test_a_record_that_is_two_bytes_short_never_matches(self) -> None:
+        # the first version of this table stepped 62 bytes and found nothing: the reserved __u16 is
+        # what makes the stride 64, and a short stride drifts across every following record
+        entries = [(0x0001, 4096, "opt/other/file"), (0x1234, 1024, vfio.ACPI_ROM_FW_CFG_NAME)]
+        self.assertIsNone(self._walk(self._directory(entries, stride=62), vfio.ACPI_ROM_FW_CFG_NAME))
+        self.assertEqual(self._walk(self._directory(entries), vfio.ACPI_ROM_FW_CFG_NAME), (0x1234, 1024))
+
+    def test_the_walk_stops_at_the_entry_bound(self) -> None:
+        # a directory claiming more records than the bound must not be walked past it: the entry that
+        # sits beyond the bound is not found, exactly as the generated NVLD leaves NVSX unset
+        entries = [(i, 8, f"opt/other/{i}") for i in range(vfio.ACPI_ROM_DIR_ENTRIES_MAX)]
+        entries.append((0x1234, 4096, vfio.ACPI_ROM_FW_CFG_NAME))
+        self.assertIsNone(self._walk(self._directory(entries), vfio.ACPI_ROM_FW_CFG_NAME))
+        self.assertEqual(self._walk(self._directory(entries[:8] + [entries[-1]]), vfio.ACPI_ROM_FW_CFG_NAME),
+                         (0x1234, 4096))  # the same entry, now inside the bound
+
+    # ---- the emitted bytes, decoded and executed: nothing below is a Python replay of the table
+    def test_the_emitted_table_decodes_as_aml(self) -> None:
+        declared = aml_declared(aml_decode(self._rom_table()))
+        self.assertEqual(declared["path"], "\\_SB_.PCI0.S08_.S00_")
+        self.assertEqual(  # NVLD is NonSerialized on purpose: the calling _ROM already holds a mutex
+            declared["methods"],
+            {"NVGB": (0, False), "NVSS": (1, True), "NVR2": (0, False), "NVR4": (0, False),
+             "NVLD": (0, False), "_ROM": (2, True)})
+        self.assertEqual(sorted(declared["names"]),
+                         ["NVCI", "NVFN", "NVIX", "NVNB", "NVRB", "NVST", "NVSX", "NVSZ"])
+        self.assertEqual(declared["regions"], {"NVCS": (0x0510, 2), "NVCD": (0x0511, 1)})
+        self.assertEqual(declared["fields"], {"NVSE": ("NVCS", 16), "NVBY": ("NVCD", 8)})
+
+    def test_a_table_that_is_not_wholly_aml_is_refused_by_the_decoder(self) -> None:
+        table = self._rom_table()
+        for broken, why in ((table + b"\x00", "a byte left after the last term"),
+                            (table[:-1], "a Scope whose PkgLength no longer fits the bytes"),
+                            (table[:36], "a table header with no body"),
+                            (table[:36] + b"\x10\x04", "a Scope that announces four payload bytes and has none")):
+            with self.subTest(case=why), self.assertRaises(_AmlError):
+                aml_decode(broken)
+
+    def test_the_executed_table_walks_the_directory_and_serves_the_slice_asked_for(self) -> None:
+        entries = [(0x0000, 1, "etc/boot-fail-wait"), (0x0001, 4096, "opt/other/file"),
+                   (0x1234, len(self.ROM_IMAGE), vfio.ACPI_ROM_FW_CFG_NAME), (0x0005, 64, "opt/nvdriver/other")]
+        guest = aml_rom_guest(self._rom_table(), self._directory(entries),
+                              {0x1234: self.ROM_IMAGE, 0x0001: b"\x00" * 4096})
+        self.assertEqual(guest.call("NVLD"), 1)  # 1 = loaded, and the image is in the AML buffer now
+        self.assertEqual((guest.num("NVSX"), guest.num("NVSZ"), guest.num("NVST")), (0x1234, 300, 1))
+        self.assertEqual(guest.num("NVIX"), 2)  # the matched record, counted from zero
+        self.assertEqual(guest.ports.selected, [vfio.ACPI_ROM_DIR_SELECTOR, 0x1234])
+        self.assertEqual(guest.ports.overreads, 0)  # the walk stopped when it matched, and read in stride
+        self.assertEqual(bytes(guest.buf("NVRB"))[:300], self.ROM_IMAGE)  # the bytes landed where they belong
+        self.assertEqual(bytes(guest.call("_ROM", 0, 256)), self.ROM_IMAGE[:256])
+        self.assertEqual(bytes(guest.call("_ROM", 128, 172)), self.ROM_IMAGE[128:])
+        self.assertEqual(bytes(guest.call("_ROM", 299, 1)), self.ROM_IMAGE[299:])
+
+    def test_the_executed_bounds_answer_a_zero_length_buffer_rather_than_a_short_read(self) -> None:
+        entries = [(0x1234, len(self.ROM_IMAGE), vfio.ACPI_ROM_FW_CFG_NAME)]
+        guest = aml_rom_guest(self._rom_table(), self._directory(entries), {0x1234: self.ROM_IMAGE})
+        for offset, length, why in ((0, vfio.ACPI_ROM_MAX_CHUNK + 1, "one byte over the chunk bound"),
+                                    (301, 1, "an offset past the end of the image"),
+                                    (299, 2, "an end past the end of the image"),
+                                    (0, 0, "a zero-length request")):
+            with self.subTest(case=why):
+                self.assertEqual(bytes(guest.call("_ROM", offset, length)), b"")
+        self.assertEqual(bytes(guest.call("_ROM", 0, 300)), self.ROM_IMAGE)  # the exact image still reads
+
+    def test_a_directory_without_the_entry_answers_empty_and_is_not_walked_again(self) -> None:
+        entries = [(0x0001, 4096, "opt/other/file"), (0x0005, 64, "opt/nvdriver/other")]
+        guest = aml_rom_guest(self._rom_table(), self._directory(entries))
+        self.assertEqual(guest.call("NVLD"), 2)  # 2 = no ROM, which is what a board without one reports
+        self.assertEqual(guest.num("NVST"), 2)
+        self.assertEqual(bytes(guest.call("_ROM", 0, 64)), b"")
+        self.assertEqual(bytes(guest.call("_ROM", 0, 64)), b"")
+        self.assertEqual(guest.ports.selected, [vfio.ACPI_ROM_DIR_SELECTOR])  # the latch is remembered
+        self.assertEqual(guest.ports.overreads, 0)
+
+    def test_an_entry_larger_than_the_cache_is_refused_before_any_of_it_is_streamed(self) -> None:
+        big = 4097  # one byte past the cache this table was built with: serving it would mean truncating
+        entries = [(0x0001, 64, "opt/other/file"), (0x1234, big, vfio.ACPI_ROM_FW_CFG_NAME)]
+        guest = aml_rom_guest(self._rom_table(), self._directory(entries), {0x1234: b"\xff" * big})
+        self.assertEqual(guest.call("NVLD"), 2)
+        self.assertEqual((guest.num("NVSZ"), guest.num("NVST")), (0, 2))
+        self.assertEqual(bytes(guest.call("_ROM", 0, 1024)), b"")
+        self.assertEqual(guest.ports.selected, [vfio.ACPI_ROM_DIR_SELECTOR])  # the image stream is never opened
+        self.assertEqual(guest.ports.reads, 4 + 64 + 64)  # the count and two records: the size decides first
+
+    def test_the_executed_walk_drifts_with_a_short_record_stride(self) -> None:
+        # the stride bug this table was written against, run as AML: 62-byte records consumed 64 bytes at a
+        # time never line the name field up with NVFN, so the entry that is plainly there is not found
+        entries = [(0x0001, 4096, "opt/other/file"), (0x1234, 1024, vfio.ACPI_ROM_FW_CFG_NAME)]
+        drifted = aml_rom_guest(self._rom_table(), self._directory(entries, stride=62),
+                               {0x1234: b"\x00" * 1024})
+        self.assertEqual(drifted.call("NVLD"), 2)
+        self.assertEqual(drifted.num("NVSX"), 0xFFFF)
+        served = aml_rom_guest(self._rom_table(), self._directory(entries), {0x1234: b"\x00" * 1024})
+        self.assertEqual(served.call("NVLD"), 1)  # the same bytes at the real stride do match
+        self.assertEqual((served.num("NVSX"), served.num("NVSZ")), (0x1234, 1024))
+
+    def test_the_executed_walk_stops_at_the_entry_bound(self) -> None:
+        entries = [(i, 8, f"opt/other/{i}") for i in range(vfio.ACPI_ROM_DIR_ENTRIES_MAX)]
+        entries.append((0x1234, len(self.ROM_IMAGE), vfio.ACPI_ROM_FW_CFG_NAME))
+        guest = aml_rom_guest(self._rom_table(), self._directory(entries), {0x1234: self.ROM_IMAGE})
+        self.assertEqual(guest.call("NVLD"), 2)  # the 257th record sits past the bound, so it is not read
+        self.assertEqual((guest.num("NVCI"), guest.num("NVSX")), (len(entries), 0xFFFF))
+        self.assertEqual(guest.ports.selected, [vfio.ACPI_ROM_DIR_SELECTOR])
+        self.assertEqual(guest.ports.overreads, 0)  # bounded at 0x100 records instead of drifting on
+
+    # ---- the table itself
+    def test_the_generated_table_consumes_the_reserved_word(self) -> None:
+        # the simulated walk above proves the layout; this proves the AML that ships follows it field for
+        # field: size, then select, then the reserved __u16 read as a statement of its own, then the name
+        record = (vfio._aml_store(vfio._aml_invoke("NVR4"), vfio._aml_local(2))
+                  + vfio._aml_store(vfio._aml_invoke("NVR2"), vfio._aml_local(3))
+                  + vfio._aml_invoke("NVR2")
+                  + vfio._aml_store(vfio._aml_const(0), vfio._aml_local(5)))
+        aml = vfio.build_acpi_rom_ssdt_aml("\\_SB_.PCI0.S08_.S00_")
+        self.assertIn(record, aml)  # a dropped reserved read (the 62-byte stride bug) breaks this match
+        self.assertEqual(aml.count(vfio._aml_nameseg("NVR2")), 3)  # the method, the select, the reserved word
+
+    def test_the_generated_table_bounds_the_offset_before_adding_it(self) -> None:
+        # AML integers wrap at 64 bits, so Arg0 near 2**64 plus a small Arg1 would land back inside the
+        # image and the sum bound alone would accept it: the guard has to read Arg0 itself
+        guarded = (vfio._aml_if(vfio._aml_lgreater(vfio._aml_arg(0), vfio._aml_nameseg("NVSZ")),
+                                vfio._aml_return(vfio._aml_buffer_obj(0, b"")))
+                   + vfio._aml_add(vfio._aml_arg(0), vfio._aml_arg(1), vfio._aml_local(1)))
+        self.assertIn(guarded, vfio.build_acpi_rom_ssdt_aml("\\_SB_.PCI0.S08_.S00_"))
+
+    def test_the_table_is_a_valid_ssdt_for_whatever_path_it_is_given(self) -> None:
+        import struct
+        for path in ("\\_SB_.PCI0.S08_.S00_", "\\_SB_.PCI0.SE0_.S01_", "\\_SB_.PCI0.S20_.S00_"):
+            aml = vfio.build_acpi_rom_ssdt_aml(path)
+            with self.subTest(path=path):
+                sig, length, rev, _csum, oem_id, oem_tid, _r, cid, _cr = struct.unpack_from(
+                    "<4sIBB6s8sI4sI", aml, 0)
+                self.assertEqual((sig, rev, cid), (b"SSDT", 2, b"NVRS"))
+                self.assertEqual((oem_id, oem_tid), (b"NVRS  ", b"NVRSPROM"))
+                self.assertEqual(length, len(aml))
+                self.assertEqual(sum(aml) & 0xFF, 0)  # the checksum byte makes the whole table sum to zero
+                self.assertIn(vfio._aml_path(path), aml)
+                for token in (b"NVCS", b"NVCD", b"NVSE", b"NVBY", b"NVFN", b"NVNB", b"NVSX", b"NVSZ",
+                              b"NVST", b"NVRB", b"NVGB", b"NVSS", b"NVR2", b"NVR4", b"NVLD", b"_ROM"):
+                    self.assertIn(vfio._aml_nameseg(token.decode()), aml)
+                self.assertIn(vfio.ACPI_ROM_FW_CFG_NAME.encode() + b"\x00", aml)
+
+    def test_the_table_is_independent_of_the_image_and_of_the_host(self) -> None:
+        aml = vfio.build_acpi_rom_ssdt_aml("\\_SB_.PCI0.S08_.S00_")
+        self.assertEqual(aml, vfio.build_acpi_rom_ssdt_aml("\\_SB_.PCI0.S08_.S00_"))  # no timestamps inside
+        self.assertLess(len(aml), 4096)  # the image goes through fw_cfg, never through the table
+
+    def test_the_table_arguments_are_validated(self) -> None:
+        with self.assertRaisesRegex(ValueError, "does not fit"):
+            vfio.build_acpi_rom_ssdt_aml("\\_SB_.PCI0.S08_.S00_", fw_cfg_name="x" * 56)
+        with self.assertRaisesRegex(ValueError, "cache size"):
+            vfio.build_acpi_rom_ssdt_aml("\\_SB_.PCI0.S08_.S00_", max_size=vfio.ACPI_ROM_MAX_SIZE + 1)
+        with self.assertRaisesRegex(ValueError, "absolute"):
+            vfio.build_acpi_rom_ssdt_aml("_SB_.PCI0.S08_.S00_")
+        with self.assertRaisesRegex(ValueError, "no name segment"):
+            vfio.build_acpi_rom_ssdt_aml("\\")
+
+    # ---- the image is checked before QEMU starts, and an oversized image is refused, not cut down
+    def test_an_unusable_image_is_refused_and_a_usable_one_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            empty = root / "empty.bin"
+            empty.write_bytes(b"")
+            big = root / "big.bin"
+            big.write_bytes(b"\x00" * (vfio.ACPI_ROM_MAX_SIZE + 1))
+            good = root / "good.bin"
+            good.write_bytes(b"\x55\xaa" * 64)
+            for path, why in ((str(root / "absent.bin"), "missing"), (str(empty), "empty"),
+                              (str(big), "oversized"), (str(root), "a directory")):
+                msg = vfio.acpi_rom_refusal(path)
+                self.assertIsNotNone(msg, why)
+                self.assertIn("--acpi-rom", msg, why)
+            self.assertIn("refused rather than truncated", vfio.acpi_rom_refusal(str(big)))
+            self.assertIsNone(vfio.acpi_rom_refusal(str(good)))
+            self.assertIn("exceeds the 64-byte", vfio.acpi_rom_refusal(str(good), max_size=64))
+            self.assertIsNone(vfio.acpi_rom_refusal(str(big), max_size=vfio.ACPI_ROM_MAX_SIZE + 1))
+            self.assertIn("--other-flag", vfio.acpi_rom_refusal(str(empty), label="--other-flag"))
+
+    def test_stage_rom_refuses_an_image_that_changed_after_the_preflight_check(self) -> None:
+        # acpi_rom_refusal() can only stat the path; the file the fd points at is what gets copied, so the
+        # bound is re-checked there - before a digest exists and long before a PCI lock is taken
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "image.bin"
+            src.write_bytes(b"\x55\xaa" * 64)
+            self.assertIsNone(vfio.acpi_rom_refusal(str(src)))
+            good = root / "good.bin"
+            self.assertEqual(
+                vfio.stage_rom(str(src), good, label="--acpi-rom", max_size=vfio.ACPI_ROM_MAX_SIZE,
+                               reject_empty=True), hashlib.sha256(src.read_bytes()).hexdigest())
+            self.assertEqual(good.read_bytes(), src.read_bytes())
+            src.write_bytes(b"\x00" * (vfio.ACPI_ROM_MAX_SIZE + 1))  # swapped for a bigger image since
+            grown = root / "grown.bin"
+            with self.assertRaisesRegex(ValueError, "refused rather than truncated"):
+                vfio.stage_rom(str(src), grown, label="--acpi-rom", max_size=vfio.ACPI_ROM_MAX_SIZE,
+                               reject_empty=True)
+            self.assertFalse(grown.exists())  # a refused image leaves no copy for a later run to find
+            empty = root / "empty.bin"
+            empty.write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "is empty"):
+                vfio.stage_rom(str(empty), root / "empty.bin.staged", label="--acpi-rom",
+                               max_size=vfio.ACPI_ROM_MAX_SIZE, reject_empty=True)
+
+    def test_stage_rom_digests_the_bytes_it_staged_after_an_in_place_swap(self) -> None:
+        # the re-check is a size/emptiness check, not an identity check: an image swapped for another one
+        # inside both bounds is staged, and the guarantee the caller gets is only that the published
+        # digest is the digest of the bytes QEMU is handed
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "image.bin"
+            src.write_bytes(b"\x55\xaa" * 64)
+            self.assertIsNone(vfio.acpi_rom_refusal(str(src)))  # preflight sees the original
+            src.write_bytes(b"\xaa\x55" * 64)                   # swapped since, same size, still non-empty
+            staged = root / "staged.bin"
+            digest = vfio.stage_rom(str(src), staged, label="--acpi-rom",
+                                    max_size=vfio.ACPI_ROM_MAX_SIZE, reject_empty=True)
+            self.assertEqual(digest, hashlib.sha256(b"\xaa\x55" * 64).hexdigest())
+            self.assertEqual(staged.read_bytes(), src.read_bytes())
+            self.assertNotEqual(digest, hashlib.sha256(b"\x55\xaa" * 64).hexdigest())
+
+    def test_stage_rom_reads_no_more_than_the_limit_allows(self) -> None:
+        real_fdopen = vfio.os.fdopen
+        sizes: list = []
+
+        class Counting:  # the reads are counted on the fd itself, not on the file's size
+            def __init__(self, f):
+                self._f = f  # delegated, not subclassed: stage_rom's with-block still closes the real file
+
+            def read(self, size=-1):
+                data = self._f.read(size)
+                sizes.append(len(data))
+                return data
+
+            def fileno(self):
+                return self._f.fileno()
+
+            def __enter__(self):
+                self._f.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                return self._f.__exit__(*exc)
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "huge.bin"
+            with open(src, "wb") as f:
+                f.truncate(1 << 30)  # sparse: a gigabyte to stat, and none of it may be copied
+            with mock.patch.object(vfio.os, "fdopen", lambda fd, *a, **k: Counting(real_fdopen(fd, "rb"))):
+                with self.assertRaisesRegex(ValueError, "exceeds the"):
+                    vfio.stage_rom(str(src), Path(td) / "staged.bin", label="--acpi-rom", max_size=4096,
+                                   reject_empty=True)
+        self.assertLessEqual(sum(sizes), 4097)  # max_size + 1: enough to know it is too big, and nothing more
+
+    def test_stage_rom_without_a_limit_copies_the_whole_image_as_before(self) -> None:
+        # --romfile passes no limit: the ROM BAR can hold whatever the operator's file holds
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "r.rom"
+            blob = bytes(range(256)) * (1 + vfio.ACPI_ROM_MAX_SIZE // 256)  # past the _ROM cache, by design
+            src.write_bytes(blob)
+            staged = root / "staged.bin"
+            self.assertEqual(vfio.stage_rom(str(src), staged), hashlib.sha256(blob).hexdigest())
+            self.assertEqual(staged.read_bytes(), blob)
+            empty = root / "empty.rom"
+            empty.write_bytes(b"")
+            self.assertEqual(vfio.stage_rom(str(empty), root / "empty.staged"),
+                             hashlib.sha256(b"").hexdigest())  # --romfile never refused an empty image
+
+    def test_validate_inputs_checks_the_image_after_the_other_options(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            args = mock.Mock(romfile=None, extra_blk=[], home_mount=None, stock_kmods_dir=None,
+                            bdf=["0000:01:00.0"], out_dir=None, acpi_rom=str(Path(td) / "absent.bin"))
+            with mock.patch.object(vfio.shutil, "which", return_value="/usr/bin/qemu-system-x86_64"), \
+                    mock.patch.object(vfio, "KVM_DEVICE", Path(td)):
+                self.assertIn("--acpi-rom", str(vfio.validate_inputs(args, sys_root=Path(td))))
+
+    @unittest.skipUnless(shutil.which("iasl") or shutil.which("iasl6"), "iasl is not installed")
+    def test_the_generated_table_decompiles_to_the_intended_asl(self) -> None:
+        iasl = shutil.which("iasl") or shutil.which("iasl6")
+        with tempfile.TemporaryDirectory() as td:
+            table = Path(td) / "rom.aml"
+            table.write_bytes(vfio.build_acpi_rom_ssdt_aml("\\_SB_.PCI0.S08_.S00_"))
+            r = subprocess.run([iasl, "-d", str(table)], capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            dsl = (Path(td) / "rom.dsl").read_text()
+            # the reserved word read on its own line is what makes a record 64 bytes rather than 62
+            self.assertEqual(len([ln for ln in dsl.splitlines() if re.match(r"^\s*NVR2\b", ln)]), 1, dsl)
+            self.assertEqual(len(re.findall(r"\bNVR2\b", dsl)), 3, dsl)  # method + select + reserved
+            for expected in ("OperationRegion (NVCS, SystemIO, 0x0510, 0x02)",
+                             "OperationRegion (NVCD, SystemIO, 0x0511",
+                             "Field (NVCS, WordAcc, NoLock, Preserve)", "NVSE,   16", "NVBY,   8",
+                             'Name (NVFN, Buffer (0x13)', '"opt/nvdriver/vbios"',
+                             "Name (NVRB, Buffer (0x00040000)", "Method (_ROM, 2, Serialized)",
+                             "Method (NVLD, 0, NotSerialized)",
+                             # the load path, so the disassembly covers the statements and not just the
+                             # declarations: the name field filled byte by byte, the image streamed into
+                             # the cache buffer, and the slice taken out of it
+                             "NVNB [Local5] = NVGB ()", "NVRB [Local1] = NVGB ()",
+                             "Local0 = Mid (NVRB, Arg0, Arg1)"):
+                self.assertIn(expected, dsl)
 
 
 class StockLoadBlockTests(unittest.TestCase):
@@ -1491,7 +2525,7 @@ class CodeRabbitShortWriteQuoteTests(unittest.TestCase):
 
     def test_initramfs_cpio_command_quotes_paths(self) -> None:
         cmds = []
-        with tempfile.TemporaryDirectory(prefix="a b ") as td:
+        with tempfile.TemporaryDirectory(prefix="a b ' ") as td:
             out = Path(td)
             with mock.patch.object(vfio, "sh", lambda c, *a, **k: cmds.append(c)), mock.patch.object(
                 vfio, "stage_busybox"
@@ -1502,8 +2536,14 @@ class CodeRabbitShortWriteQuoteTests(unittest.TestCase):
                 vfio.build_initramfs("true", "", "rust", out, out / "i r.gz", out / "vmlinuz", rust_ko=out / "k.ko")
         cpio = [c for c in cmds if "cpio" in c]
         self.assertEqual(len(cpio), 1)
-        self.assertIn("'" + str(out / "root") + "'", cpio[0])
-        self.assertIn("'" + str(out / "i r.gz") + "'", cpio[0])
+        lexer = shlex.shlex(cpio[0], posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+        self.assertEqual(tokens[:4], ["(", "cd", str(out / "root"), "&&"])
+        archive = str(out / "i r.gz")
+        gzip_index = tokens.index("gzip")
+        self.assertEqual(tokens[gzip_index:gzip_index + 7],
+                         ["gzip", "-n", "-1", "<", archive + ".cpio", ">", archive])
 class MainArmsTests(unittest.TestCase):
     """main() itself: how each way _main can end before the hardware phase is published and exited."""
 
@@ -1582,8 +2622,10 @@ class MainEndToEndTests(unittest.TestCase):
 
     def _run(self, *, fail_bind: str = "", signal_on_bind: str = "", bdfs=BDFS, stub: str = "", timeout: str = "30",
              signal_after: float = 0.0, trees=None, extra_argv=(), stock_module: bool = False,
+             ram_mb: str = "", cpu: str = "host",
              taint: str = "0", taint_after_build: str = "", userspace=None,
-             taint_on_bind: str = "", with_audio: bool = False, taint_after_qemu: str = ""):
+             taint_on_bind: str = "", with_audio: bool = False, taint_after_qemu: str = "",
+             through_main: bool = False, real_devices: bool = False):
         td = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, td, True)
         sysfs, repo, ran = td / "sys", td / "repo", td / "qemu-ran"
@@ -1656,15 +2698,21 @@ class MainEndToEndTests(unittest.TestCase):
 
         real_build = vfio.build_qemu_cmd
 
-        def real_device_args(c):
-            return [y for i, y in enumerate(c) if y in ("-machine", "-device") or (i and c[i - 1] in ("-machine", "-device"))]
+        def real_plan_args(c):
+            # the parts of the REAL command line that fix the guest: where the devices sit, and what is
+            # injected into them. The stub ignores them; the tests that need them read them back from argv.
+            keep = ("-machine", "-device", "-acpitable", "-fw_cfg")
+            return [y for i, y in enumerate(c) if y in keep or (i and c[i - 1] in keep)]
 
         def fake_qemu(*a, **k):
             calls["qemu_build"] = (a, k)
             return [sys.executable, "-c", stub, str(ran), str(run_dir / "report.json"),
                     *[str(sysfs / "bus/pci/devices" / b) for b in bdfs],
-                    # with a ROM: the -machine/-device arguments of the REAL command line (the stub ignores them)
-                    *(real_device_args(real_build(*a, **k)) if k.get("romfile") else [])]
+                    # with a ROM: the device plan of the REAL command line (the stub ignores it)
+                    # --romfile rewrites the device arguments, so those tests need the real ones;
+                    # real_devices asks for them without changing anything else: --acpi-rom reads back both
+                    # the addresses its _ROM table names and the -acpitable/-fw_cfg options that carry them
+                    *(real_plan_args(real_build(*a, **k)) if (k.get("romfile") or real_devices) else [])]
         out = io.StringIO()
         (td / "bin").mkdir()
         (td / "bin/qemu-system-x86_64").write_text("#!/bin/sh\nexit 0\n")
@@ -1678,7 +2726,8 @@ class MainEndToEndTests(unittest.TestCase):
                 mock.patch.object(vfio, "run_qemu_streaming", stream), mock.patch.object(vfio, "run_lifecycle", lifecycle), \
                 mock.patch.object(vfio, "module_version", lambda ko: "580.178.04"), \
                 mock.patch.object(vfio, "host_userspace_digests", userspace or (lambda *a: {"/usr/bin/nvidia-smi": "h"})), \
-                mock.patch.dict(os.environ, {"NV_RS_VM_CPU": "host", "SUDO_UID": str(os.getuid()), "PATH": f"{td / 'bin'}:{os.environ['PATH']}"}), mock.patch.object(sys, "argv", argv), \
+                mock.patch.dict(os.environ, {"NV_RS_VM_CPU": cpu, "NV_RS_VM_RAM_MB": ram_mb,
+                                             "SUDO_UID": str(os.getuid()), "PATH": f"{td / 'bin'}:{os.environ['PATH']}"}), mock.patch.object(sys, "argv", argv), \
                 contextlib.redirect_stdout(out):
             if signal_after:  # event driven: signal once the guest process has really started, not after a guessed delay
                 def _when_started() -> None:
@@ -1688,7 +2737,18 @@ class MainEndToEndTests(unittest.TestCase):
                     flag.signum = signal.SIGTERM
                 threading.Thread(target=_when_started, daemon=True).start()
             try:
-                rc = vfio._main(flag, sysfs, td / "taint")
+                if through_main:
+                    real_main = vfio._main
+                    with mock.patch.object(vfio, "SignalFlag", return_value=flag), \
+                            mock.patch.object(vfio, "_main", lambda f: real_main(f, sysfs, td / "taint")):
+                        rc = vfio.main()
+                else:
+                    rc = vfio._main(flag, sysfs, td / "taint")
+            except OSError as exc:
+                if not through_main:
+                    raise
+                calls["prepare_exception"] = exc
+                rc = 1
             except SystemExit as exc:
                 rc = exc.code
             except (subprocess.CalledProcessError, RuntimeError):
@@ -1697,8 +2757,36 @@ class MainEndToEndTests(unittest.TestCase):
                 flag.restore()
         report = json.loads((run_dir / "report.json").read_text()) if (run_dir / "report.json").exists() else None
         drivers = {b: vfio.bound_driver(b, sys_root=sysfs) for b in bdfs}
-        calls.update(ensure=ens.call_args, stream=stream.call_args, lifecycle=lifecycle.call_args, sysfs=sysfs, td=td)
+        calls.update(ensure=ens.call_args, stream=stream.call_args, lifecycle=lifecycle.call_args, sysfs=sysfs, td=td,
+                     stdout=out.getvalue())
         return rc, report, drivers, ran.exists(), steps
+
+    def test_prepare_directory_fsync_failure_finalizes_visible_started_report(self) -> None:
+        self.addCleanup(vfio._PREPARE.clear)
+        vfio._PREPARE.clear()
+        real_fsync = os.fsync
+        injected = []
+
+        def fail_first_report_directory_sync(fd):
+            path = Path(os.readlink(f"/proc/self/fd/{fd}")) / "report.json"
+            if not injected and path.is_file():
+                if json.loads(path.read_text())["state"] == "started":
+                    injected.append(path)
+                    raise OSError(errno.EIO, "injected directory fsync failure")
+            return real_fsync(fd)
+
+        with mock.patch.object(vfio.os, "fsync", fail_first_report_directory_sync):
+            rc, report, drivers, qemu_ran, steps = self._run(through_main=True)
+        self.assertEqual(len(injected), 1)
+        self.assertEqual(self.calls["prepare_exception"].errno, errno.EIO)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual((report["phase"], report["state"], report["passed"]), ("prepare", "refused", False))
+        self.assertIn("injected directory fsync failure", report["error"])
+        self.assertEqual((qemu_ran, steps), (False, []))
+        self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS})
+        self.assertIsNone(self.calls["ensure"])
+        self.assertNotIn("initramfs", self.calls)
+        self.assertEqual(vfio._PREPARE, {})
 
     def test_all_devices_bind_qemu_passes_and_the_report_says_passed(self) -> None:
         rc, report, drivers, qemu_ran, _ = self._run()
@@ -1746,7 +2834,9 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual(drivers, {b: "nouveau" for b in bdfs})
 
     def test_a_rust_module_rebuilt_after_staging_is_refused_before_any_lock_or_unbind(self) -> None:
-        live = {**vfio.ignored_inputs(Path(tempfile.mkdtemp())), vfio.LIVE_RUST_MODULE: "0" * 64}  # not the staged b"KO"
+        empty = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, empty, True)
+        live = {**vfio.ignored_inputs(empty), vfio.LIVE_RUST_MODULE: "0" * 64}  # not the staged b"KO"
         err = io.StringIO()
         with mock.patch.object(vfio, "ignored_inputs", lambda *a: live), contextlib.redirect_stderr(err):
             rc, report, drivers, qemu_ran, steps = self._run()
@@ -1956,6 +3046,53 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual(self.calls["ensure"][1]["force_unbind"], True)
         self.assertEqual(self.calls["ensure"][1]["taint_file"], self.calls["td"] / "taint")  # the per-device taint check is wired
 
+    def test_invalid_vm_settings_stop_before_staging_or_binding(self) -> None:
+        for option, values in (("ram_mb", ("0", "-1", "4GiB", str(1 << 44))), ("cpu", ("", "  ", ",x2apic=on"))):
+            for value in values:
+                with self.subTest(option=option, value=value), contextlib.redirect_stderr(io.StringIO()) as err:
+                    rc, report, drivers, ran, steps = self._run(**{option: value})
+                    self.assertEqual(rc, 2)
+                    self.assertIn("NV_RS_VM_" + option.upper(), err.getvalue())
+                    self.assertIsNone(report)
+                    self.assertNotIn("initramfs", self.calls)
+                    self.assertIsNone(self.calls["ensure"])
+                    self.assertFalse(ran)
+                    self.assertEqual(steps, [])
+                    self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS})
+
+    def test_pcie_switch_report_uses_the_qemu_decision(self) -> None:
+        # A second host BAR read could produce a different result.
+        with mock.patch.object(vfio, "use_pcie_switch", side_effect=[True, False]) as decision:
+            rc, report, _, _, _ = self._run()
+        self.assertEqual(rc, 0)
+        self.assertEqual(report["config"]["pcie_switch"], self.calls["qemu_build"][1]["pcie_switch"])
+        decision.assert_called_once_with(list(self.BDFS))
+
+    def test_guest_ram_default_and_override_reach_qemu_and_report(self) -> None:
+        for raw, want in (("", 4096), ("8192", 8192)):
+            with self.subTest(raw=raw):
+                rc, report, _, _, _ = self._run(ram_mb=raw, cpu="host,phys-bits=39")
+                self.assertEqual(rc, 0)
+                self.assertEqual(self.calls["qemu_build"][1]["ram_mb"], want)
+                self.assertEqual(report["config"]["ram_mb"], want)
+                self.assertEqual(self.calls["qemu_build"][1]["cpu"], "host,phys-bits=39")
+                self.assertEqual(report["config"]["cpu_effective"], "host,phys-bits=39")
+
+    def test_unreadable_staged_kernel_refuses_before_lock_or_unbind(self) -> None:
+        real_hash = vfio.file_sha256
+        with mock.patch.object(vfio, "file_sha256", side_effect=lambda p: None if Path(p).name == "vmlinuz" else real_hash(p)), \
+                mock.patch.object(vfio, "lock_all", wraps=vfio.lock_all) as lock, \
+                mock.patch.object(vfio, "use_pcie_switch", return_value=False), \
+                mock.patch.dict(vfio._PREPARE, clear=True), contextlib.redirect_stderr(io.StringIO()) as err:
+            rc, report, drivers, ran, steps = self._run()
+        self.assertEqual(rc, 2)
+        self.assertIn("cannot hash staged guest kernel", err.getvalue())
+        self.assertEqual(report["phase"], "prepare")
+        self.assertFalse(ran)
+        self.assertEqual(steps, [])
+        self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS})
+        lock.assert_not_called()
+
     def test_a_wrong_expected_stock_version_refuses_before_any_lock_or_unbind(self) -> None:
         rc, report, drivers, qemu_ran, steps = self._run(stock_module=True, extra_argv=("--driver", "stock", "--expect-stock-version", "999.0"))
         self.assertNotEqual(rc, 0)
@@ -2130,12 +3267,179 @@ class MainEndToEndTests(unittest.TestCase):
     def test_host_refusals_run_in_prepare_before_anything_is_locked_or_unbound(self) -> None:
         for kw, why in ((dict(taint="128"), "oops taint"),
                         (dict(extra_argv=("--bdf", "0000:09:00.0")), "no such PCI device"),   # validate_inputs is called
-                        (dict(extra_argv=("--acpi-pr3",)), "single --bdf")):
+                        (dict(extra_argv=("--acpi-pr3",)), "single --bdf"),
+                        (dict(extra_argv=("--cmd", " \n\t")), "blank --cmd"),
+                        (dict(extra_argv=("--cmd", "# nothing\n  # still nothing")), "comment-only --cmd")):
             rc, report, drivers, qemu_ran, steps = self._run(**kw)
             self.assertNotEqual(rc, 0, why)
             self.assertIsNone(report, why)  # refused before even the run directory is created
             self.assertEqual((qemu_ran, steps), (False, []), why)
             self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS}, why)
+
+    def test_an_oops_taint_or_an_unreadable_taint_is_an_argument_error(self) -> None:
+        # as every other refusal before the run directory: stderr, exit status 2, nothing created, locked or switched
+        for taint, named in (("128", "host kernel has oops taint bit set (128) before the run directory is created"),
+                             ("4224", "oops taint bit set (4224)"),  # bit 128 among others
+                             ("not a number", "cannot read the host taint before the run directory is created"),
+                             ("", "cannot read the host taint"),
+                             (None, "cannot read the host taint before the run directory is created: [Errno 5]")):
+            real_read, err = Path.read_text, io.StringIO()
+
+            def read_text(path: Path, *a, **kw):  # taint None: the file itself cannot be read
+                if taint is None and path.name == "taint":
+                    raise OSError(errno.EIO, "Input/output error")
+                return real_read(path, *a, **kw)
+            with contextlib.redirect_stderr(err), mock.patch.object(vfio, "lock_all", wraps=vfio.lock_all) as lock, \
+                    mock.patch.object(Path, "read_text", read_text):
+                rc, report, drivers, qemu_ran, steps = self._run(taint="0" if taint is None else taint)
+            self.assertEqual(rc, 2, taint)
+            self.assertIn(named, err.getvalue(), taint)
+            self.assertEqual(self.calls["stdout"], "", taint)  # _run captures stdout itself: nothing at all goes there
+            self.assertEqual((report, qemu_ran, steps), (None, False, []), taint)
+            self.assertFalse((self.calls["td"] / "run").exists(), taint)
+            self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS}, taint)
+            lock.assert_not_called()
+        rc, report, *_ = self._run(taint="64")  # a taint without the oops bit does not stop a run
+        self.assertEqual((rc, report["passed"]), (0, True))
+
+    def test_a_guest_mount_at_above_or_below_the_staged_drivers_hides_them(self) -> None:
+        # the guest's init runs in "/", so a relative mountpoint is below it; "//kmods" is "/kmods" on Linux
+        for dest in ("/kmods", "/kmods/", "/kmods/stock", "/kmods/new", "/", "//", "kmods", "./kmods/stock", ".", "",
+                     "//kmods", "/mnt/../kmods", "/kmods/..", "/lib/../kmods"):
+            self.assertTrue(vfio.guest_mount_hides_kmods(dest), repr(dest))
+        for dest in ("/mnt/extra0", "/mnt/kmods", "/kmods2", "/kmodsx/stock", "/home/u/kmods", "mnt", "/kmods/../mnt",
+                     "/repo/kmods"):
+            self.assertFalse(vfio.guest_mount_hides_kmods(dest), repr(dest))
+
+    def test_a_guest_mount_over_the_staged_drivers_is_refused_before_anything_is_touched(self) -> None:
+        disk = Path(tempfile.mkdtemp()) / "disk.img"
+        self.addCleanup(shutil.rmtree, disk.parent, True)
+        disk.write_bytes(b"")
+        # the same disk at a harmless mountpoint is accepted, so the refusals below are about the mountpoint alone
+        other = disk.with_name("other.img")
+        other.write_bytes(b"")
+        rc, report, *_ = self._run(extra_argv=("--extra-blk", f"{disk}:/mnt/a", "--extra-blk", str(other)))
+        self.assertEqual((rc, report["passed"]), (0, True))
+        # each disk at its own mountpoint, in attach order: whole lines, and each source on its own drive
+        load = "insmod /kmods/virtio_blk.ko 2>/dev/null || true"
+        self.assertEqual(self.calls["initramfs"]["args"][3].split("\n"),
+                         [load, "mkdir -p /mnt/a", "mount -t ext4 -o ro,noload /dev/vda /mnt/a",
+                          load, "mkdir -p /mnt/extra1", "mount -t ext4 -o ro,noload /dev/vdb /mnt/extra1"])
+        self.assertEqual(self.calls["qemu_build"][1]["extra_args"],
+                         ["-drive", f"file={disk},format=raw,if=virtio,readonly=on,cache=writeback",
+                          "-drive", f"file={other},format=raw,if=virtio,readonly=on,cache=writeback"])
+        for argv, named in ((("--extra-blk", f"{disk}:/kmods"), "--extra-blk would be mounted at '/kmods'"),
+                            (("--extra-blk", f"{disk}:/mnt/a", "--extra-blk", f"{disk}:kmods/stock"),
+                             "--extra-blk would be mounted at 'kmods/stock'"),  # every disk is checked, not the first
+                            (("--home-mount", "/"), "--home-mount would be mounted at '/'")):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), mock.patch.object(vfio, "lock_all", wraps=vfio.lock_all) as lock:
+                rc, report, drivers, qemu_ran, steps = self._run(extra_argv=argv)
+            self.assertEqual(rc, 2, argv)  # an argument error
+            self.assertIn(named, err.getvalue(), argv)
+            self.assertIn("hides the staged drivers in /kmods", err.getvalue(), argv)
+            self.assertEqual((report, qemu_ran, steps), (None, False, []), argv)
+            self.assertFalse((self.calls["td"] / "run").exists(), argv)  # not even an empty run directory
+            lock.assert_not_called()
+            self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS}, argv)
+
+    def test_extra_disks_get_distinct_default_mountpoints_in_attach_order(self) -> None:
+        self.assertEqual(vfio.extra_blk_mounts(["/dev/a", "/dev/b:/data", "/dev/c:", "/dev/d:/x:y"]),
+                         [("/dev/a", "/mnt/extra0"), ("/dev/b", "/data"), ("/dev/c", "/mnt/extra2"), ("/dev/d", "/x:y")])
+        self.assertEqual(vfio.extra_blk_mounts([]), [])
+        for _, mp in vfio.extra_blk_mounts(["/dev/a", "/dev/b"]):  # the defaults themselves are never refused
+            self.assertFalse(vfio.guest_mount_hides_kmods(mp), mp)
+
+    def test_a_guest_command_of_blank_lines_and_comments_runs_nothing(self) -> None:
+        # "\r", "\v" and "\f" do not end a shell line, so a command after one of them is still inside the comment
+        for cmd in ("", " ", "\n\n", "# note", "  # note\n\n\t# more", "# note\rprintf EXEC", "# a\vtrue\n# b\ftrue",
+                    "\\\n# note", " \\\n \\\n", "# note \\\n# more", "\\", "# note\n \\"):  # a continuation joins lines, it is no command
+            self.assertTrue(vfio.guest_cmd_runs_nothing(cmd), repr(cmd))
+        # a backslash at the end of a comment does not continue it: the next line runs
+        for cmd in ("true", ":", "# note\nnvidia-smi", "nvidia-smi # note", vfio.DEFAULT_GUEST_CMD,
+                    "# note \\\ntrue", "\\\ntrue", "\r"):
+            self.assertFalse(vfio.guest_cmd_runs_nothing(cmd), repr(cmd))
+
+    def test_a_command_ending_in_a_backslash_cannot_swallow_the_line_that_reads_its_status(self) -> None:
+        for cmd, rc in (("false\\", 1), ("true\\", 0), ("sh -c 'exit 7' \\", 7), ("# note \\", 0)):
+            init = render_init(self, "rust", cmd)
+            body = init[init.index('mark "NV_RS_VFIO_RUN_START"'):init.index('mark "NV_RS_VFIO_RUN_END')]
+            script = 'mark() { :; }\n' + body + 'mark "NV_RS_VFIO_RUN_END rc=$RC"\necho "rc=$RC"\n'
+            out = subprocess.run(["sh"], input=script, capture_output=True, text=True, timeout=30)
+            self.assertEqual(out.stdout.strip(), f"rc={rc}", (cmd, out.stderr))
+
+    def test_acpi_rom_options_are_refused_before_anything_is_locked_or_unbound(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            image = root / "image.bin"
+            image.write_bytes(b"\x55\xaa" * 64)
+            (root / "empty.bin").write_bytes(b"")
+            (root / "oversized.bin").write_bytes(b"\x00" * (vfio.ACPI_ROM_MAX_SIZE + 1))
+            bdf0 = self.BDFS[:1]
+            for argv, why in (
+                    (("--acpi-rom", str(image), "--romfile", str(image)), "--romfile is a different transport"),
+                    (("--acpi-rom", str(image), "--acpi-pr3"), "--acpi-pr3 injects its own table"),
+                    (("--acpi-rom", str(root / "absent.bin")), "missing image"),
+                    (("--acpi-rom", str(root / "empty.bin")), "empty image"),
+                    (("--acpi-rom", str(root / "oversized.bin")), "image larger than the cache"),
+                    (("--acpi-rom", str(root)), "not a regular file")):
+                rc, report, drivers, qemu_ran, steps = self._run(bdfs=bdf0, extra_argv=argv)
+                self.assertNotEqual(rc, 0, why)
+                self.assertIsNone(report, why)  # refused in phase A, before even the run directory
+                self.assertEqual((qemu_ran, steps), (False, []), why)
+                self.assertEqual(drivers, {b: "nouveau" for b in bdf0}, why)
+            self.assertNotEqual(self._run(extra_argv=("--acpi-rom", str(image)))[0], 0)  # two --bdf
+            self.assertIsNone(self.calls["qemu_build"], "one --bdf only")
+
+    def test_acpi_rom_stages_a_private_copy_and_injects_the_table(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            image = Path(td) / "image.bin"
+            image.write_bytes(b"\x55\xaa" + bytes(range(256)) * 8)
+            seen: dict = {}
+            real_stream = vfio.run_qemu_streaming
+
+            def watch(cmd, *a, **k):  # the private run directory does not outlive the run
+                # the argv QEMU really gets, and one whole element per option value: splitting a joined
+                # string would cut a staged path that contains a space in half
+                seen["cmd"] = list(cmd)
+                for flag, prefix in (("-acpitable", "file="),
+                                     ("-fw_cfg", f"name={vfio.ACPI_ROM_FW_CFG_NAME},file=")):
+                    values = [v for opt, v in zip(cmd, cmd[1:], strict=False) if opt == flag]
+                    self.assertEqual(len(values), 1, cmd)  # the plan injects exactly one of each
+                    value = values[0]
+                    self.assertTrue(value.startswith(prefix), value)
+                    path = Path(value.removeprefix(prefix))
+                    seen[flag] = (path, path.read_bytes())
+                return real_stream(cmd, *a, **k)
+
+            with mock.patch.object(vfio, "run_qemu_streaming", watch):
+                # real_devices: the harness replaces build_qemu_cmd with a stub command line, and this test
+                # needs the real -device entries in it because that is what the _ROM table's path is derived from
+                rc, report, drivers, qemu_ran, steps = self._run(bdfs=self.BDFS[:1], real_devices=True,
+                                                                 extra_argv=("--acpi-rom", str(image)))
+            self.assertIsNotNone(report)
+            self.assertTrue(qemu_ran)
+            args, kw = self.calls["qemu_build"]
+            self.assertEqual(list(args[0]), [self.BDFS[0]])
+            self.assertTrue(kw["rombar_off"])  # the guest must not have an option ROM BAR to execute
+            self.assertIsNone(kw["romfile"])  # and never romfile=
+            self.assertTrue(kw["acpi_rom"])  # the plan pins the addresses the injected table names
+            self.assertNotIn(str(image), " ".join(seen["cmd"]))  # QEMU gets the copy, not the typed path
+            devices = report["config"]["guest_devices"]
+            self.assertFalse(any("romfile=" in d for d in devices), devices)
+            self.assertIn(f"vfio-pci,host={self.BDFS[0]},bus=rp0,addr=0x00.0,rombar=0", devices)
+            self.assertIn("pcie-root-port,id=rp0,slot=1,chassis=1,bus=pcie.0,addr=01.0", devices)
+            self.assertIs(report["config"]["acpi_rom"], True)
+            self.assertIs(report["config"]["acpi_pr3"], False)
+            self.assertIs(report["config"]["rombar_off"], True)  # the effective value, not the typed flag
+            self.assertEqual(report["config"]["acpi_rom_sha256"], hashlib.sha256(image.read_bytes()).hexdigest())
+            staged, blob = seen["-fw_cfg"]
+            self.assertEqual(blob, image.read_bytes())  # copied whole: not truncated, not rewritten
+            self.assertEqual(staged.parent.name, "work")  # inside the private 0700 run directory
+            table, aml = seen["-acpitable"]
+            self.assertEqual((aml[:4], sum(aml) & 0xFF), (b"SSDT", 0))
+            self.assertIn(vfio._aml_path("\\_SB_.PCI0.S08_.S00_"), aml)  # the node this very plan builds
+            self.assertEqual(table.parent, staged.parent)  # both files live in the same private directory
 
     def test_home_mount_covering_the_run_directory_is_refused_in_main(self) -> None:
         # _run puts the run directory under mkdtemp(), i.e. under tempfile.gettempdir(), whatever TMPDIR says
@@ -2630,6 +3934,52 @@ class RunDirectoryDesignTests(unittest.TestCase):
             self.assertEqual(record[0]["before"], "nouveau")
             self.assertTrue(calls and not any("0000:27:00.0" in c for c in calls))  # the finished device was completed, the next untouched
 
+    def test_signal_during_validation_skips_vfio_preload(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._two_gpus(sysfs)
+            (sysfs / "bus/pci/drivers/vfio-pci/bind").unlink()
+            (sysfs / "bus/pci/drivers/vfio-pci").rmdir()
+            bdf = "0000:26:00.0"
+            flag = vfio.SignalFlag()
+            record: list = []
+            validate = vfio.validate_vfio_targets
+
+            def interrupted_validation(*a, **k):
+                plans = validate(*a, **k)
+                flag.signum = signal.SIGTERM
+                return plans
+
+            with mock.patch.object(vfio, "validate_vfio_targets", interrupted_validation), mock.patch.object(vfio, "sh") as sh:
+                with self.assertRaises(vfio.Interrupted):
+                    vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, flag=flag, record=record)
+                sh.assert_not_called()
+            self.assertEqual(record, [])
+            self.assertEqual(vfio.bound_driver(bdf, sys_root=sysfs), "nouveau")
+
+    def test_signal_during_fallback_modprobe_skips_pci_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            self._two_gpus(sysfs)
+            bind = sysfs / "bus/pci/drivers/vfio-pci/bind"
+            bind.unlink()
+            bdf = "0000:26:00.0"
+            flag = vfio.SignalFlag()
+            calls: list = []
+            record: list = []
+
+            def fake_sh(cmd, *a, **k):
+                calls.append(cmd)
+                if cmd == "modprobe vfio-pci":
+                    bind.write_text("")
+                    flag.signum = signal.SIGTERM
+
+            with mock.patch.object(vfio, "sh", fake_sh):
+                with self.assertRaises(vfio.Interrupted):
+                    vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, flag=flag, record=record)
+            self.assertEqual(calls, ["modprobe vfio-pci"])
+            self.assertEqual(record, [{"bdf": bdf, "before": "nouveau", "after": "nouveau"}])
+
     def test_a_plan_that_changed_under_the_locks_touches_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sysfs = Path(td)
@@ -3048,6 +4398,121 @@ class RunDirectoryDesignTests(unittest.TestCase):
                 with self.assertRaises(subprocess.CalledProcessError):
                     vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, record=rec)
             self.assertEqual(rec, [{"bdf": bdf, "before": "nouveau", "after": None}])
+
+    def _sysfs_with_driver(self, td: str, bdf: str, driver: str) -> tuple[Path, Path]:
+        """A fake /sys: one PCI function bound to `driver`, vfio-pci loaded with a bind entry."""
+        sysfs = Path(td)
+        dev = sysfs / "bus/pci/devices" / bdf
+        dev.mkdir(parents=True)
+        drv = sysfs / "bus/pci/drivers" / driver
+        drv.mkdir(parents=True)
+        (dev / "driver").symlink_to(drv)
+        (sysfs / "bus/pci/drivers/vfio-pci").mkdir()
+        (sysfs / "bus/pci/drivers/vfio-pci/bind").write_text("")
+        return sysfs, dev
+
+    def _unbind_recording_sh(self, dev: Path, calls: list):
+        """One `vfio.sh` stand-in shared by the three unbind-recheck tests: it
+        records every command and emulates the kernel dropping the `driver` link
+        when an unbind lands, so each test can assert the unbind never happened.
+        Carries no per-test behaviour - the tests differ only in what their
+        `check_no_active_gpu_clients` stub does."""
+        def fake_sh(cmd, **_k):
+            calls.append(cmd)
+            if cmd.endswith("/unbind"):
+                (dev / "driver").unlink()
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return fake_sh
+
+    def test_a_client_appearing_after_validation_blocks_the_unbind(self) -> None:
+        # #1691: validate_vfio_targets scans stock clients once, before the loop. A client that
+        # opens the target GPU nodes after that (and after `modprobe vfio-pci`) must still be
+        # caught, because nv_pci_remove() then hangs the host on an unbind already written.
+        with tempfile.TemporaryDirectory() as td:
+            bdf = "0000:01:00.0"
+            sysfs, dev = self._sysfs_with_driver(td, bdf, "nvidia")
+            calls: list = []
+
+            fake_sh = self._unbind_recording_sh(dev, calls)
+
+            # validation is stubbed out, so the only possible scan is the unbind-time recheck
+            scan = mock.MagicMock(side_effect=RuntimeError("refusing to unbind: processes hold GPU nodes"))
+            with mock.patch.object(vfio, "sh", fake_sh), mock.patch.object(
+                    vfio, "validate_vfio_targets", lambda *a, **k: [[bdf]]), mock.patch.object(
+                    vfio, "check_no_active_gpu_clients", scan):
+                with self.assertRaisesRegex(RuntimeError, "hold GPU nodes"):
+                    vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs)
+            self.assertEqual(scan.call_args_list, [mock.call(bdf, sys_root=sysfs)])
+            self.assertFalse([c for c in calls if c.endswith("/unbind")], calls)
+            self.assertEqual(vfio.bound_driver(bdf, sys_root=sysfs), "nvidia")
+
+    def test_the_unbind_recheck_follows_the_force_flag_and_the_driver_name(self) -> None:
+        for driver, force, scans in (("nvidia", False, 1), ("nvidia", True, 0), ("nouveau", False, 0)):
+            with self.subTest(driver=driver, force_unbind=force), tempfile.TemporaryDirectory() as td:
+                bdf = "0000:01:00.0"
+                sysfs, dev = self._sysfs_with_driver(td, bdf, driver)
+                calls: list = []
+
+                def fake_sh(cmd, **_k):
+                    calls.append(cmd)
+                    if cmd.endswith("/vfio-pci/bind"):
+                        (dev / "driver").unlink(missing_ok=True)
+                        (dev / "driver").symlink_to(sysfs / "bus/pci/drivers/vfio-pci")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                scan = mock.MagicMock()
+                with mock.patch.object(vfio, "sh", fake_sh), mock.patch.object(
+                        vfio, "validate_vfio_targets", lambda *a, **k: [[bdf]]), mock.patch.object(
+                        vfio, "check_no_active_gpu_clients", scan):
+                    vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, force_unbind=force)
+                self.assertEqual(scan.call_count, scans)
+                self.assertEqual(vfio.bound_driver(bdf, sys_root=sysfs), "vfio-pci")
+                self.assertTrue(any(c.endswith("/vfio-pci/bind") for c in calls), calls)
+
+    def test_a_cancel_during_the_recheck_still_blocks_the_unbind(self) -> None:
+        # The recheck is not instantaneous: a SIGINT that arrives while it runs must be seen before
+        # the first device write, not only at the next device (the finish-current-device rule).
+        with tempfile.TemporaryDirectory() as td:
+            bdf = "0000:01:00.0"
+            sysfs, dev = self._sysfs_with_driver(td, bdf, "nvidia")
+            calls: list = []
+            flag = vfio.SignalFlag()
+
+            fake_sh = self._unbind_recording_sh(dev, calls)
+
+            def scan(_bdf, **_k):  # the operator cancels while the scan is walking /proc
+                flag.signum = signal.SIGINT
+
+            with mock.patch.object(vfio, "sh", fake_sh), mock.patch.object(
+                    vfio, "validate_vfio_targets", lambda *a, **k: [[bdf]]), mock.patch.object(
+                    vfio, "check_no_active_gpu_clients", scan):
+                with self.assertRaises(vfio.Interrupted):
+                    vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, flag=flag)
+            self.assertFalse([c for c in calls if c.endswith("/unbind")], calls)
+            self.assertEqual(vfio.bound_driver(bdf, sys_root=sysfs), "nvidia")
+
+    def test_an_oops_during_the_recheck_still_blocks_the_unbind(self) -> None:
+        # Same window for the host taint: an oops that lands during the scan must stop GPU work before
+        # the unbind, because the check above the scan already ran against a healthy host.
+        with tempfile.TemporaryDirectory() as td:
+            bdf = "0000:01:00.0"
+            sysfs, dev = self._sysfs_with_driver(td, bdf, "nvidia")
+            taint = Path(td) / "taint"
+            taint.write_text("0\n")
+            calls: list = []
+
+            fake_sh = self._unbind_recording_sh(dev, calls)
+
+            def scan(_bdf, **_k):  # another host operation oopses during the scan
+                taint.write_text("128\n")
+
+            with mock.patch.object(vfio, "sh", fake_sh), mock.patch.object(
+                    vfio, "validate_vfio_targets", lambda *a, **k: [[bdf]]), mock.patch.object(
+                    vfio, "check_no_active_gpu_clients", scan):
+                with self.assertRaisesRegex(RuntimeError, "oops taint"):
+                    vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, taint_file=taint)
+            self.assertFalse([c for c in calls if c.endswith("/unbind")], calls)
+            self.assertEqual(vfio.bound_driver(bdf, sys_root=sysfs), "nvidia")
 
     def test_a_failing_modprobe_leaves_every_card_on_its_host_driver(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -3537,6 +5002,12 @@ class LastRoundHelperTests(unittest.TestCase):
             with mock.patch.object(vfio, "ROOT", p / "repo"), self.assertRaisesRegex(ValueError, "comma"):
                 vfio.make_out_dir(str(p / "lnk/run"), "t")  # the typed path has no comma; QEMU would get the resolved one
             self.assertEqual(list((p / "a,b").iterdir()), [])
+
+    def test_bound_driver_propagates_eio_instead_of_returning_none(self) -> None:
+        with mock.patch.object(vfio.os, "lstat", side_effect=OSError(errno.EIO, "i/o error")):
+            with self.assertRaises(OSError) as cm:
+                vfio.bound_driver("0000:01:00.0")
+            self.assertEqual(cm.exception.errno, errno.EIO)
 
 
 if __name__ == "__main__":

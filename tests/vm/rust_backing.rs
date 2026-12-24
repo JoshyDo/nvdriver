@@ -1020,3 +1020,35 @@ unsafe fn device_software_run(
         checks
     }
 }
+
+/// Guest stub of the GA10x AC/battery power-source hook (0x2080_205b): the EDU guest module has
+/// no GA10x power path, so it answers the same `-19` as the `nv_rs_edu_guest` body of this
+/// function in `src/nvidia/kernel/lib.rs`. `acpi_power_adapter.c` calls it in its x86 + ACPI
+/// branch, and `tools/vm/build_guest_test.sh` keeps it with a `-u` anchor.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_set_power_source(
+    gpu_id: u32,
+    on_battery: u32,
+    out_aux_state: *mut u32,
+    out_has_aux: *mut bool,
+) -> i32 {
+    let _ = (gpu_id, on_battery, out_aux_state, out_has_aux);
+    -19
+}
+
+/// Guest stub of the GA10x ACPI D-notifier aux power-state hook (0x2080_2092); same `-19`
+/// answer as `nv_rs_ga10x_set_power_source`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_set_aux_power_state(
+    gpu_id: u32,
+    aux_state: u32,
+    out_aux_state: *mut u32,
+    out_has_aux: *mut bool,
+) -> i32 {
+    let _ = (gpu_id, aux_state, out_aux_state, out_has_aux);
+    -19
+}
+
+/// Guest stub for the ACPI NVPCF power-mode notification. The EDU guest has no GA10x power path.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_nvpcf_event() {}

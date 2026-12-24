@@ -10,6 +10,7 @@ import platform
 import statistics
 import shutil
 import subprocess
+import sys
 import tempfile
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -35,9 +36,18 @@ def stage_harness(root,data):
  with example.open('xb') as f:f.write(data)
  return example
 
+def worktree_list():
+ # The output and its record separator. Git before 2.36 has no -z (usage error, 129) and only lists lines.
+ command=['git','worktree','list','--porcelain']
+ run=subprocess.run([*command,'-z'],cwd=ROOT,capture_output=True)
+ if run.returncode==129:return subprocess.check_output(command,cwd=ROOT),b'\n'
+ if run.returncode:sys.stderr.write(os.fsdecode(run.stderr))
+ run.check_returncode()
+ return run.stdout,b'\0'
+
 def registered_paths():
- raw=subprocess.check_output(['git','worktree','list','--porcelain','-z'],cwd=ROOT)
- return [Path(os.fsdecode(field[len(b'worktree '):])).resolve() for field in raw.split(b'\0') if field.startswith(b'worktree ')]
+ raw,end=worktree_list()
+ return [Path(os.fsdecode(field[len(b'worktree '):])).resolve() for field in raw.split(end) if field.startswith(b'worktree ')]
 
 def registered_worktree(path):
  return path.resolve() in registered_paths()
@@ -77,6 +87,8 @@ def remove_owned_worktree(path,identity):
 
 
 def private_worktree(stack,path,revision):
+ if '\n' in str(path) and worktree_list()[1]==b'\n':
+  raise RuntimeError('git before 2.36 cannot list a worktree path with a line break')
  if path.exists() or path.is_symlink() or registered_worktree(path):
   raise RuntimeError('private worktree path already exists')
  try:

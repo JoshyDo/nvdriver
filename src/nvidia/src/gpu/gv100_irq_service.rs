@@ -104,6 +104,17 @@ pub const SM_ECC_UNIT_TPC_SUMMARY: u32 = 1 << 5;
 /// use RESET = bit 30; GPCCS `_nv032497rm` uses RESET = bit 31).
 const BCAST_GPC_ECC_BIT30_REGS: [u32; 2] = [0x0041_9044, 0x0041_8310];
 const BCAST_GPCCS_ECC_STATUS: u32 = 0x0041_a678;
+/// GP10x per-TPC SM error registers (`base + off`; one SM per TPC). Volta moved them to
+/// `+0x730`/`+0x734` and put SM ECC status registers in this range: on GP10x `+0x64c` is
+/// the warp ESR report mask (`0x17f`), not an ICACHE ECC status.
+const GP10X_SM_HWW_WARP_ESR: u32 = 0x648;
+const GP10X_SM_HWW_GLOBAL_ESR: u32 = 0x650;
+/// Fatal GP10x global ESR bits: Volta's, and bit 5 (`BPT_PAUSE`). A shader `trap` raises only
+/// that bit, with a zero warp ESR; with no debugger to resume the SM the kernel never ends, and
+/// stock fails the channel (CUDA 719).
+const GP10X_SM_HWW_GLOBAL_ESR_FATAL_MASK: u32 = SM_HWW_GLOBAL_ESR_FATAL_MASK | (1 << 5);
+const BCAST_TPC_BASE: u32 = 0x0041_9800;
+const PMC_BOOT_0: u32 = 0;
 const PPWR_FALCON_IRQSTAT: u32 = 0x0010_a008;
 const PPWR_FALCON_IRQSCLR: u32 = 0x0010_a004;
 const THERM_INTR_0: u32 = 0x0002_0100;
@@ -195,9 +206,13 @@ pub struct PgraphExceptionSummary {
     /// Snapshot of `NV_PGRAPH_EXCEPTION` (`0x400108`) before clearing.
     pub exception: u32,
     /// Compact GPC/TPC detail when `PGRAPH_EX_GPC` was set:
-    /// `(gpc << 28) | (tpc << 24) | ((g_esr & 0xff) << 16) | (lrf_st & 0xffff)`.
+    /// `(gpc << 28) | (tpc << 24) | ((g_esr & 0xff) << 16) | (lrf_st & 0xffff)` on Volta;
+    /// `(gpc << 28) | (tpc << 24)` on GP10x (no SM ECC status is read there), of the first TPC
+    /// with fatal evidence, else of the first TPC with an exception.
     pub gpc_detail: u32,
-    /// Non-zero SM0/SM1 `HWW_WARP_ESR & 0xffff` error code captured on a faulting TPC.
+    /// SM `HWW_WARP_ESR` captured on a faulting TPC (non-zero error code in bits 15:0): the
+    /// SM0/SM1 code `& 0xffff` on Volta, the whole register (`+0x648`) on GP10x, where it is the
+    /// first non-zero one and can come from a later TPC than `gpc_detail` names.
     pub warp_esr: u32,
     /// Non-zero SM0/SM1 `HWW_GLOBAL_ESR` (`base + 0x734`/`0x7b4`, `_nv032293rm`) or
     /// TPC `SM_HWW_GLOBAL_ESR` (`base + 0x614`) bits observed before clearing.
@@ -210,6 +225,53 @@ pub struct PgraphExceptionSummary {
     /// Non-zero bitmask of SM SRAM units on a faulting TPC that reported uncorrectable ECC
     /// errors (`SM_ECC_UNIT_*`).
     pub sm_ecc_uncorrected: u32,
+    /// `true` when `gpc_detail` was populated from a TPC with `tpc_ex != 0`.
+    pub gpc_detail_valid: bool,
+    /// `true` when `gpc_detail` came from a TPC carrying fatal evidence (uncorrectable SM ECC,
+    /// non-zero warp ESR, or fatal SM global ESR).
+    pub gpc_detail_fatal: bool,
+}
+
+/// Updates `(detail, valid, fatal)` with a candidate TPC detail without using `0`
+/// (legitimate GPC 0 / TPC 0) as an unset sentinel: selects the first fatal detail,
+/// else the first valid detail.
+#[inline]
+fn merge_gpc_detail_fields(
+    detail: &mut u32,
+    valid: &mut bool,
+    fatal: &mut bool,
+    cand_detail: u32,
+    cand_fatal: bool,
+) {
+    if !*fatal && (cand_fatal || !*valid) {
+        *detail = cand_detail;
+        *valid = true;
+        *fatal = cand_fatal;
+    }
+}
+
+/// Merges a candidate `summary` GPC/TPC detail into an aggregated `(detail, valid, fatal)`
+/// state without using `0` (legitimate GPC 0 / TPC 0) as an unset sentinel.
+///
+/// Ignores summaries with `gpc_detail_valid == false`; otherwise selects the first fatal
+/// detail, else the first valid detail.
+#[inline]
+pub fn merge_gpc_detail(
+    detail: &mut u32,
+    valid: &mut bool,
+    fatal: &mut bool,
+    summary: &PgraphExceptionSummary,
+) {
+    if !summary.gpc_detail_valid {
+        return;
+    }
+    merge_gpc_detail_fields(
+        detail,
+        valid,
+        fatal,
+        summary.gpc_detail,
+        summary.gpc_detail_fatal,
+    );
 }
 
 impl PgraphExceptionSummary {
@@ -227,7 +289,7 @@ impl PgraphExceptionSummary {
             Some(crate::gpu::rc_recovery::xid::DOUBLE_BIT_ECC)
         } else if (self.exception & PGRAPH_EX_NON_GPC_HWW_MASK) != 0
             || (self.warp_esr & 0x0000_ffff) != 0
-            || (self.sm_global_esr_fatal & SM_HWW_GLOBAL_ESR_FATAL_MASK) != 0
+            || self.sm_global_esr_fatal != 0
         {
             Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
         } else {
@@ -340,6 +402,10 @@ fn read_optional_snapshot_reg(io: &mut impl RegisterIo, reg: u32) -> u32 {
     }
 }
 
+const fn is_pri_error(value: u32) -> bool {
+    value >> 16 == 0xbadf
+}
+
 fn clear_pgraph_exceptions_impl(
     io: &mut impl RegisterIo,
     force_all: bool,
@@ -370,6 +436,8 @@ fn clear_pgraph_exceptions_impl(
         out.current_ctx = read_required_snapshot_reg(io, FECS_CURRENT_CTX, strict_capture)?;
     }
     let eff = if force_all { u32::MAX } else { ex };
+    let gp10x = (eff & PGRAPH_EX_GPC) != 0
+        && crate::gpu::chip_arch::BootId::decode(io.read32(PMC_BOOT_0).unwrap_or(0), 0).is_gp10x();
 
     if ex != u32::MAX && (ex & PGRAPH_EX_GPC) != 0 {
         let gpc_mask = read_required_snapshot_reg(io, PGRAPH_EXCEPTION1, strict_capture)?;
@@ -386,7 +454,34 @@ fn clear_pgraph_exceptions_impl(
                     // snapshot into CaptureFailed.
                     let strict_tpc = strict_capture && out.fatal_xid_code().is_none();
                     let tpc_ex = read_required_snapshot_reg(io, base + 0x508, strict_tpc)?;
-                    if tpc_ex != 0 {
+                    if tpc_ex != 0 && gp10x {
+                        let warp = read_required_snapshot_reg(
+                            io,
+                            base + GP10X_SM_HWW_WARP_ESR,
+                            strict_tpc,
+                        )?;
+                        let global = read_optional_snapshot_reg(io, base + GP10X_SM_HWW_GLOBAL_ESR);
+                        // After an MMU fault the SM can answer with a PRI error (`0xbadf1300`).
+                        let warp = if is_pri_error(warp) { 0 } else { warp };
+                        let global = if is_pri_error(global) { 0 } else { global };
+                        let detail = ((gpc & 0xf) << 28) | ((tpc & 0xf) << 24);
+                        let fatal_here = (warp & 0xffff) != 0
+                            || (global & GP10X_SM_HWW_GLOBAL_ESR_FATAL_MASK) != 0;
+                        merge_gpc_detail_fields(
+                            &mut out.gpc_detail,
+                            &mut out.gpc_detail_valid,
+                            &mut out.gpc_detail_fatal,
+                            detail,
+                            fatal_here,
+                        );
+                        // The first non-zero warp ESR, also when an earlier TPC's fatal global
+                        // ESR named the detail.
+                        if (warp & 0xffff) != 0 && out.warp_esr == 0 {
+                            out.warp_esr = warp;
+                        }
+                        out.sm_global_esr |= global;
+                        out.sm_global_esr_fatal |= global & GP10X_SM_HWW_GLOBAL_ESR_FATAL_MASK;
+                    } else if tpc_ex != 0 {
                         let lrf_st = read_optional_snapshot_reg(io, base + 0x358);
                         let l1_data_st = read_optional_snapshot_reg(io, base + 0x36c);
                         let g_esr = read_optional_snapshot_reg(io, base + 0x614);
@@ -397,9 +492,13 @@ fn clear_pgraph_exceptions_impl(
                             | ((tpc & 0xf) << 24)
                             | ((g_esr & 0xff) << 16)
                             | (lrf_st & 0xffff);
-                        if out.gpc_detail == 0 {
-                            out.gpc_detail = detail;
-                        }
+                        merge_gpc_detail_fields(
+                            &mut out.gpc_detail,
+                            &mut out.gpc_detail_valid,
+                            &mut out.gpc_detail_fatal,
+                            detail,
+                            false,
+                        );
                         let mut uncorr = 0u32;
                         if (lrf_st & SM_LRF_ECC_UNCORRECTED_MASK) != 0 {
                             uncorr |= SM_ECC_UNIT_LRF;
@@ -420,9 +519,13 @@ fn clear_pgraph_exceptions_impl(
                             uncorr |= SM_ECC_UNIT_TPC_SUMMARY;
                         }
                         if uncorr != 0 {
-                            if out.sm_ecc_uncorrected == 0 {
-                                out.gpc_detail = detail;
-                            }
+                            merge_gpc_detail_fields(
+                                &mut out.gpc_detail,
+                                &mut out.gpc_detail_valid,
+                                &mut out.gpc_detail_fatal,
+                                detail,
+                                true,
+                            );
                             out.sm_ecc_uncorrected |= uncorr;
                         }
                         // Re-evaluate after uncorrectable SM ECC capture so same-TPC warp
@@ -433,23 +536,30 @@ fn clear_pgraph_exceptions_impl(
                         let w0 = sm0_warp & 0x0000_ffff;
                         let w1 = sm1_warp & 0x0000_ffff;
                         let w = if w0 != 0 { w0 } else { w1 };
-                        if w != 0 && out.warp_esr == 0 {
-                            out.warp_esr = w;
-                            if out.sm_ecc_uncorrected == 0 {
-                                out.gpc_detail = detail;
+                        if w != 0 {
+                            if out.warp_esr == 0 {
+                                out.warp_esr = w;
                             }
+                            merge_gpc_detail_fields(
+                                &mut out.gpc_detail,
+                                &mut out.gpc_detail_valid,
+                                &mut out.gpc_detail_fatal,
+                                detail,
+                                true,
+                            );
                         }
                         let sm0_global = read_optional_snapshot_reg(io, base + 0x734);
                         let sm1_global = read_optional_snapshot_reg(io, base + 0x7b4);
                         out.sm_global_esr |= sm0_global | sm1_global | g_esr;
                         let g_fatal = (sm0_global | sm1_global) & SM_HWW_GLOBAL_ESR_FATAL_MASK;
                         if g_fatal != 0 {
-                            if out.sm_global_esr_fatal == 0
-                                && out.sm_ecc_uncorrected == 0
-                                && out.warp_esr == 0
-                            {
-                                out.gpc_detail = detail;
-                            }
+                            merge_gpc_detail_fields(
+                                &mut out.gpc_detail,
+                                &mut out.gpc_detail_valid,
+                                &mut out.gpc_detail_fatal,
+                                detail,
+                                true,
+                            );
                             out.sm_global_esr_fatal |= g_fatal;
                         }
                     }
@@ -490,10 +600,13 @@ fn clear_pgraph_exceptions_impl(
     }
 
     if (eff & PGRAPH_EX_GPC) != 0 {
-        // Broadcast TPC SM ECC status registers (LRF, L1_DATA, L1_TAG, CBU, ICACHE).
-        for reg in BCAST_SM_ECC_STATUS_REGS {
-            io.write32(reg, PGRAPH_HWW_RESET_BIT30)
-                .map_err(PgraphClearPhaseError::CleanupFailed)?;
+        // Broadcast TPC SM ECC status registers (LRF, L1_DATA, L1_TAG, CBU, ICACHE). GP10x
+        // has other SM registers at these offsets.
+        if !gp10x {
+            for reg in BCAST_SM_ECC_STATUS_REGS {
+                io.write32(reg, PGRAPH_HWW_RESET_BIT30)
+                    .map_err(PgraphClearPhaseError::CleanupFailed)?;
+            }
         }
         // Broadcast GPC ECC status registers (GCC L1.5, GPCMMU L1TLB, GPCCS).
         for reg in BCAST_GPC_ECC_BIT30_REGS {
@@ -505,16 +618,21 @@ fn clear_pgraph_exceptions_impl(
 
         // Broadcast TPC (`0x419800`): SM0/SM1 HWW warp & global ESRs + TPC SM global ESR
         // (`_nv032293rm`) and TPC TEX/PE HWW ESR (`_nv032405rm`).
-        io.write32(0x0041_9f30, 0)
-            .map_err(PgraphClearPhaseError::CleanupFailed)?;
-        io.write32(0x0041_9fb0, 0)
-            .map_err(PgraphClearPhaseError::CleanupFailed)?;
-        io.write32(0x0041_9f34, u32::MAX)
-            .map_err(PgraphClearPhaseError::CleanupFailed)?;
-        io.write32(0x0041_9fb4, u32::MAX)
-            .map_err(PgraphClearPhaseError::CleanupFailed)?;
-        io.write32(0x0041_9e14, u32::MAX)
-            .map_err(PgraphClearPhaseError::CleanupFailed)?;
+        const GP10X_SM: &[(u32, u32)] = &[
+            (BCAST_TPC_BASE + GP10X_SM_HWW_WARP_ESR, 0),
+            (BCAST_TPC_BASE + GP10X_SM_HWW_GLOBAL_ESR, u32::MAX),
+        ];
+        const GV100_SM: &[(u32, u32)] = &[
+            (0x0041_9f30, 0),
+            (0x0041_9fb0, 0),
+            (0x0041_9f34, u32::MAX),
+            (0x0041_9fb4, u32::MAX),
+            (0x0041_9e14, u32::MAX),
+        ];
+        for &(reg, value) in if gp10x { GP10X_SM } else { GV100_SM } {
+            io.write32(reg, value)
+                .map_err(PgraphClearPhaseError::CleanupFailed)?;
+        }
         io.write32(0x0041_9c30, 0x403f_0000)
             .map_err(PgraphClearPhaseError::CleanupFailed)?;
 
@@ -583,15 +701,111 @@ pub const PFIFO_INTR_0_PBDMA_INTR: u32 = 0x2000_0000;
 pub const PFIFO_INTR_0_RUNLIST_EVENT: u32 = 0x4000_0000;
 /// `NV_PPBDMA_INTR_0(0)` (`0x040108`, stride `0x2000`, `_nv027911rm` / `_nv028348rm`).
 pub const PPBDMA_INTR_0_BASE: u32 = 0x0004_0108;
+/// `NV_PPBDMA_INTR_0_DEVICE` (bit 23): SW-class method dispatch (non-fatal; handled as SW method).
+pub const PPBDMA_INTR_0_DEVICE: u32 = 0x0080_0000;
+/// `NV_PPBDMA_CHANNEL(0)` (`0x040120`, stride `0x2000`, GV100 `dev_pbdma.ref`): bits `11:0` = active `CHID`.
+pub const PPBDMA_CHANNEL_BASE: u32 = 0x0004_0120;
 /// `NV_PPBDMA_INTR_1(0)` (`0x040148`, stride `0x2000`).
 pub const PPBDMA_INTR_1_BASE: u32 = 0x0004_0148;
 pub const PPBDMA_STRIDE: u32 = 0x2000;
+/// `NV_PFIFO_PBDMA_STATUS_INST(0)` (`0x2790`, stride `4`, GV100 `dev_fifo.ref`):
+/// bit 31 = `VALID`, bits `29:28` = `TARGET`, bits `27:0` = `inst_ptr >> 12`.
+pub const PFIFO_PBDMA_STATUS_INST_BASE: u32 = 0x0000_2790;
+/// `NV_PFIFO_PBDMA_STATUS(0)` (`0x3080`, stride `4`, GV100 `dev_fifo.ref`):
+/// bits `15:13` = `CHAN_STATUS`, bit 12 = `ID_TYPE` (`0` = CHID, `1` = TSGID), bits `11:0` = `ID`.
+pub const PFIFO_PBDMA_STATUS_BASE: u32 = 0x0000_3080;
+/// `NV_PCCSR_CHANNEL_INST(0)` (`0x800000`, stride `8`, GV100 CCSR):
+/// bit 31 = `BIND`, bits `29:28` = `TARGET`, bits `27:0` = `inst_ptr >> 12`.
+pub const PCCSR_CHANNEL_INST_BASE: u32 = 0x0080_0000;
 /// GV100 PBDMA count (`NV_PFIFO_INTR_PBDMA_ID_STATUS__SIZE_1 = 14`).
 pub const GV100_PBDMA_COUNT: u32 = 14;
 /// `_nv028072rm`: `NV_PFIFO_INTR_SCHED_ERROR_CODE_CTXSW_TIMEOUT` (`0x0a`).
 pub const PFIFO_SCHED_ERROR_CTXSW_TIMEOUT: u32 = 0x0a;
 /// NVIDIA Xid 8 (`ROBUST_CHANNEL_FIFO_ERROR_IDLE_TIMEOUT` / `CTXSW_TIMEOUT`).
 pub const XID_FIFO_CTXSW_TIMEOUT: u32 = 8;
+/// `NV_PFIFO_ENGINE_STATUS__SIZE_1`.
+const GV100_ENGINE_STATUS_COUNT: usize = 15;
+
+/// `ID_TYPE:ID` (`ID_TYPE` 1 = TSGID) of the context that a context switch waits for, from an
+/// `NV_PFIFO_ENGINE_STATUS` word (GV100 `dev_fifo.ref`: `CTX_STATUS` in bits `15:13`): the
+/// incoming one of `CTXSW_LOAD` (5), the outgoing one of `CTXSW_SAVE` (6) and of `CTXSW_SWITCH` (7,
+/// "engine save hasn't started yet"). `None` when the engine is not in a context switch.
+const fn switching_context(status: u32) -> Option<u32> {
+    match (status >> 13) & 7 {
+        5 => Some((status >> 16) & 0x1fff),
+        6 | 7 => Some(status & 0x1fff),
+        _ => None,
+    }
+}
+
+/// Returns `true` when the graphics engine stays in one context switch that waits for group `tsg`
+/// for a whole `window_ns`, from the first pass over the engine status words to a pass taken after
+/// the window, and no other engine stays in a switch that waits for another context.
+///
+/// A word of another engine that cannot be read says nothing. One readable word that is not in the
+/// same switch is enough to know that the engine is not stuck, also when other reads fail; an engine
+/// whose word is never readable can be the stuck one, so the answer is `false`.
+///
+/// `NV_PFIFO_INTR_SCHED_ERROR` does not say which engine timed out. A healthy engine is often in a
+/// switch too, but its status word moves on. The graphics engine is word 0.
+///
+/// The window starts after the first pass, so a delay before it (a descheduled worker) cannot
+/// shorten it: the first and the confirming pass are always a full window apart. `now` returns
+/// nanoseconds, `sleep` delays one tick.
+pub fn gr_switch_is_stuck_on(
+    tsg: u32,
+    mut read: impl FnMut(u32) -> Option<u32>,
+    mut now: impl FnMut() -> u64,
+    window_ns: u64,
+    mut sleep: impl FnMut(),
+) -> bool {
+    // The word of each engine that has been in the same switch in every pass that could read it,
+    // else 0. `UNREAD` until it is read; status words are kept without bits 31:29.
+    const UNREAD: u32 = u32::MAX;
+    let mut held = [UNREAD; GV100_ENGINE_STATUS_COUNT];
+    let on_group = |status| status != UNREAD && switching_context(status) == Some(0x1000 | tsg);
+    // `false` as soon as graphics is in no switch or waits for another group: the words of the
+    // other engines can't change that answer, and are not read.
+    let mut pass = |held: &mut [u32; GV100_ENGINE_STATUS_COUNT]| -> bool {
+        for (engine, held) in held.iter_mut().enumerate() {
+            // Bits 31:29 (engine busy, faulted, reload) can change in one and the same switch.
+            match read(crate::fifo::load::ENGINE_STATUS + 8 * engine as u32) {
+                Some(word) => {
+                    let status = word & 0x1fff_ffff;
+                    let same = *held == UNREAD || *held == status;
+                    *held = if same && switching_context(status).is_some() {
+                        status
+                    } else {
+                        0
+                    };
+                }
+                None if engine == 0 => return false,
+                None => {}
+            }
+            if engine == 0 && !on_group(*held) {
+                return false;
+            }
+        }
+        true
+    };
+    // Set after the first pass: the window starts there, not when the check was entered.
+    let mut deadline = None;
+    loop {
+        if !pass(&mut held) {
+            return false;
+        }
+        let time = now();
+        let deadline = *deadline.get_or_insert_with(|| time.saturating_add(window_ns));
+        if time >= deadline {
+            // One more pass, after the window, confirms the words of the passes before it.
+            return pass(&mut held)
+                && held
+                    .iter()
+                    .all(|&status| switching_context(status).is_none() || on_group(status));
+        }
+        sleep();
+    }
+}
 /// NVIDIA Xid 32 (`ROBUST_CHANNEL_PBDMA_ERROR`).
 pub const XID_PBDMA_ERROR: u32 = 32;
 
@@ -677,14 +891,99 @@ pub struct ServiceOutcome {
     pub pbdma_intr1: u32,
     pub pgraph_serviced: u32,
     pub sw_methods_serviced: u32,
+    /// A drain stopped before observing zero or acknowledged an unhandled trap.
+    pub pgraph_incomplete: bool,
     pub pgraph_exception: u32,
     pub pgraph_exception_detail: u32,
+    /// `true` when `pgraph_exception_detail` was populated from a TPC exception summary.
+    pub pgraph_exception_detail_valid: bool,
+    /// `true` when `pgraph_exception_detail` came from a pass with fatal TPC evidence.
+    pub pgraph_exception_detail_fatal: bool,
     pub pgraph_warp_esr: u32,
     pub pgraph_sm_global_esr: u32,
     pub fatal_xid: u32,
     pub fatal_inst_ptr: u64,
     pub stuck_mask: u32,
     pub rearmed_mask: u32,
+}
+
+impl ServiceOutcome {
+    /// Keep the bringup note for abnormal or mixed interrupts. A completed
+    /// software method alone is routine and would log at info level on every IRQ.
+    pub fn should_note_irq_serviced(&self, succeeded: bool) -> bool {
+        if self.pgraph_serviced == 0 && self.sw_methods_serviced == 0 {
+            return false;
+        }
+        !succeeded
+            || self.pgraph_serviced != PGRAPH_INTR_SW_METHOD
+            || self.sw_methods_serviced == 0
+            || self.pgraph_incomplete
+            || self.pfifo_serviced != 0
+            // A retry can retain detail from before the PFIFO acknowledgement
+            // even if the next pass sees only the software method.
+            || self.pfifo_bind_error != 0
+            || self.pfifo_sched_error != 0
+            || self.pfifo_chsw_error != 0
+            || self.pfifo_lb_error != 0
+            || self.pbdma_id_mask != 0
+            || self.pbdma_intr0 != 0
+            || self.pbdma_intr1 != 0
+            || self.pgraph_exception != 0
+            || self.pgraph_sm_global_esr != 0
+            || self.fatal_xid != 0
+            || self.stuck_mask != 0
+    }
+}
+
+/// Resolves the faulting channel's instance-block descriptor (`bit 31 = VALID`,
+/// `bits 27:0 = inst_ptr >> 12`, matching `FECS_CURRENT_CTX` / `NV_PFIFO_PBDMA_STATUS_INST`)
+/// for GV100 PBDMA `p` (`0..14`) while its stalling interrupt is still pending.
+///
+/// Primary source: `NV_PFIFO_PBDMA_STATUS_INST(p)` (`0x2790 + p * 4`, GV100 `dev_fifo.ref`).
+/// Fallback: when `STATUS_INST` is invalid (`VALID == 0`) but `NV_PFIFO_PBDMA_STATUS(p)`
+/// (`0x3080 + p * 4`) reports a loaded/switching channel (`CHAN_STATUS != 0`), resolve `CHID`
+/// from `STATUS.ID` / `STATUS.NEXT_ID` (when `ID_TYPE == CHID`) or `NV_PPBDMA_CHANNEL(p)`
+/// (`0x40120 + p * 0x2000`, when `ID_TYPE == TSGID` and not mid-`CHSW_LOAD`), then read
+/// `NV_PCCSR_CHANNEL_INST(chid)` (`0x800000 + chid * 8`).
+fn read_pbdma_faulting_ctx(io: &mut impl RegisterIo, p: u32) -> Result<u32, NvStatus> {
+    let inst = io.read32(PFIFO_PBDMA_STATUS_INST_BASE + p * 4)?;
+    if inst != u32::MAX && (inst & 0x8000_0000) != 0 && (inst & 0x0fff_ffff) != 0 {
+        return Ok(inst);
+    }
+    let st = io.read32(PFIFO_PBDMA_STATUS_BASE + p * 4)?;
+    if st == u32::MAX {
+        return Ok(0);
+    }
+    let chan_status = (st >> 13) & 0x7;
+    if chan_status == 0 {
+        return Ok(0);
+    }
+    let chid = if chan_status == 5 {
+        // NV_PFIFO_PBDMA_STATUS_CHAN_STATUS_CHSW_LOAD: incoming channel is in NEXT_ID;
+        // do not read NV_PPBDMA_CHANNEL(p) during CHSW_LOAD because it may still hold the
+        // previous channel's CHID (`dev_pbdma.ref`).
+        if ((st >> 28) & 1) == 0 {
+            Some((st >> 16) & 0x0fff)
+        } else {
+            None
+        }
+    } else if ((st >> 12) & 1) == 0 {
+        // ID_TYPE == CHID
+        Some(st & 0x0fff)
+    } else {
+        // ID_TYPE == TSGID: active channel CHID is held in NV_PPBDMA_CHANNEL(p).
+        let ch_reg = io.read32(PPBDMA_CHANNEL_BASE + p * PPBDMA_STRIDE)?;
+        (ch_reg != u32::MAX).then_some(ch_reg & 0x0fff)
+    };
+    let Some(chid) = chid else {
+        return Ok(0);
+    };
+    let ch_inst = io.read32(PCCSR_CHANNEL_INST_BASE + chid * 8)?;
+    if ch_inst != u32::MAX && (ch_inst & 0x8000_0000) != 0 && (ch_inst & 0x0fff_ffff) != 0 {
+        Ok(ch_inst)
+    } else {
+        Ok(0)
+    }
 }
 
 /// Stateful storm-guarded GV100 stall interrupt servicer.
@@ -757,9 +1056,13 @@ impl StormGuardedServicer {
         outcome: &mut ServiceOutcome,
         sink: &mut impl FatalFaultSink,
     ) -> Result<(bool, bool), NvStatus> {
+        // Only a read of zero proves completion. Keep the flag on deferral,
+        // the iteration cap or I/O error, even if a later drain succeeds.
+        let mut incomplete = core::mem::replace(&mut outcome.pgraph_incomplete, true);
         for _ in 0..64 {
             let gr_intr = io.read32(PGRAPH_INTR)?;
             if gr_intr == 0 {
+                outcome.pgraph_incomplete = incomplete;
                 return Ok((true, false));
             }
             if (gr_intr & PGRAPH_INTR_EXCEPTION) != 0 && !sink.can_accept() {
@@ -782,7 +1085,7 @@ impl StormGuardedServicer {
                             let v = io.read32(PGRAPH_SW_023C_REG)?;
                             io.write32(PGRAPH_SW_023C_REG, v | 0x0200_0000)?;
                         }
-                        _ => {}
+                        _ => incomplete = true,
                     },
                     0x0238 => {
                         let mut v = io.read32(PGRAPH_SW_0238_0250_REG)?;
@@ -807,7 +1110,7 @@ impl StormGuardedServicer {
                         };
                         io.write32(PGRAPH_SW_0238_0250_REG, next)?;
                     }
-                    _ => {}
+                    _ => incomplete = true,
                 }
                 io.write32(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD)?;
                 outcome.sw_methods_serviced = outcome.sw_methods_serviced.saturating_add(1);
@@ -819,21 +1122,18 @@ impl StormGuardedServicer {
                 // clear-write error so an earlier ESR clear cannot lose the fault record.
                 outcome.pgraph_exception |= summary.exception;
                 outcome.pgraph_sm_global_esr |= summary.sm_global_esr;
-                if outcome.pgraph_exception_detail == 0 {
-                    outcome.pgraph_exception_detail = summary.gpc_detail;
-                }
+                merge_gpc_detail(
+                    &mut outcome.pgraph_exception_detail,
+                    &mut outcome.pgraph_exception_detail_valid,
+                    &mut outcome.pgraph_exception_detail_fatal,
+                    &summary,
+                );
                 if outcome.pgraph_warp_esr == 0 && summary.warp_esr != 0 {
                     outcome.pgraph_warp_esr = summary.warp_esr;
-                    if summary.gpc_detail != 0 {
-                        outcome.pgraph_exception_detail = summary.gpc_detail;
-                    }
                 }
                 if let Some(xid) = summary.fatal_xid_code() {
                     if outcome.fatal_xid == 0 {
                         outcome.fatal_xid = xid;
-                        if summary.gpc_detail != 0 {
-                            outcome.pgraph_exception_detail = summary.gpc_detail;
-                        }
                     }
                     if outcome.fatal_inst_ptr == 0 {
                         if let Some(inst_ptr) = summary.faulting_inst_ptr() {
@@ -896,25 +1196,72 @@ impl StormGuardedServicer {
                 // Match stock `_nv028215rm` + `_nv027911rm` + `_nv028348rm`:
                 // `PFIFO_INTR_0` bit 29 (`PBDMA_INTR`) is level-triggered from the per-PBDMA
                 // `NV_PPBDMA_INTR_0/1` registers indexed by `NV_PFIFO_INTR_PBDMA_ID` (`0x25a0`).
+                // While any stalling bit in `NV_PPBDMA_INTR_0/1` is pending, hardware freezes the
+                // PBDMA on the faulting channel (`dev_pbdma.ref`), so resolve its instance block
+                // BEFORE W1C-clearing and enqueue Xid 32 RC recovery for all fatal bits.
+                let mut defer_pbdma = false;
                 if (fifo & PFIFO_INTR_0_PBDMA_INTR) != 0 {
                     let pbdma_ids = io.read32(PFIFO_INTR_PBDMA_ID)?;
                     if pbdma_ids != u32::MAX {
                         let mut rem = pbdma_ids & ((1u32 << GV100_PBDMA_COUNT) - 1);
-                        outcome.pbdma_id_mask |= rem;
                         while rem != 0 {
                             let p = rem.trailing_zeros();
                             rem &= !(1u32 << p);
                             let reg0 = PPBDMA_INTR_0_BASE + p * PPBDMA_STRIDE;
-                            let i0 = io.read32(reg0)?;
-                            if i0 != 0 && i0 != u32::MAX {
-                                outcome.pbdma_intr0 |= i0;
-                                io.write32(reg0, i0)?;
-                            }
                             let reg1 = PPBDMA_INTR_1_BASE + p * PPBDMA_STRIDE;
+                            let i0 = io.read32(reg0)?;
                             let i1 = io.read32(reg1)?;
-                            if i1 != 0 && i1 != u32::MAX {
-                                outcome.pbdma_intr1 |= i1;
-                                io.write32(reg1, i1)?;
+                            let valid_i0 = if i0 != u32::MAX { i0 } else { 0 };
+                            let valid_i1 = if i1 != u32::MAX { i1 } else { 0 };
+                            let fatal_i0 = valid_i0 & !PPBDMA_INTR_0_DEVICE;
+                            let is_fatal = fatal_i0 != 0 || valid_i1 != 0;
+                            if is_fatal && !sink.can_accept() {
+                                // Preserve pending PBDMA bits in hardware until the recovery
+                                // ring has capacity so no cleared fatal Xid 32 is ever dropped.
+                                defer_pbdma = true;
+                                pfifo_deferred_for_batch = true;
+                                break;
+                            }
+                            let pbdma_ctx = if is_fatal {
+                                read_pbdma_faulting_ctx(io, p)?
+                            } else {
+                                0
+                            };
+                            if valid_i0 != 0 || valid_i1 != 0 {
+                                outcome.pbdma_id_mask |= 1u32 << p;
+                            }
+                            let mut w_err: Option<NvStatus> = None;
+                            if valid_i0 != 0 {
+                                outcome.pbdma_intr0 |= valid_i0;
+                                if let Err(e) = io.write32(reg0, valid_i0) {
+                                    w_err = Some(e);
+                                }
+                            }
+                            if valid_i1 != 0 {
+                                outcome.pbdma_intr1 |= valid_i1;
+                                if let Err(e) = io.write32(reg1, valid_i1) {
+                                    w_err.get_or_insert(e);
+                                }
+                            }
+                            if is_fatal {
+                                // Forward fatal PBDMA fault BEFORE propagating any late clear
+                                // error so an earlier `INTR_0` W1C cannot lose the Xid 32 record.
+                                let summary = PgraphExceptionSummary {
+                                    exception: valid_i0,
+                                    gpc_detail: valid_i1,
+                                    warp_esr: 1u32 << p,
+                                    current_ctx: pbdma_ctx,
+                                    ..PgraphExceptionSummary::default()
+                                };
+                                if outcome.fatal_xid == 0 {
+                                    outcome.fatal_xid = XID_PBDMA_ERROR;
+                                    outcome.fatal_inst_ptr =
+                                        summary.faulting_inst_ptr().unwrap_or(0);
+                                }
+                                sink.record(summary, XID_PBDMA_ERROR);
+                            }
+                            if let Some(e) = w_err {
+                                return Err(e);
                             }
                         }
                     }
@@ -937,6 +1284,8 @@ impl StormGuardedServicer {
                             defer_sched_bit = true;
                             pfifo_deferred_for_batch = true;
                         } else {
+                            // Only a candidate: any engine can have timed out. The recovery
+                            // worker checks it with `gr_switch_is_stuck_on`.
                             let cur_ctx = io.read32(FECS_CURRENT_CTX)?;
                             let summary = PgraphExceptionSummary {
                                 current_ctx: if cur_ctx == u32::MAX { 0 } else { cur_ctx },
@@ -972,7 +1321,7 @@ impl StormGuardedServicer {
                     io.write32(PFIFO_INTR_0, other_fifo)?;
                 }
                 outcome.pfifo_serviced |= fifo;
-                if defer_sched_bit {
+                if defer_sched_bit || defer_pbdma {
                     break;
                 }
             }
@@ -1070,6 +1419,7 @@ mod tests {
     struct FakeGpu {
         regs: BTreeMap<u32, u32>,
         stuck_pmc: u32,
+        after_sw: std::collections::VecDeque<(u32, u32)>,
     }
 
     impl FakeGpu {
@@ -1077,6 +1427,7 @@ mod tests {
             Self {
                 regs: BTreeMap::new(),
                 stuck_pmc: 0,
+                after_sw: Default::default(),
             }
         }
         fn set(&mut self, reg: u32, val: u32) {
@@ -1107,6 +1458,13 @@ mod tests {
                 PFIFO_INTR_0 | PFIFO_INTR_RUNLIST | PGRAPH_INTR => {
                     let cur = self.get(offset);
                     self.regs.insert(offset, cur & !value);
+                    if offset == PGRAPH_INTR
+                        && value == PGRAPH_INTR_SW_METHOD
+                        && let Some((intr, addr)) = self.after_sw.pop_front()
+                    {
+                        self.set(PGRAPH_INTR, intr);
+                        self.set(PGRAPH_TRAPPED_ADDR, addr);
+                    }
                 }
                 PMC_INTR_EN_SET_0 => {
                     let cur = self.get(PMC_INTR_EN_0);
@@ -1138,8 +1496,81 @@ mod tests {
         assert_eq!(out.sw_methods_serviced, 1);
         assert_eq!(out.stuck_mask, 0);
         assert_eq!(out.rearmed_mask, PMC_BIT_PGRAPH);
+        assert!(!out.should_note_irq_serviced(true));
+        assert!(out.should_note_irq_serviced(false));
         assert_eq!(gpu.get(PGRAPH_SW_0238_0250_REG), 0x1000_0000);
         assert_eq!(gpu.get(PMC_INTR_EN_0), PMC_BIT_PGRAPH);
+    }
+
+    #[test]
+    fn irq_notes_keep_faults_and_mixed_service() {
+        let mut out = ServiceOutcome::default();
+        assert!(!out.should_note_irq_serviced(false));
+        out.pgraph_serviced = PGRAPH_INTR_SW_METHOD;
+        assert!(out.should_note_irq_serviced(true)); // No completed method yet.
+        out.sw_methods_serviced = 1;
+        for abnormal in [
+            ServiceOutcome {
+                stuck_mask: PMC_BIT_PGRAPH,
+                ..out
+            },
+            ServiceOutcome {
+                fatal_xid: XID_PBDMA_ERROR,
+                ..out
+            },
+            ServiceOutcome {
+                pfifo_serviced: PFIFO_INTR_0_PBDMA_INTR,
+                ..out
+            },
+            ServiceOutcome {
+                pfifo_bind_error: 0x1234,
+                ..out
+            },
+            ServiceOutcome {
+                pbdma_id_mask: 1,
+                pbdma_intr0: PPBDMA_INTR_0_DEVICE,
+                ..out
+            },
+            ServiceOutcome {
+                pgraph_serviced: PGRAPH_INTR_SW_METHOD | PGRAPH_INTR_EXCEPTION,
+                ..out
+            },
+        ] {
+            assert!(abnormal.should_note_irq_serviced(true));
+        }
+    }
+
+    #[test]
+    fn unhandled_method_keeps_note_even_when_followed_by_a_handled_method() {
+        // Unknown address, then a known address with an unmatched selector.
+        for addr in [0x03fc, 0x023c] {
+            let mut gpu = FakeGpu::new();
+            gpu.set(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD);
+            gpu.set(PGRAPH_TRAPPED_ADDR, addr);
+            gpu.after_sw.push_back((PGRAPH_INTR_SW_METHOD, 0x0250));
+            let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+            let out = svc.thread_service(&mut gpu).unwrap();
+            assert_eq!(out.sw_methods_serviced, 2);
+            assert_eq!(gpu.get(PGRAPH_INTR), 0);
+            assert!(out.should_note_irq_serviced(true));
+        }
+    }
+
+    #[test]
+    fn capped_pgraph_drain_keeps_note_and_rearms_pending_method() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD);
+        gpu.set(PGRAPH_TRAPPED_ADDR, 0x0250);
+        gpu.after_sw.extend([(PGRAPH_INTR_SW_METHOD, 0x0250); 64]);
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let mut out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.sw_methods_serviced, 64);
+        assert_eq!(gpu.get(PGRAPH_INTR), PGRAPH_INTR_SW_METHOD);
+        assert_eq!(out.rearmed_mask, PMC_BIT_PGRAPH);
+        assert!(out.should_note_irq_serviced(true));
+        svc.thread_service_into(&mut gpu, &mut out).unwrap();
+        assert_eq!(out.sw_methods_serviced, 65);
+        assert!(out.should_note_irq_serviced(true));
     }
 
     #[test]
@@ -1342,6 +1773,114 @@ mod tests {
         assert_eq!(gpu.get(FECS_ECC_STATUS), PGRAPH_ECC_RESET_BIT31);
         // Unrelated unit ESR not touched when force_all=false.
         assert_eq!(gpu.get(0x0040_4600), 0);
+    }
+
+    /// A shader `trap` on GP10x: only `BPT_PAUSE` in the global ESR, no warp ESR. It must end the
+    /// channel (Xid 13); left alone, the kernel hangs. On Volta the bit stays non-fatal.
+    #[test]
+    fn gp10x_trap_is_fatal() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1370_00a1);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1);
+        gpu.set(0x0050_4508, 2);
+        gpu.set(0x0050_464c, 0x17f);
+        gpu.set(0x0050_4650, 0x20);
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(summary.warp_esr, 0);
+        assert_eq!(
+            summary.fatal_xid_code(),
+            Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
+        );
+    }
+
+    /// A misaligned store on a GP107, with the values stock 580.196.07 logs for it: Xid 13 with
+    /// the warp ESR, not an uncorrectable ECC error read out of the warp ESR report mask.
+    #[test]
+    fn gp10x_warp_exception_is_not_an_ecc_error() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1370_00a1);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1);
+        gpu.set(0x0050_4508, 2);
+        gpu.set(0x0050_4648, 0x0100_000f);
+        gpu.set(0x0050_464c, 0x17f);
+        gpu.set(0x0041_9e4c, 0x17f);
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(summary.warp_esr, 0x0100_000f);
+        assert_eq!(summary.sm_ecc_uncorrected, 0);
+        assert_eq!(
+            summary.fatal_xid_code(),
+            Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
+        );
+        // The warp ESR report mask survives the clear.
+        assert_eq!(gpu.get(0x0041_9e4c), 0x17f);
+        assert_eq!(gpu.get(0x0041_9e50), u32::MAX);
+
+        // An SM that answers with a PRI error reports no exception of its own.
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1370_00a1);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1);
+        gpu.set(0x0050_4508, 2);
+        gpu.set(0x0050_4648, 0xbadf_1300);
+        gpu.set(0x0050_4650, 0xbadf_1300);
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(summary.fatal_xid_code(), None);
+
+        // A benign exception on TPC 1, then a fatal global ESR on TPC 2 whose warp ESR is a PRI
+        // error: the detail names TPC 2, as on Volta.
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1370_00a1);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1);
+        gpu.set(0x0050_4d08, 2);
+        gpu.set(0x0050_5508, 2);
+        gpu.set(0x0050_5648, 0xbadf_1300);
+        gpu.set(0x0050_5650, SM_HWW_GLOBAL_ESR_FATAL_MASK & (1 << 2));
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(summary.gpc_detail, 2 << 24);
+        assert_ne!(summary.sm_global_esr_fatal, 0);
+
+        // A fatal global ESR on TPC 1 (warp ESR a PRI error), then a warp ESR on TPC 2: the
+        // detail stays on TPC 1, the warp ESR is TPC 2's.
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1370_00a1);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1);
+        gpu.set(0x0050_4d08, 2);
+        gpu.set(0x0050_4e48, 0xbadf_1300);
+        gpu.set(0x0050_4e50, 1 << 2);
+        gpu.set(0x0050_5508, 2);
+        gpu.set(0x0050_5648, 0x0100_000f);
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(
+            (summary.gpc_detail, summary.warp_esr),
+            (1 << 24, 0x0100_000f)
+        );
+
+        // A fatal TPC 0 (detail 0), then a benign TPC 1: the detail stays on TPC 0.
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1370_00a1);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1);
+        gpu.set(0x0050_4508, 2);
+        gpu.set(0x0050_4648, 0xbadf_1300);
+        gpu.set(0x0050_4650, 1 << 2);
+        gpu.set(0x0050_4d08, 2);
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(summary.gpc_detail, 0);
+        assert_ne!(summary.sm_global_esr_fatal, 0);
+
+        // Two benign TPCs: the first (TPC 0, detail 0) is named, not the later one.
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1370_00a1);
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1);
+        gpu.set(0x0050_4508, 2);
+        gpu.set(0x0050_4d08, 2);
+        let summary = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+        assert_eq!(summary.gpc_detail, 0);
     }
 
     #[test]
@@ -1977,7 +2516,9 @@ mod tests {
         // When batch is full before clearing, stop without clearing and do not quarantine PGRAPH.
         let mut full_gpu = FakeGpu::new();
         full_gpu.set(PMC_INTR_0, PMC_BIT_PGRAPH);
-        full_gpu.set(PGRAPH_INTR, PGRAPH_INTR_EXCEPTION);
+        full_gpu.set(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD);
+        full_gpu.set(PGRAPH_TRAPPED_ADDR, 0x0250);
+        full_gpu.after_sw.push_back((PGRAPH_INTR_EXCEPTION, 0));
         full_gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_FE);
         full_gpu.set(FECS_CURRENT_CTX, 0x8000_0400);
         let mut svc2 = StormGuardedServicer::new(PMC_BIT_PGRAPH);
@@ -1992,6 +2533,8 @@ mod tests {
         assert_eq!(svc2.stuck_mask, 0);
         assert_eq!(svc2.active_mask, PMC_BIT_PGRAPH);
         assert_eq!(full_gpu.get(PGRAPH_INTR), PGRAPH_INTR_EXCEPTION);
+        assert_eq!(out2.sw_methods_serviced, 1);
+        assert!(out2.should_note_irq_serviced(true));
     }
 
     #[test]
@@ -2079,6 +2622,189 @@ mod tests {
             Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x0000_0065)))
         );
         assert_eq!(gpu3.writes, 0);
+    }
+
+    /// Drives [`gr_switch_is_stuck_on`] for group 6: `passes` lists the words of each pass (an
+    /// engine that a pass does not list reads as the stale-id idle word a V100 returns), `clock`
+    /// the time of each `now` call in the same unit as `window`. Past the end of a list its last
+    /// value repeats, and sleeping costs no time.
+    fn stuck_on_6_windowed(passes: &[&[(u32, u32)]], clock: &[u64], window: u64) -> bool {
+        let pass = std::cell::Cell::new(0);
+        let tick = std::cell::Cell::new(0);
+        gr_switch_is_stuck_on(
+            6,
+            |reg| {
+                let engine = (reg - 0x2640) / 8;
+                assert!(reg % 8 == 0 && engine < 15, "{reg:x}");
+                // Engine 0 opens a pass, so its word selects the pass's entry.
+                let index = if engine == 0 {
+                    let index = pass.get();
+                    pass.set(index + 1);
+                    index
+                } else {
+                    pass.get() - 1
+                };
+                let words = passes.get(index).or(passes.last()).expect("a pass");
+                let word = words.iter().find(|w| w.0 == engine);
+                word.map_or(Some(0x1002_1002), |w| (w.1 != u32::MAX).then_some(w.1))
+            },
+            || {
+                let time = *clock.get(tick.get()).or(clock.last()).expect("a clock");
+                tick.set(tick.get() + 1);
+                time
+            },
+            window,
+            || {},
+        )
+    }
+
+    /// [`stuck_on_6_windowed`] with a window of 100 that ends after the last listed pass.
+    fn stuck_on_6(passes: &[&[(u32, u32)]]) -> bool {
+        let mut clock = [0; 64];
+        clock[passes.len() - 1] = 100;
+        stuck_on_6_windowed(passes, &clock, 100)
+    }
+
+    /// The words are composed from the field list of the GV100 `dev_fifo.ref`.
+    #[test]
+    fn ctxsw_timeout_is_only_proven_by_a_graphics_switch_that_does_not_move() {
+        const LOAD_6: u32 = 0x9006_b009; // NEXT_ID 6, CTX_STATUS 5, ID 9
+        const SAVE_6: u32 = 0x9009_d006; // NEXT_ID 9, CTX_STATUS 6, ID 6
+        const SWITCH_6: u32 = 0x9009_f006; // NEXT_ID 9, CTX_STATUS 7, ID 6
+        for word in [LOAD_6, SAVE_6, SWITCH_6] {
+            let held: &[(u32, u32)] = &[(0, word)];
+            assert!(stuck_on_6(&[held, held, held]), "{word:x}");
+            // The busy, faulted and reload bits don't belong to the switch.
+            for flag in [1 << 31, 1 << 30, 1 << 29] {
+                let flagged: &[(u32, u32)] = &[(0, word ^ flag)];
+                assert!(stuck_on_6(&[held, flagged, held]), "{word:x} {flag:x}");
+            }
+            // It ends, moves on, or starts only after the first pass.
+            for other in [0x1002_1002, 0x9009_3006, 0x9009_b006, word ^ 0x2000] {
+                let moved: &[(u32, u32)] = &[(0, other)];
+                assert!(!stuck_on_6(&[held, held, moved]), "{word:x} {other:x}");
+                assert!(!stuck_on_6(&[moved, held, held]), "{word:x} {other:x}");
+                assert!(!stuck_on_6(&[held, moved, held]), "{word:x} {other:x}");
+            }
+            // Another engine that is stuck as well can be the one that timed out, unless it waits
+            // for the same group. One that only passes through a switch can't.
+            for engine in [1, 14] {
+                let two: &[(u32, u32)] = &[(0, word), (engine, 0x9008_f007)];
+                assert!(!stuck_on_6(&[two, two]), "{word:x}");
+                assert!(stuck_on_6(&[two, held, two]), "{word:x}");
+                let same: &[(u32, u32)] = &[(0, word), (engine, SAVE_6)];
+                assert!(stuck_on_6(&[same, same]), "{word:x}");
+                // An unreadable word takes nothing from what the other passes show of the engine:
+                // idle or passing through, or stuck. Never readable, it can be the stuck one.
+                let lost: &[(u32, u32)] = &[(0, word), (engine, u32::MAX)];
+                for passes in [[held, lost, lost], [lost, held, lost], [lost, lost, held]] {
+                    assert!(stuck_on_6(&passes), "{word:x}");
+                }
+                assert!(!stuck_on_6(&[lost, lost, lost]), "{word:x}");
+                for passes in [[two, lost, lost], [lost, two, lost], [two, lost, two]] {
+                    assert!(!stuck_on_6(&passes), "{word:x}");
+                }
+            }
+            // Graphics itself has to be readable in every pass.
+            assert!(!stuck_on_6(&[held, &[(0, u32::MAX)], held]), "{word:x}");
+        }
+        // The switch waits for another group, or for a channel with the number of the group.
+        for word in [
+            0x9009_b006,
+            0x9006_d009,
+            0x9006_f009,
+            0x9009_c006,
+            0x8006_b009,
+        ] {
+            let held: &[(u32, u32)] = &[(0, word)];
+            assert!(!stuck_on_6(&[held, held]), "{word:x}");
+        }
+        // Only a copy engine is stuck, on the group itself.
+        let copy: &[(u32, u32)] = &[(0, 0x9009_3006), (3, SAVE_6)];
+        assert!(!stuck_on_6(&[copy, copy]));
+    }
+
+    /// The caller holds a lock: when graphics is idle or waits for another group, the check must not
+    /// use up the window first, nor read the words of the other engines.
+    #[test]
+    fn ctxsw_timeout_check_does_not_wait_when_graphics_switches_another_group() {
+        const SAVE_6: u32 = 0x9009_d006;
+        // (words of the graphics engine, reads of any engine, waits)
+        for (graphics, reads, waits) in [
+            (&[0x1002_1002u32][..], 1, 0),
+            (&[0x9009_b006], 1, 0),
+            (&[0x9006_d009], 1, 0),
+            (&[0xffff_ffff], 1, 0),
+            // One full pass, then the switch has moved on.
+            (&[SAVE_6, 0x9009_3006], 15 + 1, 1),
+            (&[SAVE_6, 0x9009_b006], 15 + 1, 1),
+        ] {
+            let (mut seen, mut pass, mut waited) = (0, 0, 0);
+            let stuck = gr_switch_is_stuck_on(
+                6,
+                |reg| {
+                    seen += 1;
+                    if reg != 0x2640 {
+                        return Some(0x1002_1002);
+                    }
+                    pass += 1;
+                    Some(graphics[pass - 1]).filter(|&word| word != u32::MAX)
+                },
+                || 0,
+                100,
+                || waited += 1,
+            );
+            assert!(!stuck, "{graphics:x?}");
+            assert_eq!((seen, waited), (reads, waits), "{graphics:x?}");
+        }
+    }
+
+    /// The highest group id: nothing about a word that was never read may pass for this group.
+    #[test]
+    fn ctxsw_timeout_is_not_proven_for_the_last_group_with_an_unreadable_engine() {
+        for (lost, expected) in [(false, true), (true, false)] {
+            let time = std::cell::Cell::new(0);
+            let stuck = gr_switch_is_stuck_on(
+                0xfff,
+                |reg| match reg {
+                    0x2640 => Some(0x9009_dfff),
+                    0x2668 if lost => None,
+                    _ => Some(0x1002_1002),
+                },
+                || time.replace(time.get() + 50),
+                100,
+                || {},
+            );
+            assert_eq!(stuck, expected);
+        }
+    }
+
+    /// The worker entered the check, was descheduled, and its first clock read is already a
+    /// window later. The window must still start at that read: the switch moves on one pass
+    /// after it, and a window measured from the entry would have confirmed the pass before.
+    #[test]
+    fn ctxsw_timeout_window_starts_after_the_first_pass() {
+        let held: &[(u32, u32)] = &[(0, 0x9009_d006)];
+        let moved: &[(u32, u32)] = &[(0, 0x9009_3006)];
+        assert!(!stuck_on_6_windowed(
+            &[held, held, moved],
+            &[1000, 1100, 1200],
+            100
+        ));
+    }
+
+    /// The window ends after the second pass. The third pass sees the switch move on, so the
+    /// two passes that fit the window are not enough: without the confirming pass the second
+    /// one alone would answer `true`.
+    #[test]
+    fn ctxsw_timeout_confirms_a_pass_after_the_window() {
+        let held: &[(u32, u32)] = &[(0, 0x9009_d006)];
+        let moved: &[(u32, u32)] = &[(0, 0x9009_3006)];
+        assert!(!stuck_on_6_windowed(
+            &[held, held, held, moved],
+            &[0, 99, 100],
+            100
+        ));
     }
 
     #[test]
@@ -2209,7 +2935,337 @@ mod tests {
         assert_eq!(out.pbdma_id_mask, (1 << 2) | (1 << 13));
         assert_eq!(out.pbdma_intr0, 0x0040_0000);
         assert_eq!(out.pbdma_intr1, 0x0000_0004);
+        assert_eq!(out.fatal_xid, XID_PBDMA_ERROR);
         assert_eq!(gpu.pbdma_mask(), 0);
+    }
+
+    #[test]
+    fn pbdma_fatal_memdat_timeout_reads_status_inst_before_clear_and_records_xid32() {
+        struct OrderedPbdmaGpu {
+            i0: [u32; 14],
+            i1: [u32; 14],
+            status_inst: [u32; 14],
+            en0: u32,
+        }
+        impl OrderedPbdmaGpu {
+            fn pbdma_mask(&self) -> u32 {
+                let mut m = 0u32;
+                for i in 0..14 {
+                    if self.i0[i] != 0 || self.i1[i] != 0 {
+                        m |= 1u32 << i;
+                    }
+                }
+                m
+            }
+        }
+        impl RegisterIo for OrderedPbdmaGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == PMC_INTR_0 {
+                    return Ok(if self.pbdma_mask() != 0 {
+                        PMC_BIT_PFIFO
+                    } else {
+                        0
+                    });
+                }
+                if offset == PMC_INTR_EN_0 {
+                    return Ok(self.en0);
+                }
+                if offset == PFIFO_INTR_0 {
+                    return Ok(if self.pbdma_mask() != 0 {
+                        PFIFO_INTR_0_PBDMA_INTR
+                    } else {
+                        0
+                    });
+                }
+                if offset == PFIFO_INTR_PBDMA_ID {
+                    return Ok(self.pbdma_mask());
+                }
+                if (PFIFO_PBDMA_STATUS_INST_BASE..PFIFO_PBDMA_STATUS_INST_BASE + 14 * 4)
+                    .contains(&offset)
+                {
+                    let idx = ((offset - PFIFO_PBDMA_STATUS_INST_BASE) / 4) as usize;
+                    return Ok(self.status_inst[idx]);
+                }
+                if offset >= PPBDMA_INTR_0_BASE {
+                    let rel = offset - PPBDMA_INTR_0_BASE;
+                    let idx = (rel / PPBDMA_STRIDE) as usize;
+                    let sub = rel % PPBDMA_STRIDE;
+                    if idx < 14 {
+                        if sub == 0 {
+                            return Ok(self.i0[idx]);
+                        }
+                        if sub == 0x40 {
+                            return Ok(self.i1[idx]);
+                        }
+                    }
+                }
+                Ok(0)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    PMC_INTR_EN_SET_0 => self.en0 |= value,
+                    PMC_INTR_EN_CLEAR_0 => self.en0 &= !value,
+                    _ if offset >= PPBDMA_INTR_0_BASE => {
+                        let rel = offset - PPBDMA_INTR_0_BASE;
+                        let idx = (rel / PPBDMA_STRIDE) as usize;
+                        let sub = rel % PPBDMA_STRIDE;
+                        if idx < 14 {
+                            if sub == 0 {
+                                self.i0[idx] &= !value;
+                            } else if sub == 0x40 {
+                                self.i1[idx] &= !value;
+                            }
+                            // Simulate hardware unfreezing and switching out the channel
+                            // as soon as the stalling PBDMA interrupt is cleared.
+                            if self.i0[idx] == 0 && self.i1[idx] == 0 {
+                                self.status_inst[idx] = 0;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        struct VecSink {
+            cap: usize,
+            seen: std::vec::Vec<(u32, Option<u64>, u32, u32, u32)>,
+        }
+        impl FatalFaultSink for VecSink {
+            fn can_accept(&mut self) -> bool {
+                self.seen.len() < self.cap
+            }
+            fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32) {
+                self.seen.push((
+                    xid_code,
+                    summary.faulting_inst_ptr(),
+                    summary.exception,
+                    summary.gpc_detail,
+                    summary.warp_esr,
+                ));
+            }
+        }
+
+        let mut gpu = OrderedPbdmaGpu {
+            i0: [0; 14],
+            i1: [0; 14],
+            status_inst: [0; 14],
+            en0: PMC_BIT_PFIFO | PMC_BIT_PGRAPH,
+        };
+        gpu.i0[0] = 0x0000_0008; // NV_PPBDMA_INTR_0_MEMDAT_TIMEOUT
+        gpu.status_inst[0] = 0x8003_4567;
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let mut out = ServiceOutcome::default();
+        let mut sink = VecSink {
+            cap: 4,
+            seen: std::vec::Vec::new(),
+        };
+        svc.thread_service_into_with_sink(&mut gpu, &mut out, &mut sink)
+            .expect("service succeeds");
+
+        assert_eq!(out.stuck_mask, 0);
+        assert_eq!(out.fatal_xid, XID_PBDMA_ERROR);
+        assert_eq!(out.fatal_inst_ptr, 0x0000_3456_7000);
+        assert_eq!(out.pbdma_id_mask, 1);
+        assert_eq!(out.pbdma_intr0, 0x0000_0008);
+        assert_eq!(gpu.pbdma_mask(), 0);
+        assert_eq!(
+            sink.seen,
+            std::vec![(XID_PBDMA_ERROR, Some(0x0000_3456_7000), 0x8, 0, 1)]
+        );
+    }
+
+    #[test]
+    fn pbdma_fatal_resolves_channel_fallback_and_skips_stale_chsw_load_tsg() {
+        // 1. ID_TYPE == CHID -> NV_PCCSR_CHANNEL_INST(chid)
+        let mut gpu = FakeGpu::new();
+        gpu.set(PFIFO_PBDMA_STATUS_INST_BASE + 4, 0);
+        gpu.set(PFIFO_PBDMA_STATUS_BASE + 4, (1 << 13) | 42); // CHAN_STATUS=VALID, ID_TYPE=CHID, ID=42
+        gpu.set(PCCSR_CHANNEL_INST_BASE + 42 * 8, 0x8000_0abc);
+        assert_eq!(read_pbdma_faulting_ctx(&mut gpu, 1).unwrap(), 0x8000_0abc);
+
+        // 2. ID_TYPE == TSGID -> NV_PPBDMA_CHANNEL(p) -> NV_PCCSR_CHANNEL_INST(chid)
+        let mut gpu2 = FakeGpu::new();
+        gpu2.set(PFIFO_PBDMA_STATUS_BASE + 8, (1 << 13) | (1 << 12) | 7); // VALID, TSGID=7
+        gpu2.set(PPBDMA_CHANNEL_BASE + 2 * PPBDMA_STRIDE, 99);
+        gpu2.set(PCCSR_CHANNEL_INST_BASE + 99 * 8, 0x8000_0def);
+        assert_eq!(read_pbdma_faulting_ctx(&mut gpu2, 2).unwrap(), 0x8000_0def);
+
+        // 3. CHAN_STATUS == CHSW_LOAD (5) with NEXT_ID_TYPE == TSGID must NOT read stale NV_PPBDMA_CHANNEL
+        let mut gpu3 = FakeGpu::new();
+        gpu3.set(
+            PFIFO_PBDMA_STATUS_BASE + 12,
+            (5 << 13) | (1 << 28) | (3 << 16),
+        );
+        gpu3.set(PPBDMA_CHANNEL_BASE + 3 * PPBDMA_STRIDE, 99);
+        gpu3.set(PCCSR_CHANNEL_INST_BASE + 99 * 8, 0x8000_0def);
+        assert_eq!(read_pbdma_faulting_ctx(&mut gpu3, 3).unwrap(), 0);
+
+        // 4. CHAN_STATUS == CHSW_LOAD (5) with NEXT_ID_TYPE == CHID resolves NEXT_ID
+        let mut gpu4 = FakeGpu::new();
+        gpu4.set(PFIFO_PBDMA_STATUS_BASE + 12, (5 << 13) | (55 << 16));
+        gpu4.set(PCCSR_CHANNEL_INST_BASE + 55 * 8, 0x8000_0555);
+        assert_eq!(read_pbdma_faulting_ctx(&mut gpu4, 3).unwrap(), 0x8000_0555);
+    }
+
+    #[test]
+    fn pbdma_fatal_respects_sink_backpressure_without_quarantining_pfifo() {
+        struct CapSink {
+            cap: usize,
+            seen: std::vec::Vec<(u32, u32)>,
+        }
+        impl FatalFaultSink for CapSink {
+            fn can_accept(&mut self) -> bool {
+                self.seen.len() < self.cap
+            }
+            fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32) {
+                self.seen.push((xid_code, summary.warp_esr));
+            }
+        }
+
+        struct TwoPbdmaGpu {
+            i0: [u32; 14],
+            en0: u32,
+        }
+        impl TwoPbdmaGpu {
+            fn mask(&self) -> u32 {
+                let mut m = 0;
+                for (i, &v) in self.i0.iter().enumerate() {
+                    if v != 0 {
+                        m |= 1u32 << i;
+                    }
+                }
+                m
+            }
+        }
+        impl RegisterIo for TwoPbdmaGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    PMC_INTR_0 => Ok(if self.mask() != 0 { PMC_BIT_PFIFO } else { 0 }),
+                    PMC_INTR_EN_0 => Ok(self.en0),
+                    PFIFO_INTR_0 => Ok(if self.mask() != 0 {
+                        PFIFO_INTR_0_PBDMA_INTR
+                    } else {
+                        0
+                    }),
+                    PFIFO_INTR_PBDMA_ID => Ok(self.mask()),
+                    _ if offset >= PPBDMA_INTR_0_BASE => {
+                        let rel = offset - PPBDMA_INTR_0_BASE;
+                        let idx = (rel / PPBDMA_STRIDE) as usize;
+                        let sub = rel % PPBDMA_STRIDE;
+                        Ok(if idx < 14 && sub == 0 {
+                            self.i0[idx]
+                        } else {
+                            0
+                        })
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    PMC_INTR_EN_SET_0 => self.en0 |= value,
+                    PMC_INTR_EN_CLEAR_0 => self.en0 &= !value,
+                    _ if offset >= PPBDMA_INTR_0_BASE => {
+                        let rel = offset - PPBDMA_INTR_0_BASE;
+                        let idx = (rel / PPBDMA_STRIDE) as usize;
+                        let sub = rel % PPBDMA_STRIDE;
+                        if idx < 14 && sub == 0 {
+                            self.i0[idx] &= !value;
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let mut gpu = TwoPbdmaGpu {
+            i0: [0; 14],
+            en0: PMC_BIT_PFIFO,
+        };
+        gpu.i0[0] = 0x8;
+        gpu.i0[2] = 0x8;
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO);
+        let mut out = ServiceOutcome::default();
+        let mut sink = CapSink {
+            cap: 1,
+            seen: std::vec::Vec::new(),
+        };
+        svc.thread_service_into_with_sink(&mut gpu, &mut out, &mut sink)
+            .expect("service succeeds");
+
+        assert_eq!(sink.seen, std::vec![(XID_PBDMA_ERROR, 1 << 0)]);
+        assert_eq!(out.pbdma_id_mask, 1 << 0);
+        assert_eq!(gpu.i0[0], 0);
+        assert_eq!(
+            gpu.i0[2], 0x8,
+            "deferred PBDMA must stay pending in hardware"
+        );
+        assert_eq!(svc.stuck_mask, 0, "deferred PFIFO must not be quarantined");
+        assert_eq!(svc.active_mask, PMC_BIT_PFIFO);
+    }
+
+    #[test]
+    fn pbdma_device_sw_method_and_bus_error_do_not_trigger_xid32() {
+        struct CountSink(usize);
+        impl FatalFaultSink for CountSink {
+            fn can_accept(&mut self) -> bool {
+                false
+            }
+            fn record(&mut self, _summary: PgraphExceptionSummary, _xid_code: u32) {
+                self.0 += 1;
+            }
+        }
+        struct RecordingGpu {
+            base: FakeGpu,
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl RegisterIo for RecordingGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.base.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push((offset, value));
+                if offset == PPBDMA_INTR_0_BASE || offset == PPBDMA_INTR_0_BASE + PPBDMA_STRIDE {
+                    let cur = self.base.get(offset);
+                    self.base.set(offset, cur & !value);
+                    return Ok(());
+                }
+                self.base.write32(offset, value)
+            }
+        }
+
+        let mut gpu = RecordingGpu {
+            base: FakeGpu::new(),
+            writes: std::vec::Vec::new(),
+        };
+        gpu.base.set(PFIFO_INTR_0, PFIFO_INTR_0_PBDMA_INTR);
+        gpu.base.set(PFIFO_INTR_PBDMA_ID, (1 << 0) | (1 << 1));
+        gpu.base.set(PPBDMA_INTR_0_BASE, PPBDMA_INTR_0_DEVICE); // benign SW method
+        gpu.base.set(PPBDMA_INTR_0_BASE + PPBDMA_STRIDE, u32::MAX); // unreadable bus error
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO);
+        let mut out = ServiceOutcome::default();
+        let mut sink = CountSink(0);
+        svc.thread_service_into_with_sink(&mut gpu, &mut out, &mut sink)
+            .expect("service succeeds");
+
+        assert_eq!(sink.0, 0);
+        assert_eq!(out.fatal_xid, 0);
+        assert_eq!(out.pbdma_id_mask, 1 << 0);
+        assert_eq!(out.pbdma_intr0, PPBDMA_INTR_0_DEVICE);
+        assert_eq!(gpu.base.get(PPBDMA_INTR_0_BASE), 0);
+        assert!(gpu
+            .writes
+            .contains(&(PPBDMA_INTR_0_BASE, PPBDMA_INTR_0_DEVICE)));
+        assert!(!gpu
+            .writes
+            .iter()
+            .any(|&(reg, _)| reg == PPBDMA_INTR_0_BASE + PPBDMA_STRIDE));
     }
 
     #[test]
@@ -2323,5 +3379,198 @@ mod tests {
         assert_eq!(out.pgraph_sm_global_esr, 0x1c05);
         // `base + 0x734 = 0x0004` is `MULTIPLE_WARP_ERRORS`, which now triggers Xid 13 RC.
         assert_eq!(out.fatal_xid, crate::gpu::rc_recovery::xid::GR_EXCEPTION);
+    }
+
+    #[test]
+    fn pgraph_detail_aggregation_preserves_zero_gpc0_tpc0_across_passes_gp10x_and_volta() {
+        /// Multi-pass mock GPU that serves a sequence of `PGRAPH_INTR_EXCEPTION` snapshots,
+        /// advancing to the next snapshot each time `PGRAPH_INTR` is W1C-cleared.
+        struct MultiPassPgraphGpu {
+            boot0: u32,
+            en0: u32,
+            passes: std::vec::Vec<BTreeMap<u32, u32>>,
+            idx: usize,
+        }
+        impl MultiPassPgraphGpu {
+            fn active(&self) -> bool {
+                self.idx < self.passes.len()
+            }
+        }
+        impl RegisterIo for MultiPassPgraphGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    PMC_BOOT_0 => Ok(self.boot0),
+                    PMC_INTR_0 => Ok(if self.active() { PMC_BIT_PGRAPH } else { 0 }),
+                    PMC_INTR_EN_0 => Ok(self.en0),
+                    PGRAPH_INTR => Ok(if self.active() {
+                        PGRAPH_INTR_EXCEPTION
+                    } else {
+                        0
+                    }),
+                    PGRAPH_FIFO => Ok(1),
+                    _ => Ok(self
+                        .passes
+                        .get(self.idx)
+                        .and_then(|m| m.get(&offset).copied())
+                        .unwrap_or(0)),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    PMC_INTR_EN_SET_0 => self.en0 |= value,
+                    PMC_INTR_EN_CLEAR_0 => self.en0 &= !value,
+                    PGRAPH_INTR
+                        if (value & PGRAPH_INTR_EXCEPTION) != 0 && self.idx < self.passes.len() =>
+                    {
+                        self.idx += 1;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let gpc0_tpc0 = 0x0050_4000u32;
+        let gpc0_tpc1 = 0x0050_4800u32;
+
+        // Helper builders for GP10x (detail = (gpc << 28) | (tpc << 24), so GPC0/TPC0 == 0).
+        let gp10x_fatal_tpc0 = || {
+            let mut m = BTreeMap::new();
+            m.insert(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+            m.insert(PGRAPH_EXCEPTION1, 1);
+            m.insert(FECS_CURRENT_CTX, 0x8000_0100);
+            m.insert(gpc0_tpc0 + 0x508, 2);
+            m.insert(gpc0_tpc0 + GP10X_SM_HWW_WARP_ESR, 0x0000_000f);
+            m
+        };
+        let gp10x_benign_tpc1 = || {
+            let mut m = BTreeMap::new();
+            m.insert(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+            m.insert(PGRAPH_EXCEPTION1, 1);
+            m.insert(gpc0_tpc1 + 0x508, 2);
+            m
+        };
+
+        // 1. GP10x: fatal GPC0/TPC0 (detail=0) followed by benign GPC0/TPC1 -> keeps 0.
+        let mut gpu = MultiPassPgraphGpu {
+            boot0: 0x1370_00a1,
+            en0: PMC_BIT_PGRAPH,
+            passes: std::vec![gp10x_fatal_tpc0(), gp10x_benign_tpc1()],
+            idx: 0,
+        };
+        let out = StormGuardedServicer::new(PMC_BIT_PGRAPH)
+            .thread_service(&mut gpu)
+            .expect("gp10x fatal-then-benign succeeds");
+        assert_eq!(out.fatal_xid, crate::gpu::rc_recovery::xid::GR_EXCEPTION);
+        assert_eq!(out.pgraph_exception_detail, 0);
+        assert!(out.pgraph_exception_detail_valid);
+        assert!(out.pgraph_exception_detail_fatal);
+
+        // 2. GP10x: benign GPC0/TPC1 followed by fatal GPC0/TPC0 (detail=0) -> reports 0.
+        let mut gpu = MultiPassPgraphGpu {
+            boot0: 0x1370_00a1,
+            en0: PMC_BIT_PGRAPH,
+            passes: std::vec![gp10x_benign_tpc1(), gp10x_fatal_tpc0()],
+            idx: 0,
+        };
+        let out = StormGuardedServicer::new(PMC_BIT_PGRAPH)
+            .thread_service(&mut gpu)
+            .expect("gp10x benign-then-fatal succeeds");
+        assert_eq!(out.fatal_xid, crate::gpu::rc_recovery::xid::GR_EXCEPTION);
+        assert_eq!(out.pgraph_exception_detail, 0);
+        assert!(out.pgraph_exception_detail_valid);
+        assert!(out.pgraph_exception_detail_fatal);
+
+        // Helper builders for Volta (GPC0/TPC0 with lrf_st=0 & g_esr=0 also yields detail == 0).
+        let volta_fatal_tpc0 = || {
+            let mut m = BTreeMap::new();
+            m.insert(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+            m.insert(PGRAPH_EXCEPTION1, 1);
+            m.insert(FECS_CURRENT_CTX, 0x8000_0200);
+            m.insert(gpc0_tpc0 + 0x508, 2);
+            m.insert(gpc0_tpc0 + 0x730, 0x0000_000d); // SM0 warp ESR -> Xid 13, detail == 0
+            m
+        };
+        let volta_benign_tpc1 = || {
+            let mut m = BTreeMap::new();
+            m.insert(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+            m.insert(PGRAPH_EXCEPTION1, 1);
+            m.insert(gpc0_tpc1 + 0x508, 2);
+            m.insert(gpc0_tpc1 + 0x358, 0x0020); // benign corrected LRF SBE -> detail 0x0100_0020
+            m
+        };
+
+        // 3. Volta: fatal GPC0/TPC0 (detail=0) followed by benign GPC0/TPC1 -> keeps 0.
+        let mut gpu = MultiPassPgraphGpu {
+            boot0: 0x1400_00a1,
+            en0: PMC_BIT_PGRAPH,
+            passes: std::vec![volta_fatal_tpc0(), volta_benign_tpc1()],
+            idx: 0,
+        };
+        let out = StormGuardedServicer::new(PMC_BIT_PGRAPH)
+            .thread_service(&mut gpu)
+            .expect("volta fatal-then-benign succeeds");
+        assert_eq!(out.fatal_xid, crate::gpu::rc_recovery::xid::GR_EXCEPTION);
+        assert_eq!(out.pgraph_exception_detail, 0);
+        assert!(out.pgraph_exception_detail_valid);
+        assert!(out.pgraph_exception_detail_fatal);
+
+        // 4. Volta: benign GPC0/TPC1 followed by fatal GPC0/TPC0 (detail=0) -> reports 0.
+        let mut gpu = MultiPassPgraphGpu {
+            boot0: 0x1400_00a1,
+            en0: PMC_BIT_PGRAPH,
+            passes: std::vec![volta_benign_tpc1(), volta_fatal_tpc0()],
+            idx: 0,
+        };
+        let out = StormGuardedServicer::new(PMC_BIT_PGRAPH)
+            .thread_service(&mut gpu)
+            .expect("volta benign-then-fatal succeeds");
+        assert_eq!(out.fatal_xid, crate::gpu::rc_recovery::xid::GR_EXCEPTION);
+        assert_eq!(out.pgraph_exception_detail, 0);
+        assert!(out.pgraph_exception_detail_valid);
+        assert!(out.pgraph_exception_detail_fatal);
+
+        // 5. Volta single pass: fatal GPC0/TPC0 (detail=0) alongside benign GPC0/TPC1 -> keeps 0.
+        let mut single = FakeGpu::new();
+        single.set(PMC_BOOT_0, 0x1400_00a1);
+        single.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        single.set(PGRAPH_EXCEPTION1, 1);
+        single.set(FECS_CURRENT_CTX, 0x8000_0300);
+        single.set(gpc0_tpc0 + 0x508, 2);
+        single.set(gpc0_tpc0 + 0x730, 0x0000_000d);
+        single.set(gpc0_tpc1 + 0x508, 2);
+        single.set(gpc0_tpc1 + 0x358, 0x0020);
+        let summary = clear_pgraph_exceptions(&mut single, false).unwrap();
+        assert_eq!(summary.gpc_detail, 0);
+        assert!(summary.gpc_detail_valid);
+        assert!(summary.gpc_detail_fatal);
+        assert_eq!(
+            summary.fatal_xid_code(),
+            Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
+        );
+
+        // 6. Volta single pass: fatal global ESR on GPC0/TPC0 (detail=0) followed by
+        //    warp ESR + uncorrectable ECC on GPC0/TPC1 keeps GPC0/TPC0 as first fatal detail
+        //    while still capturing TPC1's warp_esr and sm_ecc_uncorrected.
+        let mut first_fatal = FakeGpu::new();
+        first_fatal.set(PMC_BOOT_0, 0x1400_00a1);
+        first_fatal.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        first_fatal.set(PGRAPH_EXCEPTION1, 1);
+        first_fatal.set(FECS_CURRENT_CTX, 0x8000_0400);
+        first_fatal.set(gpc0_tpc0 + 0x508, 2);
+        first_fatal.set(gpc0_tpc0 + 0x734, 0x0004); // MULTIPLE_WARP_ERRORS on TPC0 (detail == 0)
+        first_fatal.set(gpc0_tpc1 + 0x508, 2);
+        first_fatal.set(gpc0_tpc1 + 0x358, 0x8000); // uncorrectable LRF ECC on TPC1
+        first_fatal.set(gpc0_tpc1 + 0x730, 0x000d); // warp ESR on TPC1
+        let summary2 = clear_pgraph_exceptions(&mut first_fatal, false).unwrap();
+        assert_eq!(summary2.gpc_detail, 0);
+        assert!(summary2.gpc_detail_valid);
+        assert!(summary2.gpc_detail_fatal);
+        assert_eq!(summary2.warp_esr, 0x000d);
+        assert_eq!(summary2.sm_ecc_uncorrected, SM_ECC_UNIT_LRF);
+        assert_eq!(
+            summary2.fatal_xid_code(),
+            Some(crate::gpu::rc_recovery::xid::DOUBLE_BIT_ECC)
+        );
     }
 }

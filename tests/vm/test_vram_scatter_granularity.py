@@ -46,3 +46,7 @@ class ScatterGranularityTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn("VMM SGEMM mismatch", result.stderr)
                 self.assertNotIn("VRAM_SCATTER_PROBE_PASS", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

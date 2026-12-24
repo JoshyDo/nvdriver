@@ -238,6 +238,40 @@ fn turing_bar1_root_invalidates_without_rebinding() {
 }
 
 #[test]
+fn turing_bar1_restore_root_writes_old_and_invalidates() {
+    let io = Mock::new(&[]);
+    let turing = Bar1Invalidate::from_boot(BootId::from_pmc_boot(0x1620_00a1, 0x1620_0000));
+    // The mock starts with OLD in the root; install NEW first so the restore writes a change.
+    assert_eq!(turing.update_bar1_root(&io, ROOT, NEW, FB_LEN), Ok(()));
+    io.trace.borrow_mut().clear();
+    assert_eq!(turing.restore_bar1_root(&io, ROOT, OLD, FB_LEN), Ok(()));
+    assert_eq!(
+        *io.trace.borrow(),
+        [
+            WriteRoot(ROOT, OLD),
+            ReadRoot(ROOT),
+            Read(INVALIDATE, 0),
+            Write(0xb8_30a0, 0x02f1_cac0),
+            Write(0xb8_30a4, 0),
+            Write(INVALIDATE, 0x8000_00c5),
+            Read(INVALIDATE, 0),
+        ]
+    );
+    assert_eq!(io.root.get(), OLD);
+}
+
+#[test]
+fn ga102_bar1_restore_root_fails_on_rebind_pdb_mismatch() {
+    let mut io = Mock::new(&[]);
+    io.root.set(NEW);
+    io.pdb = ROOT ^ (1 << 32);
+    // The restored root is written, but the instance block no longer names this PDB: the
+    // restore must report failure instead of pretending the root is back in service.
+    assert_eq!(ga102().restore_bar1_root(&io, ROOT, OLD, FB_LEN), Err(-5));
+    assert_eq!(io.root.get(), OLD);
+}
+
+#[test]
 fn ga102_bar1_root_check_failure_rolls_back_with_a_second_bind_and_invalidate() {
     let io = Mock::new(&[]);
     assert_eq!(

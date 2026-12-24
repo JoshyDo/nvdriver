@@ -116,7 +116,7 @@ static void *must_sym(void *h, const char *name) {
 }
 
 int main(int argc, char **argv) {
-    if (argc > 2 || (argc == 2 && argv[1][0] == '-')) {
+    if (argc > 2 || (argc == 2 && (argv[1][0] == '-' || argv[1][0] == '\0'))) {
         fprintf(stderr, "usage: %s [pci-bdf]\n", argv[0]);
         return 2;
     }
@@ -145,8 +145,7 @@ int main(int argc, char **argv) {
     CHECK(cuInit(0));
     CUdevice dev = 0;
     if (bdf[0] != '\0') {
-        if (cuDeviceGetByPCIBusId(&dev, bdf) != 0)
-            CHECK(cuDeviceGet(&dev, 0));
+        CHECK(cuDeviceGetByPCIBusId(&dev, bdf));
     } else {
         CHECK(cuDeviceGet(&dev, 0));
     }

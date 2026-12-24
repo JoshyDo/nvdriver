@@ -51,6 +51,8 @@ pub(super) struct RecordingEngine {
     pub kernel: KernelIds,
     pub policy: RamfcPolicy,
     pub time: u64,
+    /// When set, [`Engine::read_ptimer_checked`] fails with it instead of returning `time`.
+    pub ptimer_error: Option<NvStatus>,
     pub log: Vec<String>,
     /// Words of each instance block, by (address, offset).
     pub words: BTreeMap<(u64, u32), u32>,
@@ -61,6 +63,8 @@ pub(super) struct RecordingEngine {
     pub runlist_prefix: usize,
     pub timeslice: Option<(u8, u8)>,
     pub dummy: Option<u64>,
+    /// The engine has no serviced replayable fault buffer (the legacy Pascal runtime).
+    pub no_replayable_faults: bool,
     pascal_pool: Option<u64>,
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
@@ -85,6 +89,7 @@ impl Default for RecordingEngine {
                 subdevice: 0,
             },
             time: 0x1122_3344_5566_7788,
+            ptimer_error: None,
             log: Vec::new(),
             words: BTreeMap::new(),
             buffers: Vec::new(),
@@ -93,6 +98,7 @@ impl Default for RecordingEngine {
             runlist_prefix: 0,
             timeslice: None,
             dummy: None,
+            no_replayable_faults: false,
             pascal_pool: None,
             ce2_runlist: None,
             unavailable_userd_block: None,
@@ -136,6 +142,12 @@ impl Engine for RecordingEngine {
     fn timestamp(&mut self, _: u32) -> [u32; 2] {
         [(self.time >> 32) as u32, self.time as u32]
     }
+    fn read_ptimer_checked(&mut self, _: u32) -> Result<u64, NvStatus> {
+        match self.ptimer_error {
+            Some(st) => Err(st),
+            None => Ok(self.time),
+        }
+    }
     fn map_default_sysmem(
         &mut self,
         _: u32,
@@ -153,6 +165,9 @@ impl Engine for RecordingEngine {
     }
     fn dummy_page(&mut self, _: u32) -> Option<u64> {
         self.dummy
+    }
+    fn services_replayable_faults(&mut self, _: u32) -> bool {
+        !self.no_replayable_faults
     }
     fn instance_begin(&mut self, _: u32, instance: Instance, phase: Phase) -> NvStatus {
         self.log
@@ -1355,7 +1370,9 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
         },
         memory: MemoryInfo {
             handle: 9,
+            gpu: GPU,
             size: 0x20_0000,
+            window: (0, 0x20_0000),
             backing: Backing::Video {
                 offset: 0x7_eee0_0000,
                 bytes: 0x20_0000,
@@ -1528,6 +1545,36 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
             "runlist-channel eee30000 7 fdb96001 7",
             "runlist-submit rl=0"
         ]
+    );
+}
+
+/// An engine that services no replayable faults (legacy Pascal: no GP10x fault buffer) gets
+/// a channel without the fault-replay bits even in a fault-capable space, in the base and
+/// the subcontext copy, so a bad access is a fatal MMU fault instead of a silent stall (#2037).
+#[test]
+fn channel_without_serviced_replayable_faults_has_no_fault_replay_bits() {
+    let mut world = World::new();
+    world.engine.no_replayable_faults = true;
+    world.compute_group(TSG, SHARE);
+    world.engine.take();
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    let block = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap()
+        .instance
+        .address;
+    assert_eq!(world.engine.word(block, 0x200), Some(0xfdf6_4c00));
+    assert_eq!(
+        world.engine.word(block, 0x2a0 + 16 * 0x3f),
+        Some(0xfdf6_4c00)
     );
 }
 
@@ -1730,6 +1777,90 @@ fn channel_retains_installed_roots(sysmem: bool) {
         .recover_retired_channels(&mut world.engine, GPU);
     for root in [root_a, root_b] {
         assert!(!world.node.classes.root_in_use(0, GPU, root.address, sysmem));
+    }
+}
+
+/// `kchangrpapiSetLegacyMode` allocates the group's SYNC and ASYNC shares through `pRmApi->Alloc`, and the group stays
+/// in legacy mode whatever happens to the channel afterwards. A channel refused after that transition (here its
+/// subDeviceId) leaves the shares recorded under the group, so a retry takes the legacy branch and finds them, and a
+/// free of the group frees them in both tables.
+#[test]
+fn a_channel_refused_after_the_legacy_transition_leaves_the_shares_recorded() {
+    let mut world = World::new();
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                COPY_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0xb)
+            )
+            .0,
+        0
+    );
+    let mut refused = ChannelParams::workload(0, 0, 0).bytes();
+    put(&mut refused, 0x88, 2);
+    assert_eq!(
+        world
+            .alloc(COPY_TSG, CH0, channel::CLASS_CHANNEL, &refused)
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .is_none());
+    assert!(world.node.server.object(world.client, CH0).is_none());
+    let group = world
+        .node
+        .classes
+        .channels
+        .group(world.client, COPY_TSG)
+        .unwrap();
+    assert!(group.legacy && group.subcontexts == 3);
+    for share in group.legacy_shares {
+        assert!(world
+            .node
+            .classes
+            .channels
+            .share(world.client, share)
+            .is_some());
+        assert_eq!(
+            world
+                .node
+                .server
+                .object(world.client, share)
+                .map(|object| (object.parent, object.class)),
+            Some((COPY_TSG, channel::CLASS_SHARE))
+        );
+    }
+
+    // The retry finds the group legacy and its shares in place.
+    assert_eq!(
+        world
+            .channel(COPY_TSG, CH0, &ChannelParams::workload(0, 0, 0))
+            .0,
+        0
+    );
+    let retried = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap();
+    assert_eq!((retried.veid, retried.share), (0, group.legacy_shares[0]));
+
+    assert_eq!(world.free(COPY_TSG), 0);
+    for share in group.legacy_shares {
+        assert!(world
+            .node
+            .classes
+            .channels
+            .share(world.client, share)
+            .is_none());
+        assert!(world.node.server.object(world.client, share).is_none());
     }
 }
 
@@ -2194,6 +2325,375 @@ fn schedule_needs_bound_graphics_channels() {
     );
 }
 
+/// The 580 Vulkan driver names a context DMA (class 0x0002) at 0x50 into a system-memory page
+/// as its channels' `hObjectError`. Notifications go into the context DMA's window, not to the
+/// start of the page, where the driver never looks (a faulted Vulkan channel then waited forever
+/// instead of reporting VK_ERROR_DEVICE_LOST).
+#[test]
+fn a_context_dma_error_notifier_is_written_at_its_offset() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(world.notifier(world.client, PAGE, 0x1000), 0);
+    // NV_CONTEXT_DMA_ALLOCATION_PARAMS: flags +4, hMemory +8, offset +16, limit +24.
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[16..24].copy_from_slice(&0x50u64.to_le_bytes());
+    ctxdma[24..32].copy_from_slice(&0xfafu64.to_le_bytes());
+    let client = world.client;
+    assert_eq!(world.alloc_in(client, client, CTXDMA, 0x2, &ctxdma).0, 0);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, CTXDMA, SHARE))
+            .0,
+        0
+    );
+    let notifier = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH0)
+        .unwrap()
+        .notifier
+        .unwrap();
+    assert_eq!((notifier.base, notifier.size), (0x50, 0xfb0));
+    let (result, _) = world.control(CH0, channel::CMD_WORK_SUBMIT_TOKEN, &[0; 4]);
+    assert_eq!(result, 0);
+    // Record 1 of the window: info32 = token at 0x50 + 0x18, status at 0x50 + 0x1e.
+    assert_eq!(
+        world.os.stored[&(notifier.pages, 0x68)],
+        0x10u32.to_le_bytes()
+    );
+    assert_eq!(
+        world.os.stored[&(notifier.pages, 0x6e)],
+        0xffffu16.to_le_bytes()
+    );
+    assert!(!world.os.stored.contains_key(&(notifier.pages, 0x18)));
+}
+
+/// A context DMA's limit is inclusive also when it is 0 (`ctxdmaConstruct` covers `limit + 1`
+/// bytes): a one-byte window holds no record, so nothing is written past it. Freeing the memory
+/// frees the context DMA that depends on it and the channel that names that as its notifier, so
+/// no notification can land in memory that has been given back.
+#[test]
+fn a_context_dma_notifier_keeps_its_limit_and_dies_with_its_memory() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(world.notifier(world.client, PAGE, 0x1000), 0);
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[16..24].copy_from_slice(&0x50u64.to_le_bytes());
+    let client = world.client;
+    assert_eq!(world.alloc_in(client, client, CTXDMA, 0x2, &ctxdma).0, 0);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, CTXDMA, SHARE))
+            .0,
+        0
+    );
+    let notifier = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH0)
+        .unwrap()
+        .notifier
+        .unwrap();
+    assert_eq!((notifier.base, notifier.size), (0x50, 1));
+    let (result, _) = world.control(CH0, channel::CMD_WORK_SUBMIT_TOKEN, &[0; 4]);
+    assert_eq!(result, 0);
+    assert!(world.os.stored.is_empty(), "{:x?}", world.os.stored);
+    // A context DMA naming another context DMA depends on nothing: freeing that one leaves it.
+    const ALIAS: u32 = 0x5c00_000d;
+    put(&mut ctxdma, 8, CTXDMA);
+    assert_eq!(world.alloc_in(client, client, ALIAS, 0x2, &ctxdma).0, 0);
+    world.free(PAGE);
+    assert!(world.node.classes.find(client, CTXDMA).is_none());
+    assert!(world.node.classes.channels.channel(client, CH0).is_none());
+    assert!(world.node.classes.find(client, ALIAS).is_some());
+}
+
+/// USERD in video memory through a context DMA alias: the offset counts from the window's start,
+/// and the 512-byte slot USERD is cleared through has to lie in the window, also when the window
+/// starts inside a slot.
+#[test]
+fn video_userd_through_a_context_dma_lies_in_its_window() {
+    const CTX_WIN: u32 = 0x5c00_0078;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    world.compute_group(TSG, SHARE);
+    let client = world.client;
+    let Backing::Video { offset: base, .. } = world
+        .node
+        .classes
+        .memory
+        .find(client, USERD)
+        .unwrap()
+        .backing
+    else {
+        panic!("video memory");
+    };
+    let mut win = [0u8; 32];
+    put(&mut win, 8, USERD);
+    win[16..24].copy_from_slice(&0x1001u64.to_le_bytes());
+    win[24..32].copy_from_slice(&0x3ffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(client, client, CTX_WIN, 0x2, &win).0, 0);
+    let params = |userd_offset| ChannelParams {
+        userd: CTX_WIN,
+        userd_offset,
+        ..ChannelParams::workload(0, NOTIFIER, SHARE)
+    };
+    // Offset 0 is at 0x1001, inside the window, but its slot starts at 0x1000.
+    assert_eq!(
+        world.channel(TSG, CH0, &params(0)).0,
+        status::INVALID_ARGUMENT.0
+    );
+    // 0x200 past the window's end.
+    assert_eq!(
+        world.channel(TSG, CH0, &params(0x300)).0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(world.channel(TSG, CH0, &params(0x1ff)).0, 0);
+    let channel = world.node.classes.channels.channel(client, CH0).unwrap();
+    assert_eq!(channel.userd, base + 0x1200);
+}
+
+/// A copy of an unbound context DMA stays unbound: one created before its memory existed doesn't
+/// pick up the memory its handle names in the copy's client either.
+#[test]
+fn a_copy_of_an_unbound_context_dma_stays_unbound() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    let a = world.client;
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[24..32].copy_from_slice(&0xfffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(a, a, CTXDMA, 0x2, &ctxdma).0, 0);
+    assert_eq!(world.notifier(a, PAGE, 0x1000), 0);
+    assert_eq!(world.node.classes.context_dma_memory(a, CTXDMA), None);
+
+    let b = world.root(world.who.owner);
+    world.populate(b);
+    let who = world.who;
+    for (parent, handle) in [(DEVICE, PAGE), (b, CTXDMA)] {
+        let mut top = [0u8; 28];
+        put(&mut top, 0, b);
+        put(&mut top, 4, parent);
+        put(&mut top, 8, handle);
+        put(&mut top, 12, a);
+        put(&mut top, 16, handle);
+        let (rc, reply, _) = world.call(&who, escape::RM_DUP_OBJECT, true, &top, &[], &mut []);
+        assert_eq!((rc, word(&reply, 24)), (0, 0), "dup {handle:#x}");
+    }
+    assert_eq!(world.node.classes.context_dma_memory(b, CTXDMA), None);
+}
+
+/// An import batch (`NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECTS_FROM_FD`) that brings a context DMA
+/// before its memory binds the context DMA to that memory once the batch has it: a channel of the
+/// importing client gets its notifier through the context DMA.
+#[test]
+fn a_context_dma_imported_before_its_memory_binds_to_it() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    let a = world.client;
+    assert_eq!(world.notifier(a, PAGE, 0x1000), 0);
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[16..24].copy_from_slice(&0x40u64.to_le_bytes());
+    ctxdma[24..32].copy_from_slice(&0xfffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(a, a, CTXDMA, 0x2, &ctxdma).0, 0);
+    // Export the context DMA in slot 0 and its memory in slot 1.
+    let mut export = vec![0u8; 2128];
+    put(&mut export, 0, 7);
+    put(&mut export, 4, DEVICE);
+    export[8] = 4;
+    put(&mut export, 0x4c, CTXDMA);
+    put(&mut export, 0x50, PAGE);
+    export[0x84c] = 2;
+    assert_eq!(world.control(a, 0x0000_3d0b, &export).0, 0);
+
+    let b = world.root(world.who.owner);
+    world.populate(b);
+    let mut import = vec![0u8; 652];
+    put(&mut import, 0, 7);
+    put(&mut import, 4, DEVICE);
+    put(&mut import, 8, CTXDMA);
+    put(&mut import, 12, PAGE);
+    import[0x288] = 2;
+    world.client = b;
+    let (st, import) = world.control(b, 0x0000_3d0c, &import);
+    assert_eq!(st, 0);
+    assert!(import[0x208] != 0 && import[0x209] != 0);
+    assert_eq!(world.node.classes.context_dma_memory(b, CTXDMA), Some(PAGE));
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, CTXDMA, SHARE))
+            .0,
+        0
+    );
+    let notifier = world
+        .node
+        .classes
+        .channels
+        .channel(b, CH0)
+        .unwrap()
+        .notifier;
+    assert_eq!(notifier.map(|n| n.base), Some(0x40));
+}
+
+/// Freeing a memory object frees the context DMA naming it and, through it, every channel naming
+/// that context DMA as notifier. Channels allocated straight under the device each have a group the
+/// RM allocated for them outside the memory's subtree: every one of those groups goes too, not just
+/// the last channel's.
+#[test]
+fn a_memory_free_frees_the_rm_groups_of_every_channel_it_takes() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    let client = world.client;
+    assert_eq!(world.notifier(client, PAGE, 0x1000), 0);
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[24..32].copy_from_slice(&0xfffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(client, client, CTXDMA, 0x2, &ctxdma).0, 0);
+    let groups = |world: &World| world.node.classes.channels.groups.iter().flatten().count();
+    let before = groups(&world);
+    let mut rm_groups = [0u32; 2];
+    for (i, ch) in [CH0, CH1].into_iter().enumerate() {
+        let params = ChannelParams {
+            space: SPACE,
+            ..ChannelParams::workload(i as u64, CTXDMA, 0)
+        };
+        let (result, _) = world.channel(DEVICE, ch, &params);
+        assert_eq!(result, 0, "channel {ch:#x}");
+        let channel = world.node.classes.channels.channel(client, ch).unwrap();
+        assert!(channel.notifier.is_some());
+        assert_ne!(channel.rm_group, 0);
+        rm_groups[i] = channel.rm_group;
+    }
+    assert_ne!(rm_groups[0], rm_groups[1]);
+    assert_eq!(groups(&world), before + 2);
+    world.free(PAGE);
+    assert!(world.node.classes.channels.channel(client, CH0).is_none());
+    assert!(world.node.classes.channels.channel(client, CH1).is_none());
+    for group in rm_groups {
+        assert!(
+            world.node.classes.find(client, group).is_none(),
+            "group {group:#x}"
+        );
+    }
+    assert_eq!(groups(&world), before);
+    assert!(world.node.classes.find(client, CTXDMA).is_none());
+}
+
+/// A context DMA copied into another client (`NV_ESC_RM_DUP_OBJECT`) binds to the memory object its
+/// handle names there, a duplicate of the source's memory: a channel of that client naming the copy
+/// gets its notifier at the context DMA's offset, and freeing that memory takes the copy and the
+/// channel with it, leaving the source client alone.
+#[test]
+fn a_copied_context_dma_binds_to_the_memory_its_handle_names_in_the_copy_client() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    let a = world.client;
+    assert_eq!(world.notifier(a, PAGE, 0x1000), 0);
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[16..24].copy_from_slice(&0x50u64.to_le_bytes());
+    ctxdma[24..32].copy_from_slice(&0xfffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(a, a, CTXDMA, 0x2, &ctxdma).0, 0);
+
+    let b = world.root(world.who.owner);
+    world.populate(b);
+    let who = world.who;
+    let dup = |world: &mut World, parent: u32, handle: u32| {
+        let mut top = [0u8; 28];
+        put(&mut top, 0, b);
+        put(&mut top, 4, parent);
+        put(&mut top, 8, handle);
+        put(&mut top, 12, a);
+        put(&mut top, 16, handle);
+        let (rc, reply, _) = world.call(&who, escape::RM_DUP_OBJECT, true, &top, &[], &mut []);
+        assert_eq!((rc, word(&reply, 24)), (0, 0), "dup {handle:#x}");
+    };
+    dup(&mut world, DEVICE, PAGE);
+    dup(&mut world, b, CTXDMA);
+
+    world.client = b;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, CTXDMA, SHARE))
+            .0,
+        0
+    );
+    let notifier = world
+        .node
+        .classes
+        .channels
+        .channel(b, CH0)
+        .unwrap()
+        .notifier;
+    assert_eq!(
+        notifier.map(|n| (n.base, n.size)),
+        Some((0x50, 0x1000 - 0x50))
+    );
+    world.free(PAGE);
+    assert!(world.node.classes.find(b, CTXDMA).is_none());
+    assert!(world.node.classes.channels.channel(b, CH0).is_none());
+    assert!(world.node.classes.find(a, CTXDMA).is_some());
+    assert!(world.node.classes.memory.find(a, PAGE).is_some());
+}
+
+/// A context DMA is bound to the memory object it named when it was constructed. One created while
+/// its handle named nothing doesn't pick up a memory object later allocated under that handle:
+/// a channel naming it gets no notifier (its writes would land in an unrelated object), and
+/// freeing that object doesn't take the context DMA with it.
+#[test]
+fn a_context_dma_is_bound_to_the_memory_it_named_at_construction() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    world.compute_group(TSG, SHARE);
+    let client = world.client;
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[24..32].copy_from_slice(&0xfffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(client, client, CTXDMA, 0x2, &ctxdma).0, 0);
+    // Only now does PAGE become a memory object.
+    assert_eq!(world.notifier(client, PAGE, 0x1000), 0);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, CTXDMA, SHARE))
+            .0,
+        0
+    );
+    let channel = world.node.classes.channels.channel(client, CH0).unwrap();
+    assert_eq!(channel.notifier, None);
+    world.free(PAGE);
+    assert!(world.node.classes.find(client, CTXDMA).is_some());
+}
+
 #[test]
 fn work_submit_token_writes_the_notifier() {
     let mut world = World::new();
@@ -2255,7 +2755,9 @@ fn work_submit_token_writes_the_notifier() {
         },
         memory: MemoryInfo {
             handle: 9,
+            gpu: GPU,
             size: 0x18,
+            window: (0, 0x18),
             backing: Backing::System {
                 pages: 9,
                 contiguous: false,
@@ -2320,6 +2822,62 @@ fn work_submit_token_writes_the_notifier() {
             (0x14, 2, 4),
             (0x1e, 5, 2)
         ]
+    );
+}
+
+/// Scattered video memory stays refused as an error notifier also when a context DMA names a
+/// window past its end (which, in plain memory, only leaves the channel without a notifier), and
+/// so is video memory of another GPU or a window that is not 4-byte aligned.
+#[test]
+fn a_scattered_video_notifier_is_refused_whatever_its_window() {
+    type Lookup = Table<super::slab::DefaultAlloc>;
+    let resolver = |window: (u64, u64), scatter_id: u32| Fixed {
+        space: SpaceInfo {
+            handle: 7,
+            space: VaSpace::DEVICE_DEFAULT,
+            directory: Some(DIRECTORY),
+        },
+        memory: MemoryInfo {
+            handle: 9,
+            gpu: GPU,
+            size: 0x800,
+            window,
+            backing: Backing::Video {
+                offset: 0x7_eee0_0000,
+                bytes: 0x800,
+                page: 0x1000,
+                pte_kind: 0,
+                scatter_id,
+            },
+        },
+    };
+    for window in [(0, 0x800), (0x1000, 0x100)] {
+        assert_eq!(
+            Lookup::notifier(&resolver(window, 1), 1, GPU, 5),
+            Err(status::NOT_SUPPORTED),
+            "{window:x?}"
+        );
+    }
+    assert_eq!(
+        Lookup::notifier(&resolver((0x1000, 0x100), 0), 1, GPU, 5),
+        Ok(None)
+    );
+    let contiguous = Lookup::notifier(&resolver((0x50, 0x100), 0), 1, GPU, 5)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (contiguous.video, contiguous.size),
+        (Some(0x7_eee0_0050), 0x100)
+    );
+    // Video memory of another GPU, or an array that is not 4-byte aligned (its first and last
+    // words would be shared with bytes outside the window), is refused too.
+    assert_eq!(
+        Lookup::notifier(&resolver((0x50, 0x100), 0), 1, GPU + 0x100, 5),
+        Err(status::NOT_SUPPORTED)
+    );
+    assert_eq!(
+        Lookup::notifier(&resolver((0x52, 0x100), 0), 1, GPU, 5),
+        Err(status::NOT_SUPPORTED)
     );
 }
 
@@ -3511,11 +4069,13 @@ fn dma_map_read_only_decision() {
         lock: 1,
         pages: 1,
         writable: false,
+        gpu_cacheable: false,
     };
     let rw = Backing::UserPages {
         lock: 1,
         pages: 1,
         writable: true,
+        gpu_cacheable: false,
     };
     for flags in [0u32, 2, 3, 0x8_0000] {
         assert_eq!(
@@ -3554,6 +4114,13 @@ fn ga10x_dma_map_requires_local_video_and_uses_target_gpu_for_system_pages() {
     for arm in [system, user_pages] {
         assert!(arm.contains("nv_rs_rmapi_os_page_dma_batch(g.gpu_id,"));
     }
+    assert!(user_pages.contains("gpu_cacheable,"));
+    let rmapi = include_str!("../../kernel/rmapi_node.rs");
+    let lookup = fn_body(rmapi, "lookup_memory");
+    let (_, lookup_user) = lookup.split_once("Backing::UserPages {").unwrap();
+    let lookup_user = lookup_user.split_once("Backing::Video").unwrap().0;
+    assert!(lookup_user.contains("gpu_cacheable"));
+    assert!(lookup_user.contains("(false, pages, 0, !writable, gpu_cacheable)"));
 }
 
 #[test]
@@ -5978,7 +6545,9 @@ fn gv11b_sysmem_userd_fails_when_page_dma_is_unsupported() {
         },
         memory: MemoryInfo {
             handle: USERD,
+            gpu: GPU,
             size: 0x4000,
+            window: (0, 0x4000),
             backing: Backing::System {
                 pages: 7,
                 contiguous: false,
@@ -6098,10 +6667,12 @@ fn gv11b_sysmem_userd_context_dma_alias_retains_pages_until_channel_free() {
     assert_eq!(world.notifier(client, USERD, 0x4000), 0); // token 1
     assert_eq!(world.notifier(client, NOTIFIER, 0x1000), 0); // token 2
 
-    // Bind a ContextDma (class 0x2) alias pointing to USERD and pass the alias to the channel.
+    // Bind a ContextDma (class 0x2) alias covering all of USERD (offset 0, limit 0x3fff) and pass
+    // the alias to the channel.
     const CTX_DMA: u32 = 0x5c00_0077;
-    let mut ctx_params = [0u8; 16];
+    let mut ctx_params = [0u8; 32];
     put(&mut ctx_params, 8, USERD);
+    ctx_params[24..32].copy_from_slice(&0x3fffu64.to_le_bytes());
     assert_eq!(world.alloc(DEVICE, CTX_DMA, 0x2, &ctx_params).0, 0);
 
     world.compute_group(TSG, SHARE);
@@ -6122,6 +6693,74 @@ fn gv11b_sysmem_userd_context_dma_alias_retains_pages_until_channel_free() {
     let ch = world.node.classes.channels.channel(client, CH0).unwrap();
     assert_eq!(ch.userd_memory, USERD);
     assert_eq!(ch.userd, 0x8100_2000);
+
+    // An alias of a window of USERD (offset 0x1000, limit 0x1fff): the USERD offset counts from the
+    // window's start, and the record has to fit the window.
+    const CTX_WIN: u32 = 0x5c00_0078;
+    let mut win_params = [0u8; 32];
+    put(&mut win_params, 8, USERD);
+    win_params[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    win_params[24..32].copy_from_slice(&0x1fffu64.to_le_bytes());
+    assert_eq!(world.alloc(DEVICE, CTX_WIN, 0x2, &win_params).0, 0);
+    let in_window = |userd_offset| {
+        ChannelParams {
+            error: 0,
+            gpfifo: 0x1_0000_0000,
+            flags: 0,
+            share: SHARE,
+            space: 0,
+            userd: CTX_WIN,
+            userd_offset,
+        }
+        .bytes()
+    };
+    // 0x1f00 + 512 bytes passes the window's end (and would fit USERD itself).
+    assert_eq!(
+        world
+            .alloc(TSG, CH1, channel::CLASS_CHANNEL, &in_window(0x1f00))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(
+        world
+            .alloc(TSG, CH1, channel::CLASS_CHANNEL, &in_window(0x1200))
+            .0,
+        0
+    );
+    let ch = world.node.classes.channels.channel(client, CH1).unwrap();
+    assert_eq!(ch.userd_memory, USERD);
+    assert_eq!(ch.userd, 0x8100_2200);
+    assert_eq!(world.free(CH1), 0);
+    assert_eq!(world.free(CTX_WIN), 0);
+    // A window that starts inside a 512-byte slot: offset 0 lies in the window, but the slot
+    // USERD is cleared through (0x1000) starts before it, so the channel is refused.
+    put(&mut win_params, 8, USERD);
+    win_params[16..24].copy_from_slice(&0x1100u64.to_le_bytes());
+    assert_eq!(world.alloc(DEVICE, CTX_WIN, 0x2, &win_params).0, 0);
+    assert_eq!(
+        world
+            .alloc(TSG, CH1, channel::CLASS_CHANNEL, &in_window(0))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(
+        world
+            .alloc(TSG, CH1, channel::CLASS_CHANNEL, &in_window(0x100))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH1)
+            .unwrap()
+            .userd,
+        0x8100_1200
+    );
+    assert_eq!(world.free(CH1), 0);
+    assert_eq!(world.free(CTX_WIN), 0);
 
     // Freeing the underlying USERD object directly (while CTX_DMA and CH0 exist) must retain token 1.
     assert_eq!(world.free(USERD), 0);

@@ -58,5 +58,5 @@ The following operations require hands-on physical access and are **out of scope
 - **Remaining gaps:**
   - `check_atomic_modeset_vblank` checks the atomic CRTC disable ioctl and waits for its flip event before marking success; the later blob, framebuffer and GEM teardown ioctl results are ignored (teardown is attempted, not verified).
   - Output JSON does **not** label `virtual_display=1` vs real hardware (`run_desktop_drm_guest.py` runs with `virtual_display=1`).
-  - `check_modeset_ioctl` applies the virtual DP assumptions (`ctype=0`, `sigfmt=3`, `1920x1080` at index 0) only to the virtual device (GET_DEV_INFO succeeded and answered `gpu_id == 0`; an unknown GPU ID is never treated as virtual); a real GPU is checked against its first connected connector and its own non-zero mode 0, so a failure on a real panel is a real finding, not this gap.
+  - `check_modeset_ioctl` applies the virtual DP assumptions (`ctype=0`, `sigfmt=3`, `1920x1080` at index 0) only to the virtual device (GET_DEV_INFO succeeded and answered `gpu_id == 0`; an unknown GPU ID is never treated as virtual); a real GPU is checked against its first connected connector, its own non-zero mode 0, and a valid, distinct second mode (a panel exposing only one mode will fail that check).
   - DRM path does not enumerate all connectors by default or parse raw EDID blob properties.

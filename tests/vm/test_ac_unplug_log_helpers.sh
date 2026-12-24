@@ -15,6 +15,25 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 for f in B norm_bdf proc_hides_tasks unit_show cgroup_empty tasks_empty stop_confirmed load_verdict helpers_alive stop_units run_unit; do eval "$(sed -n "/^$f() {/,/^}/p" "$SRC")"; done
 eval "$(sed -n '/^SC() /p;/^unit_active() /p' "$SRC")"
 
+# Deterministic clock: starting 900 ms into a second must not lose those 900 ms.
+# No systemd or GPU is needed for this regression.
+(
+  for f in capture_deadline_ms capture_remaining_ms; do
+    eval "$(sed -n "/^$f() {/,/^}/p" "$SRC")"
+    declare -F "$f" >/dev/null || fail "missing $f"
+  done
+  date() { [ "$*" = '+%s%3N' ] || return 1; echo "$NOW_MS"; }
+  NOW_MS=1700000000900
+  end=$(capture_deadline_ms 6)
+  [ "$end" = 1700000006900 ] || fail "capture deadline rounded down"
+  NOW_MS=1700000006100
+  [ "$(capture_remaining_ms "$end")" = 800 ] || fail "late capture sample excluded"
+  NOW_MS=1700000006900
+  [ "$(capture_remaining_ms "$end")" = 0 ] || fail "deadline boundary"
+  NOW_MS=1700000006901
+  [ "$(capture_remaining_ms "$end")" = -1 ] || fail "expired capture accepted"
+) || fail "fractional capture deadline"
+
 # B passes output and the exit status through, even a nonzero one
 [ "$(B echo hi)" = hi ] || fail "B output"
 B sh -c 'exit 3' >/dev/null; [ $? -eq 3 ] || fail "B status"

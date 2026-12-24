@@ -134,12 +134,14 @@ pub mod kernel_client {
     /// The first and last handle of the reserved internal range.
     pub const FIRST: u32 = 0xc1e0_f000;
     pub const LAST: u32 = 0xc1e0_f0ff;
-    /// Golden context client (`ga10x_objects::GOLD_CLIENT`).
+    /// Golden context client (`ga10x_objects::GOLD`).
     pub const GOLDEN: u32 = 0xc1e0_f001;
     /// VRAM scrubber client.
     pub const SCRUB: u32 = 0xc1e0_f002;
     /// UVM kernel copy-engine channel client.
     pub const UVM: u32 = 0xc1e0_f003;
+    /// TU10x GR scrubber client (`ga10x_objects::GR_SCRUBBER`).
+    pub const GR_SCRUBBER: u32 = 0xc1e0_f004;
 
     /// Whether `handle` lies in the kernel-client handle range.
     pub const fn contains(handle: u32) -> bool {
@@ -491,7 +493,7 @@ impl Rpc {
     /// `(hClient, hParent, hObject, hClass)` for an alloc RPC, or `(hClient, hObject, cmd, 0)` for
     /// a control RPC, parameterized by `spec` and the GPU's [`Classes`].
     ///
-    /// Note: the root client alloc uses `hObject = h.client`, matching `ga10x_objects::golden_run`
+    /// Note: the root client alloc uses `hObject = h.client`, matching `ga10x_objects::internal_gr_channel`
     /// and `gsp_route` on both R580 and GMCAPI GSP-RM.
     pub const fn header_of(self, spec: &Spec, classes: Classes) -> (u32, u32, u32, u32) {
         let h = &spec.handles;
@@ -608,12 +610,15 @@ pub fn channel_request(out: &mut [u8], layout: &ChannelAlloc, ce: u32, spec: &Sp
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChannelMemory {
     pub chid: u32,
-    /// Internal channel group TSG id (encoded in `internalFlags` bits 24:8 when
-    /// `encode_internal_tsg_id` is true on GMCAPI 615/620/621).
+    /// Internal channel group TSG id (encoded in `internalFlags` bits 24:8 only when
+    /// `encode_internal_tsg_id` is true).
     pub tsg: u32,
-    /// Encode `INTERNAL_TSG_ID` / `INTERNAL_TSG_ID_VALID` in `internalFlags`: `true` for GMCAPI
-    /// 615/620/621 (`kernel_channel.c:2818-2829`), `false` for R580 (which has no
-    /// `INTERNAL_TSG_ID` field in `g_kernel_channel_nvoc.h:181-204`).
+    /// Encode `INTERNAL_TSG_ID` / `INTERNAL_TSG_ID_VALID` in `internalFlags`: `true` only when
+    /// CPU-RM owns authoritative per-runlist TSG ID allocation for every TSG on the GPU
+    /// (`kernel_channel.c:2818-2829`); `false` on R580 (no `INTERNAL_TSG_ID` field in
+    /// `g_kernel_channel_nvoc.h:181-204`) and whenever GSP-RM auto-assigns TSG IDs
+    /// (`kernel_channel.c:2814-2819` vGPU offload bypass and `ga10x_objects` / `ga10x_kchan`
+    /// auto-assigned TSGs).
     pub encode_internal_tsg_id: bool,
     /// Instance block (RAMFC at its start) in kernel-side VRAM.
     pub inst: u64,

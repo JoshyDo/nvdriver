@@ -127,6 +127,66 @@ mokutil --sb-state
 
 ## Step 4 — Build & Install
 
+### Read-only installation preflight
+
+Before building or replacing a working driver, run:
+
+```sh
+python3 tools/install_preflight.py
+```
+
+The JSON report distinguishes unreadable or missing prepared kernel files,
+a mismatched kernel release, module-version/signature settings, compiler
+availability, Secure Boot state, PCI device ownership and visible firmware
+files across the base, updates and target-release firmware roots, including
+the private nvdriver store. Explicit RUSTC overrides are checked as a single
+executable pathname, matching the build, without running the compiler. Malformed or duplicate reported boolean flags are unverified, with no raw assignment values disclosed. Disagreements between readable `.config` and `include/config/auto.conf` are also reported as unverified. The report distinguishes parsed, missing, inaccessible and undecodable configuration files. Source-only values are identified separately; an undecodable prepared configuration cannot confirm them. It performs no build, signing, GPU access or system modification.
+For a different prepared kernel tree, use `--kernel-release` and
+`--kernel-output`; otherwise the tool follows the build's environment
+overrides. Missing information is explicitly reported; this is advisory
+diagnostics, not an installation gate or proof of driver compatibility.
+The report does not explicitly collect hostnames, GPU UUIDs or absolute user
+paths. Kernel release strings (`running_kernel`, `target_kernel` and
+`kernel_build.configured_release`) are reported verbatim and may contain a
+hostname or other identifying build label. Review these fields and the rest
+of the report before sharing.
+
+#### Pop!\_OS / `linux-system76` graphics modes
+
+On systems managed by `system76-power`, **integrated** graphics mode can
+remove the NVIDIA dGPU from the PCI bus entirely. Before interpreting an empty
+`pci.nvidia_functions` list, check `pci.identification_complete` and any
+incomplete-enumeration warning: an unreadable PCI vendor can hide a device
+without producing a stock-ownership warning. If enumeration is complete, an
+empty list means there is no visible NVIDIA device to test, not that replacement
+is safe.
+
+Check the current graphics mode:
+
+```sh
+system76-power graphics
+```
+
+If it is `integrated`, switch to a mode that exposes the dGPU, such as
+`hybrid` or `compute`, and reboot only if the change succeeds:
+
+```sh
+sudo system76-power graphics hybrid && sudo reboot
+```
+
+Mode changes rebuild the initramfs and require a reboot; they are not a hot
+switch. After reboot, use `lspci -nnk` and rerun the preflight. In hybrid
+mode, if the stock driver owns the GPU, the expected warning is
+`Stock NVIDIA owns PCI functions; assess active desktop/workloads before replacement`.
+Do not replace an active driver without planning for loss of the desktop and
+a recovery path. PCI visibility alone does not establish driver compatibility.
+
+`/etc/modprobe.d/system76-power.conf` is generated and rewritten on graphics
+mode changes. Do not edit it or add your own stock NVIDIA options or
+blacklist lines there; let `system76-power` manage it. In integrated mode its
+`alias ... off` entries can make stock `modprobe nvidia*` requests resolve to
+`off`, which is easy to misread. These aliases do not apply to `nvidia_rs`.
+
 ### Option A: One-command install (recommended)
 
 ```sh
@@ -152,30 +212,6 @@ What `./install.sh` does automatically:
 | `LLVM=1` | `LLVM=1 make modules` | Required if your distro kernel (such as some Arch/CachyOS kernels) was built with Clang/LLVM. |
 
 Concurrent installs serialize their configuration writes through `/run/lock/nvdriver-policy.lock`; if an install was killed mid-way, remove that directory before the next run.
-
-#### Read-only installation preflight
-
-Before building or replacing a working driver, run:
-
-```sh
-python3 tools/install_preflight.py
-```
-
-The JSON report distinguishes unreadable or missing prepared kernel files,
-a mismatched kernel release, module-version/signature settings, compiler
-availability, Secure Boot state, PCI device ownership and visible firmware
-files across the base, updates and target-release firmware roots, including
-the private nvdriver store. Explicit RUSTC overrides are checked as a single
-executable pathname, matching the build, without running the compiler. Malformed or duplicate reported boolean flags are unverified, with no raw assignment values disclosed. Disagreements between readable `.config` and `include/config/auto.conf` are also reported as unverified. The report distinguishes parsed, missing, inaccessible and undecodable configuration files. Source-only values are identified separately; an undecodable prepared configuration cannot confirm them. It performs no build, signing, GPU access or system modification.
-For a different prepared kernel tree, use `--kernel-release` and
-`--kernel-output`; otherwise the tool follows the build's environment
-overrides. Missing information is explicitly reported; this is advisory
-diagnostics, not an installation gate or proof of driver compatibility.
-The report does not explicitly collect hostnames, GPU UUIDs or absolute user
-paths. Kernel release strings (`running_kernel`, `target_kernel` and
-`kernel_build.configured_release`) are reported verbatim and may contain a
-hostname or other identifying build label. Review these fields and the rest
-of the report before sharing.
 
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
 
@@ -352,6 +388,21 @@ When it does not own those nodes, `/sys/module/nvidia` does not exist unless pre
      --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 \
      --bdf 0=0000:01:00.0 -- nvidia-smi
    ```
+   When `nvidia_rs_modeset` is loaded, the launcher also stages `/dev/nvidia-modeset` from `/dev/nvidia-rs-modeset` (override with `--modeset-node PATH`); libcuda's Vulkan path opens `/dev/nvidia-modeset`, so a `vulkaninfo` run needs that node (`--dry-run` prints a note when the node is absent). The binds are taken when the namespace starts: restart the launcher after reloading `nvidia_rs_modeset` (or `nvidia_rs`), otherwise the node inside the namespace is stale. A `--allow-no-gpu` (control-node-only) run does not present the modeset node.
+
+### `cuInit` returns 999 (CUDA_ERROR_UNKNOWN) in a VFIO guest
+
+Stock `libcuda.so` probes `/sys/module/nvidia_uvm/initstate` during `cuInit`; when the access fails it
+asks `nvidia-modprobe -u` to load stock UVM, and if that cannot load (the usual VFIO guest with stock
+modules unloaded or masked) `cuInit` aborts with 999. When `nvidia_rs.ko` owns the major-195 nodes
+(through the standard registration or `compat_chardev_major=1`), it presents
+`/sys/module/nvidia_uvm` as a link to `/sys/module/nvidia_rs` so the probe sees `live` and uses the
+built-in UVM. This is on by default; load the module with `uvm_sysfs_compat=0` to turn the link off on
+a host where stock `nvidia_uvm` owns that name. Check with `cat /sys/module/nvidia_uvm/initstate`
+(prints `live`). The `/dev/nvidia-uvm` node must also reach nvdriver's UVM misc device
+(`/dev/nvidia-rs-uvm`, `tools/bind_dev_nodes.sh` / `tools/vm/run_vfio_guest.py` bind it). A stale
+stock `240:0` node left from a previous stock module load makes `cuInit` fail with 999 again even
+with the sysfs link present; replace it with the bind mount or symlink to `/dev/nvidia-rs-uvm`.
 
 ### NVIDIA CDI refresh requires PyYAML
 
@@ -376,13 +427,51 @@ Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_M
   sudo python3 tools/extract_gv100_firmware.py --family all
   sudo cp -r target/firmware/nvidia-rs /lib/firmware/
   ```
+  Run both commands again after an update that adds records to a pack. `install.sh` extracts only the packs that are missing, so it keeps an older file. `gp100.fw` has 24 records; the older one had 10 and no graphics firmware.
 - **GSP-RM cards (Turing / Ampere / Ada / Hopper / Blackwell):** Ensure `/lib/firmware/nvidia/<version>/gsp_tu10x.bin` or `gsp_ga10x.bin` is installed (provided by your distro's `linux-firmware` or NVIDIA driver package).
 
 ### GP104 recovery after a Devinit DMA timeout
 
-If a Tesla P4 or GTX 1070 logs `Devinit DMA retained`, close its clients and unbind it from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. Cleanup checks for disabled bus mastering and drained PCIe transactions while the function is unbound.
+If a Tesla P4, GTX 1070, Quadro P400, or a board admitted by `pascal_cold_post_unverified` logs `Devinit DMA retained`, close its clients and unbind its PCI function from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. For a connected function, cleanup checks for disabled bus mastering and drained PCIe transactions while it is unbound; physical disconnect also allows the retained owner to be released.
 
-Binding the function to `nvidia_rs` retries the drain during PCI probe. The probe returns `EAGAIN` while the old owner finishes cleanup. Once the kernel logs `Devinit DMA cleanup complete; BAR0 released`, bind again. If the device remains connected and the drain keeps failing, arrange a maintenance power cycle. The driver can also release the buffers when PCI reports a physical disconnect.
+Binding the connected function to `nvidia_rs` retries the drain during PCI probe. The probe returns `EAGAIN` while the old owner finishes cleanup. Once the kernel logs `Devinit DMA cleanup complete; BAR0 released`, bind again; this line can also follow physical disconnect, when there is no function to bind. If the device remains connected and the drain keeps failing, arrange a maintenance power cycle.
+
+### `nvidia_rs` stays in use after `GSP-RM not confirmed stopped`
+
+When a teardown cannot prove that GSP-RM stopped, the driver keeps the memory the firmware may still write, logs `quarantined DMA context retaining N allocations`, and refuses to use the GPU again. The kept memory pins the module, so `rmmod nvidia_rs` says it is in use although nothing is. The driver can reset the GPU with a function-level reset (FLR) and then free the memory. It never does that by itself. **Do not do this on a machine whose rules forbid GPU resets, such as geodd03 (AGENTS.md section 2).**
+
+First unload the display modules and unbind the GPU and the other functions of the card (audio, and on some cards USB and USB-C: `0000:01:00.1` to `.3`). The reset is only for function 0, but nobody has tested it with their drivers active, and the driver does not check this. As root, with nothing using the GPU:
+
+```sh
+sudo rmmod nvidia_rs_drm nvidia_rs_modeset   # if loaded
+for f in /sys/bus/pci/devices/0000:01:00.[0-7]; do [ -e "$f/driver" ] && basename "$f" | sudo tee "$f/driver/unbind"; done
+ls -d /sys/bus/pci/devices/0000:01:00.*/driver   # must find nothing; otherwise stop here
+```
+
+Then reset the GPU, which frees the memory, and unload the module:
+
+```sh
+echo 0000:01:00.0 | sudo tee /sys/bus/pci/drivers/nvidia_rs/release_retained
+sudo rmmod nvidia_rs
+```
+
+Afterwards, `echo 0000:01:00.1 | sudo tee /sys/bus/pci/drivers_probe` binds a function again.
+
+Then load the module again; until it is reloaded it keeps refusing this GPU. When the write fails, nothing is freed. The kernel log has the error, and the GPU state before and after the reset if there was one:
+
+| Error | Meaning |
+|---|---|
+| `EBUSY` | The GPU still has a driver, virtual functions that are enabled or being removed, or another PCI operation is under way (try again). Not reset. |
+| `ENOENT` | Nothing that this switch can free is kept for this GPU. Something else holds the module, for example a buffer whose PCI lease could not be released (`PCIe DMA quiesce failed, keeping PCI lease` in the kernel log), which this switch neither resets nor frees. Not reset. |
+| `EOPNOTSUPP` | No FLR, a GPU from before Turing or from Hopper on, or a GPU in D3hot that loses its config space on the way out. Not reset. |
+| `ENODEV` | No PCI device with this address, or its registers read all ones (before or after the reset). |
+| `EIO` | Config space does not answer (before or after the reset), or WPR2 or the GSP core say after the reset that the firmware may still run. |
+| `ENOTTY` | The GPU did not come back from the FLR. |
+| `ETIMEDOUT` | After the reset a PCIe transaction stayed pending, the GSP falcon did not halt, or the GPU's own boot did not finish. |
+| `ENOSPC` | The GPU was reset, but the driver has no room to record that for the display buffers (more than 32 GPUs). |
+| others, such as `ENOMEM` | The GPU could not be woken, enabled or mapped, or the IOMMU refused the reset. |
+
+A second write tries again, with another reset if the first got that far. If it keeps failing, only a reboot helps. If a teardown worker gives up more memory later, the module is in use again: write once more, which resets the GPU once more. A clear WPR2 after the reset proves the reset only if WPR2 was set before it; otherwise it is a consistency check (`docs/STOCK_DIVERGENCES.md`, SD-49).
 
 ### Testing Safely Without Risking Your Host Desktop (VFIO VM)
 

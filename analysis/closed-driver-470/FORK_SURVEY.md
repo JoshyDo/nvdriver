@@ -1,16 +1,19 @@
 # Complementary work in other forks
 
-Date: 2026-12-11 census; rechecked against upstream on 2026-12-16
+Date: 2026-12-11 census; rechecked against upstream on 2026-12-17
 Scope: all **1,010** forks of `nvdriver/nvdriver` (GitHub API, `repos/*/forks`,
 pages 1..11) and their **2,524** branches, plus every upstream PR and issue.
 
 ## The short version
 
-**No other Kepler runtime implementation was found in the surveyed forks.**
-In the 2026-12-11 census, the only branches naming Kepler, `GK10x`, Fermi or
+**No landed upstream Kepler admission or runtime path exists.**  In the dated
+2026-12-11 census, no other complete Kepler runtime implementation was found
+in the surveyed forks: the only branches naming Kepler, `GK10x`, Fermi or
 `GF10x` were this repository's own (`superbudvar/nvdriver`:
 `feature/kepler-470-oracle`, `docs/kepler-470-oracle`,
-`feature/kepler-analysis-notes`).
+`feature/kepler-analysis-notes`).  Current open upstream PR #659 contains
+partial, unmerged GK208M-specific work; it is an implementation reference, not
+landed support.
 
 What *does* exist is a lot of **pre-Maxwell and pre-GSP bring-up work on the
 generation immediately above Kepler**, and one independent Kepler REA that
@@ -18,26 +21,33 @@ cross-checks this repository's findings.  Both are directly reusable.  New
 issue #1716 adds a hardware-specific Tesla K80/GK210 request, but no
 implementation or runtime-support claim.
 
-### 2026-12-16 upstream recheck
+### 2026-12-17 upstream recheck
 
-PR #1608 was merged as `d2ecb399d1739a434004a1e55a8fd9b8edc3b58b`.
+PR #1608 was merged as `d2ecb399d1739a434004a1e55a8fd9b8edc3b58b`, and
+PR #1719 was merged as `d4ef35097b564f43fe910bef0520f979ee56fde8`.
 Upstream `master` is now
-`0bf821c51afb6caa73da684f3cc36c3e2c269554`, 66 commits after the
-`ac1dd0bb` snapshot above.  The relevant additions are metadata, tests, and
-Maxwell/Pascal work: #1668 adds a Maxwell MMU-v1 index-bit geometry and
-PDE/PTE encoder fixture; #1636 adds the stock-parity `GR_GET_CAPS` control
-for Maxwell/Pascal; #1732 adds live PCI-device/BAR0 plumbing for legacy
-Pascal/Maxwell; #1686 records a GP104 field report; and #1634 updates the
-README to identify the current Maxwell CUDA series
-(#1337/#1493/#1623/#1633).  None adds Kepler admission,
-a Kepler HAL, or a Kepler runtime path.
+`87e819b49c762e90ddd1fc5c3b2c140c7fa489cb`, 151 commits after the
+`ac1dd0bb` snapshot above and 34 commits after `03826fc6`. Four of the 22
+commits since `9dae9383` add legacy precedents: #1521 exposes stock
+`Model`/`Video BIOS` and `BIOS_GET_INFO_V2` on the native Maxwell/Pascal/GV100
+path; #1679 adds P106-090 VBIOS power-limit, SKU/brand, and thermal telemetry;
+#1787 adds GP106 live memory-clock readback; and #1791 adds GM200 BLCG/SLCG
+tables and a stock oracle, test-only. #1773 is the documentation merge. The
+remaining 17 commits cover ARM64/Blackwell behavior, desktop/VM/CI/tooling,
+and contributor policy; the eight commits after `297b1eea` are #1835 (GB20
+sysmem-cache eviction), #1840 (VM tree identity), #1841/#1843/#1844/#1845
+(CI and PR tooling), and #1846/#1847 (contributor policy). None adds Kepler
+admission, a Kepler HAL, or a Kepler runtime path.
 
 The independent #972 Kepler branch remains open and conflicting with current
 `master`; it is still an implementation reference rather than landed work.
-The new #1716 K80/GK210 request supplies hardware and a validation lead, not
-an implementation.  Separately, upstream PR #648 (Fermi GF106) was closed
-unmerged because Fermi is outside the 580.x parity scope.  **No pre-Maxwell
-runtime generation has landed upstream.**
+Open PR #659 likewise contains partial, unmerged GK208M-specific work: product
+recognition, graphics classes, component VRAM sizing, and offline gates.  It
+is not an upstream admission or runtime path.  The #1716 K80/GK210 request
+supplies hardware and a validation lead, not an implementation.  Separately,
+upstream PR #648 (Fermi GF106) was closed unmerged because Fermi is outside
+the 580.x parity scope.  **No pre-Maxwell runtime generation has landed
+upstream.**
 
 ### 2026-12-14 recheck
 

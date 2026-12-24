@@ -1,6 +1,6 @@
 //! Actual GV100 selected FIFO initialization leaves. Executing these leaves
 //! alone does not establish completion of the enclosing engine-state graph.
-use crate::gpu::registers::RegisterIo;
+use crate::gpu::{bar0_poll::is_pri_fault_word, legacy_hal::chip::ChipId, registers::RegisterIo};
 use nv_rs_abi::NvStatus;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +99,79 @@ pub fn initialize_pbdma_interrupts(io: &mut impl RegisterIo, count: u8) -> Resul
         io.write32(base + 0x14c, u32::MAX)?;
     }
     Ok(())
+}
+/// `NV_PFIFO_CFG0`: bits 7:0 are the chip's PBDMA count (`fifo_cfg0_num_pbdma_v`).
+pub const PBDMA_COUNT_REG: u32 = 0x2004;
+
+/// Most PBDMAs [`clear_pending_pbdma_interrupts`] visits. `mmu::engine_discovery`
+/// refuses a PBDMA count above 16 (`Error::PbdmaCount`); GV100's 14 is within it.
+pub const MAX_PBDMAS: u32 = 16;
+
+/// PBDMA count of a chip for which stock doesn't read [`PBDMA_COUNT_REG`]: `KernelFifo+0x288` is
+/// `_nv040334rm`, the constant 2, on GM107 and GM108 [D].
+pub const fn fixed_pbdma_count(chip: ChipId) -> Option<u32> {
+    match chip {
+        ChipId::Gm107 | ChipId::Gm108 => Some(2),
+        _ => None,
+    }
+}
+
+/// A register read returned the bus-loss word `0xffff_ffff`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BusLost;
+
+/// W1C-clears the pending interrupt bits of the PBDMAs that exist: `INTR_0` (`0x40108`) and
+/// `INTR_1` (`0x40148`), stride `0x2000`. Returns the number of PBDMAs visited, or `BusLost`
+/// when a read returns `0xffff_ffff` (nothing after that read is accessed).
+///
+/// The count is `fixed_count` ([`fixed_pbdma_count`]) or `NV_PFIFO_CFG0` (`0x2004`) bits 7:0, as
+/// stock's `KernelFifo+0x288` bound (`_nv040335rm` reads the register; `_nv028346rm` and
+/// `_nv027909rm` compare the index with the count and only log above it) [D]. A count word that is a PRI error is not a count - its low byte is part of the error code - and a
+/// count of 0 names no PBDMA: either way no PBDMA register is addressed, which is what
+/// stock's bound does with a count of 0.
+///
+/// An `INTR_0` that reads as a PRI error ends the walk without a write, and an `INTR_1`
+/// that reads as a PRI error is not written back [O]: on a GTX 750 Ti (GM107), PBDMAs 2-13
+/// read `0xbad00100` and stock writes only PBDMAs 0 and 1.
+///
+/// `rd32` and `wr32` access `io`, so callers whose reads borrow it shared and whose writes
+/// borrow it exclusively can both use the walk.
+pub fn clear_pending_pbdma_interrupts<T: ?Sized>(
+    io: &mut T,
+    fixed_count: Option<u32>,
+    rd32: impl Fn(&T, u32) -> u32,
+    wr32: impl Fn(&mut T, u32, u32),
+) -> Result<u32, BusLost> {
+    let read = |io: &T, offset| match rd32(io, offset) {
+        u32::MAX => Err(BusLost),
+        word => Ok(word),
+    };
+    let config = match fixed_count {
+        Some(count) => count,
+        None => read(io, PBDMA_COUNT_REG)?,
+    };
+    // Stock masks the count word with 0xff; the low byte of a PRI error is part of the
+    // error code, not a count (stock divergence SD-80).
+    let count = if is_pri_fault_word(config) {
+        0
+    } else {
+        (config & 0xff).min(MAX_PBDMAS)
+    };
+    for index in 0..count {
+        let base = 0x40000 + index * 0x2000;
+        let intr_0 = read(io, base + 0x108)?;
+        if is_pri_fault_word(intr_0) {
+            return Ok(index);
+        }
+        if intr_0 != 0 {
+            wr32(io, base + 0x108, intr_0);
+        }
+        let intr_1 = read(io, base + 0x148)?;
+        if intr_1 != 0 && !is_pri_fault_word(intr_1) {
+            wr32(io, base + 0x148, intr_1);
+        }
+    }
+    Ok(count)
 }
 /// Selected028308 tail +640/508/518/500/510. The last two are actual no-op
 /// bodies; 027667 deliberately overwrites027665's timeout values, as original.
@@ -325,6 +398,213 @@ mod tests {
             }
         }
         assert_eq!(capacity(u32::MAX, None), Err(NvStatus(0x1f)));
+    }
+    /// Register file of a chip whose `0x2004` names `present` PBDMAs: their interrupt
+    /// words hold `pending`, and PBDMAs at or above the count read as the PRI error a
+    /// GTX 750 Ti returns for PBDMAs 2-13.
+    struct Pbdmas {
+        config: u32,
+        pending: u32,
+        intr_1: Option<u32>,
+        lost_at: Option<usize>,
+        reads: Vec<u32>,
+        writes: Vec<(u32, u32)>,
+    }
+    impl Pbdmas {
+        fn new(present: u32, pending: u32) -> Self {
+            Self {
+                config: present,
+                pending,
+                intr_1: None,
+                lost_at: None,
+                reads: Vec::new(),
+                writes: Vec::new(),
+            }
+        }
+        fn run(&mut self) -> Result<u32, BusLost> {
+            let cell = RefCell::new(&mut *self);
+            clear_pending_pbdma_interrupts(
+                &mut (),
+                None,
+                |_, offset| {
+                    let mut regs = cell.borrow_mut();
+                    regs.reads.push(offset);
+                    if regs.lost_at == Some(regs.reads.len() - 1) {
+                        return u32::MAX;
+                    }
+                    if offset == PBDMA_COUNT_REG {
+                        regs.config
+                    } else if offset & 0x1fff == 0x148 {
+                        regs.intr_1.unwrap_or(regs.pending)
+                    } else if (offset - 0x40000) / 0x2000 >= (regs.config & 0xff) {
+                        0xbad0_0100
+                    } else {
+                        regs.pending
+                    }
+                },
+                |_, offset, value| cell.borrow_mut().writes.push((offset, value)),
+            )
+        }
+    }
+
+    #[test]
+    fn pending_pbdma_clear_addresses_only_the_pbdmas_stock_addresses() {
+        let mut rows = 0;
+        for &(op, count, index, ops) in PBDMA_ACCESS_CASES {
+            let intr_0 = 0x40108 + index * 0x2000;
+            let mut regs = Pbdmas::new(count, 0x0100_0000);
+            assert_eq!(regs.run(), Ok(count.min(MAX_PBDMAS)));
+            match op {
+                0 => {
+                    let stock = ops.iter().any(|&(kind, reg, _)| kind == 1 && reg == intr_0);
+                    let ours = regs.writes.iter().any(|&(reg, _)| reg == intr_0);
+                    assert_eq!(ours, stock, "write: count {count} index {index}");
+                }
+                1 => {
+                    let stock = ops.iter().any(|&(kind, reg, _)| kind == 0 && reg == intr_0);
+                    let ours = regs.reads.contains(&intr_0);
+                    assert_eq!(ours, stock, "read: count {count} index {index}");
+                }
+                _ => panic!("unknown accessor case"),
+            }
+            rows += 1;
+        }
+        assert_eq!(rows, 70);
+    }
+
+    #[test]
+    fn gtx_750_ti_pbdma_words_clear_only_pbdma_0_and_1() {
+        // Archived nvidia_rs trace: PBDMA 0 INTR_0 = 0x01000000, PBDMA 1 = 0, PBDMAs 2-13
+        // = 0xbad00100, which the fixed 14-unit loop wrote back 24 times per call.
+        let reads = RefCell::new(Vec::new());
+        let writes = RefCell::new(Vec::new());
+        let result = clear_pending_pbdma_interrupts(
+            &mut (),
+            None,
+            |_, offset| {
+                reads.borrow_mut().push(offset);
+                match offset {
+                    PBDMA_COUNT_REG => 2,
+                    0x40108 => 0x0100_0000,
+                    0x44000.. => 0xbad0_0100,
+                    _ => 0,
+                }
+            },
+            |_, offset, value| writes.borrow_mut().push((offset, value)),
+        );
+        assert_eq!(result, Ok(2));
+        assert_eq!(
+            *reads.borrow(),
+            [0x2004, 0x40108, 0x40148, 0x42108, 0x42148]
+        );
+        assert_eq!(*writes.borrow(), [(0x40108, 0x0100_0000)]);
+    }
+
+    #[test]
+    fn a_pri_error_intr_0_ends_the_walk_without_a_write() {
+        let mut regs = Pbdmas::new(14, 0x40);
+        regs.intr_1 = Some(0);
+        // PBDMA 1's INTR_0 reads as a PRI error: PBDMA 0 is cleared, nothing is read after.
+        let result = {
+            let cell = RefCell::new(&mut regs);
+            clear_pending_pbdma_interrupts(
+                &mut (),
+                None,
+                |_, offset| {
+                    let mut regs = cell.borrow_mut();
+                    regs.reads.push(offset);
+                    match offset {
+                        PBDMA_COUNT_REG => 14,
+                        0x42108 => 0xbad0_0100,
+                        _ if offset & 0x1fff == 0x148 => 0,
+                        _ => 0x40,
+                    }
+                },
+                |_, offset, value| cell.borrow_mut().writes.push((offset, value)),
+            )
+        };
+        assert_eq!(result, Ok(1));
+        assert_eq!(regs.reads, [0x2004, 0x40108, 0x40148, 0x42108]);
+        assert_eq!(regs.writes, [(0x40108, 0x40)]);
+    }
+
+    #[test]
+    fn gv100_pbdma_clear_is_the_fourteen_unit_walk() {
+        let mut regs = Pbdmas::new(14, 0x20);
+        assert_eq!(regs.run(), Ok(14));
+        let expected: Vec<(u32, u32)> = (0..14)
+            .flat_map(|p| [(0x40108 + p * 0x2000, 0x20), (0x40148 + p * 0x2000, 0x20)])
+            .collect();
+        assert_eq!(regs.writes, expected);
+        assert_eq!(regs.reads.len(), 29);
+    }
+
+    #[test]
+    fn pri_error_intr_1_is_not_written_back() {
+        let mut regs = Pbdmas::new(2, 0x40);
+        regs.intr_1 = Some(0xbadf_1100);
+        assert_eq!(regs.run(), Ok(2));
+        assert_eq!(regs.writes, [(0x40108, 0x40), (0x42108, 0x40)]);
+    }
+
+    #[test]
+    fn a_pri_error_or_zero_count_addresses_no_pbdma() {
+        for config in [0, 0xbadf_1100, 0xbadf_ffff] {
+            let mut regs = Pbdmas::new(0, 0x40);
+            regs.config = config;
+            assert_eq!(regs.run(), Ok(0), "config {config:#010x}");
+            assert_eq!(regs.reads, [PBDMA_COUNT_REG], "config {config:#010x}");
+            assert!(regs.writes.is_empty(), "config {config:#010x}");
+        }
+    }
+
+    #[test]
+    fn a_chip_with_a_fixed_count_does_not_read_the_count_register() {
+        assert_eq!(fixed_pbdma_count(ChipId::Gm107), Some(2));
+        assert_eq!(fixed_pbdma_count(ChipId::Gm108), Some(2));
+        assert_eq!(fixed_pbdma_count(ChipId::Gm200), None);
+        assert_eq!(fixed_pbdma_count(ChipId::Gp102), None);
+        let reads = RefCell::new(Vec::new());
+        let result = clear_pending_pbdma_interrupts(
+            &mut (),
+            fixed_pbdma_count(ChipId::Gm107),
+            |_, offset| {
+                reads.borrow_mut().push(offset);
+                0
+            },
+            |_, _, _| {},
+        );
+        assert_eq!(result, Ok(2));
+        assert_eq!(reads.into_inner(), [0x40108, 0x40148, 0x42108, 0x42148]);
+    }
+
+    #[test]
+    fn a_count_above_the_pbdma_window_is_capped() {
+        let mut regs = Pbdmas::new(32, 0x1);
+        assert_eq!(regs.run(), Ok(MAX_PBDMAS));
+    }
+
+    #[test]
+    fn bus_loss_on_the_count_read_accesses_no_pbdma() {
+        let mut regs = Pbdmas::new(2, 0x40);
+        regs.lost_at = Some(0);
+        assert_eq!(regs.run(), Err(BusLost));
+        assert_eq!(regs.reads, [PBDMA_COUNT_REG]);
+        assert!(regs.writes.is_empty());
+    }
+
+    #[test]
+    fn bus_loss_stops_the_walk_at_the_failed_read() {
+        for lost in 0..5 {
+            let mut regs = Pbdmas::new(2, 0x40);
+            regs.lost_at = Some(lost);
+            assert_eq!(regs.run(), Err(BusLost));
+            assert_eq!(regs.reads.len(), lost + 1);
+            assert!(regs
+                .writes
+                .iter()
+                .all(|&(reg, _)| regs.reads[..lost].contains(&reg)));
+        }
     }
     #[test]
     fn every_failed_register_access_stops_without_following_writes() {

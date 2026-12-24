@@ -56,3 +56,7 @@ class FrequencyRangeTests(unittest.TestCase):
             subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-x', 'c', '-', '-o', str(probe)],
                            input=MOCK + c[start:end] + TEST, text=True, check=True)
             subprocess.run([probe], cwd=tmp, check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

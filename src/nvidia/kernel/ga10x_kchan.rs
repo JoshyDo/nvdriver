@@ -3,7 +3,7 @@
 //! Blackwell (`DriverProfile` + `ga10x_objects` + `ga10x_mem`).
 //!
 //! Sequence matches stock `ceutilsConstruct_IMPL` (`ce_utils.c:248-404`): copy engine selection,
-//! kernel ChID/TSG id reservation, instance block / USERD / method buffer / notifier / channel
+//! kernel ChID reservation, instance block / USERD / method buffer / notifier / channel
 //! buffer allocation, internal client/device/subdevice/VA space + server PDEs, page-table
 //! mapping + TLB invalidate, channel alloc (`_memUtilsAllocateChannel`, `mem_utils_gm107.c:
 //! 1086-1234`, with optional sysmem USERD -> VRAM USERD fallback), optional extra child object
@@ -24,24 +24,27 @@ use nv_rs_core::gpu::gsp_gmc::rm_layout::ChannelAlloc;
 use nv_rs_core::gpu::kchan::{self, Build, ChannelMemory, Classes, PageRuns, Rpc, Spec, Step};
 
 unsafe extern "C" {
-    fn nv_rs_rmapi_os_alloc_pages(
+    pub(crate) fn nv_rs_rmapi_os_alloc_pages(
         count: u64,
         page: u64,
         contiguous: bool,
         cache: u32,
         token: *mut u64,
     ) -> u32;
-    fn nv_rs_rmapi_os_free_pages(token: u64);
-    fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32;
-    fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
-    fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
+    pub(crate) fn nv_rs_rmapi_os_free_pages(token: u64);
+    pub(crate) fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32;
+    pub(crate) fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
+    pub(crate) fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
+    pub(crate) fn nv_rs_rmapi_os_mem_pin_atomic(gpu_id: u32, token: u64, offset: u64, length: u64) -> u32;
+    pub(crate) fn nv_rs_rmapi_os_mem_unpin_atomic(token: u64);
+    pub(crate) fn nv_rs_rmapi_os_abandon_pages(token: u64);
     fn nv_rs_os_tgid() -> u32;
 }
 
 /// `NV_ERR_INSUFFICIENT_RESOURCES`: no copy engine qualifies (`ceutilsGetFirstCe_IMPL`,
 /// `ce_utils.c:85-88`).
 pub(crate) const ST_INSUFFICIENT_RESOURCES: u32 = 0x1a;
-/// `NV_ERR_NO_FREE_FIFOS`: no kernel ChID or TSG id left.
+/// `NV_ERR_NO_FREE_FIFOS`: no kernel ChID left.
 const ST_NO_FREE_FIFOS: u32 = 0x4f;
 
 /// One kernel copy-engine channel owned by `Ga10xGpu`. Valid all-zero (nothing allocated,
@@ -61,7 +64,7 @@ pub(crate) struct KernelCeChannel {
     /// Kernel ChID (0 = none; ChID 0 is GSP-RM's) and instance block PA in kernel-side VRAM.
     pub chid: u32,
     pub inst: u64,
-    /// Internal channel group TSG id (0 = none).
+    /// Internal channel group TSG id (0 = GSP-RM auto-assigned).
     pub tsg: u32,
     /// Work-submit token (`(gb20x << 30) | (runlist << 16) | chid`) written into the notifier.
     pub token: u32,
@@ -133,6 +136,32 @@ impl KernelCeChannel {
         self.pb_token = 0;
         self.pb_cpu = ptr::null_mut();
         self.pb_bytes = 0;
+    }
+
+    /// Hands the channel buffer pages to the RM API node's abandoned allocations when the GPU is retired without
+    /// GSP-RM's stop confirmed (`Ga10xGpu::abandon_dma`, with the GSP-RM and `SysPool` memory): they leave the registry
+    /// still allocated and DMA-mapped, and are never freed or unmapped while the GPU may still write them
+    /// (`nv_rs_rmapi_abandon_pages_locked`). The coherence pin goes first; nothing maps them again.
+    pub(crate) fn abandon_pages(&mut self) {
+        if self.pb_token != 0 {
+            unsafe {
+                nv_rs_rmapi_os_mem_unpin_atomic(self.pb_token);
+                nv_rs_rmapi_os_abandon_pages(self.pb_token);
+            }
+            self.pb_forget();
+        }
+    }
+
+    /// Frees channel buffer pages kept until GSP-RM stopped: a channel held at teardown
+    /// ([`hold_until_gsp_stop`]), or one whose client free [`release`] could not confirm. Only once
+    /// `gsp.fini()` confirmed GSP-RM and the falcons stopped (`dma_closed`): nothing can reach the
+    /// pages any more. They are OS pages, not `SysPool` memory, so `SysPool::close` does not cover
+    /// them.
+    pub(crate) fn free_pages_after_gsp_stop(&mut self) {
+        if self.pb_token != 0 {
+            unsafe { nv_rs_rmapi_os_free_pages(self.pb_token) };
+            self.pb_forget();
+        }
     }
 }
 
@@ -306,16 +335,18 @@ fn build_inner(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     }
 
     token(g, cfg)?;
-    let pci = g.pci;
-    let s = ch(g, cfg);
-    ga10x_gsp::note(
-        pci,
-        cfg.notes.built,
-        u64::from(s.chid),
-        u64::from(s.tsg),
-        u64::from(s.token),
-        s.vas_root,
-    );
+    if crate::gsp_route::route_trace() {
+        let pci = g.pci;
+        let s = ch(g, cfg);
+        ga10x_gsp::note(
+            pci,
+            cfg.notes.built,
+            u64::from(s.chid),
+            u64::from(s.tsg),
+            u64::from(s.token),
+            s.vas_root,
+        );
+    }
     Ok(())
 }
 
@@ -331,13 +362,22 @@ fn channel(
     classes: Classes,
     pb: &mut [u8],
 ) -> Result<(), Fail> {
-    let encode_internal_tsg_id = g.gmc();
+    // Do NOT force `INTERNAL_TSG_ID_VALID` on GMCAPI/620: user `0xa06c` TSGs
+    // (`ga10x_objects::tsg_alloc`), standalone user channels (`ga10x_objects::channel_alloc`),
+    // golden context and GR scrubber (`internal_gr_channel`), and CE scrubber (`ga10x_scrub`)
+    // all leave `TSG_ID_VALID` /
+    // `INTERNAL_TSG_ID_VALID` clear so GSP-RM auto-assigns a free `grpID` on each per-runlist
+    // `CHID_MGR` (`kfifoChidMgrAllocChannelGroupHwID` with `bFixedGrpID = NV_FALSE`,
+    // `kernel_fifo.c:1469-1480`; matches stock 620's `!IS_VGPU_GSP_PLUGIN_OFFLOAD_ENABLED` bypass
+    // in `kernel_channel.c:2814-2829` where GSP allocates TSGs unknown to CPU-RM). Forcing a
+    // CPU-RM-picked `INTERNAL_TSG_ID` collides with live desktop TSGs (`NV_ERR_STATE_IN_USE 0x63`).
+    const ENCODE_INTERNAL_TSG_ID: bool = false;
     loop {
         let s = ch(g, cfg);
         let m = ChannelMemory {
             chid: s.chid,
             tsg: s.tsg,
-            encode_internal_tsg_id,
+            encode_internal_tsg_id: ENCODE_INTERNAL_TSG_ID,
             inst: s.inst,
             userd: s.userd,
             mthd: s.mthd,
@@ -380,18 +420,20 @@ fn choose_ce(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     g.ensure_device_info()
         .map_err(|e| Fail::errno(Step::CopyEngine, e))?;
     let engines = &g.engines[..g.num_engines];
-    for e in engines
-        .iter()
-        .filter(|e| kchan::is_copy_engine(e.rm_engine_type))
-    {
-        ga10x_gsp::note(
-            g.pci,
-            cfg.notes.copy_engine,
-            u64::from(e.rm_engine_type),
-            u64::from(e.runlist),
-            u64::from(e.pbdma[0]),
-            u64::from(kchan::ce_is_grce(engines, e.rm_engine_type)),
-        );
+    if crate::gsp_route::route_trace() {
+        for e in engines
+            .iter()
+            .filter(|e| kchan::is_copy_engine(e.rm_engine_type))
+        {
+            ga10x_gsp::note(
+                g.pci,
+                cfg.notes.copy_engine,
+                u64::from(e.rm_engine_type),
+                u64::from(e.runlist),
+                u64::from(e.pbdma[0]),
+                u64::from(kchan::ce_is_grce(engines, e.rm_engine_type)),
+            );
+        }
     }
     let ce = (cfg.pick_ce)(g)?;
     let rm_t = kchan::copy_engine_rm_type(ce)
@@ -404,33 +446,32 @@ fn choose_ce(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     if !g.mem.exposed_engines().contains(rm_t) {
         return Err(Fail::status(Step::CopyEngine, ST_INSUFFICIENT_RESOURCES));
     }
-    ga10x_gsp::note(
-        g.pci,
-        cfg.notes.chosen,
-        u64::from(ce),
-        u64::from(e.runlist),
-        u64::from(e.pbdma[0]),
-        u64::from(rm_t),
-    );
+    if crate::gsp_route::route_trace() {
+        ga10x_gsp::note(
+            g.pci,
+            cfg.notes.chosen,
+            u64::from(ce),
+            u64::from(e.runlist),
+            u64::from(e.pbdma[0]),
+            u64::from(rm_t),
+        );
+    }
     let s = ch(g, cfg);
     s.ce = ce;
     s.runlist = e.runlist;
     Ok(())
 }
 
-/// Reserves a kernel ChID (`1..8`) and an internal TSG id (`>= 1`) before issuing channel RPCs.
+/// Reserves a kernel ChID (`1..8`) before issuing channel RPCs. The internal TSG id stays `0`
+/// so GSP-RM auto-assigns a collision-free `grpID` from its per-runlist `CHID_MGR`.
 #[inline(never)]
 fn take_ids(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     let chid = kchan::kernel_chid(|c| g.objs.chid_used(c as usize))
         .ok_or(Fail::status(Step::Ids, ST_NO_FREE_FIFOS))?;
     g.objs.chid_set(chid as usize, true);
-    ch(g, cfg).chid = chid;
-    let tsg = g
-        .objs
-        .free_tsg_id()
-        .ok_or(Fail::status(Step::Ids, ST_NO_FREE_FIFOS))?;
-    g.objs.tsg_id_set(tsg, true);
-    ch(g, cfg).tsg = tsg;
+    let s = ch(g, cfg);
+    s.chid = chid;
+    s.tsg = 0;
     Ok(())
 }
 
@@ -452,7 +493,7 @@ fn alloc_memory(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     }
     if !g.sys.is_open() {
         g.sys
-            .open(g.pci)
+            .open(g.pci, g.host_page_size)
             .map_err(|e| Fail::errno(Step::MethodBuffer, e))?;
     }
     let mut size = [0u8; 4];
@@ -491,6 +532,14 @@ fn alloc_memory(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     if st != 0 {
         return Err(Fail::status(Step::ChannelBuffer, st));
     }
+    // The pushbuffer, GPFIFO, USERD and semaphore are read and written straight through the kernel mapping, with no
+    // DMA sync between CPU and GPU, so the pages must stay coherent with every GPU mapping of them: pinned before the
+    // first DMA mapping (the PTEs and USERD below), a bounced or non-coherent mapping is refused
+    // (`NV_ERR_NOT_SUPPORTED`) and the build fails. The pin goes with the pages (`nv_rs_rmapi_alloc_destroy`).
+    let st = unsafe { nv_rs_rmapi_os_mem_pin_atomic(g.gpu_id, token, 0, pages << 12) };
+    if st != 0 {
+        return Err(Fail::status(Step::ChannelBuffer, st));
+    }
     let cpu = unsafe { nv_rs_rmapi_os_kernel_address(token) } as *mut u32;
     if cpu.is_null() {
         return Err(Fail::errno(Step::ChannelBuffer, ENOMEM));
@@ -510,7 +559,9 @@ fn alloc_memory(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
         }
         if kchan::userd_sysmem_reachable(dma) {
             ch(g, cfg).userd = dma;
-            ga10x_gsp::note(g.pci, cfg.notes.userd, 1, dma, 0, 0);
+            if crate::gsp_route::route_trace() {
+                ga10x_gsp::note(g.pci, cfg.notes.userd, 1, dma, 0, 0);
+            }
         } else {
             ga10x_gsp::note(g.pci, cfg.notes.userd, 1, dma, 1, 0);
             userd_to_video(g, cfg, 1)?;
@@ -537,14 +588,16 @@ fn send(
         g.rm_alloc(client, a, b, class, p)
     };
     let go = ch(g, cfg).build.answered(rpc, answer);
-    ga10x_gsp::note(
-        g.pci,
-        cfg.notes.rpc,
-        rpc.step() as u64,
-        u64::from(b),
-        u64::from(answer.unwrap_or(0)),
-        errno_note(answer.err()),
-    );
+    if !go || crate::gsp_route::route_trace() {
+        ga10x_gsp::note(
+            g.pci,
+            cfg.notes.rpc,
+            rpc.step() as u64,
+            u64::from(b),
+            u64::from(answer.unwrap_or(0)),
+            errno_note(answer.err()),
+        );
+    }
     if go {
         Ok(())
     } else {
@@ -573,14 +626,16 @@ fn server_pdes(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     if retained_root != 0 {
         ch(g, cfg).vas_root = retained_root;
     }
-    ga10x_gsp::note(
-        g.pci,
-        cfg.notes.rpc,
-        Step::ServerPdes as u64,
-        u64::from(kchan::SERVER_PDES_CMD),
-        u64::from(answer.unwrap_or(0)),
-        errno_note(answer.err()),
-    );
+    if !go || crate::gsp_route::route_trace() {
+        ga10x_gsp::note(
+            g.pci,
+            cfg.notes.rpc,
+            Step::ServerPdes as u64,
+            u64::from(kchan::SERVER_PDES_CMD),
+            u64::from(answer.unwrap_or(0)),
+            errno_note(answer.err()),
+        );
+    }
     if !go {
         return Err(Fail {
             step: Step::ServerPdes,
@@ -629,14 +684,16 @@ fn map(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     }
     g.fb_flush().map_err(err)?;
     g.mem.tlb_invalidate(root).map_err(err)?;
-    ga10x_gsp::note(
-        g.pci,
-        cfg.notes.mapped,
-        first,
-        count,
-        u64::from(geo.channel_pages),
-        u64::from(geo.channel_cache),
-    );
+    if crate::gsp_route::route_trace() {
+        ga10x_gsp::note(
+            g.pci,
+            cfg.notes.mapped,
+            first,
+            count,
+            u64::from(geo.channel_pages),
+            u64::from(geo.channel_cache),
+        );
+    }
     Ok(())
 }
 
@@ -664,18 +721,35 @@ fn token(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
 }
 
 /// Releases what a failed build or non-idle teardown may safely free (`kchan::release`).
-/// Returns `true` iff the ChID, TSG id, and instance block were freed.
+/// Returns `true` iff the ChID and instance block were freed.
 #[inline(never)]
 pub(crate) fn release(g: &mut Ga10xGpu, cfg: &KchanConfig) -> bool {
     release_with(g, cfg, false, None)
 }
 
 /// Releases an idle channel whose work has completely drained (`kchan::release_idle`).
-/// Runs `drain` after GSP-RM confirms the client free and before the ChID/TSG id are recycled so
+/// Runs `drain` after GSP-RM confirms the client free and before the ChID is recycled so
 /// any queued RC events still attribute to this channel. Returns `true` iff the IDs were freed.
 #[inline(never)]
 pub(crate) fn release_idle(g: &mut Ga10xGpu, cfg: &KchanConfig, drain: fn()) -> bool {
     release_with(g, cfg, true, Some(drain))
+}
+
+/// At GPU teardown, in place of [`release`]: nothing is sent to GSP-RM. Its unload (`gsp.fini()`) ends the channel's
+/// client with the rest of the session, as it does the internal client (`Ga10xGpu::teardown`), so teardown does not wait
+/// for a FREE reply under the RM API node lock. Until GSP-RM is confirmed stopped nothing of the channel may be reused:
+/// the slot stays held, and its VA space leaves the object tables without its root going back to the allocator
+/// ([`objs::keep_kernel_vas`]), so the session sweep (`release_all`) cannot recycle page tables GSP-RM may still walk.
+/// The channel buffer pages go in [`KernelCeChannel::free_pages_after_gsp_stop`]; the notifier and method buffer are
+/// `SysPool` memory, closed with it after the stop; the instance block, USERD in video memory and the IDs go with the
+/// GPU's kernel-side state.
+#[inline(never)]
+pub(crate) fn hold_until_gsp_stop(g: &mut Ga10xGpu, cfg: &KchanConfig) {
+    let h = cfg.spec.handles;
+    objs::keep_kernel_vas(g, h.client, h.vaspace);
+    let s = ch(g, cfg);
+    s.held = true;
+    s.vas_root = 0;
 }
 
 #[inline(never)]
@@ -686,14 +760,16 @@ fn release_with(g: &mut Ga10xGpu, cfg: &KchanConfig, idle: bool, drain: Option<f
     if b.client {
         let r = g.rm_free(client, 0, client);
         freed = matches!(r, Ok(0 | objs::ST_OBJECT_NOT_FOUND));
-        ga10x_gsp::note(
-            g.pci,
-            cfg.notes.client_free,
-            u64::from(r.unwrap_or(0)),
-            errno_note(r.err()),
-            0,
-            0,
-        );
+        if !freed || crate::gsp_route::route_trace() {
+            ga10x_gsp::note(
+                g.pci,
+                cfg.notes.client_free,
+                u64::from(r.unwrap_or(0)),
+                errno_note(r.err()),
+                0,
+                0,
+            );
+        }
     }
     let rel = if idle {
         b.release_idle(freed)
@@ -791,12 +867,11 @@ fn release_with(g: &mut Ga10xGpu, cfg: &KchanConfig, idle: bool, drain: Option<f
         drain();
     }
     let s = ch(g, cfg);
-    let (chid, tsg, inst) = (s.chid, s.tsg, s.inst);
-    // ChID 0 and TSG id 0 are GSP-RM's, never ours.
+    let (chid, inst) = (s.chid, s.inst);
+    // ChID 0 is GSP-RM's, never ours.
     if chid != 0 {
         g.objs.chid_set(chid as usize, false);
     }
-    g.objs.tsg_id_set(tsg, false);
     g.mem.free(inst, 0x1000);
     let s = ch(g, cfg);
     s.chid = 0;
@@ -804,4 +879,181 @@ fn release_with(g: &mut Ga10xGpu, cfg: &KchanConfig, idle: bool, drain: Option<f
     s.inst = 0;
     s.build.channel = false;
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nv_rs_core::gpu::ga10x_gsp as fw;
+    use nv_rs_core::gpu::gsp_gmc::rm_layout::channel_alloc;
+    use nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES as H;
+    use nv_rs_core::gpu::kchan::{Geometry, Handles};
+
+    const TEST_HANDLES: Handles = Handles {
+        client: kchan::kernel_client::UVM,
+        device: 0xbaba_005d,
+        subdevice: 0xbaba_005e,
+        vaspace: 0xbaba_005f,
+        channel: 0xbaba_0061,
+        copy: 0xbaba_0062,
+        group: 0xbaba_0060,
+        error_notifier: 0xbaba_0063,
+        userd: 0xbaba_0064,
+    };
+
+    const TEST_KCHAN: KchanConfig = KchanConfig {
+        spec: Spec {
+            handles: TEST_HANDLES,
+            request_flags: 0,
+            uvm_owned: true,
+            extra: None,
+            geometry: Geometry {
+                channel_pages: 16,
+                channel_size: 16 * 4096,
+                gpfifo_offset: 0,
+                gpfifo_entries: 1024,
+                pb_va: 0x2_0000_0000,
+                notifier_va: 0x2_0001_0000,
+                notifier_size: 0x1000,
+                zero_word: None,
+                channel_cache: kchan::MEMORY_CACHED,
+                userd_page: None,
+            },
+        },
+        request_userd_sysmem: false,
+        slot: |g| &mut g.test_kchan,
+        pick_ce: pick_first_async_ce,
+        notes: KchanNotes {
+            copy_engine: b"test_kchan: ce\0",
+            chosen: b"test_kchan: chosen\0",
+            rpc: b"test_kchan: rpc\0",
+            mapped: b"test_kchan: mapped\0",
+            built: b"test_kchan: built\0",
+            userd: b"test_kchan: userd\0",
+            client_free: b"test_kchan: client_free\0",
+            free_unconfirmed: b"test_kchan: free_unconfirmed\0",
+            tlb_failed: b"test_kchan: tlb_failed\0",
+            ids_kept: b"test_kchan: ids_kept\0",
+        },
+    };
+
+    #[test]
+    fn kchan_leaves_internal_tsg_id_unset_and_skips_user_scrubber_and_held_golden_chids() {
+        let gpu_id = 0x0007_0061u32;
+        let layout = channel_alloc();
+        let classes = Classes {
+            channel: kchan::CLASS_CHANNEL_AMPERE,
+            copy: kchan::CLASS_COPY_AMPERE_B,
+        };
+        let mut alloc_reply = [0u8; H];
+        fw::wr32(&mut alloc_reply, 16, 0).unwrap();
+
+        let (chid, tsg, sent, chid_used_during, chid_used_after, golden_still_used) =
+            crate::ga10x_gsp::with_test_rm_replies(
+                &[(fw::function::GSP_RM_ALLOC, &alloc_reply)],
+                |gsp| {
+                    let res = crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                        let g = crate::ga10x::get(gpu_id).unwrap();
+
+                        // Simulate an active desktop session: 50 user `0xa06c` TSGs and 50 user
+                        // channels (`chid 8..58`), plus an active CE scrubber (`chid 58`) and a
+                        // held golden channel occupying kernel `chid 1`.
+                        for i in 0..50usize {
+                            let u_client = 0xc1d0_0001u32 + (i as u32 / 4);
+                            let u_tsg = 0xa06c_0001u32 + i as u32;
+                            let u_chan = 0xc56f_0001u32 + i as u32;
+                            let u_chid = 8 + i as u32;
+                            g.objs.test_seed_tsg(i, u_client, u_tsg, 0x0b);
+                            g.objs.test_seed_chan(i, u_client, u_tsg, u_chan, u_chid);
+                            g.objs.chid_set(u_chid as usize, true);
+                        }
+                        let scrub_chid = g.objs.alloc_internal_chid().unwrap();
+                        assert_eq!(scrub_chid, 58);
+                        g.objs.chid_set(1, true); // held golden channel
+
+                        assert!(take_ids(g, &TEST_KCHAN).is_ok());
+                        let chid = g.test_kchan.chid;
+                        let tsg = g.test_kchan.tsg;
+                        let chid_used_during = g.objs.chid_used(chid as usize);
+
+                        g.test_kchan.ce = 2;
+                        g.test_kchan.inst = 0x5d00_0000;
+                        g.test_kchan.userd = 0x5d00_1000;
+                        g.test_kchan.userd_sysmem = false;
+                        g.test_kchan.mthd = 0x2_0000_0000;
+                        g.test_kchan.mthd_size = 0x1_0000;
+                        g.test_kchan.notifier = 0x2_0001_0000;
+
+                        let mut pb = std::vec![0u8; layout.bytes];
+                        assert!(channel(g, &TEST_KCHAN, &layout, classes, &mut pb).is_ok());
+
+                        // Release IDs cleanly as `release_idle` does once client free succeeds.
+                        g.test_kchan.build.client = false;
+                        g.test_kchan.inst = 0;
+                        g.test_kchan.userd = 0;
+                        g.test_kchan.mthd = 0;
+                        g.test_kchan.mthd_size = 0;
+                        g.test_kchan.notifier = 0;
+                        assert!(release_idle(g, &TEST_KCHAN, || {}));
+
+                        let chid_used_after = g.objs.chid_used(chid as usize);
+                        let golden_still_used = g.objs.chid_used(1);
+                        assert!(g.objs.chid_used(scrub_chid as usize));
+                        assert!(g.objs.chid_used(8));
+                        (
+                            chid,
+                            tsg,
+                            chid_used_during,
+                            chid_used_after,
+                            golden_still_used,
+                        )
+                    });
+                    let sent = gsp.test_cmdq_payload(0, H + layout.bytes);
+                    (res.0, res.1, sent, res.2, res.3, res.4)
+                },
+            );
+
+        // Skipped held golden `chid = 1` and stayed disjoint from user/scrubber `8..=58`.
+        assert_eq!(chid, 2);
+        // TSG ID is left 0 (GSP-RM auto-assigned, never colliding with desktop `grpID = 1`).
+        assert_eq!(tsg, 0);
+        assert!(chid_used_during);
+        assert!(!chid_used_after);
+        assert!(golden_still_used);
+
+        // Inspect exact `GSP_RM_ALLOC` wire payload for `NV_CHANNEL_ALLOC_PARAMS` (376 B R620).
+        assert_eq!(fw::rd32(&sent, 0).unwrap(), TEST_HANDLES.client);
+        assert_eq!(fw::rd32(&sent, 4).unwrap(), TEST_HANDLES.device);
+        assert_eq!(fw::rd32(&sent, 8).unwrap(), TEST_HANDLES.channel);
+        assert_eq!(fw::rd32(&sent, 12).unwrap(), classes.channel);
+
+        let params = &sent[H..H + layout.bytes];
+        let flags = fw::rd32(params, 0x14).unwrap();
+        assert_eq!(
+            flags,
+            kchan::OS04_FLAGS_PRIVILEGED_CHANNEL
+                | kchan::OS04_FLAGS_USERD_INDEX_PAGE_FIXED
+                | ((chid % 8) << kchan::OS04_FLAGS_USERD_INDEX_VALUE_SHIFT)
+                | ((chid / 8) << kchan::OS04_FLAGS_USERD_INDEX_PAGE_VALUE_SHIFT)
+        );
+        assert_eq!(
+            fw::rd32(params, layout.h_phys_channel_group).unwrap(),
+            TEST_HANDLES.group
+        );
+
+        let internal_flags = fw::rd32(params, layout.internal_flags).unwrap();
+        assert_eq!(
+            internal_flags & kchan::INTERNAL_TSG_ID_VALID,
+            0,
+            "INTERNAL_TSG_ID_VALID must stay clear so GSP-RM auto-assigns a collision-free grpID"
+        );
+        assert_eq!((internal_flags >> kchan::INTERNAL_TSG_ID_SHIFT) & 0xffff, 0);
+        assert_eq!(
+            internal_flags,
+            kchan::PRIVILEGE_KERNEL
+                | (kchan::ERROR_NOTIFIER_CTXDMA << 2)
+                | (kchan::ERROR_NOTIFIER_NONE << 4)
+                | kchan::INTERNAL_FLAGS_UVM_OWNED
+        );
+    }
 }

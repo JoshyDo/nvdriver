@@ -202,6 +202,28 @@ def observed_printing(fixture, object_path):
 
 
 class KernelModuleGate(unittest.TestCase):
+    @unittest.skipUnless("aarch64" in subprocess.check_output(["as", "--version"], text=True),
+                         "ARM64 assembler required")
+    def test_scs_reserves_x18_except_for_link_register_push_pop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            obj = Path(tmp) / "scs.o"
+            for ins, allowed in [
+                ("str x30, [x18], #8", True), ("ldr x30, [x18, #-8]!", True),
+                ("ldp x0, x18, [sp]", False), ("str x0, [x18], #16", False),
+                ("ldr x0, [x18], #8", False), ("mov w18, w0", False),
+                ("mov x1, #0x18", True),
+            ]:
+                with self.subTest(ins=ins):
+                    subprocess.run(["as", "-o", obj, "-"], input=".text\n" + ins + "\n",
+                                   text=True, check=True)
+                    # Tiny objects intentionally lack the driver exports.
+                    run = subprocess.run([sys.executable, CHECKER, "--object-only", obj],
+                                         env=dict(os.environ, NV_RS_KERNEL_SCS="1"),
+                                         capture_output=True, text=True)
+                    self.assertEqual(json.loads(run.stdout)["checks"]["no_ARM64_x18_clobber_under_scs"],
+                                     allowed, run.stderr)
+
+
     @unittest.skipUnless(any(os.access(p, os.X_OK) for p in ("/usr/sbin/modinfo", "/sbin/modinfo")),
                          "needs kmod's modinfo in a standard administration directory")
     def test_modinfo_outside_user_path(self):

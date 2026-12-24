@@ -257,7 +257,7 @@ pub(crate) trait WhileLoaded {
     ) -> bool;
     /// With the regions set. `falcon` is the PMU Falcon state the unload's
     /// launcher starts from; a level that ran the PMU class's Unload stores
-    /// what that leaves.
+    /// what that leaves. Returns whether PMU mappings were retained.
     fn run(
         &mut self,
         io: &mut AcrIo<'_>,
@@ -265,7 +265,7 @@ pub(crate) trait WhileLoaded {
         composed: &wpr_blob::Composed,
         used: &wpr_blob::Gv100Inputs,
         falcon: &mut acr_unload::PmuFalcon,
-    );
+    ) -> bool;
 }
 
 /// Level 8 was asked for but a lower level did not complete.
@@ -1875,10 +1875,11 @@ fn unload_step(
 /// and read back first; memory is freed when that is confirmed, or when the
 /// PMU (the only Falcon given a bus address at this level) reads as halted.
 /// Otherwise it is kept and `NOTE_LEAKED` says so. A DMA context that still
-/// holds allocations (level 9 keeps its two when its PMU teardown was not
-/// confirmed) is closed by force only with bus mastering confirmed off.
+/// holds allocations is closed by force only with bus mastering confirmed
+/// off and no retained PMU mappings. A retained mapping still points at
+/// its backing when bus mastering is enabled again.
 #[inline(never)]
-fn cleanup(io: &mut AcrIo<'_>, command: u32) -> u32 {
+fn cleanup(io: &mut AcrIo<'_>, command: u32, pmu_mappings_retained: bool) -> u32 {
     let pci = io.registers.pci_token();
     let mut done = 0;
     let restored = match io.flush_saved {
@@ -1928,7 +1929,7 @@ fn cleanup(io: &mut AcrIo<'_>, command: u32) -> u32 {
     if let Some(mut dma) = io.dma.take() {
         if dma.close_in_place().is_ok() {
             done |= 4;
-        } else if mastering_off {
+        } else if mastering_off && !pmu_mappings_retained {
             // Allocations are still held (kept above, or by the level
             // above). With bus mastering off the device cannot reach them.
             match unsafe { dma.force_close() } {
@@ -2073,9 +2074,12 @@ fn execute(
     };
     // The level above, only on the state the original has there: the load
     // returned zero and the regions read as set.
-    if let (Some(level), true, true, false) = (while_loaded, loaded, set_after_load, set_at_entry) {
-        level.run(&mut io, prepared, composed, &used, &mut falcon);
-    }
+    let pmu_mappings_retained =
+        if let (Some(level), true, true, false) = (while_loaded, loaded, set_after_load, set_at_entry) {
+            level.run(&mut io, prepared, composed, &used, &mut falcon)
+        } else {
+            false
+        };
     let mut unload_result = if level_guard::unload_due(set_at_entry, loaded, set_after_load) {
         Some(unload_step(&mut io, prepared, unload, &mut falcon))
     } else {
@@ -2100,7 +2104,7 @@ fn execute(
     if io.service != 0 {
         notes.note(NOTE_SERVICE, io.service);
     }
-    let cleaned = cleanup(&mut io, prepared.command);
+    let cleaned = cleanup(&mut io, prepared.command, pmu_mappings_retained);
     // The last access of the level: the regions once more. Nothing can
     // unlock them from here (the image and bus mastering are gone), so a
     // region that reads as set now is the alarm and a failed level.

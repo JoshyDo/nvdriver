@@ -700,10 +700,14 @@ static int run_egl_gles_on_display(void *libegl, void *libgles, EGLDisplay dpy,
     p_eglDestroySurface(dpy, surf);
 
     if (matched_px != 4096) {
-        rc = 7;
-    } else if (expect_renderer &&
-               (!*have_renderer || strstr(renderer_str, expect_renderer) == NULL)) {
+        fprintf(stderr, "gl pixel mismatch: center=%u,%u,%u,%u matched=%u/4096\n",
+                center[0], center[1], center[2], center[3], matched_px);
+    }
+    if (expect_renderer &&
+        (!*have_renderer || strstr(renderer_str, expect_renderer) == NULL)) {
         rc = 8;
+    } else if (matched_px != 4096) {
+        rc = 7;
     }
 
 out_egl:
@@ -869,7 +873,8 @@ static int test_egl_device_gles(const char *expect_renderer)
             rc = dev_rc;
             break;
         }
-        if (rc != 0)
+        /* Keep an EGL/GLES init failure (rc != 8) from being overwritten by a later renderer mismatch (rc == 8). */
+        if (rc == 1 || (dev_rc != 8 && rc == 8))
             rc = dev_rc;
     }
 
@@ -1468,12 +1473,20 @@ int main(int argc, char **argv)
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--expect-renderer") == 0) {
+            if (expect_renderer != NULL) {
+                fprintf(stderr, "--expect-renderer may only be given once\n");
+                return 2;
+            }
             if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
                 fprintf(stderr, "usage: %s [drm_render_node (GBM GLES only)] [--egl-device] [--only-gles|--only-vk|--with-vk] [--expect-renderer \"<substring>\"] [--dry-run]\n", argv[0]);
                 return 2;
             }
             expect_renderer = argv[++i];
         } else if (strncmp(argv[i], "--expect-renderer=", 18) == 0) {
+            if (expect_renderer != NULL) {
+                fprintf(stderr, "--expect-renderer may only be given once\n");
+                return 2;
+            }
             if (argv[i][18] == '\0') {
                 fprintf(stderr, "usage: %s [drm_render_node (GBM GLES only)] [--egl-device] [--only-gles|--only-vk|--with-vk] [--expect-renderer \"<substring>\"] [--dry-run]\n", argv[0]);
                 return 2;

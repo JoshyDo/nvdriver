@@ -4,7 +4,8 @@
  * Keeping these in the nv_rs_* namespace avoids colliding with stock nvidia.ko's
  * nvidia_get_rm_ops export during host Dual-GPU Parity runs, while allowing the
  * standalone nvidia_rs_modeset_bridge.ko module to expose nvidia_get_rm_ops with
- * the exact 580.178.04 C prototype and CONFIG_MODVERSIONS CRC to stock
+ * the exact C prototype and CONFIG_MODVERSIONS CRC of the release it is built for
+ * (580.178.04 or a driver profile's, NV_RS_MODESET_RELEASE) to stock
  * nvidia-modeset.ko and nvidia-drm.ko. */
 #include <linux/dma-mapping.h>
 #include <linux/list.h>
@@ -12,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
+#include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/types.h>
@@ -35,11 +37,15 @@ struct nv_rs_modeset_dma_handle {
 };
 
 extern u32 nv_rs_modeset_get_rm_ops(void *rm_ops);
+extern u32 nv_rs_modeset_get_rm_ops_form(void *rm_ops, u32 form);
 extern int nv_rs_modeset_alloc_stack(void **sp);
 extern void nv_rs_modeset_free_stack(void *sp);
 extern u32 nv_rs_modeset_enumerate_gpus(void *gpu_info);
 extern int nv_rs_modeset_open_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp);
+extern int nv_rs_modeset_open_gpu_reset_aware(u32 gpu_id, void *sp, u8 reset_aware);
+extern void nv_rs_modeset_close_gpu_reset_aware(u32 gpu_id, void *sp, u8 reset_aware);
+extern u32 nv_rs_modeset_interface(void);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
 extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
@@ -61,11 +67,12 @@ extern int nv_rs_modeset_bar1_map(u32 gpu_id, u64 vram_offset, u64 size,
 extern void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie);
 extern int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
                                       struct nv_rs_modeset_vram_alloc *out);
-extern int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_memory,
-                                                 struct page ***out_pages,
-                                                 u32 *out_page_count,
-                                                 u64 *out_size,
-                                                 u64 *out_pin_token);
+extern int nv_rs_modeset_acquire_rm_sysmem_pages_v2(u32 h_client, u32 h_memory,
+                                                    struct page ***out_pages,
+                                                    u32 *out_page_count,
+                                                    u64 *out_size,
+                                                    u32 *out_cache,
+                                                    u64 *out_pin_token);
 extern int nv_rs_modeset_read_semsurf(u32 h_client, u32 h_semsurf,
                                       u64 index, u64 *out_value);
 extern u32 nv_rs_modeset_gsp_register_mem(u32 gpu_id, u32 h_client,
@@ -301,6 +308,9 @@ extern int nv_rs_drm_validate_prime_fence_ctx_create(u8 modeset_enabled, u32 ind
                                                      u64 event_ptr, u64 event_size);
 extern int nv_rs_drm_validate_gem_prime_fence_attach(u8 modeset_enabled, u32 pad,
                                                      u8 target_present, u32 ctx_type);
+extern int nv_rs_drm_validate_semsurf_export_to_syncobj_point(u8 modeset_enabled, u32 ctx_type,
+                                                              u8 syncobj_found);
+extern int nv_rs_drm_validate_syncobj_get_syncfd(u8 modeset_enabled, u8 syncobj_found);
 
 int nv_rs_modeset_dma_alloc(u32 gpu_id, u64 size,
                             struct nv_rs_modeset_dma_buf *out);
@@ -357,7 +367,8 @@ struct nv_rs_dma_gpu_verdict {
 static struct nv_rs_dma_gpu_verdict nv_rs_dma_gpu[NV_RS_MODESET_QUIESCED_GPUS];
 static DEFINE_MUTEX(nv_rs_dma_gpu_lock);
 
-void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced)
+/* False if the table is full: the verdict is then not recorded, which reads as "may still write". */
+bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced)
 {
 	enum nv_rs_dma_gpu_state state = quiesced ? NV_RS_DMA_GPU_QUIESCED :
 						    NV_RS_DMA_GPU_MAY_WRITE;
@@ -371,7 +382,7 @@ void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced)
 		if (v->state != NV_RS_DMA_GPU_SLOT_FREE && v->gpu_id == gpu_id) {
 			v->state = state;
 			mutex_unlock(&nv_rs_dma_gpu_lock);
-			return;
+			return true;
 		}
 		if (v->state == NV_RS_DMA_GPU_SLOT_FREE && !free_slot)
 			free_slot = v;
@@ -381,6 +392,7 @@ void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced)
 		free_slot->state = state;
 	}
 	mutex_unlock(&nv_rs_dma_gpu_lock);
+	return free_slot;
 }
 
 static bool nv_rs_dma_gpu_quiesced(u32 gpu_id)
@@ -632,6 +644,62 @@ void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
 void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
 void nv_rs_modeset_dma_drain(void);
+void nv_rs_modeset_sysmem_park(struct nv_rs_modeset_sysmem_park *p, u32 gpu_id, u32 h_client);
+
+/* Scanout sysmem backings a retained session still held when the modeset module unloaded.  The
+ * firmware may still read them through the ctxdma whose free was refused, so they follow the parked
+ * buffers' rule exactly: released on a confirmed free of their client or on the stop verdict of
+ * their GPU, never otherwise.  Under `nv_rs_retained_dma_lock`. */
+static LIST_HEAD(nv_rs_retained_sysmem_list);
+
+void nv_rs_rmapi_os_release_kms_pages(u64 token);
+
+/* The release the modeset module would have run (kms_release_retained_mem_list), in its order: the
+ * DMA mapping first, then the page references, then the RM page pin.  `release_pin` is false only
+ * at nvidia_rs exit, where the RM node is already down and has destroyed every allocation, the one
+ * the pin held included, so the token no longer names anything. */
+static void nv_rs_sysmem_park_release(struct nv_rs_modeset_sysmem_park *p, bool release_pin)
+{
+	u32 i;
+
+	if (p->sgt) {
+		dma_unmap_sgtable(p->dma_dev, p->sgt, DMA_TO_DEVICE, 0);
+		sg_free_table(p->sgt);
+		kfree(p->sgt);
+		p->sgt = NULL;
+	}
+	if (p->dma_dev) {
+		put_device(p->dma_dev);
+		p->dma_dev = NULL;
+	}
+	if (p->pages) {
+		for (i = 0; i < p->page_count; i++) {
+			if (p->pages[i])
+				put_page(p->pages[i]);
+		}
+		kvfree(p->pages);
+		p->pages = NULL;
+	}
+	if (release_pin && p->pin_token)
+		nv_rs_rmapi_os_release_kms_pages(p->pin_token);
+	p->pin_token = 0;
+	/* The record is embedded in `owner`, so nothing of it may be touched after this. */
+	kfree(p->owner);
+}
+
+/* Takes over a backing from a modeset unload.  The record is embedded in the entry it describes, so
+ * this cannot fail; the modeset module has already let go of the entry and never touches it again. */
+void nv_rs_modeset_sysmem_park(struct nv_rs_modeset_sysmem_park *p, u32 gpu_id, u32 h_client)
+{
+	if (!p)
+		return;
+	p->gpu_id = gpu_id;
+	p->h_client = h_client;
+	mutex_lock(&nv_rs_retained_dma_lock);
+	list_add_tail(&p->link, &nv_rs_retained_sysmem_list);
+	mutex_unlock(&nv_rs_retained_dma_lock);
+	pr_warn("nvidia_rs: scanout backing parked for client 0x%x\n", h_client);
+}
 
 void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h_client)
 {
@@ -667,7 +735,9 @@ void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 {
 	LIST_HEAD(todo);
+	LIST_HEAD(todo_sys);
 	struct nv_rs_retained_dma *r, *tmp;
+	struct nv_rs_modeset_sysmem_park *p, *ptmp;
 	u32 released = 0;
 
 	mutex_lock(&nv_rs_retained_dma_lock);
@@ -676,6 +746,12 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 			continue;
 		list_del(&r->link);
 		list_add_tail(&r->link, &todo);
+	}
+	list_for_each_entry_safe(p, ptmp, &nv_rs_retained_sysmem_list, link) {
+		if (p->gpu_id != gpu_id)
+			continue;
+		list_del(&p->link);
+		list_add_tail(&p->link, &todo_sys);
 	}
 	mutex_unlock(&nv_rs_retained_dma_lock);
 
@@ -699,6 +775,13 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 			kfree(r);
 			released++;
 		}
+		list_for_each_entry_safe(p, ptmp, &todo_sys, link) {
+			list_del(&p->link);
+			pr_info("nvidia_rs: released the parked scanout backing of client 0x%x, its GPU was confirmed stopped\n",
+				p->h_client);
+			nv_rs_sysmem_park_release(p, true);
+			released++;
+		}
 		return released;
 	}
 
@@ -707,13 +790,17 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 	 * parked for it.  A client whose free is refused goes back on the parked list, but this
 	 * pass has already moved on to the next handle, so a client that keeps failing cannot keep
 	 * another one from being retried. */
-	while (!list_empty(&todo)) {
+	while (!list_empty(&todo) || !list_empty(&todo_sys)) {
 		struct nv_rs_rm_free_cmd cmd;
 		u32 h_client;
 		bool freed;
 
-		r = list_first_entry(&todo, struct nv_rs_retained_dma, link);
-		h_client = r->h_client;
+		/* A client can have parked backings and no parked buffer, so either list names it. */
+		if (!list_empty(&todo))
+			h_client = list_first_entry(&todo, struct nv_rs_retained_dma, link)->h_client;
+		else
+			h_client = list_first_entry(&todo_sys, struct nv_rs_modeset_sysmem_park,
+						    link)->h_client;
 		memset(&cmd, 0, sizeof(cmd));
 		cmd.op = NV_RS_RM_OP_FREE;
 		cmd.h_root = h_client;
@@ -744,6 +831,20 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 			kfree(r);
 			released++;
 		}
+		list_for_each_entry_safe(p, ptmp, &todo_sys, link) {
+			if (p->h_client != h_client)
+				continue;
+			list_del(&p->link);
+			if (!freed) {
+				mutex_lock(&nv_rs_retained_dma_lock);
+				list_add_tail(&p->link, &nv_rs_retained_sysmem_list);
+				mutex_unlock(&nv_rs_retained_dma_lock);
+				continue;
+			}
+			pr_info("nvidia_rs: released the parked scanout backing of client 0x%x\n", h_client);
+			nv_rs_sysmem_park_release(p, true);
+			released++;
+		}
 	}
 
 	return released;
@@ -757,7 +858,9 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client)
 {
 	LIST_HEAD(todo);
+	LIST_HEAD(todo_sys);
 	struct nv_rs_retained_dma *r, *tmp;
+	struct nv_rs_modeset_sysmem_park *p, *ptmp;
 	unsigned int released = 0;
 
 	if (h_client == 0U)
@@ -769,12 +872,23 @@ void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client)
 		list_del(&r->link);
 		list_add_tail(&r->link, &todo);
 	}
+	list_for_each_entry_safe(p, ptmp, &nv_rs_retained_sysmem_list, link) {
+		if (p->gpu_id != gpu_id || p->h_client != h_client)
+			continue;
+		list_del(&p->link);
+		list_add_tail(&p->link, &todo_sys);
+	}
 	mutex_unlock(&nv_rs_retained_dma_lock);
 
 	list_for_each_entry_safe(r, tmp, &todo, link) {
 		list_del(&r->link);
 		nv_rs_modeset_dma_free(&r->buf);
 		kfree(r);
+		released++;
+	}
+	list_for_each_entry_safe(p, ptmp, &todo_sys, link) {
+		list_del(&p->link);
+		nv_rs_sysmem_park_release(p, true);
 		released++;
 	}
 	if (released)
@@ -785,11 +899,14 @@ void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client)
 void nv_rs_modeset_dma_drain(void)
 {
 	LIST_HEAD(todo);
+	LIST_HEAD(todo_sys);
 	struct nv_rs_retained_dma *r, *tmp;
+	struct nv_rs_modeset_sysmem_park *p, *ptmp;
 	unsigned int drained = 0, kept = 0;
 
 	mutex_lock(&nv_rs_retained_dma_lock);
 	list_splice_init(&nv_rs_retained_dma_list, &todo);
+	list_splice_init(&nv_rs_retained_sysmem_list, &todo_sys);
 	mutex_unlock(&nv_rs_retained_dma_lock);
 
 	list_for_each_entry_safe(r, tmp, &todo, link) {
@@ -811,23 +928,40 @@ void nv_rs_modeset_dma_drain(void)
 		kfree(r);
 		drained++;
 	}
+	/* The same verdict settles the parked scanout backings. */
+	list_for_each_entry_safe(p, ptmp, &todo_sys, link) {
+		list_del(&p->link);
+		if (!nv_rs_dma_gpu_quiesced(p->gpu_id)) {
+			kept++;
+			continue;
+		}
+		pr_warn("nvidia_rs: releasing the parked scanout backing of client 0x%x, the GPU is gone\n",
+			p->h_client);
+		nv_rs_sysmem_park_release(p, false);
+		drained++;
+	}
 	if (kept)
-		pr_err("nvidia_rs: leaving %u parked buffer(s) allocated, their GPU teardown never confirmed the firmware stopped\n",
+		pr_err("nvidia_rs: leaving %u parked buffer(s) and backing(s) allocated, their GPU teardown never confirmed the firmware stopped\n",
 		       kept);
 	if (drained)
-		pr_warn("nvidia_rs: drained %u parked buffer(s), the GPU is gone\n", drained);
+		pr_warn("nvidia_rs: drained %u parked buffer(s) and backing(s), the GPU is gone\n", drained);
 }
 
 EXPORT_SYMBOL(nv_rs_modeset_dma_park);
 EXPORT_SYMBOL(nv_rs_modeset_dma_reclaim);
 EXPORT_SYMBOL(nv_rs_modeset_dma_release_client);
+EXPORT_SYMBOL(nv_rs_modeset_sysmem_park);
 
 EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops);
+EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops_form);
 EXPORT_SYMBOL(nv_rs_modeset_alloc_stack);
 EXPORT_SYMBOL(nv_rs_modeset_free_stack);
 EXPORT_SYMBOL(nv_rs_modeset_enumerate_gpus);
 EXPORT_SYMBOL(nv_rs_modeset_open_gpu);
 EXPORT_SYMBOL(nv_rs_modeset_close_gpu);
+EXPORT_SYMBOL(nv_rs_modeset_open_gpu_reset_aware);
+EXPORT_SYMBOL(nv_rs_modeset_close_gpu_reset_aware);
+EXPORT_SYMBOL(nv_rs_modeset_interface);
 EXPORT_SYMBOL(nv_rs_modeset_op);
 EXPORT_SYMBOL(nv_rs_modeset_set_callbacks);
 EXPORT_SYMBOL(nv_rs_modeset_query_gpu_caps);
@@ -840,7 +974,7 @@ EXPORT_SYMBOL(nv_rs_modeset_vram_bar1_info);
 EXPORT_SYMBOL(nv_rs_modeset_bar1_map);
 EXPORT_SYMBOL(nv_rs_modeset_bar1_unmap);
 EXPORT_SYMBOL(nv_rs_modeset_query_rm_mem);
-EXPORT_SYMBOL(nv_rs_modeset_acquire_rm_sysmem_pages);
+EXPORT_SYMBOL(nv_rs_modeset_acquire_rm_sysmem_pages_v2);
 EXPORT_SYMBOL(nv_rs_modeset_read_semsurf);
 EXPORT_SYMBOL(nv_rs_modeset_dma_alloc);
 EXPORT_SYMBOL(nv_rs_modeset_dma_free);
@@ -980,3 +1114,5 @@ EXPORT_SYMBOL(nv_rs_drm_validate_gem_export_nvkms);
 EXPORT_SYMBOL(nv_rs_drm_validate_gem_export_dmabuf);
 EXPORT_SYMBOL(nv_rs_drm_validate_prime_fence_ctx_create);
 EXPORT_SYMBOL(nv_rs_drm_validate_gem_prime_fence_attach);
+EXPORT_SYMBOL(nv_rs_drm_validate_semsurf_export_to_syncobj_point);
+EXPORT_SYMBOL(nv_rs_drm_validate_syncobj_get_syncfd);

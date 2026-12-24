@@ -77,6 +77,9 @@ static const struct drm_edid *drm_edid_read_custom(struct drm_connector *c,
 #endif
 #define drm_add_modes_noedid(c, w, h) ((w) == 1920 && (h) == 1080 ? 2 : 0)
 #define drm_set_preferred_mode(c, w, h) (preferred_fallback = (w) == 1920 && (h) == 1080)
+struct nv_rs_kms_device;
+static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *d, int *idx) { *idx = 0; return d->kms_dev; }
+static void nv_rs_kms_exit(int idx) { (void)idx; }
 """
 
 CASES = r"""

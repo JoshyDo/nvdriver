@@ -5,6 +5,7 @@
  * gives it the PMC_BOOT_0 of a GV100). Expected values come from the original driver's
  * behaviour as recorded by tools/check_rmapi_binary.py (status codes, handle values,
  * reply layouts). */
+#include <cpuid.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -276,6 +277,26 @@ int main(int argc, char **argv)
     volatile uint8_t *big, *part, *note, *last;
     int fd, fd2, gfd, gfd2, mfd, mfd2, mfd3, i, child;
     pid_t pid;
+    uint32_t virt_mode = UINT32_MAX;
+
+    /* The EDU runner uses plain KVM or TCG. Hyper-V leaves require a separate
+     * capability check, so reject those CPU models before opening the nodes. */
+    for (uint32_t leaf = 0x40000000; leaf < 0x40001000; leaf += 0x100) {
+        uint32_t hv[4];
+        __cpuid_count(leaf, 0, hv[0], hv[1], hv[2], hv[3]);
+        if (!memcmp(hv + 1, "Microsoft Hv", 12)) {
+            emit("NV_RS_VM_RMAPI_FAIL EDU requires a CPU without Hyper-V leaves");
+            return 1;
+        }
+        if (!memcmp(hv + 1, "KVMKVMKVM\0\0", 12))
+            virt_mode = 1;
+        else if (leaf == 0x40000000 && !memcmp(hv + 1, "TCGTCGTCGTCG", 12))
+            virt_mode = 0;
+    }
+    if (virt_mode == UINT32_MAX) {
+        emit("NV_RS_VM_RMAPI_FAIL expected a KVM or TCG CPU");
+        return 1;
+    }
 
     CHECK(sizeof(struct nvos64) == 48 && sizeof(struct nvos21) == 32 && sizeof(struct nvos54) == 32);
     CHECK(sizeof(struct card) == 72 && sizeof(struct version) == 72 && sizeof build == 40);
@@ -529,9 +550,11 @@ int main(int argc, char **argv)
         CHECK(make(fd, client, hdev, htsg + 3, 0xc3b5, engine) == 0x36);
         /* Controls that read channel state: no channel can exist. */
         CHECK(control(fd, client, hdev, 0x80170d, &listing, 24, &status) == 0 && status == 0x1f);
-        words[0] = 0x1234;
-        listing.count = 1; listing.handles = (uintptr_t)words;
-        CHECK(control(fd, client, hdev, 0x80170d, &listing, 24, &status) == 0 && status == 0 && words[0] == 0xffffffff);
+        words[0] = 0x1234; words[1] = 0x5678;
+        listing.count = 1; listing.handles = (uintptr_t)words; listing.ids = (uintptr_t)&words[1];
+        /* A failed control (no such hObject) copies nothing out to pChannelList. */
+        CHECK(control(fd, client, 0xbad, 0x80170d, &listing, 24, &status) == 0 && status == 0x57 && words[1] == 0x5678 &&
+              control(fd, client, hdev, 0x80170d, &listing, 24, &status) == 0 && status == 0 && words[1] == 0xffffffff);
         words[0] = 0x1234; words[1] = 0; words[2] = 0; words[3] = 0;
         CHECK(control(fd, client, hsub, 0x20801218, words, 16, &status) == 0 && status == 0x57);
         CHECK(control(fd, client, hdev, 0xa06c0101, words, 3, &status) == 0 && status == 0x56);
@@ -572,7 +595,8 @@ int main(int argc, char **argv)
     words[0] = 0xa5a5a5a5;
     CHECK(control(fd, client, hdev, 0x800280, words, 4, &status) == 0 && status == 0 && words[0] == 1);
     memset(words, 0xa5, 8);
-    CHECK(control(fd, client, hdev, 0x800289, words, 8, &status) == 0 && status == 0 && words[0] == 0 && words[1] == 0xa5a5a500);
+    CHECK(control(fd, client, hdev, 0x800289, words, 8, &status) == 0 && status == 0 &&
+          words[0] == virt_mode && words[1] == 0xa5a5a500);
     memset(words, 0xa5, 16);
     CHECK(control(fd, client, hsub, 0x20801701, words, 16, &status) == 0 && status == 0);
     CHECK(words[0] == 0x140 && words[1] == 0 && words[2] == 0xa1 && words[3] == 0);
@@ -670,8 +694,11 @@ int main(int argc, char **argv)
     CHECK(control(fd, client, hbin, 0x20801701, words, 16, &status) == 0 && status == 0x56 && words[0] == 0xa5a5a5a5);
     CHECK(control(fd, client, hsub, 0x20801701, words, 12, &status) == 0 && status == 0x1f);
     /* Priority 2B information controls. */
+    /* TESLA_GRID_VWS_CAPABILITY is false for the unbranded EDU fixture. */
     memset(block, 0, 564); block[0] = 1; block[4] = 0x11;
-    CHECK(control(fd, client, hsub, 0x20800102, block, 564, &status) == 0 && status == 0 && block[8] == 1);
+    memset(block + 8, 0xa5, 4);
+    CHECK(control(fd, client, hsub, 0x20800102, block, 564, &status) == 0 && status == 0 &&
+          block[8] == 0 && block[9] == 0 && block[10] == 0 && block[11] == 0);
     memset(block, 0, 420); block[0] = 1; block[4] = 0;
     CHECK(control(fd, client, hsub, 0x20801823, block, 420, &status) == 0 && status == 0 && block[8] == 3);
     CHECK(graphics_caps_match(fd, client, hdev, hsub));

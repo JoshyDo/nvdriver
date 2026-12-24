@@ -153,15 +153,15 @@ impl<'a> Pack<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     extern crate std;
     use super::*;
     use std::vec::Vec;
 
     /// Descriptor, bundle, tag, decoded size, flags and stored bytes.
-    type Row<'a> = (u32, u32, u32, u32, u32, &'a [u8]);
+    pub(crate) type Row<'a> = (u32, u32, u32, u32, u32, &'a [u8]);
 
-    fn build(records: &[Row<'_>]) -> Vec<u8> {
+    pub(crate) fn build(records: &[Row<'_>]) -> Vec<u8> {
         let table_end = PREFIX + RECORD * records.len();
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&MAGIC);

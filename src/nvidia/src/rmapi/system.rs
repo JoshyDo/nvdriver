@@ -2,6 +2,7 @@
 //! escapes the original's open kernel interface layer answers itself
 //! (`kernel-open/nvidia/nv.c` of the matching public source, which is the code the original
 //! module is built from).
+use crate::gpu::vbios_devinit::{PblEntries, INFOROM_PBL_MAX_ENTRIES};
 use crate::inventory::{CardInventory, InventoryCard};
 use crate::rmapi::client::{
     AttachedGpu, HostCpuInfo, IdFlags, ProbedGpu, SystemView, INVALID_ID, MAX_GPUS,
@@ -66,6 +67,12 @@ pub struct GpuTable {
     /// reused the same `gpu_id`.
     instance_gens: [u32; MAX_GPUS],
     next_instance_gen: u32,
+    /// Per-GPU `externalKernelClientCount` (see [`GpuTable::set_external_kernel_client`]).
+    kernel_clients: [u32; MAX_GPUS],
+    /// Per-GPU retired-page entries parsed from the InfoROM `PBL`
+    /// (`apply_live_inforom_retired_pages`), which `0x2080_1322` serializes. Kept outside
+    /// `GpuFacts` (as `short_names` is) and dropped when the GPU is removed.
+    pbl_entries: [PblEntries; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
     pub imex_channels: u32,
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
@@ -90,6 +97,8 @@ impl GpuTable {
             translating_iommu: [false; MAX_GPUS],
             instance_gens: [0; MAX_GPUS],
             next_instance_gen: 1,
+            kernel_clients: [0; MAX_GPUS],
+            pbl_entries: [PblEntries::EMPTY; MAX_GPUS],
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
             props: SystemProps::new(),
@@ -121,6 +130,8 @@ impl GpuTable {
         let next = instance_gen.wrapping_add(1);
         self.next_instance_gen = if next == 0 { 1 } else { next };
         self.instance_gens[slot] = instance_gen;
+        self.kernel_clients[slot] = 0;
+        self.pbl_entries[slot].count = 0;
         Ok(position)
     }
     /// The GPU at `index` in probe order.
@@ -144,6 +155,9 @@ impl GpuTable {
         self.rusd_poll_dirty[slot] = false;
         self.translating_iommu[slot] = false;
         self.instance_gens[slot] = 0;
+        self.kernel_clients[slot] = 0;
+        // The GPU is gone: its PBL entries must not answer for a GPU later reusing the slot.
+        self.pbl_entries[slot].count = 0;
         let position = self
             .order
             .iter()
@@ -160,6 +174,31 @@ impl GpuTable {
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+    /// `gpuSetExternalKernelClientCount_IMPL` ([OGKM 615] `gpu_rmapi.c:43-56`, the same in 580) on the GPU behind
+    /// device node `minor`: an external kernel client (`nvidia_dev_get` without `reset_aware`, `nvidia_dev_get_uuid`)
+    /// took (`incr`) or released the GPU. Stock refuses to take the count below zero (`NV_ERR_INVALID_OPERATION`,
+    /// here `EINVAL`); its increment has no bound, here the count stops at `u32::MAX` (`EBUSY`) instead of wrapping.
+    pub fn set_external_kernel_client(&mut self, minor: u32, incr: bool) -> Result<(), i32> {
+        let slot = self
+            .gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.minor_number == minor))
+            .ok_or(ENOENT)?;
+        let count = self.kernel_clients[slot];
+        self.kernel_clients[slot] = if incr {
+            count.checked_add(1).ok_or(EBUSY)?
+        } else {
+            count.checked_sub(1).ok_or(EINVAL)?
+        };
+        Ok(())
+    }
+    /// `pGpu->externalKernelClientCount` of `gpu_id`; 0 for a GPU that is not in the table.
+    pub fn external_kernel_clients(&self, gpu_id: u32) -> u32 {
+        self.gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+            .map_or(0, |slot| self.kernel_clients[slot])
     }
     pub fn set_attached(&mut self, gpu_id: u32, attached: Option<AttachedGpu>) -> Result<(), i32> {
         let gpu = self
@@ -300,11 +339,12 @@ impl GpuTable {
             } else {
                 0
             };
-            let flags = IdFlags {
+            let mut flags = IdFlags {
                 primary: gsp && gpu.facts.as_ref().is_some_and(|f| f.primary_device),
                 mobile: gsp && gpu.facts.as_ref().is_some_and(|f| f.mobile),
                 ..IdFlags::default()
             };
+            flags.set_zero_fb(gpu.facts.as_ref().and_then(|f| f.zero_fb_display));
             gpu.attached = Some(AttachedGpu {
                 gpu_id: gpu.card.gpu_id,
                 gpu_instance: free_instance.ok_or(ENOSPC)?,
@@ -327,6 +367,20 @@ impl GpuTable {
             if let Some(attached) = gpu.attached.as_mut() {
                 if attached.gpu_id == gpu_id {
                     attached.flags.in_use = in_use;
+                }
+            }
+        }
+    }
+    /// GSP can publish the memory topology after attach. Keep the live flags
+    /// and the facts for the next open in sync without disturbing IN_USE.
+    pub fn set_zero_fb(&mut self, gpu_id: u32, display: Option<bool>) {
+        for gpu in self.gpus.iter_mut().flatten() {
+            if gpu.card.gpu_id == gpu_id {
+                if let Some(facts) = gpu.facts.as_mut() {
+                    facts.zero_fb_display = display;
+                }
+                if let Some(attached) = gpu.attached.as_mut() {
+                    attached.flags.set_zero_fb(display);
                 }
             }
         }
@@ -404,6 +458,36 @@ impl GpuTable {
             .flatten()
             .find(|gpu| gpu.card.gpu_id == gpu_id)
             .and_then(|gpu| gpu.facts.as_mut())
+    }
+    /// Records the InfoROM `PBL` retired-page entries that the activation parsed for
+    /// `gpu_id`; an empty list clears what an earlier activation left. The entries are
+    /// copied field by field so the kernel object gets no `memcpy` call.
+    pub fn set_pbl_entries(&mut self, gpu_id: u32, entries: &PblEntries) {
+        let Some(slot) = self.slot_of_gpu(gpu_id) else {
+            return;
+        };
+        let dst = &mut self.pbl_entries[slot];
+        dst.count = entries.count;
+        let mut i = 0usize;
+        while i < INFOROM_PBL_MAX_ENTRIES {
+            dst.ecc_on[i] = core::hint::black_box(entries.ecc_on[i]);
+            dst.ecc_off[i] = core::hint::black_box(entries.ecc_off[i]);
+            dst.sources[i] = core::hint::black_box(entries.sources[i]);
+            dst.rbc[i] = core::hint::black_box(entries.rbc[i]);
+            dst.timestamps[i] = core::hint::black_box(entries.timestamps[i]);
+            i += 1;
+        }
+    }
+    /// The PBL retired-page entries of `gpu_id`, or `None` when it holds none (no PBL read,
+    /// or an empty one); the control then keeps its zero reply.
+    pub fn pbl_entries(&self, gpu_id: u32) -> Option<&PblEntries> {
+        let slot = self.slot_of_gpu(gpu_id)?;
+        (self.pbl_entries[slot].count != 0).then_some(&self.pbl_entries[slot])
+    }
+    fn slot_of_gpu(&self, gpu_id: u32) -> Option<usize> {
+        self.gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
     }
     pub fn set_facts(&mut self, gpu_id: u32, facts: GpuFacts) -> Result<(), i32> {
         let gpu = self
@@ -746,6 +830,49 @@ pub fn numa_info(memblock_size: u64, bytes: &mut [u8]) -> i32 {
 mod tests {
     use super::*;
     use nv_rs_abi::PciInfo;
+    #[test]
+    fn gb20b_id_info_reports_integrated_memory_across_open() {
+        use crate::rmapi::client::{id_info, id_info_v2};
+        use crate::rmapi::gpu::GpuFacts;
+        use crate::rmapi::status;
+        let mut table = GpuTable::new();
+        let mut card = card(1, 0);
+        card.fb_size = 0;
+        card.fb_address = 0;
+        card.pci_info.device_id = 0x2e12;
+        table
+            .add(Gpu {
+                card,
+                extra: 0,
+                excluded: false,
+                attached: None,
+                opens: 0,
+                facts: Some(GpuFacts::new(0x1bb0_00a1, 0x2e12_10de, 0x10de, 0xa1)),
+            })
+            .unwrap();
+        let check = |table: &GpuTable, expected: u32| {
+            let mut legacy = [0u8; 40];
+            let mut v2 = [0u8; 32];
+            legacy[..4].copy_from_slice(&0x100u32.to_le_bytes());
+            v2[..4].copy_from_slice(&legacy[..4]);
+            assert_eq!(id_info(table, &mut legacy), status::OK);
+            assert_eq!(id_info_v2(table, &mut v2), status::OK);
+            assert_eq!(legacy[4..8], expected.to_le_bytes());
+            assert_eq!(v2[4..8], expected.to_le_bytes());
+        };
+        table.open(0).unwrap();
+        table.set_in_use(0x100, true);
+        check(&table, 1);
+        table.set_zero_fb(0x100, Some(true));
+        check(&table, 0x1a1);
+        table.release(0);
+        table.open(0).unwrap();
+        check(&table, 0x1a0);
+        table.set_zero_fb(0x100, Some(false));
+        check(&table, 0x120);
+        table.set_zero_fb(0x100, None);
+        check(&table, 0);
+    }
     pub fn card(bus: u8, minor: u32) -> CardInfo {
         CardInfo {
             valid: 0,
@@ -766,6 +893,36 @@ mod tests {
             minor_number: minor,
             dev_name: [0; 10],
         }
+    }
+    /// [OGKM 615] `gpuSetExternalKernelClientCount_IMPL` (`gpu_rmapi.c:43-56`): the count follows each take and
+    /// release, never goes below zero, and starts again at zero for a GPU added in a freed slot.
+    #[test]
+    fn external_kernel_clients_follow_takes_and_releases() {
+        let mut table = GpuTable::new();
+        let gpu = |bus, minor| Gpu {
+            card: card(bus, minor),
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: None,
+            opens: 0,
+        };
+        assert_eq!(table.add(gpu(0x01, 0)), Ok(0));
+        assert_eq!(table.add(gpu(0x02, 1)), Ok(1));
+        assert_eq!(table.set_external_kernel_client(0, true), Ok(()));
+        assert_eq!(table.set_external_kernel_client(0, true), Ok(()));
+        assert_eq!(table.external_kernel_clients(0x100), 2);
+        assert_eq!(table.external_kernel_clients(0x200), 0);
+        assert_eq!(table.set_external_kernel_client(0, false), Ok(()));
+        assert_eq!(table.set_external_kernel_client(0, false), Ok(()));
+        assert_eq!(table.set_external_kernel_client(0, false), Err(EINVAL));
+        assert_eq!(table.external_kernel_clients(0x100), 0);
+        assert_eq!(table.set_external_kernel_client(7, true), Err(ENOENT));
+        assert_eq!(table.external_kernel_clients(0xdead), 0);
+        assert_eq!(table.set_external_kernel_client(1, true), Ok(()));
+        assert_eq!(table.remove(0x200), Ok(()));
+        assert_eq!(table.add(gpu(0x03, 2)), Ok(1));
+        assert_eq!(table.external_kernel_clients(0x300), 0);
     }
     #[test]
     fn table_keeps_probe_order() {

@@ -6,6 +6,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -102,6 +103,71 @@ def _make_rm_alloc_48_record(dev: str, cls: int, size: int, status: int) -> dict
 
 
 class IoctlCaptureTests(unittest.TestCase):
+    def test_event_payload_masks_only_opaque_data(self) -> None:
+        masks = replay_diff.load_field_masks()
+        for cls in (0x05, 0x79):
+            stock = dict(kind="alloc", status=0, pout="00" * 24, **{"class": cls})
+            ours = dict(stock, pout="00" * 16 + "ff" * 8)
+            self.assertEqual(replay_diff.compare_step_payload(stock, ours, masks), (16, 16, [], []))
+            ours["pout"] = "00" * 15 + "ff" * 9
+            compared, matched, diffs, volatile = replay_diff.compare_step_payload(stock, ours, masks)
+            self.assertEqual((compared, matched, volatile), (16, 15, []))
+            self.assertEqual([diff["offset"] for diff in diffs], [15])
+
+    def test_capture_implicit_event_params(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "events.c"
+            source.write_text("""
+#include "nv_ioctl_capture.c"
+
+ssize_t readlink(const char *path, char *buf, size_t n) {
+    (void)path;
+    return snprintf(buf, n, "/dev/nvidiactl");
+}
+static int reply(int fd, unsigned long req, ...) {
+    (void)fd;
+    (void)req;
+    va_list ap;
+    va_start(ap, req);
+    unsigned char *top = va_arg(ap, void *);
+    va_end(ap);
+    uint64_t ptr;
+    memcpy(&ptr, top + 16, 8);
+    if (ptr) *(unsigned char *)(uintptr_t)ptr = 0xa5;
+    return 0;
+}
+static void alloc(unsigned size, uint32_t cls, uint32_t len, uint64_t ptr) {
+    unsigned char top[48] = {0};
+    if (ptr) *(unsigned char *)(uintptr_t)ptr = 0x5a;
+    memcpy(top + 12, &cls, 4);
+    memcpy(top + 16, &ptr, 8);
+    memcpy(top + (size == 48 ? 32 : 24), &len, 4);
+    ioctl(7, (size << 16) | ('F' << 8) | 0x2b, (void *)top);
+}
+int main(void) {
+    pthread_once(&ioctl_once, resolve_real_ioctl);
+    real_ioctl = reply;
+    unsigned char params[32];
+    memset(params, 0x5a, sizeof params);
+    uint64_t ptr = (uintptr_t)params;
+    alloc(32, 0x05, 0, ptr);
+    alloc(48, 0x79, 0, ptr);
+    alloc(48, 0x79, 4, ptr);
+    alloc(48, 0x80, 0, ptr);
+    alloc(48, 0x05, 0, 0);
+}
+""")
+            probe = root / "events"
+            subprocess.run(["gcc", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "tools/ioctl_capture"),
+                            "-o", str(probe), str(source), "-ldl", "-pthread"], check=True)
+            trace = root / "events.jsonl"
+            subprocess.run([str(probe)], env=dict(os.environ, NV_CAPTURE_OUT=str(trace)), check=True)
+            rows = [json.loads(line) for line in trace.read_text().splitlines()]
+            for field, first in (("pin", "5a"), ("pout", "a5")):
+                block = first + "5a" * 23
+                self.assertEqual([row.get(field) for row in rows], [block, block, block[:8], None, None])
+
     def test_multi_gpu_node_kind_and_step_decoding(self) -> None:
         self.assertEqual(replay_diff.node_kind("/dev/nvidiactl"), "ctl")
         self.assertEqual(replay_diff.node_kind("/dev/nvidia0"), "gpu")
@@ -157,6 +223,114 @@ class IoctlCaptureTests(unittest.TestCase):
                 )
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(baseline.read_text()), [])
+
+    def test_baseline_counts_new_and_fixed_occurrences(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            raw = root / "candidate.jsonl"
+            golden = root / "golden.json"
+            baseline = root / "baseline.json"
+            good = _make_rm_control_record("/dev/nvidiactl", 0x20800101, 16, 0)
+            bad = _make_rm_control_record("/dev/nvidiactl", 0x20800101, 16, 0x56)
+            steps = [replay_diff.step_of(good)] * 3
+            golden.write_text(json.dumps({"workloads": {"sample": steps}}))
+            args = ["diff", str(golden), "sample", str(raw), "--baseline", str(baseline)]
+
+            raw.write_text("\n".join(map(json.dumps, [bad, bad, good])))
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(replay_diff.main([*args, "--update-baseline"]), 0)
+            accepted = json.loads(baseline.read_text())
+            self.assertEqual(len(accepted), 2)
+            self.assertEqual(accepted[0], accepted[1])
+
+            for count, report, code in [(3, "new 1, fixed 0", 1), (1, "new 0, fixed 1", 0)]:
+                with self.subTest(count=count):
+                    raw.write_text("\n".join(map(json.dumps, [bad] * count + [good] * (3 - count))))
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        self.assertEqual(replay_diff.main(args), code)
+                    self.assertIn(report, output.getvalue())
+                    self.assertEqual(json.loads(baseline.read_text()), accepted)
+
+    def test_capture_uvm_status_uses_selected_abi(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            probe = root / "probe"
+            source = root / "probe.c"
+            source.write_text("""
+#include "nv_ioctl_capture.c"
+
+ssize_t readlink(const char *path, char *buf, size_t n) {
+    (void)path;
+    return snprintf(buf, n, "/dev/nvidia-uvm");
+}
+static int reply(int fd, unsigned long req, ...) {
+    (void)fd;
+    va_list ap;
+    va_start(ap, req);
+    unsigned char *block = va_arg(ap, void *);
+    va_end(ap);
+    if (req == 0x17) block[8] = 7;
+    if (req == 0x21) block[9260] = 6;
+    return req == 0x25 || req == 0x44 ? -1 : 0;
+}
+int main(void) {
+    pthread_once(&ioctl_once, resolve_real_ioctl);
+    real_ioctl = reply;
+    unsigned long requests[] = {0x17, 0x18, 0x1c, 0x22, 0x21, 0x25, 0x26, 0x44, 0xffff};
+    for (size_t i = 0; i < sizeof requests / sizeof *requests; i++) {
+        unsigned char block[9264] = {[8] = 3, [16] = 4, [24] = 5};
+        ioctl(7, requests[i], (void *)block);
+    }
+}
+""")
+            subprocess.run(["gcc", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "tools/ioctl_capture"),
+                            "-o", str(probe), str(source), "-ldl", "-pthread"], check=True)
+            for abi, expected in (
+                ("580", [(16, 7), (16, 3), (512, None), (512, None)]),
+                ("620", [(512, None)] * 4),
+                ("unknown", [(512, None)] * 4),
+            ):
+                trace = root / abi
+                env = dict(os.environ, NV_CAPTURE_UVM_ABI=abi, NV_CAPTURE_OUT=str(trace))
+                subprocess.run([str(probe)], env=env, check=True)
+                rows = [json.loads(line) for line in trace.read_text().splitlines()]
+                self.assertLessEqual(max(len(r["in"]) for r in rows), 512 * 2)
+                if abi == "580":
+                    self.assertEqual(bytes.fromhex(rows[0]["in"])[8], 3)
+                    self.assertEqual(bytes.fromhex(rows[0]["out"])[8], 7)
+                rest = [(512, None)] * 5 if abi == "unknown" else [
+                    (512, 6), (40, None), (20, 4), (512, None), (512, None),
+                ]
+                self.assertEqual([(len(r["out"]) // 2, r.get("rm_status")) for r in rows],
+                                 expected + rest)
+
+    def test_cli_rates_require_comparable_steps_and_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            gold, raw, report = (Path(td) / name for name in ("gold.json", "ours.jsonl", "report.json"))
+            stock = _make_rm_control_record("/dev/nvidiactl", 0x20800102, 2, 0)
+            step = replay_diff.step_of(dict(stock, pout="0102"), keep_payload=True)
+            gold.write_text(json.dumps({"workloads": {"sample": [step]}}))
+            cli = [sys.executable, str(ROOT / "tools/ioctl_capture/replay_diff.py")]
+            for candidate, expected, summary in (
+                (_make_rm_alloc_48_record("/dev/nvidia1", 0x40, 16, 0), None, "status n/a"),
+                (stock, 100.0, "status 100.0%, payload 0/1 (n/a bytes)"),
+                (_make_rm_control_record("/dev/nvidiactl", 0x20800102, 2, 1), 0.0, "status 0.0%"),
+            ):
+                with self.subTest(summary=summary):
+                    raw.write_text(json.dumps(candidate) + "\n")
+                    diff = subprocess.run(
+                        [*cli, "diff", str(gold), "sample", str(raw), "--diff-payload",
+                         "--json-report", str(report)], capture_output=True, text=True)
+                    self.assertEqual(diff.returncode, 1, diff.stderr)
+                    self.assertIn(summary, diff.stdout)
+                    metrics = json.loads(report.read_text())["metrics"]
+                    self.assertEqual(metrics["status_match_rate_pct"], expected)
+                    self.assertIsNone(metrics["payload_byte_match_rate_pct"])
+                    score = subprocess.run(
+                        [*cli, "score", str(gold), f"sample:{raw}"], capture_output=True, text=True)
+                    self.assertEqual(score.returncode, 0, score.stderr)
+                    self.assertEqual(json.loads(score.stdout)["workloads"][0]["metrics"], metrics)
 
     def test_alignment_distinguishes_rm_parameter_sizes(self) -> None:
         for kind, field, identifier in (("control", "cmd", 0x20800101),
@@ -262,6 +436,12 @@ class IoctlCaptureTests(unittest.TestCase):
             "smi: extra in ours: control cmd=0x2080014b inforom_object=454343 status=0 size=5",
         ])
         self.assertEqual(metrics["status_matches"], 2)
+        oversized = _make_rm_control_record("/dev/nvidiactl", replay_diff.INFOROM_OBJECT_VERSION, 6, 0x57)
+        oversized["pin"] = "505752000000"
+        step = replay_diff.step_of(oversized)
+        self.assertNotIn("inforom_object", step)
+        issues, _ = replay_diff.analyze_workload("smi", [pwr], [step])
+        self.assertEqual(len(issues), 2)
         changed = dict(pwr, status=0)
         issues, _ = replay_diff.analyze_workload("smi", gold, [obd, changed])
         self.assertEqual(issues, [
@@ -398,7 +578,7 @@ int main(int argc, char **argv) {
             )
             subprocess.run([str(probe_bin)], env=env, check=True)
             self.assertFalse((root / "out.jsonl").exists())
-            subprocess.run([str(probe_bin), "alloc"], env=env, check=True)
+            subprocess.run([str(probe_bin), "alloc"], env=dict(env, NV_CAPTURE_UVM_ABI="580"), check=True)
             implicit, explicit, other, create, mapping, unreadable = map(
                 json.loads, (root / "out.jsonl").read_text().splitlines())
             self.assertEqual(implicit["pin"], "00" * 127 + "ab")
@@ -408,6 +588,520 @@ int main(int argc, char **argv) {
             self.assertEqual(replay_diff.step_of(create)["rm_status"], 0)
             self.assertEqual(replay_diff.step_of(mapping)["rm_status"], 0x56)
             self.assertNotIn("rm_status", unreadable)
+
+    def test_golden_rejects_duplicate_workload_names_before_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            output = root / "golden.json"
+            output.write_text("previous golden")
+            args = ["golden"]
+            for index in range(2):
+                raw = root / str(index) / "sample.jsonl"
+                raw.parent.mkdir()
+                raw.write_text(json.dumps(_make_rm_control_record("/dev/nvidiactl", 0x20800101, 16, index)))
+                args.append(str(raw))
+            error = io.StringIO()
+            with redirect_stderr(error):
+                self.assertEqual(replay_diff.main([*args, "-o", str(output)]), 2)
+            self.assertIn("duplicate workload 'sample'", error.getvalue())
+            self.assertEqual(output.read_text(), "previous golden")
+
+    def test_shim_captures_params_over_64k_and_flags_truncation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            so_path = root / "nv_ioctl_capture.so"
+            fake_so = root / "fake_ioctl.so"
+            fake_c = root / "fake_ioctl.c"
+            probe_c = root / "probe.c"
+            probe_bin = root / "probe"
+            out_path = root / "out.jsonl"
+
+            subprocess.run(
+                [
+                    "gcc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-o", str(so_path),
+                    str(ROOT / "tools" / "ioctl_capture" / "nv_ioctl_capture.c"),
+                    "-ldl", "-pthread",
+                ],
+                check=True,
+            )
+
+            fake_c.write_text(
+                """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static void *(*real_malloc)(size_t);
+
+void *malloc(size_t n) {
+    if (!real_malloc) real_malloc = dlsym(RTLD_NEXT, "malloc");
+    if (n == 70000U && getenv("NV_CAPTURE_TEST_FAIL_ALLOC")) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    return real_malloc(n);
+}
+
+ssize_t readlink(const char *path, char *dst, size_t capacity) {
+    const char *dev = NULL;
+    if (strcmp(path, "/proc/self/fd/555") == 0)
+        dev = "/dev/nvidia0";
+    else if (strcmp(path, "/proc/self/fd/556") == 0)
+        dev = "/dev/nvidia-modeset";
+    else if (strcmp(path, "/proc/self/fd/557") == 0)
+        dev = "/dev/dri/card0";
+    if (!dev)
+        return syscall(SYS_readlinkat, AT_FDCWD, path, dst, capacity);
+    size_t n = strlen(dev);
+    if (n > capacity) n = capacity;
+    memcpy(dst, dev, n);
+    return (ssize_t)n;
+}
+
+int ioctl(int fd, unsigned long req, ...) {
+    if (fd != 555 && fd != 556 && fd != 557) {
+        errno = EBADF;
+        return -1;
+    }
+    unsigned type = (req >> 8) & 0xff;
+    unsigned nr = req & 0xff;
+    __builtin_va_list ap;
+    __builtin_va_start(ap, req);
+    unsigned char *arg = __builtin_va_arg(ap, unsigned char *);
+    __builtin_va_end(ap);
+    uint32_t cmd = 0;
+    uint64_t pptr = 0;
+    uint64_t plen64 = 0;
+    if (type == 'F' && nr == 0x2a) {
+        uint32_t plen = 0;
+        memcpy(&cmd, arg + 8, 4);
+        memcpy(&pptr, arg + 16, 8);
+        memcpy(&plen, arg + 24, 4);
+        plen64 = plen;
+    } else if (type == 'F' && nr == 0x2b) {
+        uint32_t plen = 0;
+        memcpy(&pptr, arg + 16, 8);
+        memcpy(&plen, arg + 32, 4);
+        plen64 = plen;
+    } else if (type == 'm' && nr == 0) {
+        uint32_t plen = 0;
+        memcpy(&plen, arg + 4, 4);
+        memcpy(&pptr, arg + 8, 8);
+        plen64 = plen;
+    } else if (type == 'd' && nr == 0x41) {
+        memcpy(&pptr, arg + 8, 8);
+        memcpy(&plen64, arg + 16, 8);
+    }
+    unsigned char *buf = (unsigned char *)(uintptr_t)pptr;
+    if (type == 'm' && nr == 0 && buf && plen64 == 67396ULL) {
+        buf[0] = 0xf0;
+        buf[65535] = 0xf1;
+        buf[65536] = 0xf2;
+        buf[plen64 - 1] = 0xf3;
+    } else if (type == 'd' && nr == 0x41 && buf && plen64 == 67396ULL) {
+        buf[0] = 0x90;
+        buf[65535] = 0x91;
+        buf[65536] = 0x92;
+        buf[plen64 - 1] = 0x93;
+    } else if (type == 'd' && nr == 0x41 && buf && plen64 == ((1ULL << 32) + 64ULL)) {
+        buf[0] = 0xa0;
+        buf[65536] = 0xa1;
+        buf[(16U << 20) - 1] = 0xa2;
+    } else if (buf && plen64 == 64ULL) {
+        memset(buf, 0xb1, (size_t)plen64);
+    } else if (buf && plen64 == 67396ULL) {
+        buf[0] = 0xc0;
+        buf[65535] = 0xc1;
+        buf[65536] = 0xc2;
+        buf[plen64 - 1] = 0xc3;
+    } else if (buf && plen64 == ((16ULL << 20) + 64ULL)) {
+        buf[0] = 0xd0;
+        buf[65536] = 0xd1;
+        buf[(16U << 20) - 1] = 0xd2;
+        buf[16U << 20] = 0xd3;
+    } else if (type == 'F' && nr == 0x2a && cmd == 0x2080beefU && buf) {
+        long ps = sysconf(_SC_PAGESIZE);
+        size_t page = ps > 0 ? (size_t)ps : 4096U;
+        if (plen64 == (uint64_t)(2 * page)) {
+            buf[0] = 0xe1;
+            buf[page - 1] = 0xe2;
+        }
+    }
+    return 0;
+}
+"""
+            )
+            subprocess.run(
+                ["gcc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
+                 "-o", str(fake_so), str(fake_c), "-ldl"],
+                check=True,
+            )
+
+            probe_c.write_text(
+                """
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+struct rm_ctrl {
+    uint32_t hClient, hObject, cmd, flags;
+    uint64_t params;
+    uint32_t paramsSize, status;
+};
+
+struct rm_alloc48 {
+    uint32_t hRoot, hParent, hNew, hClass;
+    uint64_t pAllocParms, pRights;
+    uint32_t paramsSize, flags, status, pad;
+};
+
+struct nvkms_req {
+    uint32_t cmd, size;
+    uint64_t address;
+};
+
+struct drm_req {
+    uint64_t handle, address, size;
+};
+
+static int send_ctrl(uint32_t cmd, void *buf, uint32_t len) {
+    struct rm_ctrl p = {1, 2, cmd, 0, (uint64_t)(uintptr_t)buf, len, 0};
+    unsigned long req = (3UL << 30) | ((unsigned long)sizeof(p) << 16) | ('F' << 8) | 0x2aUL;
+    return ioctl(555, req, &p);
+}
+
+static int send_alloc48(uint32_t cls, void *buf, uint32_t len) {
+    struct rm_alloc48 p = {1, 2, 3, cls, (uint64_t)(uintptr_t)buf, 0, len, 0, 0, 0};
+    unsigned long req = (3UL << 30) | ((unsigned long)sizeof(p) << 16) | ('F' << 8) | 0x2bUL;
+    return ioctl(555, req, &p);
+}
+
+static int send_nvkms(void *buf, uint32_t len) {
+    struct nvkms_req p = {1, len, (uint64_t)(uintptr_t)buf};
+    unsigned long req = (3UL << 30) | ((unsigned long)sizeof(p) << 16) | ('m' << 8) | 0x00UL;
+    return ioctl(556, req, &p);
+}
+
+static int send_drm(void *buf, uint64_t len64) {
+    struct drm_req p = {1, (uint64_t)(uintptr_t)buf, len64};
+    unsigned long req = (3UL << 30) | ((unsigned long)sizeof(p) << 16) | ('d' << 8) | 0x41UL;
+    return ioctl(557, req, &p);
+}
+
+int main(void) {
+    /* 1. Small 64 B control */
+    unsigned char small[64];
+    memset(small, 0x11, sizeof(small));
+    if (send_ctrl(0x20800101U, small, sizeof(small)) != 0) return 1;
+
+    /* 2. 67,396 B control (matches 0x2080a0a4 size on GM107/GP106) */
+    uint32_t n67 = 67396U;
+    unsigned char *b67 = calloc(1, n67);
+    if (!b67) return 2;
+    b67[0] = 0x20;
+    b67[65535] = 0x21;
+    b67[65536] = 0x22;
+    b67[n67 - 1] = 0x23;
+    if (send_ctrl(0x2080a0a4U, b67, n67) != 0) return 3;
+
+    /* 3. 67,396 B RM_ALLOC (NVOS64 48-byte struct) */
+    memset(b67, 0x33, n67);
+    if (send_alloc48(0x40U, b67, n67) != 0) return 4;
+
+    /* 4. Over MAX_PARAM_BYTES (16 MiB + 64 B) */
+    uint32_t nbig = (16U << 20) + 64U;
+    unsigned char *big = malloc(nbig);
+    if (!big) return 5;
+    memset(big, 0x5a, nbig);
+    if (send_ctrl(0x2080cafeU, big, nbig) != 0) return 6;
+
+    /* 5. Short read (one mapped page followed by a PROT_NONE guard page) */
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) return 7;
+    size_t page = (size_t)ps;
+    unsigned char *guard = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (guard == MAP_FAILED) return 7;
+    if (mprotect(guard + page, page, PROT_NONE) != 0) return 8;
+    memset(guard, 0x77, page);
+    if (send_ctrl(0x2080beefU, guard, (uint32_t)(2 * page)) != 0) return 9;
+    munmap(guard, 2 * page);
+
+    /* 6. Allocation failure sentinel (70,000 B) */
+    unsigned char *oom_buf = calloc(1, 70000U);
+    if (!oom_buf) return 10;
+    errno = EAGAIN;
+    if (send_ctrl(0x2080deadU, oom_buf, 70000U) != 0 || errno != EAGAIN) return 11;
+    free(oom_buf);
+
+    /* 7. 67,396 B NVKMS ioctl */
+    memset(b67, 0x44, n67);
+    b67[0] = 0x40;
+    b67[65535] = 0x41;
+    b67[65536] = 0x42;
+    b67[n67 - 1] = 0x43;
+    if (send_nvkms(b67, n67) != 0) return 12;
+
+    /* 8. 67,396 B DRM ioctl */
+    memset(b67, 0x66, n67);
+    b67[0] = 0x60;
+    b67[65535] = 0x61;
+    b67[65536] = 0x62;
+    b67[n67 - 1] = 0x63;
+    if (send_drm(b67, n67) != 0) return 13;
+    free(b67);
+
+    /* 9. 64-bit DRM length (2^32 + 64 B) must not narrow to uint32_t (64 B) */
+    memset(big, 0x88, nbig);
+    if (send_drm(big, (1ULL << 32) + 64ULL) != 0) return 14;
+    free(big);
+    return 0;
+}
+"""
+            )
+            subprocess.run(["gcc", "-O2", "-o", str(probe_bin), str(probe_c)], check=True)
+            env = dict(
+                os.environ,
+                LD_PRELOAD=f"{so_path}:{fake_so}",
+                NV_CAPTURE_OUT=str(out_path),
+                NV_CAPTURE_DRM="1",
+                NV_CAPTURE_TEST_FAIL_ALLOC="1",
+            )
+            subprocess.run([str(probe_bin)], env=env, check=True)
+
+            recs = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(recs), 9)
+
+            # 1. Small 64 B control: whole, no truncation fields.
+            r0 = recs[0]
+            self.assertNotIn("param_truncated", r0)
+            self.assertEqual(bytes.fromhex(r0["pin"]), bytes([0x11]) * 64)
+            self.assertEqual(bytes.fromhex(r0["pout"]), bytes([0xb1]) * 64)
+            self.assertEqual(replay_diff.step_of(r0)["size"], 64)
+
+            # 2. 67,396 B control: kept whole past 64 KiB.
+            r1 = recs[1]
+            self.assertNotIn("param_truncated", r1)
+            pin1, pout1 = bytes.fromhex(r1["pin"]), bytes.fromhex(r1["pout"])
+            self.assertEqual(len(pin1), 67396)
+            self.assertEqual(len(pout1), 67396)
+            self.assertEqual((pin1[0], pin1[65535], pin1[65536], pin1[-1]), (0x20, 0x21, 0x22, 0x23))
+            self.assertEqual((pout1[0], pout1[65535], pout1[65536], pout1[-1]), (0xc0, 0xc1, 0xc2, 0xc3))
+            step1 = replay_diff.step_of(r1); step1.pop("dur_ns", None)
+            self.assertEqual(step1, {"kind": "control", "cmd": 0x2080a0a4, "size": 67396, "status": 0})
+
+            # 3. 67,396 B RM_ALLOC: kept whole past 64 KiB.
+            r2 = recs[2]
+            self.assertNotIn("param_truncated", r2)
+            pin2, pout2 = bytes.fromhex(r2["pin"]), bytes.fromhex(r2["pout"])
+            self.assertEqual(len(pin2), 67396)
+            self.assertEqual(len(pout2), 67396)
+            self.assertEqual((pout2[0], pout2[65535], pout2[65536], pout2[-1]), (0xc0, 0xc1, 0xc2, 0xc3))
+            step2 = replay_diff.step_of(r2); step2.pop("dur_ns", None)
+            self.assertEqual(step2, {"kind": "alloc", "class": 0x40, "size": 67396, "status": 0})
+
+            # 4. Over 16 MiB bound: capped at 16 MiB and explicitly marked truncated.
+            cap = 16 << 20
+            r3 = recs[3]
+            self.assertTrue(r3["param_truncated"])
+            self.assertEqual(r3["param_size"], cap + 64)
+            self.assertEqual(r3["param_kept_in"], cap)
+            self.assertEqual(r3["param_kept_out"], cap)
+            self.assertEqual(len(r3["pin"]), cap * 2)
+            self.assertEqual(len(r3["pout"]), cap * 2)
+            self.assertEqual(r3["pin"][:2], "5a")
+            self.assertEqual(r3["pout"][:2], "d0")
+            self.assertEqual(r3["pout"][65536 * 2 : 65536 * 2 + 2], "d1")
+            self.assertEqual(r3["pout"][(cap - 1) * 2 : cap * 2], "d2")
+
+            # 5. Short read at PROT_NONE boundary: marked truncated with exact kept counts.
+            page = os.sysconf("SC_PAGE_SIZE")
+            r4 = recs[4]
+            self.assertTrue(r4["param_truncated"])
+            self.assertEqual(r4["param_size"], 2 * page)
+            self.assertEqual(r4["param_kept_in"], page)
+            self.assertEqual(r4["param_kept_out"], page)
+            pin4, pout4 = bytes.fromhex(r4["pin"]), bytes.fromhex(r4["pout"])
+            self.assertEqual(len(pin4), page)
+            self.assertEqual(len(pout4), page)
+            self.assertEqual((pout4[0], pout4[page - 1]), (0xe1, 0xe2))
+
+            # 6. Allocation failure: marked truncated with 0 bytes kept and errno preserved.
+            r5 = recs[5]
+            self.assertTrue(r5["param_truncated"])
+            self.assertEqual(r5["param_size"], 70000)
+            self.assertEqual(r5["param_kept_in"], 0)
+            self.assertEqual(r5["param_kept_out"], 0)
+            self.assertEqual(r5["pin"], "")
+            self.assertEqual(r5["pout"], "")
+
+            # 7. NVKMS 67,396 B ioctl: kept whole past 64 KiB.
+            r6 = recs[6]
+            self.assertEqual(r6["dev"], "/dev/nvidia-modeset")
+            self.assertNotIn("param_truncated", r6)
+            pin6, pout6 = bytes.fromhex(r6["pin"]), bytes.fromhex(r6["pout"])
+            self.assertEqual(len(pin6), 67396)
+            self.assertEqual(len(pout6), 67396)
+            self.assertEqual((pin6[0], pin6[65535], pin6[65536], pin6[-1]), (0x40, 0x41, 0x42, 0x43))
+            self.assertEqual((pout6[0], pout6[65535], pout6[65536], pout6[-1]), (0xf0, 0xf1, 0xf2, 0xf3))
+
+            # 8. DRM 67,396 B ioctl: kept whole past 64 KiB.
+            r7 = recs[7]
+            self.assertEqual(r7["dev"], "/dev/dri/card0")
+            self.assertNotIn("param_truncated", r7)
+            pin7, pout7 = bytes.fromhex(r7["pin"]), bytes.fromhex(r7["pout"])
+            self.assertEqual(len(pin7), 67396)
+            self.assertEqual(len(pout7), 67396)
+            self.assertEqual((pin7[0], pin7[65535], pin7[65536], pin7[-1]), (0x60, 0x61, 0x62, 0x63))
+            self.assertEqual((pout7[0], pout7[65535], pout7[65536], pout7[-1]), (0x90, 0x91, 0x92, 0x93))
+
+            # 9. DRM 64-bit length (2^32 + 64 B): full length retained, flagged truncated at 16 MiB.
+            drm_big_len = (1 << 32) + 64
+            r8 = recs[8]
+            self.assertEqual(r8["dev"], "/dev/dri/card0")
+            self.assertTrue(r8["param_truncated"])
+            self.assertEqual(r8["param_size"], drm_big_len)
+            self.assertEqual(r8["param_kept_in"], cap)
+            self.assertEqual(r8["param_kept_out"], cap)
+            self.assertEqual(len(r8["pin"]), cap * 2)
+            self.assertEqual(len(r8["pout"]), cap * 2)
+            self.assertEqual(r8["pin"][:2], "88")
+            self.assertEqual(r8["pout"][:2], "a0")
+            self.assertEqual(r8["pout"][65536 * 2 : 65536 * 2 + 2], "a1")
+            self.assertEqual(r8["pout"][(cap - 1) * 2 : cap * 2], "a2")
+
+            # 10. Documented replay coverage verifier accepts whole 67,396 B and implicit 24 B event allocs, and rejects truncated records.
+            doc = (ROOT / "docs" / "REPLAY_TESTING.md").read_text(encoding="utf-8")
+            m = re.search(
+                r"""python3 - "\$capture" "\$alloc_class_policy" <<'PY'[^\n]*\n(.*?)\nPY""",
+                doc,
+                re.S,
+            )
+            self.assertIsNotNone(m, "coverage verifier snippet missing from docs/REPLAY_TESTING.md")
+            snippet = m.group(1)
+            sizes_path = root / "alloc-class-sizes.json"
+            sizes_path.write_text('{"0x5": 24}\n', encoding="utf-8")
+            cov_env = dict(os.environ, NV_CAPTURE_ALLOC_CLASS_SIZES=str(sizes_path))
+            policy = str(ROOT / "src" / "nvidia" / "src" / "resources.rs")
+
+            def run_cov(record: dict) -> subprocess.CompletedProcess[str]:
+                cap_path = root / "cov.jsonl"
+                cap_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+                return subprocess.run(
+                    [sys.executable, "-", str(cap_path), policy],
+                    input=snippet,
+                    text=True,
+                    capture_output=True,
+                    env=cov_env,
+                )
+
+            ok = run_cov(r1)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+
+            ev_buf = struct.pack("<IIIIQQIIII", 1, 2, 3, 0x05, 0x1000, 0, 0, 0, 0, 0)
+            ev_req = (3 << 30) | (len(ev_buf) << 16) | (0x46 << 8) | 0x2B
+            ev_rec = {
+                "seq": 9, "tid": 1, "dev": "/dev/nvidia0", "request": hex(ev_req),
+                "nr": "0x2b", "rc": 0, "errno": 0, "in": ev_buf.hex(), "out": ev_buf.hex(),
+                "pout": "00" * 24,
+            }
+            ok_ev = run_cov(ev_rec)
+            self.assertEqual(ok_ev.returncode, 0, ok_ev.stderr)
+
+            flagged_full = dict(r1, param_truncated=True, param_size=67396, param_kept_in=67396, param_kept_out=67396)
+            unflagged_short = dict(r1, pout=r1["pout"][:-2])
+            flagged_build_ver = dict(_make_rm_control_record("/dev/nvidia0", 0x101, 40, 0), pout="aa" * 40, param_truncated=True, param_size=40, param_kept_in=40, param_kept_out=40)
+            for label, bad_rec, needle in (
+                ("over-16mib", r3, "param_truncated"),
+                ("short-read", r4, "param_truncated"),
+                ("alloc-failed", r5, "param_truncated"),
+                ("flagged-full", flagged_full, "param_truncated"),
+                ("unflagged-short", unflagged_short, "captured 67395 payload bytes, expected 67396"),
+                ("flagged-build-ver", flagged_build_ver, "param_truncated=True"),
+            ):
+                with self.subTest(coverage=label):
+                    res = run_cov(bad_rec)
+                    self.assertEqual(res.returncode, 1, f"{label}: expected rc=1, stderr={res.stderr}")
+                    self.assertIn(needle, res.stderr)
+
+            # 8. replay_diff keeps whole records unchanged and marks truncated records incomplete.
+            s1 = replay_diff.step_of(r1, keep_payload=True)
+            self.assertNotIn("param_truncated", s1)
+            issues_ok, metrics_ok = replay_diff.analyze_workload("whole", [s1], [s1], diff_payload=True)
+            self.assertEqual(issues_ok, [])
+            self.assertEqual(metrics_ok["payload_exact_matches"], 1)
+            self.assertEqual(metrics_ok["payload_byte_match_rate_pct"], 100.0)
+
+            s4 = replay_diff.step_of(r4, keep_payload=True)
+            s5 = replay_diff.step_of(r5, keep_payload=True)
+            self.assertTrue(s4["param_truncated"])
+            self.assertTrue(s5["param_truncated"])
+            s_oom_whole = replay_diff.step_of(
+                _make_rm_control_record("/dev/nvidia0", 0x2080dead, 70000, 0) | {"pout": "aa" * 70000},
+                keep_payload=True,
+            )
+            self.assertNotIn("param_truncated", s_oom_whole)
+
+            # Direct compare_step_payload refuses truncated records as incomplete.
+            cmp_b, mat_b, s_diffs, v_diffs = replay_diff.compare_step_payload(s4, s4, {"controls": {}, "allocs": {}})
+            self.assertEqual((cmp_b, mat_b, v_diffs), (0, 0, []))
+            self.assertTrue(s_diffs and s_diffs[0]["incomplete"])
+
+            # analyze_workload never skips or matches truncated records.
+            for label, gs, cs, expected_issue in (
+                ("short-both", s4, s4, "incomplete payload (stock and candidate truncated)"),
+                ("oom-gold", s5, s_oom_whole, "incomplete payload (stock truncated)"),
+                ("oom-cand", s_oom_whole, s5, "incomplete payload (candidate truncated)"),
+                ("oom-both", s5, s5, "incomplete payload (stock and candidate truncated)"),
+            ):
+                with self.subTest(diff=label):
+                    issues, metrics = replay_diff.analyze_workload("trunc", [gs], [cs], diff_payload=True)
+                    self.assertEqual(issues, [f"trunc: control cmd={gs['cmd']:#x}: {expected_issue}"])
+                    self.assertEqual(metrics["payload_checked_steps"], 1)
+                    self.assertEqual(metrics["payload_exact_matches"], 0)
+                    self.assertIsNone(metrics["payload_byte_match_rate_pct"])
+                    self.assertTrue(metrics["payload_mismatches"][0]["first_diff"]["incomplete"])
+
+            # CLI diff & score on short-read truncated capture agree with #2100's n/a / null rates.
+            cli = [sys.executable, str(ROOT / "tools" / "ioctl_capture" / "replay_diff.py")]
+            short_jsonl = root / "short.jsonl"
+            short_jsonl.write_text(json.dumps(r4) + "\n", encoding="utf-8")
+            report_path = root / "trunc-report.json"
+            diff_res = subprocess.run(
+                [*cli, "diff", str(short_jsonl), "trunc", str(short_jsonl),
+                 "--gold-raw", "--diff-payload", "--json-report", str(report_path)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(diff_res.returncode, 1, diff_res.stderr)
+            self.assertIn("payload 0/1 (n/a bytes)", diff_res.stdout)
+            report_metrics = json.loads(report_path.read_text(encoding="utf-8"))["metrics"]
+            self.assertIsNone(report_metrics["payload_byte_match_rate_pct"])
+
+            gold_json = root / "trunc-gold.json"
+            gold_json.write_text(json.dumps({"workloads": {"trunc": [s5]}}), encoding="utf-8")
+            oom_jsonl = root / "oom.jsonl"
+            oom_jsonl.write_text(json.dumps(r5) + "\n", encoding="utf-8")
+            score_res = subprocess.run(
+                [*cli, "score", str(gold_json), f"trunc:{oom_jsonl}"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(score_res.returncode, 0, score_res.stderr)
+            score_metrics = json.loads(score_res.stdout)["workloads"][0]["metrics"]
+            self.assertEqual(score_metrics["payload_checked_steps"], 1)
+            self.assertEqual(score_metrics["payload_exact_matches"], 0)
+            self.assertIsNone(score_metrics["payload_byte_match_rate_pct"])
 
     def test_controls_cli_reproduces_stock_table(self) -> None:
         capture = ROOT / "captures" / "golden" / "stock-620.73.04.json"

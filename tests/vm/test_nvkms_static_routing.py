@@ -62,3 +62,7 @@ class StaticRoutingTests(unittest.TestCase):
             subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-x', 'c', '-', '-o', str(probe)],
                            input='\n'.join((MOCK, connector, FIXTURE, handler, CASES)), text=True, check=True)
             subprocess.run([probe], cwd=tmp, check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

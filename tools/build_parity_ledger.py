@@ -893,6 +893,9 @@ def _pri_helper_guards_bus_loss(clean_file: str) -> bool:
 # N is one Rust integer literal: decimal, 0x, 0o or 0b digits with `_`, and optionally an
 # integer type suffix (`10_000`, `10_000u32`, `0x2710`). A name or an expression is not.
 # A is a path or integer, or one call of a path on a path or integer (`u64::from(REG)`).
+# The let form also accepts the free call `pci_read32_checked(pci, A)` when A is a
+# path or integer, as used by the GV100 BAR1 helpers. The same first-statement,
+# bound and sentinel-exit constraints apply; other free-call forms remain MISSING.
 # EXIT is `break`, `return`, or `return` with a path or one call of a path on a path. No
 # `break`, `continue` or `return` may appear inside A or the return operand.
 #
@@ -919,10 +922,11 @@ def _pri_helper_guards_bus_loss(clean_file: str) -> bool:
 _MAX_LITERAL = r"(?:u32::MAX|0x[fF]{4}_?[fF]{4})"
 _NAME = r"(?!(?:break|continue|return)\b)[\w:]+"
 _CHECKED_READ = rf"self\s*\.\s*pci_read32_checked\s*\(\s*{_NAME}(?:\s*\(\s*{_NAME}\s*\))?\s*\)"
+_CHECKED_FREE_READ = rf"pci_read32_checked\s*\(\s*pci\s*,\s*{_NAME}\s*\)"
 _PLAIN_EXIT = rf"(?:break|return(?:\s+{_NAME}(?:\s*\(\s*{_NAME}\s*\))?)?)"
 _PRI_ERROR = r"(?:\(\s*(?P=v)\s*>>\s*20\s*\)|(?P=v)\s*>>\s*20)\s*{op}\s*0xbad"
 _CANONICAL_LET = re.compile(
-    rf"\s*let\s+(?P<v>\w+)\s*=\s*{_CHECKED_READ}\s*\?\s*;"
+    rf"\s*let\s+(?P<v>\w+)\s*=\s*(?:{_CHECKED_READ}|{_CHECKED_FREE_READ})\s*\?\s*;"
     rf"\s*if\s+(?P=v)\s*==\s*{_MAX_LITERAL}(?:\s*\|\|\s*{_PRI_ERROR.format(op='==')})?"
     rf"\s*\{{\s*{_PLAIN_EXIT}\s*(?:;\s*)?\}}"
 )

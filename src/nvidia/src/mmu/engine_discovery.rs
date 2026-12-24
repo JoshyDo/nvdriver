@@ -167,9 +167,7 @@ impl Topology {
         Engines {
             topology: self,
             profile,
-            index: 0,
-            chain: Chain::EMPTY,
-            ended: false,
+            chains: Chains::new(&self.device_words),
             trailing: None,
         }
     }
@@ -197,10 +195,51 @@ pub struct HardwareEngine {
     pub pbdmas: Pbdmas,
 }
 #[derive(Clone, Copy)]
-struct Chain {
-    enumeration: Option<u32>,
-    device_type: Option<u32>,
-    data: Option<u32>,
+pub(super) struct Chain {
+    pub(super) enumeration: Option<u32>,
+    pub(super) device_type: Option<u32>,
+    pub(super) data: Option<u32>,
+}
+/// Splits the 64 device-info words into chains. A chain ends at the first valid
+/// word with bit 31 clear; table end inside a chain is one `IncompleteChain`.
+pub(super) struct Chains<'a> {
+    words: &'a [u32; 64],
+    index: usize,
+    chain: Chain,
+}
+impl<'a> Chains<'a> {
+    pub(super) fn new(words: &'a [u32; 64]) -> Self {
+        Self {
+            words,
+            index: 0,
+            chain: Chain::EMPTY,
+        }
+    }
+}
+impl Iterator for Chains<'_> {
+    type Item = Result<Chain, Error>;
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.index < 64 {
+            let raw = self.words[self.index];
+            self.index += 1;
+            match raw & 3 {
+                0 => continue,
+                1 => self.chain.data = Some(raw),
+                2 => self.chain.enumeration = Some(raw),
+                3 => self.chain.device_type = Some((raw >> 2) & 0x1fffffff),
+                _ => unreachable!(),
+            }
+            if raw & 0x80000000 == 0 {
+                return Some(Ok(core::mem::replace(&mut self.chain, Chain::EMPTY)));
+            }
+        }
+        if self.chain.empty() {
+            None
+        } else {
+            self.chain = Chain::EMPTY;
+            Some(Err(Error::IncompleteChain))
+        }
+    }
 }
 impl Chain {
     const EMPTY: Self = Self {
@@ -215,9 +254,7 @@ impl Chain {
 pub struct Engines<'a> {
     topology: &'a Topology,
     profile: Profile,
-    index: usize,
-    chain: Chain,
-    ended: bool,
+    chains: Chains<'a>,
     trailing: Option<SkippedDevice>,
 }
 /// Fields a skipped device leaves in the constructor's staging row. The row
@@ -314,40 +351,19 @@ impl Chain {
 impl Iterator for Engines<'_> {
     type Item = Result<HardwareEngine, Error>;
     fn next(&mut self) -> Option<Self::Item> {
-        if self.ended {
-            return None;
-        }
-        while self.index < 64 {
-            let raw = self.topology.device_words[self.index];
-            self.index += 1;
-            match raw & 3 {
-                0 => continue,
-                1 => self.chain.data = Some(raw),
-                2 => self.chain.enumeration = Some(raw),
-                3 => self.chain.device_type = Some((raw >> 2) & 0x1fffffff),
-                _ => unreachable!(),
-            }
-            if raw & 0x80000000 == 0 {
-                let chain = self.chain;
-                self.chain = Chain::EMPTY;
-                match chain.decode(self.topology, self.profile) {
-                    Ok(Some(engine)) => {
-                        self.trailing = None;
-                        return Some(Ok(engine));
-                    }
-                    Ok(None) => {
-                        self.trailing = chain.skipped(self.topology);
-                        continue;
-                    }
-                    Err(error) => return Some(Err(error)),
+        loop {
+            let chain = match self.chains.next()? {
+                Ok(chain) => chain,
+                Err(error) => return Some(Err(error)),
+            };
+            match chain.decode(self.topology, self.profile) {
+                Ok(Some(engine)) => {
+                    self.trailing = None;
+                    return Some(Ok(engine));
                 }
+                Ok(None) => self.trailing = chain.skipped(self.topology),
+                Err(error) => return Some(Err(error)),
             }
-        }
-        self.ended = true;
-        if self.chain.empty() {
-            None
-        } else {
-            Some(Err(Error::IncompleteChain))
         }
     }
 }

@@ -37,6 +37,8 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -2466,6 +2468,107 @@ static int smoke_exit_code(int passed, int drm_passed, int nvkms_skipped)
 	return passed ? 0 : (drm_passed && nvkms_skipped) ? SMOKE_EXIT_DRM_ONLY : 1;
 }
 
+static int smoke_evaluate(const struct smoke_result *r, int *passed_out, int *drm_passed_out)
+{
+	int drm_passed = (r->open_drm &&
+			  r->version &&
+			  r->client_caps &&
+			  r->resources &&
+			  r->connector &&
+			  r->dumb_fb &&
+			  r->dev_info &&
+			  r->dmabuf_fence_supported &&
+			  r->gem_nvkms &&
+			  r->prime_dmabuf &&
+			  r->gem_usermem &&
+			  r->semsurf_sync &&
+			  r->dpy_conn_roundtrip &&
+			  r->crtc_crc32 &&
+			  r->unique_id &&
+			  r->gem_export_dmabuf &&
+			  r->atomic_modeset_vblank);
+	int passed = drm_passed && r->drm_permissions && r->modeset_ioctl;
+	if (drm_passed_out)
+		*drm_passed_out = drm_passed;
+	if (passed_out)
+		*passed_out = passed;
+	return smoke_exit_code(passed, drm_passed, r->nvkms_skipped);
+}
+
+static int is_drm_char_device(const char *path)
+{
+	struct stat st;
+	if (stat(path, &st) != 0)
+		return 1; /* let open() report ENOENT/EACCES normally */
+	return S_ISCHR(st.st_mode) && major(st.st_rdev) == 226;
+}
+
+static void print_smoke_json(const char *drm_path, const struct smoke_result *r, int passed)
+{
+	printf("{\"passed\": %s, \"nvkms_skipped\": %s, \"drm_path\": ",
+	       passed ? "true" : "false",
+	       r->nvkms_skipped ? "true" : "false");
+	print_json_escaped(drm_path);
+	printf(", \"driver_name\": ");
+	print_json_escaped(r->driver_name[0] ? r->driver_name : "unknown");
+	printf(", \"modeset_path\": ");
+	print_json_escaped(r->modeset_path);
+	printf(", \"connector_name\": ");
+	print_json_escaped(r->connector_name);
+	printf(", \"gpu_id\": %u"
+	       ", \"counts\": {\"crtcs\": %u, \"connectors\": %u, \"encoders\": %u, \"modes\": %u}"
+	       ", \"dpy_id\": %u"
+	       ", \"unique_ids\": [%llu, %llu]"
+	       ", \"checks\": {"
+	       "\"open_drm\": %s, "
+	       "\"version\": %s, "
+	       "\"client_caps\": %s, "
+	       "\"resources\": %s, "
+	       "\"connector\": %s, "
+	       "\"dumb_fb\": %s, "
+	       "\"dev_info\": %s, "
+	       "\"dmabuf_fence_supported\": %s, "
+	       "\"gem_nvkms\": %s, "
+	       "\"prime_dmabuf\": %s, "
+	       "\"gem_usermem\": %s, "
+	       "\"semsurf_sync\": %s, "
+	       "\"dpy_conn_roundtrip\": %s, "
+	       "\"crtc_crc32\": %s, "
+	       "\"unique_id\": %s, "
+	       "\"gem_export_dmabuf\": %s, "
+	       "\"atomic_modeset_vblank\": %s, "
+	       "\"drm_permissions\": %s, "
+	       "\"modeset_ioctl\": %s"
+	       "}}\n",
+	       r->gpu_id,
+	       r->count_crtcs,
+	       r->count_connectors,
+	       r->count_encoders,
+	       r->count_modes,
+	       r->dpy_id,
+	       (unsigned long long)r->unique_id_1,
+	       (unsigned long long)r->unique_id_2,
+	       r->open_drm ? "true" : "false",
+	       r->version ? "true" : "false",
+	       r->client_caps ? "true" : "false",
+	       r->resources ? "true" : "false",
+	       r->connector ? "true" : "false",
+	       r->dumb_fb ? "true" : "false",
+	       r->dev_info ? "true" : "false",
+	       r->dmabuf_fence_supported ? "true" : "false",
+	       r->gem_nvkms ? "true" : "false",
+	       r->prime_dmabuf ? "true" : "false",
+	       r->gem_usermem ? "true" : "false",
+	       r->semsurf_sync ? "true" : "false",
+	       r->dpy_conn_roundtrip ? "true" : "false",
+	       r->crtc_crc32 ? "true" : "false",
+	       r->unique_id ? "true" : "false",
+	       r->gem_export_dmabuf ? "true" : "false",
+	       r->atomic_modeset_vblank ? "true" : "false",
+	       r->drm_permissions ? "true" : "false",
+	       r->modeset_ioctl ? "true" : "false");
+}
+
 int main(int argc, char **argv)
 {
 	const char *drm_path = "/dev/dri/card0";
@@ -2548,6 +2651,12 @@ int main(int argc, char **argv)
 #endif
 	memset(&r, 0, sizeof(r));
 
+	if (!is_drm_char_device(drm_path)) {
+		fprintf(stderr, "%s: not a DRM character device (expected major 226): refusing to open\n", drm_path);
+		print_smoke_json(drm_path, &r, 0);
+		return 1;
+	}
+
 	fd = open(drm_path, O_RDWR | O_CLOEXEC);
 	if (fd >= 0) {
 		int conn_ok;
@@ -2557,8 +2666,9 @@ int main(int argc, char **argv)
 		if (!r.version) {
 			/* another driver (an AMD or Intel panel) answers the private ioctls below too: stop here */
 			fprintf(stderr, "%s: the DRM driver is \"%s\", not the NVIDIA one: nothing else is checked\n",
-				drm_path, r.driver_name);
+				drm_path, r.driver_name[0] ? r.driver_name : "unknown");
 			close(fd);
+			print_smoke_json(drm_path, &r, 0);
 			return 1;
 		}
 		r.client_caps = check_client_caps(fd);
@@ -2583,86 +2693,9 @@ int main(int argc, char **argv)
 		fprintf(stderr, "cannot open %s: the NVKMS modeset check is not run without a DRM node\n", drm_path);
 	}
 
-	passed = (r.open_drm &&
-		  r.version &&
-		  r.client_caps &&
-		  r.resources &&
-		  r.connector &&
-		  r.dumb_fb &&
-		  r.dev_info &&
-		  r.dmabuf_fence_supported &&
-		  r.gem_nvkms &&
-		  r.prime_dmabuf &&
-		  r.gem_usermem &&
-		  r.semsurf_sync &&
-		  r.dpy_conn_roundtrip &&
-		  r.crtc_crc32 &&
-		  r.unique_id &&
-		  r.gem_export_dmabuf &&
-		  r.atomic_modeset_vblank);
-	drm_passed = passed;
-	passed = passed && r.drm_permissions && r.modeset_ioctl;
-
-	printf("{\"passed\": %s, \"drm_path\": ", passed ? "true" : "false");
-	print_json_escaped(drm_path);
-	printf(", \"driver_name\": ");
-	print_json_escaped(r.driver_name);
-	printf(", \"modeset_path\": ");
-	print_json_escaped(r.modeset_path);
-	printf(", \"connector_name\": ");
-	print_json_escaped(r.connector_name);
-	printf(", \"gpu_id\": %u"
-	       ", \"counts\": {\"crtcs\": %u, \"connectors\": %u, \"encoders\": %u, \"modes\": %u}"
-	       ", \"dpy_id\": %u"
-	       ", \"unique_ids\": [%llu, %llu]"
-	       ", \"checks\": {"
-	       "\"open_drm\": %s, "
-	       "\"version\": %s, "
-	       "\"client_caps\": %s, "
-	       "\"resources\": %s, "
-	       "\"connector\": %s, "
-	       "\"dumb_fb\": %s, "
-	       "\"dev_info\": %s, "
-	       "\"dmabuf_fence_supported\": %s, "
-	       "\"gem_nvkms\": %s, "
-	       "\"prime_dmabuf\": %s, "
-	       "\"gem_usermem\": %s, "
-	       "\"semsurf_sync\": %s, "
-	       "\"dpy_conn_roundtrip\": %s, "
-	       "\"crtc_crc32\": %s, "
-	       "\"unique_id\": %s, "
-	       "\"gem_export_dmabuf\": %s, "
-	       "\"atomic_modeset_vblank\": %s, "
-	       "\"drm_permissions\": %s, "
-	       "\"modeset_ioctl\": %s"
-	       "}}\n",
-	       r.gpu_id,
-	       r.count_crtcs,
-	       r.count_connectors,
-	       r.count_encoders,
-	       r.count_modes,
-	       r.dpy_id,
-	       (unsigned long long)r.unique_id_1,
-	       (unsigned long long)r.unique_id_2,
-	       r.open_drm ? "true" : "false",
-	       r.version ? "true" : "false",
-	       r.client_caps ? "true" : "false",
-	       r.resources ? "true" : "false",
-	       r.connector ? "true" : "false",
-	       r.dumb_fb ? "true" : "false",
-	       r.dev_info ? "true" : "false",
-	       r.dmabuf_fence_supported ? "true" : "false",
-	       r.gem_nvkms ? "true" : "false",
-	       r.prime_dmabuf ? "true" : "false",
-	       r.gem_usermem ? "true" : "false",
-	       r.semsurf_sync ? "true" : "false",
-	       r.dpy_conn_roundtrip ? "true" : "false",
-	       r.crtc_crc32 ? "true" : "false",
-	       r.unique_id ? "true" : "false",
-	       r.gem_export_dmabuf ? "true" : "false",
-	       r.atomic_modeset_vblank ? "true" : "false",
-	       r.drm_permissions ? "true" : "false",
-	       r.modeset_ioctl ? "true" : "false");
-
-	return smoke_exit_code(passed, drm_passed, r.nvkms_skipped);
+	{
+		int rc = smoke_evaluate(&r, &passed, &drm_passed);
+		print_smoke_json(drm_path, &r, passed);
+		return rc;
+	}
 }

@@ -1,5 +1,6 @@
 """Exercise cache isolation with real tiny Rust checkouts, no hardware."""
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -23,8 +24,8 @@ def setUpModule():
     global _saved_toolchain
     _saved_toolchain = os.environ.get("RUSTUP_TOOLCHAIN")
     if _saved_toolchain is None:
-        import tomllib  # Python 3.11+; only needed when the caller has not pinned a toolchain
-        channel = tomllib.loads((REPO / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+        # not tomllib: it needs Python 3.11, and the offline tests support 3.10
+        channel = re.search(r'^channel\s*=\s*"([^"]+)"', (REPO / "rust-toolchain.toml").read_text(), re.M).group(1)
         os.environ["RUSTUP_TOOLCHAIN"] = channel
 
 

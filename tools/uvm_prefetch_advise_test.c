@@ -114,6 +114,9 @@ int main(int argc, char **argv) {
         } else if (argv[i][0] == '-') {
             fprintf(stderr, "unknown option: %s\n", argv[i]);
             return 2;
+        } else if (argv[i][0] == '\0') {
+            fprintf(stderr, "empty PCI BDF argument\n");
+            return 2;
         } else if (bdf[0] != '\0') {
             fprintf(stderr, "unexpected extra positional argument: %s\n", argv[i]);
             return 2;
@@ -157,8 +160,7 @@ int main(int argc, char **argv) {
     CHECK(cuInit(0));
     CUdevice dev = 0;
     if (bdf[0] != '\0') {
-        if (cuDeviceGetByPCIBusId(&dev, bdf) != 0)
-            CHECK(cuDeviceGet(&dev, 0));
+        CHECK(cuDeviceGetByPCIBusId(&dev, bdf));
     } else {
         CHECK(cuDeviceGet(&dev, 0));
     }

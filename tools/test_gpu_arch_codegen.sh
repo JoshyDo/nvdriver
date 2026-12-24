@@ -36,7 +36,7 @@ OUT := $(ROOT)/target/gpu-arch-codegen
 COMMON := $(filter-out --crate-type=lib --emit=obj,$(RUST_KERNEL_FLAGS)) -C embed-bitcode=yes
 KERNEL_RLIB_DIR := $(RUST_KERNEL_RLIB_DIR)
 .PHONY: audit
-audit:
+audit: $(NV_RS_ARM_SYSROOT_READY)
 	@mkdir -p $(OUT)
 	@rm -f $(OUT)/audit.a $(OUT)/audit.o
 ifeq ($(strip $(RUST_KERNEL_EXTRA_FLAGS)),)

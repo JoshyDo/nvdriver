@@ -22,6 +22,7 @@ pub const INVALID_LOCK_STATE: NvStatus = NvStatus(0x2f);
 pub const INVALID_OBJECT: NvStatus = NvStatus(0x31);
 pub const INVALID_OBJECT_HANDLE: NvStatus = NvStatus(0x33);
 pub const INVALID_STATE: NvStatus = NvStatus(0x40);
+pub const IN_USE: NvStatus = NvStatus(0x17);
 pub const NO_MEMORY: NvStatus = NvStatus(0x51);
 pub const NOT_COMPATIBLE: NvStatus = NvStatus(0x54);
 pub const NOT_SUPPORTED: NvStatus = NvStatus(0x56);

@@ -16,6 +16,15 @@ Checks:
 5. `nvidia_rs.ko` itself does NOT export `nvidia_get_rm_ops` directly (preserving
    side-by-side Dual-GPU Parity compatibility with stock `nvidia.ko` on the host).
 
+`--release` (`make modeset-bridge NV_RS_MODESET_RELEASE=<release>`) names the release the
+bridge is built for (580.178.04, another 580.x, or a driver profile's such as 615.71.09); the
+exact stock gate runs when the stock nvidia.ko is that release (default: `REFERENCE_DRIVER_VERSION`
+of version.mk). With a target stock ABI, even a major-only one, the stock nvidia.ko must be exactly
+that release: stock nvidia-modeset.ko accepts only its own release at load. Without CONFIG_MODVERSIONS the CRC checks pass vacuously: run the check without
+`--stock-symvers` there. The stock nvidia-drm.ko <- nvidia-modeset.ko pair comparison reads the DRM
+module's import CRC records, which only a CONFIG_MODVERSIONS build has; `--stock-symvers` makes that
+comparison required, so without the records the check fails.
+
 By default the stock modules are the ones installed on the host
 (`modinfo -n nvidia-modeset` / `nvidia-drm` / `nvidia`).  `--stock-modeset-ko`,
 `--stock-drm-ko` and `--stock-nvidia-ko` (or the `NV_RS_STOCK_MODESET_KO`,
@@ -52,6 +61,10 @@ BRIDGE_SYMVERS = ROOT / "kernel-open/modeset_bridge/Module.symvers"
 UVM_BRIDGE_KO = ROOT / "kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko"
 UVM_BRIDGE_SYMVERS = ROOT / "kernel-open/uvm_bridge/Module.symvers"
 REPORT_OUT = ROOT / "reports/modeset-symbol-conformance.json"
+PROFILE_DIR = ROOT / "src/nvidia/src/profile"
+# nv_rs_modeset_* the bridge imports in either interface form: get_rm_ops_form, alloc_stack, free_stack,
+# enumerate_gpus, open_gpu_reset_aware, close_gpu_reset_aware, op, set_callbacks, interface.
+BRIDGE_RUST_FFI_COUNT = 9
 
 
 def find_tool(name: str) -> str:
@@ -339,7 +352,7 @@ def evaluate_conformance(
             and (stock_pair_checked or not require_stock_pair_check)
         ),
         "all_bridge_rust_ffi_handlers_linked_and_exported": (
-            len(bridge_nv_rs_imports) == 8
+            len(bridge_nv_rs_imports) == BRIDGE_RUST_FFI_COUNT
             and len(missing_rust_defs) == 0
             and len(missing_nv_rs_exports) == 0
         ),
@@ -388,13 +401,7 @@ def evaluate_conformance(
 
 
 def stock_module(explicit: str | None, env: str, module: str) -> Path:
-    """Locate a stock module: explicit path, environment override, or modinfo."""
-    if explicit:
-        return Path(explicit)
-    from_env = os.environ.get(env)
-    if from_env:
-        return Path(from_env)
-    return Path(run(find_tool("modinfo"), "-n", module).strip())
+    return stock_abi.stock_module(explicit, env, module, run=run, find_tool=find_tool)
 
 
 def main() -> int:
@@ -416,6 +423,13 @@ def main() -> int:
         help=(
             "stock release to conform to: 580, 620 or a full release such as 620.73.04 "
             f"(default: ${stock_abi.ENV}); makes the exact gate mandatory"
+        ),
+    )
+    parser.add_argument(
+        "--release",
+        help=(
+            "release the bridge must be built for (NV_RS_MODESET_RELEASE): checked against the "
+            "bridge's MODULE_VERSION, which is the release used (default: that version)"
         ),
     )
     parser.add_argument(
@@ -443,7 +457,8 @@ def main() -> int:
     args = parser.parse_args()
 
     report_out = Path(args.report) if args.report else REPORT_OUT
-    target = stock_abi.target_abi(args.target_stock_abi)
+    # The modeset bridge also serves the driver profiles' releases (e.g. 615.71.09), which the UVM bridge does not.
+    target = stock_abi.target_abi(args.target_stock_abi, stock_abi.modeset_majors(PROFILE_DIR))
 
     for p in (RUST_OBJ, NVIDIA_RS_KO, NVIDIA_RS_SYMVERS, BRIDGE_KO, BRIDGE_SYMVERS):
         if not p.exists():
@@ -460,9 +475,51 @@ def main() -> int:
         if not p.exists():
             print(f"ERROR: missing stock module: {p}", file=sys.stderr)
             return 2
-    reference_version = read_reference_driver_version()
+    # The release the bridge was built for is the one it carries (NV_RS_MODESET_RELEASE as its MODULE_VERSION), not
+    # what the caller says: a `--release` that names another one is refused, so the report never vouches for a bridge
+    # of the other form (without CONFIG_MODVERSIONS no CRC would tell them apart).
+    bridge_version = run(modinfo_bin, "-F", "version", str(BRIDGE_KO)).strip()
+    if not bridge_version:
+        print(f"ERROR: the bridge {BRIDGE_KO} carries no version (MODULE_VERSION)", file=sys.stderr)
+        return 2
+    if args.release and bridge_version != args.release:
+        print(
+            f"ERROR: the bridge is built for {bridge_version} but --release names {args.release}",
+            file=sys.stderr,
+        )
+        return 2
+    reference_version = bridge_version
     stock_nvidia_version = run(modinfo_bin, "-F", "version", str(stock_nv_ko)).strip()
     stock_abi.require_stock_release(target, stock_nvidia_version)
+    if target is not None and not stock_abi.matches(target, reference_version):
+        print(
+            f"ERROR: the bridge is built for {reference_version} but the target stock ABI is {target}",
+            file=sys.stderr,
+        )
+        return 2
+    # Both releases inside the target major is not enough: stock nvidia-modeset.ko accepts only its own exact
+    # release in the RM ops handshake, so a bridge built and labelled for another patch release of the same major
+    # would pass the symbol and CRC checks here and still be refused at load.
+    if target is not None and stock_nvidia_version != reference_version:
+        print(
+            f"ERROR: the bridge is built for {reference_version} but the stock nvidia.ko is "
+            f"{stock_nvidia_version or 'of unknown version'} (target stock ABI {target}); stock modules accept "
+            "only their exact release, so build the bridge for it (NV_RS_MODESET_RELEASE=<stock release>) "
+            "or name that release as the target",
+            file=sys.stderr,
+        )
+        return 2
+    # The stock nvidia-modeset.ko is the RM ops consumer and is selected on its own (flag or environment): it is held
+    # to the bridge's release too, so a report never passes for a set mixing releases.
+    stock_modeset_version = run(modinfo_bin, "-F", "version", str(stock_modeset_ko)).strip()
+    if target is not None and stock_modeset_version != reference_version:
+        print(
+            f"ERROR: the bridge is built for {reference_version} but the stock nvidia-modeset.ko is "
+            f"{stock_modeset_version or 'of unknown version'} (target stock ABI {target}); it accepts only its own "
+            "release in the RM ops handshake",
+            file=sys.stderr,
+        )
+        return 2
     strict_conformance = (
         target is not None
         or os.environ.get("NV_RS_STRICT_CONFORMANCE") == "1"

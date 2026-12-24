@@ -330,7 +330,7 @@ pub const CMD_NVLINK_SYNC_LINKS: u32 = 0x2080_303a;
 pub const CMD_GRMGR_FS_INFO: u32 = 0x2080_3801;
 
 /// Commands on GPU-bound objects that have a body here.
-pub const IMPLEMENTED: [u32; 2077] = [
+pub const IMPLEMENTED: [u32; 2075] = [
     CMD_DEBUG_SET_EXCEPTION_MASK,
     CMD_DEBUG_READ_ALL_SM_ERROR_STATES,
     CMD_NUM_SUBDEVICES,
@@ -1542,8 +1542,6 @@ pub const IMPLEMENTED: [u32; 2077] = [
     ctrl_ext7::CMD_ROOT_0A02,
     ctrl_ext7::CMD_ROOT_0A03,
     ctrl_ext7::CMD_ROOT_0B01,
-    ctrl_ext7::CMD_ROOT_0B03,
-    ctrl_ext7::CMD_ROOT_0B04,
     ctrl_ext7::CMD_ROOT_0B05,
     ctrl_ext7::CMD_ROOT_0C02,
     ctrl_ext7::CMD_ROOT_0C03,
@@ -2493,6 +2491,9 @@ pub struct FbTopology {
     pub ram_type: u32,
     pub fbp_count: u32,
     pub fbp_mask: u32,
+    /// `NV2080_CTRL_FB_INFO_INDEX_PARTITION_MASK` (`0x14`), the present-FBPA mask.
+    /// `NV2080_CTRL_FB_INFO_INDEX_PARTITION_COUNT` (`0x4`) is its popcount.
+    pub partition_mask: u32,
     pub ltc_count: u32,
     pub ltc_mask: u32,
     pub lts_count: u32,
@@ -2514,6 +2515,11 @@ pub struct FbGeometry {
     pub fbp_count: u32,
     /// `NV2080_CTRL_FB_INFO_INDEX_FBP_MASK` (`0x1a`).
     pub fbp_mask: u32,
+    /// `NV2080_CTRL_FB_INFO_INDEX_PARTITION_MASK` (`0x14`), the present-FBPA mask: what
+    /// `_nv030402rm` returns, the complement of fuse `0xff000033` masked to
+    /// `NV_PTOP_SCAL_NUM_FBPAS` bits. `NV2080_CTRL_FB_INFO_INDEX_PARTITION_COUNT`
+    /// (`0x4`) is its popcount (`_nv045244rm`).
+    pub partition_mask: u32,
     /// `NV2080_CTRL_FB_INFO_INDEX_L2CACHE_SIZE` (`0x1b`), in bytes.
     pub l2_cache_bytes: u32,
     /// `NV2080_CTRL_FB_INFO_INDEX_LTC_COUNT` (`0x22`).
@@ -2545,6 +2551,7 @@ impl FbGeometry {
             ram_type: 0x0f,
             fbp_count: 8,
             fbp_mask: 0xff,
+            partition_mask: 0xffff,
             l2_cache_bytes: 0x60_0000,
             ltc_count: 0x10,
             lts_count: 0x40,
@@ -2667,6 +2674,7 @@ impl FbGeometry {
             ram_type,
             fbp_count,
             fbp_mask,
+            partition_mask: fbio_mask,
             l2_cache_bytes,
             ltc_count,
             lts_count,
@@ -2686,6 +2694,9 @@ pub struct GpuFacts {
     pub pci_subsystem_id: u32,
     /// GPU+0xcf8: PCI revision, low byte of BAR0 0x88008.
     pub pci_revision: u32,
+    /// BAR0 0x21510 bit 0, the pre-GSP Maxwell/Pascal VGX branding fuse
+    /// (`_nv030821rm` → `_nv032908rm`, fuse id `0xff000021`). Unknown or unreadable is false.
+    pub is_vgx: bool,
     /// PCI class code (base class, sub class, programming interface; config dword 8 >> 8) as the
     /// PCI probe saw it. 0 until the probe supplies it.
     pub pci_class: u32,
@@ -2710,6 +2721,10 @@ pub struct GpuFacts {
     pub fb_topology: Option<FbTopology>,
     /// GV100 GPC/TPC floorsweeping masks read at attach (`0x2080122a`, `0x2080122b`, `0x20803801`).
     pub gr_fs: Option<GrFloorsweeping>,
+    /// Pascal: the PES masks the graphics bring-up read and numbered the SMs from
+    /// (`gpu::pascal_sm_order`); `0x2080121b` answers that order. `None` until a Pascal
+    /// runtime publishes them, and on every other chip.
+    pub gr_pes: Option<crate::gpu::pascal_sm_order::PesMasks>,
     /// The loaded GV100 runtime has published KernelGraphics static information.
     pub gv100_gr_static_info_loaded: bool,
     /// Pre-GSP framebuffer, L2 cache, and DRAM bus geometry read from BAR0 (`0x20801301`/`0x20801303`).
@@ -2739,8 +2754,16 @@ pub struct GpuFacts {
     /// Live VBIOS revision from PROM BIT `'B'` (`BIOSDATA`) token (e.g. `0x8800_8000` + `0x01`).
     pub bios_version: u32,
     pub bios_oem_version: u8,
+    /// Activation has tried the PROM read of `bios_version` (whatever its result). Until then
+    /// the two fields above hold the registration seed, not this board's values.
+    pub bios_version_read: bool,
     /// Per-board P0 / Boost clock ratings parsed from PROM VBIOS (`BIT 'C'` + `BIT 'P'`).
     pub vbios_clocks: Option<crate::rmapi::nvml_ctrl::VbiosP0Clocks>,
+    /// Tesla P40 only ([`GpuFacts::refresh_tesla_clocks`]).
+    pub vbios_tesla_clocks: Option<&'static crate::rmapi::nvml_ctrl::VbiosTeslaClocks>,
+    /// Live `NV_THERM` threshold registers (`0x20054`, `0x204a0`, `0x2070c`, `0x20714`, `0x20718`)
+    /// read after Devinit on Pascal/Volta (`0x20808546`); `None` falls back to board constants.
+    pub thermal_event_regs: Option<crate::rmapi::nvml_ctrl::ThermalEventRegs>,
     /// The VBIOS PERF TEST SPEC record (`nvml_ctrl::read_prom_perf_test_spec`) that
     /// `0x2080a034` returns; `None` keeps the zero fields.
     pub perf_test_spec: Option<crate::rmapi::nvml_ctrl::PerfTestSpec>,
@@ -2751,9 +2774,13 @@ pub struct GpuFacts {
     /// reads it; GV100 keeps `None` (the prior reply) although stock parses the same BIT
     /// `'i'` token there and GV100's MemorySystem ECC init (`_nv044618rm`) checks the same gate.
     pub vbios_ecc_capable: Option<bool>,
-    /// Tesla P100 PCIe 16 GB (10de:15f8) only: the GPU PDI from BAR0 0x21344/0x21358
-    /// (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation. `None` elsewhere or
-    /// when not read, which keeps the UUID-derived PDI of `0x20800102`.
+    /// VBIOS Thermal Device Table 1.0 (`BIT 'P'` v2 slot `0x14`) used to serve `0x20808536`
+    /// on non-GP100/non-GV100 boards; `None` falls back to the GV100 thermal device table.
+    pub vbios_thermal_device: Option<&'static crate::rmapi::nvml_ctrl::VbiosThermalDevice>,
+    /// Tesla P100 PCIe 16 GB (10de:15f8), GP102 and GP104 (the name is historical): the GPU
+    /// PDI from the fuse words at
+    /// `pdi_fuse_offsets` (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation.
+    /// `None` elsewhere or when not read, which keeps the UUID-derived PDI of `0x20800102`.
     pub gp100_pdi: Option<u64>,
     /// Tesla P100 PCIe 16 GB (10de:15f8) only: the chip SKU from the VBIOS (BIT `'i'` data +
     /// 0x30, `nvml_ctrl::read_prom_chip_sku`), NUL-terminated; all zero while unknown.
@@ -2764,13 +2791,18 @@ pub struct GpuFacts {
     pub live_sys_khz: u32,
     pub live_nvd_khz: u32,
     pub live_mclk_khz: u32,
-    /// True once `live_mclk_khz` has been populated from live hardware telemetry rather than
-    /// the `GpuFacts::new` architecture seed.
+    /// Validity of the live memory-clock read, kept with the facts for this GPU.
+    pub mclk_state: crate::gpu::telemetry_validity::State,
+    /// True once `live_mclk_khz` has been populated from a successful live hardware sample.
     pub live_mclk_observed: bool,
     /// True while the idle P-state governor is holding a P8 low-power state (`<= 555 MHz`).
     pub live_pstate_low_power: bool,
     pub live_power_mw: u32,
     pub power_limit_mw: u32,
+    /// Accepted operator power-limit request in mW; 0 means no override (including RMAPI
+    /// reset-to-default). Kept separate from `power_limit_mw` (effective, envelope-clamped)
+    /// so a temporary fallback envelope can constrain the cap without erasing the request.
+    pub power_limit_request_mw: u32,
     /// User-configured GV100 GPC locked clock range (`0x2080e0af`, `nvidia-smi -lgc` / `-rgc`).
     pub locked_gpc_range: crate::gpu::gv100_p0_boost::LockedGpcRange,
     /// Board power policy envelope `(min, default, max)` parsed from VBIOS `PWR_POLICY`
@@ -2782,13 +2814,38 @@ pub struct GpuFacts {
     pub vbios_ina3221: Option<crate::rmapi::nvml_ctrl::VbiosIna3221>,
     pub live_gpu_util_pct: u32,
     pub live_mem_util_pct: u32,
+    /// Core voltage in uV for hwmon; 0 = no reading.
     pub live_volt_uv: u32,
     /// VBIOS Voltage Device Table 5.0 PWM regulator parameters (`BIT 'P'` slot `0x0c`),
     /// used on pre-GSP GPUs to compute live core voltage from `NV_THERM_VID0_PWM`/`VID1_PWM`.
     pub vbios_volt_pwm: Option<crate::rmapi::nvml_ctrl::VbiosVoltPwmV50>,
-    /// Live shared thermal fan PWM duty (`NV_THERM_PWM0`/`PWM1` `0x200d8`/`0x200dc`)
+    /// Whether stock 580.178.04 builds its VOLT 3.x rail, device and policy groups from this
+    /// VBIOS ([`crate::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built`]); `None` when not
+    /// read or not modelled. Decides the `0x20802605` reply.
+    pub vbios_volt3x_built: Option<bool>,
+    /// The `0x20802605` reply of the legacy volt load
+    /// ([`crate::rmapi::nvml_ctrl::read_prom_volt_legacy_block`]), read only when
+    /// `vbios_volt3x_built` is `Some(false)`.
+    pub volt_legacy_block: Option<[u8; 20]>,
+    /// Whether the VBIOS Fan Cooler Table (`BIT 'P'` slot `0x58`) constructs at least one
+    /// active Fan Cooler (`type == 1 || type == 2`); `Some(false)` suppresses PWM polling on
+    /// passive/headless cards so `0x2080852e`/`0x2080852f` report no cooler (`Fan Speed : N/A`).
+    pub vbios_fan_cooler_built: Option<bool>,
+    /// Primary active cooler PWM polarity from VBIOS DCB 4.1 GPIO (`true` = active-low).
+    pub vbios_fan_pwm_inverted: bool,
+    /// Live fan PWM duty (`NV_PGC6_SCI_FAN` / PMU `FAN_COOLER` / `NV_THERM_PWM0`/`PWM1`)
     /// encoded as `UFXP16_16` in `0..=0x10000`, or `None` when inactive/headless.
     pub live_fan_pwm_fxp16: Option<u32>,
+    /// Active GV100 cooler slot and host type, retained across transient PMU `GET_STATUS`
+    /// fallbacks (`None` on legacy Maxwell/Pascal BAR0 path).
+    pub live_fan_cooler_identity: Option<crate::gpu::fan_cooler::LiveFanCoolerIdentity>,
+    /// Live PMU `FAN_COOLER` `GET_STATUS` extended fields (`rpmCurr`, `pwmRequested`,
+    /// `bMaxFanActive`, type-2 tach-corr `pwmActual`/`rpmTarget`/`rpmLast`, and bounds);
+    /// `None` on legacy Maxwell/Pascal BAR0 `THERM_PWM` readout.
+    pub live_fan_pmu_status: Option<crate::gpu::fan_cooler::LivePmuFanStatus>,
+    /// Non-zero activation generation binding this GPU's RM fan fields to its active runtime
+    /// publication slot (`0` when stopped/retired so stale samples are never applied).
+    pub live_fan_gen: u32,
     /// Live BAR0 GV100 FBPA DRAM ECC counters refreshed at 1 Hz (volatile deltas since
     /// module load, baselined on first snapshot so sticky hardware latches clear on reload).
     pub live_ecc_dram_sbe: u64,
@@ -2808,6 +2865,9 @@ pub struct GpuFacts {
     /// `PDB_PROP_GPU_IS_MOBILE` (GPU+0x94c, the MOBILE bit of `NV0000_CTRL_GPU_ID_INFO`): `bIsMobile` of the GSP-RM
     /// static config (`kgspInitRm`).
     pub mobile: bool,
+    /// ZERO_FB SoC, with the SDM display present (true) or iGPU alone (false).
+    /// None until confirmed by GSP, and for discrete GPUs.
+    pub zero_fb_display: Option<bool>,
 }
 
 /// What is known of the copy-engine class update of KernelCE StateLoad.
@@ -2944,6 +3004,13 @@ impl GpuProps {
         }
     }
 
+    /// Derives GPU+0x4de6 (`passthru`) following `_nv031028rm`:
+    /// `true` on physical PCI GPUs (`!is_virtual && !simulation[4]`) when the
+    /// host hypervisor exposes `is_hvm && is_passthru_capable`.
+    pub const fn derive_passthru(&self, passthru_capable_hypervisor: bool) -> bool {
+        passthru_capable_hypervisor && !self.is_virtual && !self.simulation[4]
+    }
+
     /// Applies a live SPI/PROM InfoROM snapshot into this GPU's compact RM cache,
     /// clearing any previous scan first so stale InfoROM / OBD fields never survive a rescan.
     pub fn apply_inforom(&mut self, ir: &crate::gpu::inforom_spi::LiveInfoRom) {
@@ -3008,6 +3075,14 @@ impl GpuFacts {
         }
     }
 
+    /// MCLK value shared by RM and hwmon. Failed live reads suppress stale/default values;
+    /// unread preserves the architecture-seeded value, and zero is never reported.
+    pub fn reported_mclk_khz(&self) -> Option<u32> {
+        (self.mclk_state != crate::gpu::telemetry_validity::State::Failed
+            && self.live_mclk_khz != 0)
+            .then_some(self.live_mclk_khz)
+    }
+
     /// GV11B (Xavier) has no VBIOS P-state table: BPMP owns GPCCLK and EMC.
     /// Base and boost are the BPMP OPP ceilings of the default and maximum
     /// nvpmodel power envelopes. EMC is SoC DRAM, not a GPU MCLK, so it is
@@ -3030,10 +3105,12 @@ impl GpuFacts {
         Self {
             primary_device: false,
             mobile: false,
+            zero_fb_display: None,
             boot0,
             pci_device_id: device_id,
             pci_subsystem_id: subsystem_id,
             pci_revision: revision as u32,
+            is_vgx: false,
             pci_class: 0,
             display_fuse: None,
             swept: false,
@@ -3044,6 +3121,7 @@ impl GpuFacts {
             bars: None,
             fb_topology: None,
             gr_fs: None,
+            gr_pes: None,
             gv100_gr_static_info_loaded: false,
             fb_geo: None,
             ecc_enabled: false,
@@ -3062,9 +3140,13 @@ impl GpuFacts {
             gp100_inforom: None,
             bios_version: 0x8800_4300,
             bios_oem_version: 0x03,
+            bios_version_read: false,
             vbios_clocks: None,
+            vbios_tesla_clocks: None,
+            thermal_event_regs: None,
             perf_test_spec: None,
             vbios_ecc_capable: None,
+            vbios_thermal_device: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
             live_gpc_khz: base_gpc_khz,
@@ -3072,18 +3154,33 @@ impl GpuFacts {
             live_sys_khz: 0x0012_4f80,  // 1200 MHz
             live_nvd_khz: 0x0011_bb10,  // 1162 MHz
             live_mclk_khz: default_mclk_khz,
+            mclk_state: crate::gpu::telemetry_validity::State::Unread,
             live_mclk_observed: false,
             live_pstate_low_power: false,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
             power_limit_mw: default_pwr_mw,
+            power_limit_request_mw: 0,
             locked_gpc_range: crate::gpu::gv100_p0_boost::LockedGpcRange::UNLOCKED,
             vbios_pwr_limits: None,
             vbios_ina3221: None,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
-            live_volt_uv: 830_000, // 0.83 V VBIOS boot voltage
+            // 0.83 V is GV100's VBIOS boot voltage. GP100 has no voltage reading on this path, so
+            // it starts at 0 = unknown and hwmon offers no `in0_input` (`with_volt_uv`).
+            live_volt_uv: if (arch, imp) == (0x130, 0) {
+                0
+            } else {
+                830_000
+            },
             vbios_volt_pwm: None,
+            vbios_volt3x_built: None,
+            volt_legacy_block: None,
+            vbios_fan_cooler_built: None,
+            vbios_fan_pwm_inverted: false,
             live_fan_pwm_fxp16: None,
+            live_fan_cooler_identity: None,
+            live_fan_pmu_status: None,
+            live_fan_gen: 0,
             live_ecc_dram_sbe: 0,
             live_ecc_dram_dbe: 0,
             live_ecc_per_fbpa_sbe: [core::hint::black_box(0); 16],
@@ -3196,6 +3293,49 @@ impl GpuFacts {
             !matches!(family, Some(ArchFamily::Maxwell1)),
         )
     }
+    /// Total usable framebuffer size, including the driver's existing 512 MiB fallback
+    /// above the managed video region when the explicit total is not known.
+    pub fn usable_vram_bytes(&self) -> u64 {
+        if self.vram_total_bytes != 0 {
+            self.vram_total_bytes
+        } else {
+            self.video
+                .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000))
+        }
+    }
+    /// Stock `_nv057824rm`'s `0x20800188` answer for chips whose GMMU page properties
+    /// are modeled here. Stock's `_nv040816rm` fallback returns 128 KiB when KernelGmmu
+    /// `+0x4e8` is set (GM200/GM204/GM206, from `_nv054326rm`), otherwise KernelGmmu `+0x498`.
+    /// On GM107/GM108, `_nv040636rm` computes `+0x498` from the same framebuffer threshold as
+    /// `gpu+0x92c`, so the handler reuses `sparse_texture_compute_default` there.
+    /// `_nv040666rm` is the KernelGmmu `ConstructEngine` body; when existing
+    /// `gpu+0x52fc` (`cache_only_mode`)
+    /// is set it clears the `+0x6728/+0x6729` tiers. This runs after GPU construction and
+    /// before GMMU InitLocked/Load. The dormant confidential-compute 2 MiB override,
+    /// registry `RMFermiBigPageSize` (`+0x4e0`) and
+    /// `RmDisableBigPagePerAddressSpace` (clears `+0x4e8`), and the `gpu+0x965` bypass value,
+    /// are not modeled. [E] GV100 returns 2 MiB in all three
+    /// stock UVM input states (the recorded GV100 stock UVM replies).
+    pub fn max_supported_page_size(&self) -> u64 {
+        let [architecture, implementation, _] = self.arch();
+        match (architecture, implementation) {
+            (0x120, 0 | 4 | 6) => 0x2_0000,
+            (0x110, 7 | 8) => {
+                if ctrl_ext::sparse_texture_compute_default(
+                    architecture,
+                    implementation,
+                    self.usable_vram_bytes(),
+                ) {
+                    0x2_0000
+                } else {
+                    0x1_0000
+                }
+            }
+            (0x130, 0 | 2 | 4 | 6 | 7 | 8) | (0x140, 0) if !self.props.cache_only_mode => 0x20_0000,
+            (0x130, 0 | 2 | 4 | 6 | 7 | 8) | (0x140, 0) => u64::from(self.default_big_page()),
+            _ => 0,
+        }
+    }
     /// The space a device of VA mode 0 or 1 is constructed with on this chip.
     pub fn default_space(&self) -> VaSpace {
         VaSpace::device_default(self.mmu_format(), self.default_big_page())
@@ -3207,12 +3347,18 @@ impl GpuFacts {
         self.maxwell_pascal_chip().map(|profile| profile.hal_index)
     }
     /// The chip profile of a Maxwell or Pascal GPU (see `maxwell_pascal_chip_index`).
+    /// Kepler profiles share this lookup but are not Maxwell/Pascal: their 470 RM
+    /// caps, clocks and DMA tables have not been ported, so exclude them here.
     pub fn maxwell_pascal_chip(
         &self,
     ) -> Option<&'static crate::gpu::legacy_hal::chip::ChipProfile> {
         let [architecture, implementation, _] = self.arch();
         let architecture = u8::try_from(architecture >> 4).ok()?;
-        crate::gpu::legacy_hal::chip::profile_for_arch_impl(architecture, implementation as u8)
+        let profile = crate::gpu::legacy_hal::chip::profile_for_arch_impl(
+            architecture,
+            implementation as u8,
+        )?;
+        (!profile.id.is_kepler()).then_some(profile)
     }
     /// The chip the commands of this module were established for (`GV100`, `0x140:0`).
     pub fn is_gv100(&self) -> bool {
@@ -3236,6 +3382,62 @@ impl GpuFacts {
         let p0 = if rating != 0 { rating } else { default };
         p0.max(self.live_mclk_khz)
     }
+
+    /// The clock-reporting scope beyond GP100: the Tesla P40 (`10de:1b38`), the only other board
+    /// with stock captures of the whole reply set. A Tesla P4 has no capture of `0x20809001` or
+    /// `0x2080a026`, and a GTX 1060 capture has an unexplained +152 MHz in `0x2080a0a8`.
+    pub fn is_tesla_p40(&self) -> bool {
+        let [architecture, implementation, _] = self.arch();
+        (architecture, implementation, self.pci_device_id >> 16) == (0x130, 2, 0x1b38)
+    }
+
+    /// Activation: reads the VBIOS tables [`GpuFacts::tesla_clocks`] needs into `slot`, the
+    /// record kept for this GPU, or clears the reference on another board.
+    #[inline(never)]
+    pub fn refresh_tesla_clocks(
+        &mut self,
+        try_rd32: impl FnMut(u64) -> Option<u32>,
+        slot: &'static mut crate::rmapi::nvml_ctrl::VbiosTeslaClocks,
+    ) {
+        self.vbios_tesla_clocks = None;
+        if self.is_tesla_p40() {
+            crate::rmapi::nvml_ctrl::read_prom_vbios_tesla_clocks(try_rd32, slot);
+            self.vbios_tesla_clocks = Some(slot);
+        }
+    }
+
+    /// Whether this board answers `0x20809001`, `0x20809004`, `0x20809019`, `0x20809064`,
+    /// `0x2080a026`, `0x2080a060` and `0x2080a0a4`/`a6`/`a7`/`a8` in stock's 2x domains. NVML
+    /// joins these by domain and row position, so all of them ask this one question. `0x2080a026`
+    /// answers from `vbios_clocks`, so that record must agree with the virtual P-states of the
+    /// others.
+    #[inline(never)]
+    pub fn tesla_clocks(&self) -> Option<&crate::rmapi::nvml_ctrl::VbiosTeslaClocks> {
+        let tables = self.vbios_tesla_clocks?;
+        if !self.is_tesla_p40() || !tables.read {
+            return None;
+        }
+        let clocks = self.vbios_clocks?;
+        // GPC2CLK MHz of the selected entry, as GPCCLK kHz. The reader bounded the selectors.
+        let gpc_khz = |selector: usize| {
+            let index = usize::from(tables.vpstate_selectors[selector]);
+            tables
+                .vpstates
+                .get(index)
+                .map_or(0, |v| u32::from(v[0]) * 500)
+        };
+        (clocks.base_gpc_khz == gpc_khz(0)
+            && clocks.boost_gpc_khz == gpc_khz(1)
+            && clocks.cuda_max_gpc_khz == gpc_khz(5)
+            // 0x2080a026 gives the P0 memory clock with each of the three; an entry with 0 names none.
+            && [0, 1, 5].into_iter().all(|selector| {
+                let index = usize::from(tables.vpstate_selectors[selector]);
+                let mclk = tables.vpstates.get(index).map_or(0, |v| u32::from(v[2]) * 1000);
+                mclk == 0 || mclk == clocks.p0_mclk_khz
+            }))
+        .then_some(tables)
+    }
+
     /// Tesla P100 (`GP100`, `0x130:0`).
     pub fn is_gp100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
@@ -3249,6 +3451,28 @@ impl GpuFacts {
         self.gp100_inforom
             .filter(|_| self.is_gp100() && self.pci_device_id >> 16 == 0x15f8)
     }
+    /// Whether the board's product name is a Tesla-branded SKU. `0x20800102` index `0x11`
+    /// (`TESLA_GRID_VWS_CAPABILITY`) is non-zero only on those boards, which is what lets
+    /// unmodified `libnvidia-ml` report `Product Brand: Tesla` on V100/P100 and `GeForce`
+    /// on a P106-090 (`10de:1c09`) instead of branding every GPU as Tesla.
+    pub fn is_tesla_brand(&self) -> bool {
+        use crate::le::idx::eq;
+        let device = (self.pci_device_id >> 16) as u16;
+        let subvendor = (self.pci_subsystem_id & 0xffff) as u16;
+        let subdevice = (self.pci_subsystem_id >> 16) as u16;
+        let Some(product) = crate::hardware::product(device, subvendor, subdevice) else {
+            return false;
+        };
+        let name = product.name.as_bytes();
+        let name = match name.get(..7) {
+            Some(prefix) if eq(prefix, b"NVIDIA ") => &name[7..],
+            _ => name,
+        };
+        match name.get(..5) {
+            Some(prefix) => eq(prefix, b"Tesla"),
+            None => false,
+        }
+    }
     /// The board's power policy envelope: VBIOS `PWR_POLICY` limits when captured,
     /// falling back to `nvml_ctrl::pwr_limits_for_board`.
     pub fn pwr_limits(&self) -> crate::rmapi::nvml_ctrl::PwrLimits {
@@ -3256,37 +3480,34 @@ impl GpuFacts {
             crate::rmapi::nvml_ctrl::pwr_limits_for_board(self.arch(), self.pci_device_id)
         })
     }
-    /// Applies VBIOS `PWR_POLICY` limits discovered during bring-up. When no explicit user
-    /// override is active (`!has_user_override`) and `power_limit_mw` is still at the
-    /// previous default, updates it to `limits.default_mw`; otherwise preserves an explicit
-    /// operator setting within `[limits.min_mw, limits.max_mw]` (clamping only if out of
-    /// range). Ignores malformed bounds.
-    pub fn set_vbios_pwr_limits(
-        &mut self,
-        limits: crate::rmapi::nvml_ctrl::PwrLimits,
-        has_user_override: bool,
-    ) {
+    /// Applies VBIOS `PWR_POLICY` limits discovered during bring-up. With no explicit
+    /// operator request (`power_limit_request_mw == 0`) the effective cap follows
+    /// `limits.default_mw`; otherwise the preserved request is clamped into
+    /// `[limits.min_mw, limits.max_mw]`. Ignores malformed bounds.
+    pub fn set_vbios_pwr_limits(&mut self, limits: crate::rmapi::nvml_ctrl::PwrLimits) {
         if !limits.is_ordered() {
             return;
         }
-        let prev_default = self.pwr_limits().default_mw;
         self.vbios_pwr_limits = Some(limits);
-        self.power_limit_mw = limits.retarget(
-            self.power_limit_mw,
-            !has_user_override && self.power_limit_mw == prev_default,
-        );
+        self.power_limit_mw = if self.power_limit_request_mw != 0 {
+            limits.retarget(self.power_limit_request_mw, false)
+        } else {
+            limits.default_mw
+        };
     }
     /// Clears any cached VBIOS `PWR_POLICY` limits so the board falls back to
-    /// `nvml_ctrl::pwr_limits_for_board`. Preserves an explicit operator override within
-    /// the fallback envelope.
-    pub fn clear_vbios_pwr_limits(&mut self, has_user_override: bool) {
-        let Some(prev) = self.vbios_pwr_limits.take() else {
-            return;
+    /// `nvml_ctrl::pwr_limits_for_board`. A preserved explicit operator request stays
+    /// stored and is clamped into the fallback envelope; without one the effective cap
+    /// follows the fallback default. A reset (`request == 0`) therefore does not turn
+    /// into an override on a later envelope change.
+    pub fn clear_vbios_pwr_limits(&mut self) {
+        self.vbios_pwr_limits = None;
+        let fallback = self.pwr_limits();
+        self.power_limit_mw = if self.power_limit_request_mw != 0 {
+            fallback.retarget(self.power_limit_request_mw, false)
+        } else {
+            fallback.default_mw
         };
-        self.power_limit_mw = self.pwr_limits().retarget(
-            self.power_limit_mw,
-            !has_user_override && self.power_limit_mw == prev.default_mw,
-        );
     }
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
@@ -3361,10 +3582,30 @@ impl GpuFacts {
     pub fn is_volta(&self) -> bool {
         self.is_gv100() || self.is_gv11b()
     }
+    /// P8/P0 cutoff on the live GPC clock (kHz); a clock below it is reported as P8.
+    ///
+    /// This is an approximation of this driver. Stock does not use a clock here: `_nv058389rm`
+    /// (0x20802068) returns the P-state of the performance level that is stored as current [D].
+    ///
+    /// - GP100: 0, so never P8. This is shown for the Tesla P100 only: one VBIOS image
+    ///   (86.00.41.00.06) has one performance level, P0 [D], and stock shows four boards with
+    ///   86.00.4D.00.01 in P0 at 405 MHz [O]. The levels of a Quadro GP100 are not known.
+    /// - GP10x: NDIV 74 at its step of `405 MHz / 32`. An idle desktop GP107 in P8 can request
+    ///   NDIV 48 (`607.5 MHz`), which a fixed 555 MHz cutoff misclassifies as P0.
+    /// - Others: `555_000`, GV100's NDIV 74 at 7.5 MHz.
+    pub fn p8_ceiling_khz(boot0: u32) -> u32 {
+        let boot_id = crate::gpu::chip_arch::BootId::decode(boot0, 0);
+        match (boot_id.boot0_arch, boot_id.boot0_impl) {
+            (0x130, 0) => 0,
+            (0x130, _) => 74 * 405_000 / 32,
+            _ => 555_000,
+        }
+    }
     /// Current performance state index (`0` for `P0`, `8` for `P8`) derived from the
-    /// idle P-state governor flag and live GPC clock (kHz).
-    pub fn pstate_index_for(low_power: bool, live_gpc_khz: u32) -> u32 {
-        if low_power || (live_gpc_khz > 0 && live_gpc_khz < 555_000) {
+    /// idle P-state governor flag and live GPC clock (kHz). `boot0` selects the
+    /// NAFLL step whose NDIV-74 ceiling bounds P8.
+    pub fn pstate_index_for(low_power: bool, live_gpc_khz: u32, boot0: u32) -> u32 {
+        if low_power || (live_gpc_khz > 0 && live_gpc_khz < Self::p8_ceiling_khz(boot0)) {
             8
         } else {
             0
@@ -3372,7 +3613,7 @@ impl GpuFacts {
     }
     /// Current performance state index (`0` for `P0`, `8` for `P8`) for this GPU.
     pub fn current_pstate_index(&self) -> u32 {
-        Self::pstate_index_for(self.live_pstate_low_power, self.live_gpc_khz)
+        Self::pstate_index_for(self.live_pstate_low_power, self.live_gpc_khz, self.boot0)
     }
 }
 
@@ -3419,6 +3660,39 @@ impl Default for SystemProps {
 fn put(params: &mut [u8], offset: usize, value: u32) {
     params[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
+
+/// Serializes the InfoROM `PBL` entries as stock `_nv057676rm` answers
+/// `NV2080_CTRL_CMD_FB_GET_OFFLINED_PAGES` (`0x2080_1322`) into the 0x808-byte
+/// `NV2080_CTRL_FB_GET_OFFLINED_PAGES_PARAMS`: the buffer is zeroed first, then each
+/// `offlined[]` entry gets its ECC-on page number (`+0`), ECC-off page number (`+8`), RBC
+/// address (`+16`), source (`+20`) and v3.00 timestamp (`+28`), and `validEntries` goes to
+/// `+0x800`. Stock writes `bRetirementPending` (`+0x804`) and `retirementPending` (`+0x805`)
+/// from its live retirement state; nvdriver keeps none, so they stay zero (as does the
+/// `+0x806` padding stock never writes).
+fn fb_get_offlined_pages(
+    entries: &crate::gpu::vbios_devinit::PblEntries,
+    params: &mut [u8],
+) -> NvStatus {
+    clear(params);
+    if params.len() < 0x808 {
+        return status::OK;
+    }
+    let count = entries
+        .count
+        .min(crate::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES);
+    let mut i = 0usize;
+    while i < count {
+        let base = i * 32;
+        put(params, base, entries.ecc_on[i]);
+        put(params, base + 8, entries.ecc_off[i]);
+        put(params, base + 16, entries.rbc[i]);
+        put(params, base + 20, u32::from(entries.sources[i]));
+        put(params, base + 28, entries.timestamps[i]);
+        i += 1;
+    }
+    put(params, 0x800, count as u32);
+    status::OK
+}
 fn get(params: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(params[offset..offset + 4].try_into().unwrap())
 }
@@ -3448,6 +3722,35 @@ fn physical_pre_gsp_without_kernel_nvlink(gpu: &GpuFacts) -> bool {
             == Some(false)
 }
 
+/// A physical (not virtual) GPU whose stock chip HAL index is between `first` and `last`
+/// inclusive, as `maxwell_pascal_chip_index` derives it (GM107 0x18 .. GP108 0x22). A
+/// virtual GPU takes stock's VF path and keeps its reply.
+fn physical_chip_index_between(gpu: &GpuFacts, first: u32, last: u32) -> bool {
+    !gpu.props.is_virtual
+        && gpu
+            .maxwell_pascal_chip_index()
+            .is_some_and(|index| (first..=last).contains(&index))
+}
+
+/// The PEX counter register reader is established only for the subdevice method on
+/// Maxwell1, Maxwell2, Pascal and Volta (GM107..GV100), without GSP-RM. Kepler and
+/// unknown chips have no established register layout, and a GSP-RM GPU gets GSP-RM's
+/// reply. Shared by `NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS` (`0x20801813`) and
+/// `NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS` (`0x20801816`).
+fn pex_counter_reader_established(kind: Kind, gpu: &GpuFacts) -> bool {
+    kind == Kind::Subdevice
+        && !gpu.uses_gsp_rm()
+        && matches!(
+            ArchFamily::from_boot42_arch(gpu.arch()[0] >> 4),
+            Some(
+                ArchFamily::Maxwell1
+                    | ArchFamily::Maxwell2
+                    | ArchFamily::Pascal
+                    | ArchFamily::Volta
+            )
+        )
+}
+
 /// The Tesla P100 PCIe 16 GB board (GP100, 10de:15f8), where stock 580.178.04 enables no
 /// NVLink link [O] (the SXM2 module, 10de:15f9, has four links); the 12 GB PCIe board
 /// (10de:15f7) was not observed and keeps its prior answers.
@@ -3471,6 +3774,37 @@ const fn gp100_utilization_v2_extra(domain: u32) -> Option<(u32, u32)> {
 /// map: nvidia-smi shows half of every GPC2CLK / SYS2CLK value it reads [O].
 const GP100_GPC2CLK: u32 = 0x1000;
 const GP100_SYS2CLK: u32 = 0x8000;
+
+/// GP100, and the Tesla P40 when [`GpuFacts::tesla_clocks`] holds: the same public map and
+/// doubled rates.
+fn uses_2x_clock_domains(gpu: &GpuFacts) -> bool {
+    gpu.is_gp100() || gpu.tesla_clocks().is_some()
+}
+
+/// `0x20809001` on a Tesla P40, as stock answers [O].
+const fn tesla_clock_domains(dom_type: u32) -> u32 {
+    match dom_type {
+        0 => crate::rmapi::nvml_ctrl::TESLA_CLK_DOMAINS_ALL,
+        1 => crate::rmapi::nvml_ctrl::TESLA_CLK_DOMAINS_PROGRAMMABLE,
+        _ => 0,
+    }
+}
+
+/// The clock table controls of a board in [`GpuFacts::tesla_clocks`]; `None` for another command.
+#[inline(never)]
+fn tesla_clock_table(gpu: &GpuFacts, cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
+    use crate::rmapi::nvml_ctrl as nvml;
+    let clocks = gpu.tesla_clocks()?;
+    Some(match cmd {
+        CMD_CLK_DOMAINS_GET_INFO => nvml::clk_domains_info_tesla(clocks, params),
+        CMD_PERF_VPSTATES_GET_INFO => nvml::perf_vpstates_info_tesla(clocks, params),
+        CMD_PERF_VPSTATES_GET_CONTROL => nvml::perf_vpstates_control_tesla(clocks, params),
+        CMD_PERF_PSTATES_GET_INFO => nvml::perf_pstates_info_tesla(clocks, params),
+        CMD_PERF_PSTATES_GET_STATUS => nvml::perf_pstates_status_tesla(clocks, params),
+        CMD_PERF_GET_PSTATES20_BOOST => nvml::perf_pstates20_boost_tesla(params),
+        _ => return None,
+    })
+}
 
 /// `0x20809064` on GP100: (clock domain, flags, percent) for a public domain, as stock
 /// answers on a Tesla P100 [O]. Memory is MCLK, 1, 100 as on every chip.
@@ -3794,13 +4128,39 @@ pub fn gpu_info_v2(params: &mut [u8]) -> NvStatus {
     gpu_info_v2_with_pdi_and_gemini(0x0000_d2c3_d23f_25ce, false, params)
 }
 
-/// GP100 GPU PDI from the two BAR0 words (in the 0x21000 fuse block) NVIDIA's 580.178.04
-/// driver reads while answering `nvidia-smi -q` on a Tesla P100 PCIe 16 GB (mmiotrace):
-/// 0x21344 is the low 32 bits, 0x21358 the high bits. `None` on a priv error or a lost device, and when the upper 16 bits of
-/// 0x21358 are set, which was not observed (the PDI is then unknown).
+/// BAR0 offsets of the GPU PDI fuse words `(low, high)`, where nvdriver reads them.
+///
+/// Stock 580.178.04 reads fuse ids `0xff00008e` (low) and `0xff00008f` (high) through the
+/// per-chip `OBJFUSE+0x118` table (`fuseGetStateByCommonOption_HAL`), bound in `_nv005974rm`,
+/// with `OBJFUSE+0x168` (`_nv029047rm`) mapping offsets on top of the `0x21000` fuse block for
+/// ChipHal `0x18..=0x23`:
+/// - `GM107`, `GM108` (`ChipHal 0x18..=0x19`, `_nv029001rm`) and `GM200`, `GM204`, `GM206`
+///   (`ChipHal 0x1a..=0x1c`, `_nv029002rm`): neither fuse id is present (`0x56`), so Maxwell
+///   returns `None` and keeps the UUID-derived PDI.
+/// - `GP100` (`ChipHal 0x1d`, `_nv029003rm`): `0x344` and `0x358`; the Tesla P100 PCIe 16 GB
+///   mmiotrace shows `0x21344`/`0x21358` [O], with no PCI device ID filter in `_nv029324rm`.
+/// - `GP102`, `GP104`, `GP106` (`ChipHal 0x1e..=0x20`, `_nv029004rm` via `0xc0000000` /
+///   `%r8w == 0` at `0xbe767e` and `0xbe7c30`): `0x344` (`0x58fb68`) and `0x348` (`0x5901d0`).
+/// - `GP107`, `GP108` (`ChipHal 0x21..=0x22`, `_nv029005rm` via `bt $0x6` at `0xbe7bd0`):
+///   `0x344` (`0x590518`) and `0x348` (`0x590b80`).
+/// - `GV100` (`ChipHal 0x23`, `_nv029006rm` via `cmp $0x3` at `0xbe67af`): `0x344` (`0x591218`)
+///   and `0x348` (`0x5917c0`).
+pub fn pdi_fuse_offsets(facts: &GpuFacts) -> Option<(u32, u32)> {
+    let [architecture, implementation, _] = facts.arch();
+    match (architecture, implementation) {
+        (0x130, 0) => Some((0x2_1344, 0x2_1358)),
+        (0x130, 2 | 4 | 6 | 7 | 8) | (0x140, 0) => Some((0x2_1344, 0x2_1348)),
+        _ => None,
+    }
+}
+
+/// GPU PDI from the two fuse words at [`pdi_fuse_offsets`]: `(high << 32) | low`. Stock reads
+/// both words unmasked (shift 0, mask `0xffffffff` in `_nv029003rm` and `_nv029004rm`) and
+/// returns them as entries 0x23/0x24, so no width limit is applied to the high word. `None`
+/// on a priv error or a lost device.
 pub fn gp100_pdi_from_fuses(low: u32, high: u32) -> Option<u64> {
     let bad = |w: u32| (w >> 20) == 0xbad || w == u32::MAX;
-    if bad(low) || bad(high) || (high >> 16) != 0 {
+    if bad(low) || bad(high) {
         return None;
     }
     Some((u64::from(high) << 32) | u64::from(low))
@@ -3819,17 +4179,18 @@ pub fn gpu_info_v2_with_pdi_and_gemini(
     gemini_board: bool,
     params: &mut [u8],
 ) -> NvStatus {
-    gpu_info_v2_for_gpu(pdi, gemini_board, None, params)
+    gpu_info_v2_for_gpu(pdi, gemini_board, None, true, params)
 }
 
-fn gpu_info_v2_for_gpu(
+pub(super) fn gpu_info_v2_for_gpu(
     pdi: u64,
     gemini_board: bool,
     props: Option<&GpuProps>,
+    tesla_brand: bool,
     params: &mut [u8],
 ) -> NvStatus {
     let max_count = params.len().saturating_sub(4) / 8;
-    let count = get(params, 0) as usize;
+    let count = crate::le::get::u32(params, 0).unwrap_or(0) as usize;
     if count == 0 || count > max_count {
         return status::INVALID_ARGUMENT;
     }
@@ -3838,7 +4199,10 @@ fn gpu_info_v2_for_gpu(
         let val = match idx {
             // 0x3d DMABUF_CAPABILITY: nvdriver exports dma-bufs (NV_ESC_EXPORT_TO_DMABUF_FD),
             // as the kernel-side RM answers when the OS supports them.
-            0x11 | 0x31 | 0x37 | 0x3d => 1,
+            // 0x11 TESLA_GRID_VWS_CAPABILITY follows the board's Tesla brand flag;
+            // unconditionally answering 1 made libnvidia-ml report GeForce boards as Tesla.
+            0x11 => u32::from(tesla_brand),
+            0x31 | 0x37 | 0x3d => 1,
             0x22 => u32::from(gemini_board),
             0x23 => pdi as u32,
             0x24 => (pdi >> 32) as u32,
@@ -3923,7 +4287,9 @@ fn bus_info_lookup(
     let bus = (gpu_id >> 8) & 0xff;
     let slot = gpu_id & 0xff;
     if let Some(caps) = link_caps {
-        if cpu_rm_info::bus_info_needs_link_caps(idx) {
+        // `caps.irq` may predate the MSI vector here (read at attach), so INTLINE stays unanswered.
+        if idx != cpu_rm_info::BUS_INFO_INDEX_INTLINE && cpu_rm_info::bus_info_needs_link_caps(idx)
+        {
             return cpu_rm_info::bus_info(idx, caps);
         }
     }
@@ -3958,7 +4324,7 @@ fn bus_info_v2_for_family(
     link_caps: Option<cpu_rm_info::LinkCaps>,
     params: &mut [u8],
 ) -> NvStatus {
-    let count = get(params, 0) as usize;
+    let count = crate::le::get::u32(params, 0).unwrap_or(0) as usize;
     if count == 0 || count > BUS_INFO_MAX_LIST_SIZE || params.len() < 4 + 8 * count {
         return status::INVALID_ARGUMENT;
     }
@@ -4035,7 +4401,11 @@ fn fb_info_index_val(
 ) -> Result<u32, NvStatus> {
     let val = match idx {
         0x10 | 0x17 | 0x18 | 0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
-        0x4 | 0x19 => match topology {
+        0x4 => match topology {
+            Some(t) => t.partition_mask.count_ones(),
+            None => return Err(status::NOT_SUPPORTED),
+        },
+        0x19 => match topology {
             Some(t) => t.fbp_count,
             None => return Err(status::NOT_SUPPORTED),
         },
@@ -4060,7 +4430,18 @@ fn fb_info_index_val(
         0x11 => heap_base_kib,
         0x12 => largest_free_kib,
         0x13 => largest_base_kib,
-        0x14 | 0x1a => match topology {
+        0x14 => match topology {
+            Some(t) => t.partition_mask,
+            None => return Err(status::NOT_SUPPORTED),
+        },
+        // PARTITION_MASK_1, the high 32 bits of the same FBPA mask: no chip has more than
+        // 32 FBPAs, so stock answers 0 wherever 0x14 is answered. LTC_MASK_1 (0x38) is the
+        // high half of LTC_MASK (0x2b) in the same way.
+        0x37 | 0x38 => match topology {
+            Some(_) => 0,
+            None => return Err(status::NOT_SUPPORTED),
+        },
+        0x1a => match topology {
             Some(t) => t.fbp_mask,
             None => return Err(status::NOT_SUPPORTED),
         },
@@ -4092,10 +4473,11 @@ fn fb_info_index_val(
 fn fb_topology_for_gpu(gpu: &GpuFacts, fb_geo: Option<FbGeometry>) -> Option<FbTopology> {
     if let Some(topo) = gpu.fb_topology {
         Some(topo)
-    } else if gpu.is_ga10x() {
+    } else if gpu.uses_gsp_rm() {
         // Without board-specific GPU/GSP topology (`gpu.fb_topology`), return `None`
         // (so topology queries return `NOT_SUPPORTED`) rather than guessing full-die defaults
-        // for cut-down GA102/GA103/GA104/GA106/GA107 boards.
+        // for cut-down GA102/GA103/GA104/GA106/GA107 boards or GV100 HBM2 geometry for
+        // Turing and newer GSP-RM GPUs (whose live framebuffer geometry is GDDR6/other).
         None
     } else {
         let geo = fb_geo.unwrap_or_else(FbGeometry::gv100_default);
@@ -4112,6 +4494,20 @@ pub fn fb_info_v2_with_usable(
     fb_info_v2_with_heap(bars, usable_vram_bytes, None, allocated_vram_bytes, params)
 }
 
+/// `(usable_vram_bytes, explicit_heap_bytes)` for `FB_GET_INFO_V2`: when the total VRAM is
+/// known and a video region is published, the client heap is exactly that published region
+/// (`last - base + 1`), which is what the memory allocator hands out.
+pub fn fb_info_usable_and_heap(gpu: &GpuFacts) -> (u64, Option<u64>) {
+    let usable = gpu.usable_vram_bytes();
+    let heap = if gpu.vram_total_bytes != 0 {
+        gpu.video
+            .map(|v| v.last.saturating_sub(v.base).saturating_add(1))
+    } else {
+        None
+    };
+    (usable, heap)
+}
+
 fn fb_topology_from_geometry(geo: FbGeometry) -> FbTopology {
     let ltc_mask = if geo.ltc_count < 32 {
         (1u32 << geo.ltc_count) - 1
@@ -4123,6 +4519,7 @@ fn fb_topology_from_geometry(geo: FbGeometry) -> FbTopology {
         ram_type: geo.ram_type,
         fbp_count: geo.fbp_count,
         fbp_mask: geo.fbp_mask,
+        partition_mask: geo.partition_mask,
         ltc_count: geo.ltc_count,
         ltc_mask,
         lts_count: geo.lts_count,
@@ -4146,19 +4543,7 @@ fn dispatch_fb_info<A: RmAlloc>(
     let Some(bars) = &gpu.bars else {
         return status::NOT_SUPPORTED;
     };
-    let (usable_vram, explicit_heap) = if gpu.vram_total_bytes != 0 {
-        (
-            gpu.vram_total_bytes,
-            gpu.video
-                .map(|v| v.last.saturating_sub(v.base).saturating_add(1)),
-        )
-    } else {
-        (
-            gpu.video
-                .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000)),
-            None,
-        )
-    };
+    let (usable_vram, explicit_heap) = fb_info_usable_and_heap(gpu);
     let stats = match gpu.video {
         Some(v) => memory_table
             .video_heap_stats_with_base_and_engine(
@@ -4287,6 +4672,29 @@ pub fn fb_info_v2_for_gpu_with_heap(
         None,
         allocated_vram_bytes,
         heap_stats,
+        None,
+        params,
+    )
+}
+
+/// Architecture-aware `0x20801303` handler with an explicit client heap size, for callers
+/// that already know the published video region and need `HEAP_SIZE` to agree with it.
+pub fn fb_info_v2_for_gpu_with_explicit_heap(
+    gpu: &GpuFacts,
+    bars: &PciBars,
+    usable_vram_bytes: u64,
+    explicit_heap_bytes: Option<u64>,
+    allocated_vram_bytes: u64,
+    params: &mut [u8],
+) -> NvStatus {
+    fb_info_v2_for_gpu_with_explicit_heap_and_stats(
+        gpu,
+        bars,
+        gpu.fb_geo,
+        usable_vram_bytes,
+        explicit_heap_bytes,
+        allocated_vram_bytes,
+        None,
         None,
         params,
     )
@@ -4517,6 +4925,47 @@ pub fn patch_fb_info_v2_gsp_reply(
     heap_free_bytes: u64,
     largest_free_bytes: u64,
 ) {
+    patch_fb_info_v2_gsp_reply_with_bar1(
+        params,
+        ram_cap_bytes,
+        heap_total_bytes,
+        heap_free_bytes,
+        largest_free_bytes,
+        None,
+    );
+}
+
+/// Stock 580.178.04 `FB_GET_INFO_V2` BAR1 availability for a `bar1_size_bytes` aperture, as
+/// `(avail_bytes, max_contiguous_bytes)` for [`patch_fb_info_v2_gsp_reply_with_bar1`].
+///
+/// Stock on a 256 MiB BAR1 board (`10de:1e30`) answers `BAR1_AVAIL_SIZE` (`0x1d`) 259,456 KiB
+/// and `BAR1_MAX_CONTIGUOUS_AVAIL_SIZE` (`0x1f`) 259,392 KiB: 2,688 KiB and 2,752 KiB below
+/// the aperture, keeping the 64 KiB gap between them. Below a 1 MiB aperture this uses the
+/// same 32 GiB fallback aperture as `fb_info_bar1_kib`.
+pub fn turing_580_bar1_avail_stats(bar1_size_bytes: u64) -> (u64, u64) {
+    const STOCK_BAR1_AVAIL_DEDUCTION_KIB: u32 = 2_688;
+    const STOCK_BAR1_MAX_CONTIG_DEDUCTION_KIB: u32 = 2_752;
+    let bar1_kib = if bar1_size_bytes >= (1u64 << 20) {
+        (bar1_size_bytes >> 10).min(u64::from(u32::MAX)) as u32
+    } else {
+        0x200_0000
+    };
+    let avail_kib = bar1_kib.saturating_sub(STOCK_BAR1_AVAIL_DEDUCTION_KIB);
+    let max_contig_kib = bar1_kib.saturating_sub(STOCK_BAR1_MAX_CONTIG_DEDUCTION_KIB);
+    (u64::from(avail_kib) << 10, u64::from(max_contig_kib) << 10)
+}
+
+/// Same as [`patch_fb_info_v2_gsp_reply`], plus BAR1 availability indices
+/// (`BAR1_AVAIL_SIZE` `0x1d` and `BAR1_MAX_CONTIGUOUS_AVAIL_SIZE` `0x1f`, in KiB) when
+/// `bar1_stats` is `Some((avail_bytes, max_contiguous_bytes))`.
+pub fn patch_fb_info_v2_gsp_reply_with_bar1(
+    params: &mut [u8],
+    ram_cap_bytes: u64,
+    heap_total_bytes: u64,
+    heap_free_bytes: u64,
+    largest_free_bytes: u64,
+    bar1_stats: Option<(u64, u64)>,
+) {
     if params.len() < 4 {
         return;
     }
@@ -4528,6 +4977,12 @@ pub fn patch_fb_info_v2_gsp_reply(
     let total_kib = (heap_total_bytes >> 10).min(u64::from(u32::MAX)) as u32;
     let free_kib = (heap_free_bytes >> 10).min(u64::from(u32::MAX)) as u32;
     let largest_free_kib = (largest_free_bytes >> 10).min(u64::from(u32::MAX)) as u32;
+    let bar1_kib = bar1_stats.map(|(avail, max_contig)| {
+        (
+            (avail >> 10).min(u64::from(u32::MAX)) as u32,
+            (max_contig >> 10).min(u64::from(u32::MAX)) as u32,
+        )
+    });
     for i in 0..count {
         let idx = get(params, 4 + i * 8);
         match idx {
@@ -4540,6 +4995,16 @@ pub fn patch_fb_info_v2_gsp_reply(
             0x09 => put(params, 8 + i * 8, total_kib),
             0x12 => put(params, 8 + i * 8, largest_free_kib),
             0x16 => put(params, 8 + i * 8, free_kib),
+            0x1d => {
+                if let Some((avail_kib, _)) = bar1_kib {
+                    put(params, 8 + i * 8, avail_kib);
+                }
+            }
+            0x1f => {
+                if let Some((_, max_contig_kib)) = bar1_kib {
+                    put(params, 8 + i * 8, max_contig_kib);
+                }
+            }
             _ => {}
         }
     }
@@ -4830,17 +5295,23 @@ const GR_CAPS_PRE_GSP: [u8; GR_CAPS_TBL_SIZE] = [
 /// - chip bits [A]: Graphics properties that the NVOC initializer `_nv005781rm` sets per ChipHal
 ///   index (`0x158f`: byte 12 bit 0; `0x15a1`/`0x15aa`/`0x15a9`/`0x15b7`/`0x15be`/`0x15bf`: byte
 ///   20; `0x15b8`/`0x15b9`: byte 21), read by emulating the initializer for every index;
-/// - platform bits: `_nv033667rm` sets `0x158b` (byte 1 bit 6) unless the GPU platform property
-///   `0x542b` is set, then `0x1589`/`0x158a` (byte 1 bits 2, 3); `0x542d` sets byte 18 bit 7.
+/// - platform bits: `_nv033663rm` sets `0x158b` (byte 1 bit 6) unless the GPU platform property
+///   used by that builder is set, then `0x1589`/`0x158a` (byte 1 bits 2, 3; one 16-bit store).
+///   The `0x542b` and
+///   `0x542d` branding offsets below are from 580.196.07; they are not the 580.178.04 fields.
+///   In 580.178.04, `_nv032908rm`
+///   sets byte 18 bit 7 from `OBJGPU.bIsVgx` at +0x541d; `_nv030821rm` sets that field from
+///   fuse id `0xff000021`, whose Maxwell/Pascal getter reads BAR0 0x21510 bit 0.
 ///
 /// [O] Stock tables match on a GTX 850M (GM107, 580.196.11) and a GTX 1060 3GB (GP106, 580.196.07;
-/// both with the platform properties clear), and on GV100, whose bytes 1 and 18 are what the
-/// builder gives with `0x542b`/`0x542d` set
+/// both with the later-version platform properties clear), and on GV100, whose bytes 1 and 18 are
+/// what that later-version builder gives with its `0x542b`/`0x542d` branding properties set
 /// (reports/native-hello-original-580/rea-ioctl-nested-single-gpu.json).
 /// The other chips are derived only; runtime writers of `0x15a0` (`_nv041978rm`) and `0x18e0`
 /// (`_nv031721rm`) were not traced.
 fn pre_gsp_gr_caps(
     chip: Option<&crate::gpu::legacy_hal::chip::ChipProfile>,
+    is_vgx: bool,
 ) -> [u8; GR_CAPS_TBL_SIZE] {
     use crate::gpu::legacy_hal::chip::ChipId;
     // (byte, bits) pairs.
@@ -4850,11 +5321,20 @@ fn pre_gsp_gr_caps(
         Some(ChipId::Gp100) => &[(1, 0x40), (12, 0x01), (20, 0xe0)],
         Some(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106) => &[(1, 0x40), (12, 0x01), (21, 0x03)],
         Some(ChipId::Gp107 | ChipId::Gp108) => &[(1, 0x40), (12, 0x01), (21, 0x02)],
+        // Kepler caps are 470-derived and not ported; never borrow Maxwell/Pascal bits.
+        Some(ChipId::Gk104 | ChipId::Gk106 | ChipId::Gk107) => &[],
         None => &[(1, 0x0c), (12, 0x01), (18, 0x80)],
     };
     let mut caps = GR_CAPS_PRE_GSP;
     for &(byte, mask) in bits {
         caps[byte] |= mask;
+    }
+    // `_nv032908rm` reads OBJGPU+0x541d and sets byte 18 bit 7 for bIsVgx.
+    // The monolithic Maxwell/Pascal writer `_nv030821rm` derives it from fuse
+    // id 0xff000021 (BAR0 0x21510 bit 0). Keep GV100's established table unchanged;
+    // its corresponding writer has not been established by this RE evidence.
+    if chip.is_some() && is_vgx {
+        caps[18] |= 0x80;
     }
     caps
 }
@@ -4987,6 +5467,56 @@ pub fn gr_global_sm_order_for_arch(
     status::OK
 }
 
+/// 0x2080121b on Pascal: the SM order the graphics bring-up programmed (`pascal_sm_order`), as
+/// NVIDIA's 580.178.04 answers it on Pascal: `gpcId`, `localTpcId` (the TPC's register index,
+/// `0..n-1` in its GPC), `localSmId` 0, `globalTpcId` = the SM id, `virtualTpcId` (the
+/// PES-aware TPC bit number); `virtualGpcId`, `migratableTpcId`, `ugpuId` and `physicalCpcId`
+/// stay 0 as in NVIDIA's answer. Returns `None` without modifying `params` when the masks give
+/// no valid order, so the caller can fall back to `gr_global_sm_order_for_arch`.
+/// Out of line so the control dispatcher's kernel stack frame does not grow by it.
+#[inline(never)]
+pub fn gr_global_sm_order_pascal(
+    pes: &crate::gpu::pascal_sm_order::PesMasks,
+    params: &mut [u8],
+) -> Option<NvStatus> {
+    if params.len() < 9240 {
+        return Some(status::INVALID_PARAM_STRUCT);
+    }
+    let order = pes.sm_order()?;
+    // R620 inserts virtualDpcId after virtualGpcId: virtualTpcId shifts from word 8 to word 9.
+    let (entry_stride, tail_offset, virtual_tpc_word) = if params.len() >= 10_264 {
+        (20usize, 0x2800usize, 9usize)
+    } else {
+        (18usize, 0x2400usize, 8usize)
+    };
+    let slot_of = |sm: usize| {
+        let slot = order.get(sm)?;
+        let tpc = pes.logical_tpc(usize::from(slot.gpc), u32::from(slot.pes_tpc))?;
+        Some((u16::from(slot.gpc), tpc as u16, u16::from(slot.pes_tpc)))
+    };
+    // Validate every entry before touching `params`, so a `None` leaves it for the fallback.
+    if (0..order.len()).any(|sm| slot_of(sm).is_none()) {
+        return None;
+    }
+    clear(params);
+    let mut put16 = |at: usize, value: u16| {
+        params[at] = value as u8;
+        params[at + 1] = (value >> 8) as u8;
+    };
+    for sm in 0..order.len() {
+        let (gpc, tpc, virtual_tpc) = slot_of(sm)?;
+        let base = sm * entry_stride;
+        put16(base, gpc);
+        put16(base + 2, tpc);
+        put16(base + 6, sm as u16);
+        put16(base + 2 * virtual_tpc_word, virtual_tpc);
+    }
+    let count = order.len() as u16;
+    put16(tail_offset, count);
+    put16(tail_offset + 2, count);
+    Some(status::OK)
+}
+
 /// 0x20802a0a `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` (`_nv057478rm`, 136 bytes).
 ///
 /// Matches GV100 PCE-LCE auto-config table (`DAT_00f8f4a0` in `_nv039739rm`):
@@ -5016,67 +5546,25 @@ pub fn ce_all_caps(active_nvlink_mask: u32, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// Device-aware `0x20802a0a` (`NV2080_CTRL_CMD_CE_GET_ALL_CAPS`, 136 bytes).
-///
-/// Physical `Tesla P40` (`10de:1b38`, `GP102` PCIe-only, `active_nvlink_mask == 0`):
-/// `[A]` `_nv018882rm` (`0x16d969 -> 0x16d9e0/0x16d9ea`, `OBJCE+0x45e == 0`) sets both
-/// `0x0100` and `0x0200`, while `_nv039699rm` (`0x179fc4`, `KernelNvlink == NULL`) skips
-/// `0x04`/`0x08`, yielding `GRCE0/1 = 0x03e3` (shared) / `0x03e1` (unshared) and async
-/// `CE2/CE3 = 0x03e0` (`[O]` stock `580.178.04` on `10de:1b38`: `e303 e303 e003 e003`,
-/// `present = 0x0f`). All other GPUs delegate to [`ce_all_caps_for_arch`].
-pub fn ce_all_caps_for_gpu(
-    arch: [u32; 3],
-    pci_device_id: u32,
-    active_nvlink_mask: u32,
-    mapping: &CeMapping,
-    params: &mut [u8],
-) -> NvStatus {
-    if arch[0] == 0x130
-        && arch[1] == 2
-        && (pci_device_id >> 16) == 0x1b38
-        && active_nvlink_mask == 0
-    {
-        clear(params);
-        let mut present = (!mapping.stubbed()) & 0x0f;
-        if present == 0 {
-            present = 0x0f;
-        }
-        for lce in 0..4usize {
-            if (present >> lce) & 1 == 0 {
-                continue;
-            }
-            let cap: u16 = match lce {
-                0 | 1 => {
-                    if mapping.grce_shared(lce) {
-                        0x03e3
-                    } else {
-                        0x03e1
-                    }
-                }
-                _ => 0x03e0,
-            };
-            if 2 * lce + 1 < params.len() {
-                params[2 * lce] = (cap & 0xff) as u8;
-                params[2 * lce + 1] = (cap >> 8) as u8;
-            }
-        }
-        if params.len() >= 0x84 {
-            params[0x80] = present as u8;
-        }
-        return status::OK;
-    }
-    ce_all_caps_for_arch(arch, active_nvlink_mask, mapping, params)
-}
-
 /// Architecture-aware `0x20802a0a` (`NV2080_CTRL_CMD_CE_GET_ALL_CAPS`, 136 bytes):
 /// - Maxwell (`0x110`/`0x120`): matches stock 580.178.04 `NV2080_CTRL_CE_CAPS` (no
 ///   `BL_SIZE_GT_64K`): async CE = `0x0360` (`SYSMEM | P2P | NONPIPELINED_BL | PIPELINED_BL`),
 ///   GRCE (CE2) = `0x0361` (`GRCE | 0x0360`), `present` from `mapping` (`0x05` on GM10x/GM206,
 ///   `0x07` on GM200/GM204; verified against bare-metal Tesla M10 recording in #245).
-/// - Pascal (`0x130`): `BL_SIZE_GT_64K` (`0x80`) supported; GRCE0/1 = `0x01e3` (shared) or
-///   `0x01e1`, async CE2 = `0x03e4` (`SYSMEM_READ`), async CE3 = `0x03e8` (`SYSMEM_WRITE`),
-///   GP100 NVLink CEs 4..5 = `0x03f0`, `present` from `mapping` (#177).
-///   For physical `Tesla P40` (`10de:1b38`, `GP102` PCIe-only), use [`ce_all_caps_for_gpu`].
+/// - Pascal GP102..GP108 (`0x130`, implementation != 0), the same rule on every board:
+///   GRCE0/1 = `0x03e3` (shared) or `0x03e1`, every async CE = `0x03e0`, `present` from
+///   `mapping`. Stock 580.178.04 [D]/[E]: the control (`_nv057478rm` -> `_nv057479rm`) takes the
+///   physical caps from `0x20802a0b` (`_nv057481rm` -> `_nv018962rm` per CE): `GRCE` (`0x01`,
+///   `_nv018998rm`), `SHARED` (`0x02`, CE slot `+0x2a0` = `_nv019004rm`), `0x60`, and
+///   `BL_SIZE_GT_64K` (`0x80`, CE property `+0x45b`, 1 on GP10x except GP100); CE slot `+0x278`
+///   is `_nv018881rm` on GM10x..GP108, which sets both `0x0100` and `0x0200` unconditionally
+///   (`_nv018882rm`, the variant that reads `+0x45e`, is bound only on GV100). The KernelCE slot
+///   `+0x160` that adds `SYSMEM_READ`/`SYSMEM_WRITE`/`NVLINK_P2P` (`_nv039699rm` ->
+///   `_nv039741rm`) is bound only on GP100 and GV100; GP102..GP108 get the empty `_nv039700rm`.
+///   [O] Tesla P40 (`10de:1b38`) and GTX 1080 Ti (`10de:1b06`, #371): `e303 e303 e003 e003`.
+/// - Pascal GP100: PCIe (no NVLink) as recorded on the Tesla P100 PCIe (#286); with active
+///   NVLink GRCE0/1 = `0x01e3` (shared) or `0x01e1`, CE2 = `0x03e4` (`SYSMEM_READ`),
+///   CE3 = `0x03e8` (`SYSMEM_WRITE`), NVLink CEs 4..5 = `0x03f0`, `present` from `mapping` (#177).
 /// - Volta (`0x140`, GV100) and default: delegates verbatim to [`ce_all_caps`].
 pub fn ce_all_caps_for_arch(
     arch: [u32; 3],
@@ -5144,6 +5632,19 @@ pub fn ce_all_caps_for_arch(
                             }
                         }
                         _ => 0x0360,
+                    }
+                } else if arch[1] != 0 {
+                    // GP102..GP108: `_nv018881rm` sets 0x0100|0x0200 and no KernelCE
+                    // SYSMEM_READ/WRITE bits are added (see the doc comment).
+                    match lce {
+                        0 | 1 => {
+                            if mapping.grce_shared(lce) {
+                                0x03e3
+                            } else {
+                                0x03e1
+                            }
+                        }
+                        _ => 0x03e0,
                     }
                 } else {
                     match lce {
@@ -5302,6 +5803,25 @@ pub fn cc_capabilities(system: &SystemProps, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// The two system-wide confidential-computing queries, on a system whose GPUs have the feature off (nvidia_rs never
+/// turns it on): 0xcb330104 `NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_GPUS_STATE` (1 byte, `bAcceptClientRequest`) is 0, and
+/// 0xc56f010e `NV_CONF_COMPUTE_CTRL_GET_SECURITY_POLICY` (8 bytes, `attackerAdvantage`) is the default. As stock
+/// 580.178.04 answers on a Quadro RTX 6000 [O]. The GV100 emulation recorded `INVALID_LOCK_STATE` for them
+/// (`ctrl_ext10`), because it called the handlers without the locks they check.
+pub fn cc_system_query(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
+    /// `SECURITY_POLICY_ATTACKER_ADVANTAGE_DEFAULT` (ctrlc56f.h)
+    const ATTACKER_ADVANTAGE_DEFAULT: u32 = 60;
+    match cmd {
+        ctrl_ext10::CMD_CLS_CB33_0104 => clear(params),
+        ctrl_ext10::CMD_CLS_C56F_010E => {
+            clear(params);
+            put(params, 0, ATTACKER_ADVANTAGE_DEFAULT);
+        }
+        _ => return None,
+    }
+    Some(status::OK)
+}
+
 /// 0x20800145: the client takes the compute-mode reservation of the GPU.
 pub fn acquire_reservation(gpu: &mut GpuProps, client: u32) -> NvStatus {
     match gpu.compute_mode_rules {
@@ -5383,6 +5903,12 @@ pub enum Kind {
     Event,
 }
 
+/// A memory object's identity (`memory::Table::object_id`) as `Entry::ctxdma_memory_id` keeps it:
+/// the low 32 bits, never 0 for an object (0 means "no memory object").
+pub(crate) fn memory_id32(id: Option<u64>) -> u32 {
+    id.map_or(0, |id| (id as u32).max(1))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub client: u32,
@@ -5418,6 +5944,12 @@ pub struct Entry {
     pub ctxdma_flags: u32,
     pub ctxdma_offset: u64,
     pub ctxdma_limit: u64,
+    /// For a `ContextDma`: the identity (`memory::Table::object_id`, low 32 bits) of the memory
+    /// object `instance` named when the context DMA was constructed, or 0 when it named no memory
+    /// object. The alias resolves to that object only, never to a later object that reuses the
+    /// handle. 32 bits keep `Entry` within the stack budget; a false match would need two objects
+    /// under the same client and handle exactly 2^32 memory allocations apart.
+    pub ctxdma_memory_id: u32,
     /// True for BAR0 register-window objects that also implement `INotifier` (e.g. NvDisplay
     /// Core/Window/WindowImm/CursorImm channels `0xc*7d`/`0xc*7e`/`0xc*7b`/`0xc*7a`), allowing
     /// `NV01_EVENT_KERNEL_CALLBACK_EX` (`0x7e`) flip/awaken callbacks to bind to them.
@@ -6264,7 +6796,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             device_read_only: false,
             duped: false,
         };
-        memory::release(&tmp, os);
+        memory::release(&tmp, os, engine);
     }
 
     /// Drops one export pin for `(gpu, backing)` and releases the backing if no live memory
@@ -7457,6 +7989,49 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .then(|| (entry.instance, self.entry_ids.get(slot)))
     }
 
+    /// The memory handle a `Kind::ContextDma` is bound to: its `instance`, while that still names
+    /// the memory object it named at construction (`ctxdma_memory_id`); `None` for anything else.
+    pub fn context_dma_memory(&self, client: u32, handle: u32) -> Option<u32> {
+        let entry = self.find(client, handle)?;
+        (entry.kind == Kind::ContextDma
+            && entry.instance != 0
+            && entry.ctxdma_memory_id != 0
+            && memory_id32(self.memory.object_id(client, entry.instance)) == entry.ctxdma_memory_id)
+            .then_some(entry.instance)
+    }
+
+    /// A copied (`dup`, import) `Kind::ContextDma` entry of `client`: binds it to the memory object
+    /// its `instance` names in `client`, or to none. The source's binding is to a memory object of
+    /// the source client, which a resolution in `client` never reaches, and a cross-client binding
+    /// would outlive that object (only the owning client's dependency walk frees the channels that
+    /// use it). Stock's copy keeps the source's Memory; here a copy resolves only to memory its own
+    /// client has under that handle, and freeing that memory takes the copy with it (stock divergence
+    /// SD-66, docs/STOCK_DIVERGENCES.md).
+    ///
+    /// A copy of an unbound context DMA (`ctxdma_memory_id == 0`) stays unbound. While the copy's
+    /// client has no memory object under the handle (an import batch inserts it later), the copy
+    /// keeps the source's identity, which no object of this client carries: it resolves to nothing
+    /// until a later call (the batch's) finds the memory.
+    pub fn rebind_copied_context_dma(&mut self, client: u32, handle: u32) {
+        let Some((instance, source_id)) = self
+            .find(client, handle)
+            .filter(|entry| entry.kind == Kind::ContextDma)
+            .map(|entry| (entry.instance, entry.ctxdma_memory_id))
+        else {
+            return;
+        };
+        if instance == 0 || source_id == 0 {
+            return;
+        }
+        let id = memory_id32(self.memory.object_id(client, instance));
+        if id == 0 {
+            return;
+        }
+        if let Some(entry) = self.find_mut(client, handle) {
+            entry.ctxdma_memory_id = id;
+        }
+    }
+
     /// Returns the monotonic instance identity of a live `Kind::ContextDma` entry.
     pub fn context_dma_object_id(&self, client: u32, handle: u32) -> Option<u64> {
         let slot = self.entry_slot(client, handle)?;
@@ -7714,6 +8289,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
     }
@@ -8989,6 +9565,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if gpu_id == 0 {
             return;
         }
+        self.events.clear_host_trigger_marks(gpu_id);
         for idx in 0..self.entries.len() {
             if let Some(entry) = self.entries[idx] {
                 if entry.gpu_id == gpu_id && !should_skip_client(entry.client) {
@@ -9131,19 +9708,42 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
         })
     }
     fn memory(&self, client: u32, handle: u32) -> Option<MemoryInfo> {
-        let resolved = match self
+        let (resolved, window) = match self
             .entries
             .iter()
             .flatten()
             .find(|entry| entry.client == client && entry.handle == handle)
         {
-            Some(entry) if entry.kind == Kind::ContextDma && entry.instance != 0 => entry.instance,
-            _ => handle,
+            // A context DMA resolves only to the memory object it was bound to at construction: not
+            // to one that names no memory, nor to a later object that reuses the handle.
+            Some(entry)
+                if entry.kind == Kind::ContextDma
+                    && entry.instance != 0
+                    && (entry.ctxdma_memory_id == 0
+                        || memory_id32(self.memory.object_id(client, entry.instance))
+                            != entry.ctxdma_memory_id) =>
+            {
+                return None;
+            }
+            Some(entry) if entry.kind == Kind::ContextDma && entry.instance != 0 => {
+                // `resolve_memory_with_offset`'s offset and the inclusive limit the context DMA
+                // was allocated with: `ctxdmaConstruct` covers `limit + 1` bytes, also for a
+                // limit of 0 (both allocation paths always pass the full parameter block).
+                let (offset, limit) = if entry.ctxdma_offset != 0 || entry.ctxdma_limit != 0 {
+                    (entry.ctxdma_offset, entry.ctxdma_limit)
+                } else {
+                    (entry.dma_offset, entry.dma_limit)
+                };
+                (entry.instance, Some((offset, limit.saturating_add(1))))
+            }
+            _ => (handle, None),
         };
         self.memory.find(client, resolved).map(|object| MemoryInfo {
             handle: resolved,
             size: object.size,
             backing: object.backing,
+            gpu: object.gpu,
+            window: window.unwrap_or((0, object.size)),
         })
     }
     fn exists(&self, client: u32, handle: u32) -> bool {
@@ -9308,6 +9908,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
     }
@@ -9350,6 +9951,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
     }
@@ -10228,6 +10830,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     lock,
                     pages,
                     writable: attr2 & 0x40_0000 == 0,
+                    gpu_cacheable: memory::attr2_gpu_cacheable(attr2),
                 },
                 p2p: 0,
                 device_read_only: attr2 & memory::ATTR2_PROTECTION_DEVICE_READ_ONLY != 0,
@@ -10292,6 +10895,34 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         };
         put(params, 8, kind);
         status::OK
+    }
+
+    /// `sysmemCtrlCmdGetSurfaceNumPhysPages_IMPL` and `sysmemCtrlCmdGetSurfacePhysPages_IMPL`, for kernel
+    /// callers only: `pPages` (+0) is a kernel address, `numPages` (+8) its capacity and the count stored.
+    fn surface_phys_pages(&mut self, object: &ObjectRef, cmd: u32, params: &mut [u8]) -> NvStatus {
+        let Some(Backing::System { pages, .. } | Backing::UserPages { pages, .. }) = self
+            .classes
+            .memory
+            .find(object.client, object.handle)
+            .map(|memory| memory.backing)
+        else {
+            return status::NOT_SUPPORTED;
+        };
+        let (out, max, at) = if cmd == ctrl_ext10::CMD_CLS_003E_0102 {
+            (0, u32::MAX, 0)
+        } else {
+            (quad(params, 0), get(params, 8), 8)
+        };
+        if at != 0 && out == 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        match self.os.page_structs(pages, out, max) {
+            Ok(count) => {
+                put(params, at, count);
+                status::OK
+            }
+            Err(error) => error,
+        }
     }
 
     /// 0x503c0104 and 0x503c0105 on a ThirdPartyP2P object: the registration of a video
@@ -10405,6 +11036,21 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             gpus: &*self.gpus,
             device: Some(device),
         };
+        // Check the VA before creating the GSP placeholder. The kernel selects
+        // the VEID before firmware sees the request, so a bad VA must fail here.
+        if self
+            .gpus
+            .facts(device.gpu_id)
+            .is_some_and(GpuFacts::uses_gsp_rm)
+        {
+            if params.len() < channel::SHARE_PARAMS {
+                return status::INVALID_ARGUMENT;
+            }
+            if let Err(st) = view.share_space(object.client, get(params, 0)) {
+                return st;
+            }
+            return self.child(object, Kind::BinaryApi);
+        }
         let result = classes.channels.share_alloc(
             &mut *self.engine,
             &view,
@@ -10473,7 +11119,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         );
         classes
             .channels
-            .drain_retired_userds(&mut classes.memory, self.os);
+            .drain_retired_userds(&mut classes.memory, self.os, self.engine);
         if result != status::OK {
             return result;
         }
@@ -10740,7 +11386,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             };
         classes
             .channels
-            .drain_retired_userds(&mut classes.memory, self.os);
+            .drain_retired_userds(&mut classes.memory, self.os, self.engine);
         st
     }
 
@@ -11025,6 +11671,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         })
     }
@@ -11233,6 +11880,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         });
         if st != status::OK && semsurf_id != 0 {
@@ -11266,9 +11914,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         let is_gsp_only_class = matches!(
             object.class,
             0xa06c
-                | 0x9067
                 | 0x902d
                 | 0x9072
+                // NV2082_BINAPI_PRIVILEGED (`RS_FLAGS_ALLOC_RPC_TO_PHYS_RM`, like NV2081_BINAPI); the server's
+                // class flags have already refused a caller without administrator rights
+                | 0x2082
                 | 0xa140
                 | 0xcd40
                 | 0xc46f
@@ -11419,9 +12069,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             0x2 => {
                 let st = self.child(object, Kind::ContextDma);
                 if st == status::OK && params.len() >= 12 {
+                    // The memory object it is bound to (`ctxdmaConstruct` takes `hMemory` as a Memory
+                    // only): 0 when the handle names none.
+                    let memory_id =
+                        memory_id32(self.classes.memory.object_id(object.client, get(params, 8)));
                     if let Some(entry) = self.classes.find_mut(object.client, object.handle) {
                         entry.ctxdma_flags = get(params, 4);
                         entry.instance = get(params, 8);
+                        entry.ctxdma_memory_id = memory_id;
                         if params.len() >= 24 {
                             let off = quad(params, 16);
                             entry.dma_offset = off;
@@ -11759,7 +12414,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 {
                     if let Some(mem) = self.classes.memory.remove(object.client, object.handle) {
                         if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
-                            memory::release(&mem, self.os);
+                            memory::release(&mem, self.os, self.engine);
                         }
                     }
                     let _ = self.classes.remove(object.client, object.handle);
@@ -11785,7 +12440,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         if let Some(mem) = self.classes.memory.remove(object.client, object.handle)
                         {
                             if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
-                                memory::release(&mem, self.os);
+                                memory::release(&mem, self.os, self.engine);
                             }
                         }
                         let _ = self.classes.remove(object.client, object.handle);
@@ -11898,10 +12553,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             &self.classes.channels,
                             &mut self.classes.memory,
                             self.os,
-                            channel.gpu,
-                            channel.userd_aperture,
-                            channel.userd_base,
-                            channel.userd_pages,
+                            self.engine,
+                            &channel::RetiredUserd::of(&channel),
                         );
                     }
                 }
@@ -12352,6 +13005,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         }
         let client = object.client;
         let handle = object.handle;
+        // A context DMA depends on the memory it names (`ctxdmaConstruct`: `refAddDependant`):
+        // the very memory object it was bound to (`ctxdma_memory_id`), so a context DMA naming
+        // another one, or a later object reusing the handle, forms no edge.
+        let memory_id = if handle != 0 {
+            memory_id32(self.classes.memory.object_id(client, handle))
+        } else {
+            0
+        };
+        if memory_id != 0
+            && self.classes.entries().any(|entry| {
+                entry.kind == Kind::ContextDma
+                    && entry.client == client
+                    && entry.instance == handle
+                    && entry.ctxdma_memory_id == memory_id
+            })
+        {
+            return true;
+        }
         if !self.classes.channels.channels.is_empty()
             && self.classes.channels.channels.iter().flatten().any(|ch| {
                 ch.client == client
@@ -12399,6 +13070,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 return true;
             }
+        }
+        // A context DMA depends on its memory (context_dma.c `ctxdmaConstruct`), so freeing the
+        // memory frees the context DMA and, through it, a channel naming it as notifier. Only the
+        // memory object it was bound to at construction (`ctxdma_memory_id`): a context DMA naming
+        // another context DMA forms no dependency chain (so the walk stays bounded), and a later
+        // object that reuses the handle isn't its memory.
+        if self
+            .classes
+            .find(client, candidate.handle)
+            .is_some_and(|entry| {
+                entry.kind == Kind::ContextDma
+                    && entry.instance == object.handle
+                    && entry.ctxdma_memory_id != 0
+                    && memory_id32(self.classes.memory.object_id(client, object.handle))
+                        == entry.ctxdma_memory_id
+            })
+        {
+            return true;
         }
         let channels = &self.classes.channels;
         // Channel depends on its error notifier and on its context share.
@@ -12455,6 +13144,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             })
     }
 
+    fn keeps_internal_child(&self, child: &ObjectRef) -> bool {
+        // `kchangrpapiSetLegacyMode`'s shares: the group keeps them when the channel that made it legacy fails later
+        child.class == channel::CLASS_SHARE
+            && self
+                .classes
+                .channels
+                .share(child.client, child.handle)
+                .is_some()
+    }
+
     fn nested_free(&self, object: &ObjectRef) -> Option<u32> {
         let channels = &self.classes.channels;
         if object.class == channel::CLASS_GROUP_CONTEXT {
@@ -12497,6 +13196,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         let system = self.gpus.props;
         if method.id == CMD_CC_CAPABILITIES {
             return cc_capabilities(&system, params);
+        }
+        if let Some(st) = cc_system_query(method.id, params) {
+            return st;
         }
         if matches!(
             entry.kind,
@@ -12580,6 +13282,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 });
             params[0..8].copy_from_slice(&page.to_le_bytes());
             return status::OK;
+        }
+        if matches!(
+            method.id,
+            ctrl_ext10::CMD_CLS_003E_0102 | ctrl_ext10::CMD_CLS_003E_0103
+        ) {
+            return self.surface_phys_pages(object, method.id, params);
         }
         let gsp_short_name = self.gpus.gpu_short_name(entry.gpu_id);
         let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) else {
@@ -12679,16 +13387,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 Some(bars) => pci_bar_info(bars, params),
                 None => status::NOT_SUPPORTED,
             },
-            // Tesla P100 PCIe 16 GB: the PDI stock prints there [O], when the words were read.
-            CMD_GPU_INFO_V2
-                if gpu.is_gp100()
-                    && gpu.pci_device_id >> 16 == 0x15f8
-                    && gpu.gp100_pdi.is_some() =>
-            {
+            // Pascal (GP100..GP108) and Volta (GV100): the fuse PDI stock prints, when the words were read.
+            CMD_GPU_INFO_V2 if pdi_fuse_offsets(gpu).is_some() && gpu.gp100_pdi.is_some() => {
                 gpu_info_v2_for_gpu(
                     gpu.gp100_pdi.unwrap_or_default(),
                     is_multi_gpu_board(gpu.pci_device_id, gpu.pci_subsystem_id),
                     Some(&gpu.props),
+                    gpu.is_tesla_brand(),
                     params,
                 )
             }
@@ -12711,8 +13416,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     pdi,
                     is_multi_gpu_board(gpu.pci_device_id, gpu.pci_subsystem_id),
                     Some(&gpu.props),
+                    gpu.is_tesla_brand(),
                     params,
                 )
+            }
+            // `_nv057450rm` (`0x20801816`, 18 B, subdevice): the PEX lane error status and
+            // the four lane error counters. The register reader is established for the
+            // GM107..GV100 bindings only, so Kepler and unknown chips keep NOT_SUPPORTED.
+            // With a GSP session, `gsp_route` sends the control to GSP-RM before it gets
+            // here; a GSP GPU that does get here, and a GPU without a live engine (no BAR0
+            // to read), keep NOT_SUPPORTED too.
+            ctrl_ext6::CMD_BUS_1816 if pex_counter_reader_established(entry.kind, gpu) => {
+                self.engine.pex_lane_counters(entry.gpu_id, params)
             }
             CMD_BUS_INFO | CMD_BUS_INFO_V2 => {
                 let family = ArchFamily::from_boot42_arch(gpu.arch()[0] >> 4);
@@ -12733,6 +13448,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 gpu.bios_oem_version,
                 params,
                 self.nested,
+            ),
+            // Before the batch-5 entry, which keeps the GV100 mock's reply for the
+            // multi-state oracle (`ctrl_ext5::mc_0810`).
+            ctrl_ext5::CMD_MC_0810 => crate::rmapi::nvml_ctrl::bios_info_v2_with_version(
+                gpu.bios_version_read
+                    .then_some((gpu.bios_version, gpu.bios_oem_version)),
+                params,
             ),
             CMD_GPU_QUERY_ECC_CONFIGURATION => {
                 crate::rmapi::nvml_ctrl::gpu_query_ecc_configuration(gpu.ecc_enabled, params)
@@ -12830,15 +13552,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 clear(params);
                 status::OK
             }
-            // Tesla P100 PCIe 16 GB: the chip SKU from its VBIOS ("15F8-892-A1"), not GV100's
-            // "896". Other chips, and a P100 whose SKU was not read, keep the answer below.
-            CMD_GPU_GET_PART_NUMBER
-                if gpu.is_gp100()
-                    && gpu.pci_device_id >> 16 == 0x15f8
-                    && gpu.vbios_chip_sku[0] != 0 =>
-            {
+            // The chip SKU comes from the board's VBIOS BIT `'i'` data (`chip_sku_from_bit_i`):
+            // P100 PCIe 16 GB reports "15F8-892-A1", P106-090 "1C09-090-A1"; when no SKU
+            // was read the legacy "896" fallback below is kept.
+            CMD_GPU_GET_PART_NUMBER if gpu.vbios_chip_sku[0] != 0 => {
+                let dev_id = (gpu.pci_device_id >> 16) as u16;
+                let dev_id = if dev_id != 0 { dev_id } else { 0x1db5 };
                 crate::rmapi::nvml_ctrl::gpu_part_number_with_sku(
-                    0x15f8,
+                    dev_id,
                     gpu.vbios_chip_sku,
                     params,
                 )
@@ -12848,7 +13569,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let dev_id = if dev_id != 0 { dev_id } else { 0x1db5 };
                 crate::rmapi::nvml_ctrl::gpu_part_number(dev_id, params)
             }
-            CMD_FB_GET_OFFLINED_PAGES | CMD_NVLINK_GET_PLATFORM_INFO => {
+            CMD_FB_GET_OFFLINED_PAGES => {
+                // Stock answers this from the GPU's PBL list (`_nv057676rm`, reached through
+                // the method table); GSP-RM GPUs keep their GSP route. A GPU whose PBL was
+                // not read keeps the previous zero reply.
+                let gsp = gpu.uses_gsp_rm();
+                if !gsp {
+                    if let Some(entries) = self.gpus.pbl_entries(entry.gpu_id) {
+                        return fb_get_offlined_pages(entries, params);
+                    }
+                }
+                clear(params);
+                status::OK
+            }
+            CMD_NVLINK_GET_PLATFORM_INFO => {
                 clear(params);
                 status::OK
             }
@@ -12881,13 +13615,32 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_THERMAL_POLICY_GET_CONTROL => {
                 crate::rmapi::nvml_ctrl::thermal_policy_control(params)
             }
-            CMD_THERMAL_DEVICE_GET_INFO => crate::rmapi::nvml_ctrl::thermal_device_info(params),
+            CMD_THERMAL_DEVICE_GET_INFO if gpu.is_gp100() || gpu.is_gv100() => {
+                crate::rmapi::nvml_ctrl::thermal_device_info(params)
+            }
+            CMD_THERMAL_DEVICE_GET_INFO => crate::rmapi::nvml_ctrl::thermal_device_info_with_vbios(
+                gpu.vbios_thermal_device,
+                params,
+            ),
             CMD_THERMAL_CHANNEL_GET_INFO => crate::rmapi::nvml_ctrl::thermal_channel_info(params),
             CMD_THERMAL_CHANNEL_GET_STATUS => {
                 crate::rmapi::nvml_ctrl::thermal_channel_status(gpu.temp_celsius, params)
             }
             CMD_THERMAL_EVENT_STATS => crate::rmapi::nvml_ctrl::thermal_event_stats(params),
-            CMD_THERMAL_EVENT_TEMP => crate::rmapi::nvml_ctrl::thermal_event_temp(params),
+            CMD_THERMAL_EVENT_TEMP => {
+                crate::rmapi::nvml_ctrl::thermal_event_temp_for_gpu(gpu, params)
+            }
+            // Tesla P40: the same set from the board's VBIOS.
+            CMD_CLK_DOMAINS_GET_INFO
+            | CMD_PERF_VPSTATES_GET_INFO
+            | CMD_PERF_VPSTATES_GET_CONTROL
+            | CMD_PERF_PSTATES_GET_INFO
+            | CMD_PERF_PSTATES_GET_STATUS
+            | CMD_PERF_GET_PSTATES20_BOOST
+                if gpu.tesla_clocks().is_some() =>
+            {
+                tesla_clock_table(gpu, method.id, params).unwrap_or(status::NOT_SUPPORTED)
+            }
             // GP100: stock's clock domain list and the tables NVML reads by its order (the
             // doubled domains of `0x20809064`), `nvml_ctrl::clk_domains_info_gp100` [O].
             CMD_CLK_DOMAINS_GET_INFO if gpu.is_gp100() => {
@@ -12913,10 +13666,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PERF_PSTATES_GET_STATUS if gpu.is_gp100() => {
                 crate::rmapi::nvml_ctrl::perf_pstates_status_gp100(params)
             }
-            CMD_PERF_VPSTATES_GET_INFO => crate::rmapi::nvml_ctrl::perf_vpstates_info(params),
-            CMD_PERF_VPSTATES_GET_CONTROL => crate::rmapi::nvml_ctrl::perf_vpstates_control(params),
-            CMD_PERF_PSTATES_GET_INFO => crate::rmapi::nvml_ctrl::perf_pstates_info(params),
-            CMD_PERF_PSTATES_GET_STATUS => crate::rmapi::nvml_ctrl::perf_pstates_status(params),
+            CMD_PERF_VPSTATES_GET_INFO => {
+                crate::rmapi::nvml_ctrl::perf_vpstates_info_with_clocks(gpu.vbios_clocks, params)
+            }
+            CMD_PERF_VPSTATES_GET_CONTROL => {
+                crate::rmapi::nvml_ctrl::perf_vpstates_control_with_clocks(gpu.vbios_clocks, params)
+            }
+            CMD_PERF_PSTATES_GET_INFO => {
+                crate::rmapi::nvml_ctrl::perf_pstates_info_with_clocks(gpu.vbios_clocks, params)
+            }
+            CMD_PERF_PSTATES_GET_STATUS => {
+                crate::rmapi::nvml_ctrl::perf_pstates_status_with_clocks(gpu.vbios_clocks, params)
+            }
             CMD_PMGR_PWR_MONITOR_GET_INFO => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info(params),
             CMD_PMGR_PWR_MONITOR_GET_STATUS => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_mw(gpu.live_power_mw, params)
@@ -12957,9 +13718,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET => {
                 let limits = gpu.pwr_limits();
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_set_for_limits(
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_set_for_limits_with_request(
                     limits,
                     &mut gpu.power_limit_mw,
+                    &mut gpu.power_limit_request_mw,
                     params,
                 )
             }
@@ -13131,6 +13893,26 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 crate::gpu::nvlink::encode_status_without_kernel_nvlink(params)
             }
+            // These handlers return NV_ERR_NOT_SUPPORTED when the GPU has no Nvlink child
+            // (GPU+0x2328) or, for 0x20803087 and 0x20803088, no KernelNvlink child
+            // (GPU+0x2320) [D]. The original builds both children on the same pre-GSP chips.
+            CMD_NVLINK_GET_LINK_POWER
+            | CMD_NVLINK_GET_BYTE_1660
+            | ctrl_ext3::CMD_NVLINK_3010
+            | ctrl_ext3::CMD_NVLINK_3011
+            | ctrl_ext3::CMD_NVLINK_3015
+            | ctrl_ext3::CMD_NVLINK_303E
+            | ctrl_ext3::CMD_NVLINK_303F
+            | ctrl_ext6::CMD_NVLINK_3014
+            | ctrl_ext6::CMD_NVLINK_3044
+            | ctrl_ext6::CMD_NVLINK_3088
+            | ctrl_ext6::CMD_NVLINK_308B
+            | ctrl_ext6::CMD_CTRL_2080C6_C601
+            | ctrl_ext6::CMD_CTRL_2080C7_C701
+                if physical_pre_gsp_without_kernel_nvlink(gpu) =>
+            {
+                status::NOT_SUPPORTED
+            }
             // Tesla P100 PCIe 16 GB: no enabled link, as stock 580.178.04 answers on that
             // board [O]. 580 layout only.
             CMD_NVLINK_STATUS
@@ -13190,6 +13972,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let dom_type = get(params, 4);
                 let mask = match dom_type {
                     _ if gpu.is_gp100() => gp100_clock_domains(dom_type),
+                    _ if gpu.tesla_clocks().is_some() => tesla_clock_domains(dom_type),
                     0 => 0x003c_0037, // ALL
                     1 => 0x0038_0037, // PROGRAMMABLE_ONLY
                     _ => 0,
@@ -13207,23 +13990,28 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if count == 0 || count > 31 || 8 + count * 48 > params.len() {
                     return NvStatus(0x3a);
                 }
-                if count == 1 && get(params, 12) == 0x0000_0010 && gpu.live_mclk_khz == 0 {
+                let mclk_khz = gpu.reported_mclk_khz();
+                if count == 1 && get(params, 12) == 0x0000_0010 && mclk_khz.is_none() {
                     return status::NOT_SUPPORTED;
                 }
                 for i in 0..count {
                     let base = 8 + i * 48;
                     let dom = get(params, base + 4);
-                    let doubled = gp100_doubled_clock_khz(gpu, dom).filter(|_| gpu.is_gp100());
+                    let doubled =
+                        gp100_doubled_clock_khz(gpu, dom).filter(|_| uses_2x_clock_domains(gpu));
                     // Stock `_nv057542rm` (`0x188eb0..0x188ebb`) writes the domain frequency to
-                    // actualFreq (+0x08), targetFreq (+0x0c), and resultFreq (+0x14). On pre-Volta
-                    // GPUs libnvidia-ml (`0x10fd93..0x10fde7`) computes
+                    // actualFreq (+0x08), targetFreq (+0x0c), and resultFreq (+0x14). Before
+                    // Pascal, libnvidia-ml (`0x10fd93..0x10fde7`) computes
                     // `(targetFreq * resultFreq) / actualFreq`, so leaving +0x14 zero yields 0 MHz.
+                    // From Pascal on it prints targetFreq alone (`0x10fcb4..0x10fce9`).
+                    // Stock's resultFreq is not always the target: on a Tesla P40 at P8 it answers
+                    // GPC2CLK 1088000, 1088000 and 25777 kHz [O]. Its source is not known.
                     let (flags, freq, src) = match dom {
                         _ if doubled.is_some() => (0x0, doubled.unwrap_or(0), 0x00),
                         0x0000_0001 => (0x0, gpu.live_gpc_khz, 0x00), // GPCCLK
                         0x0000_0002 => (0x0, gpu.live_xbar_khz, 0x00), // XBARCLK
                         0x0000_0004 => (0x0, gpu.live_sys_khz, 0x00), // SYSCLK
-                        0x0000_0010 => (0x5, gpu.live_mclk_khz, 0x0b), // MCLK
+                        0x0000_0010 => (0x5, mclk_khz.unwrap_or(0), 0x0b), // MCLK
                         0x0000_0020 => (0x0, 0x0008_b678, 0x15),      // HOSTCLK 571 MHz
                         0x0004_0000 => (0x8, 0x0001_a5e0, 0x11),      // UTILSCLK 108 MHz
                         0x0008_0000 => (0x8, 0x0008_3d60, 0x07),      // PWRCLK 540 MHz
@@ -13269,7 +14057,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 for i in 0..count {
                     let base = 8 + i * 16;
                     let pub_dom = get(params, base);
-                    let gp100 = gp100_public_clock_domain(pub_dom).filter(|_| gpu.is_gp100());
+                    let gp100 =
+                        gp100_public_clock_domain(pub_dom).filter(|_| uses_2x_clock_domains(gpu));
                     let (clk_dom, flags, pct) = match pub_dom {
                         _ if gp100.is_some() => gp100.unwrap_or((0, 0, 0)),
                         0x1 => (0x0000_0001, 1, 100), // GRAPHICS -> GPCCLK
@@ -13359,7 +14148,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     // graphics (GPC2CLK) and reports half of it as the clock rate (stock:
                     // 2657000 kHz, clock rate 1328500) [O]; twice GPCCLK keeps that rate.
                     let freq = match dom {
-                        GP100_GPC2CLK if gpu.is_gp100() => gpc_khz.saturating_mul(2),
+                        GP100_GPC2CLK if uses_2x_clock_domains(gpu) => gpc_khz.saturating_mul(2),
                         0x0000_0001 => gpc_khz,  // GPCCLK
                         0x0000_0010 => mclk_khz, // MCLK
                         _ => 0,
@@ -13471,21 +14260,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_CE_ALL_CAPS => match gpu.ce {
-                CeState::Loaded(mapping) => ce_all_caps_for_gpu(
-                    gpu.arch(),
-                    gpu.pci_device_id,
-                    gpu.active_nvlink_mask,
-                    &mapping,
-                    params,
-                ),
+                CeState::Loaded(mapping) => {
+                    ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
+                }
                 CeState::Unknown => match CeMapping::default_for_arch(gpu.arch()) {
-                    Some(mapping) => ce_all_caps_for_gpu(
-                        gpu.arch(),
-                        gpu.pci_device_id,
-                        gpu.active_nvlink_mask,
-                        &mapping,
-                        params,
-                    ),
+                    Some(mapping) => {
+                        ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
+                    }
                     None => status::NOT_SUPPORTED,
                 },
                 CeState::NotLoaded => status::NOT_SUPPORTED,
@@ -13532,7 +14313,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 8, 0);
                 status::OK
             }
-            // 0x20801813 `_nv057449rm` [A]: NV2080_CTRL_CMD_BUS_GET_PCIE_ERROR_COUNTERS (76 bytes).
+            // 0x20801813 `_nv057449rm` [D]: NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS (76 bytes,
+            // subdevice): for every mask bit, one PEX counter read from BAR0 (counter ids
+            // 1..0x20; bit 21 is the sum of the first eleven) into the matching reply field.
+            // The mask is left as sent. The register reader is established for the
+            // GM107..GV100 bindings only, so Kepler, unknown chips and GSP GPUs keep the
+            // zero reply below; with a GSP session the control goes to GSP-RM before it
+            // gets here.
+            CMD_BUS_GET_PCIE_ERROR_COUNTERS if pex_counter_reader_established(entry.kind, gpu) => {
+                self.engine.pex_counters(entry.gpu_id, params)
+            }
+            // 0x20801813 where the reader is not established (Kepler, unknown chips, GSP-RM
+            // GPUs) or on an object that is not a subdevice: the zero reply, unchanged.
             CMD_BUS_GET_PCIE_ERROR_COUNTERS => {
                 if params.len() < 76 {
                     return status::INVALID_PARAM_STRUCT;
@@ -13615,13 +14407,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::thermal_system_execute_v2(gpu.temp_celsius, params)
             }
             // 0x2080852e `_nv057638rm`: NV2080_CTRL_CMD_FAN_COOLER_GET_INFO (528 B R580 / 1432 B R620).
-            ctrl_ext4::CMD_THERM_852E => {
-                crate::rmapi::nvml_ctrl::fan_cooler_get_info(gpu.live_fan_pwm_fxp16, params)
-            }
+            ctrl_ext4::CMD_THERM_852E => crate::rmapi::nvml_ctrl::fan_cooler_get_info_with_pmu(
+                gpu.live_fan_pwm_fxp16,
+                gpu.live_fan_cooler_identity,
+                gpu.live_fan_pmu_status,
+                params,
+            ),
             // 0x2080852f `_nv057639rm`: NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS (776 B R580 / 844 B R620).
-            ctrl_ext2::CMD_THERM_852F => {
-                crate::rmapi::nvml_ctrl::fan_cooler_get_status(gpu.live_fan_pwm_fxp16, params)
-            }
+            ctrl_ext2::CMD_THERM_852F => crate::rmapi::nvml_ctrl::fan_cooler_get_status_with_pmu(
+                gpu.live_fan_pwm_fxp16,
+                gpu.live_fan_cooler_identity,
+                gpu.live_fan_pmu_status,
+                params,
+            ),
             ctrl_ext7::CMD_DEV_1104 | CMD_GR_INFO if gpu.is_gv100() => {
                 let Some(entries) = gr_info_list(params, self.nested) else {
                     return status::INVALID_ARGUMENT;
@@ -13648,7 +14446,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else {
                     status::INVALID_STATE
                 },
-                &pre_gsp_gr_caps(None),
+                &pre_gsp_gr_caps(None, false),
             ),
             ctrl_ext5::CMD_DEV_GR_CAPS_V2 | CMD_GR_CAPS_V2 if gpu.is_gv100() => {
                 // Device V2 (_nv022236rm) skips the copy if a prior subdevice supplied the table.
@@ -13659,14 +14457,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else if populated {
                     status::OK
                 } else {
-                    gr_caps_v2(&pre_gsp_gr_caps(None), params)
+                    gr_caps_v2(&pre_gsp_gr_caps(None, false), params)
                 }
             }
             // Maxwell/Pascal (580.196.07 `_nv022239rm`, `_nv022238rm`, `_nv058167rm` [A]).
             ctrl_ext3::CMD_DEV_GR_1102 | ctrl_ext5::CMD_DEV_GR_CAPS_V2 | CMD_GR_CAPS_V2
                 if gpu.maxwell_pascal_chip().is_some() =>
             {
-                let caps = pre_gsp_gr_caps(gpu.maxwell_pascal_chip());
+                let caps = pre_gsp_gr_caps(gpu.maxwell_pascal_chip(), gpu.is_vgx);
                 let ready = if gpu.gr_fs.is_some() {
                     status::OK
                 } else {
@@ -13682,11 +14480,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // Any other GPU keeps the GV100 table it answered before.
             CMD_GR_CAPS_V2 => match &gpu.gr_fs {
-                Some(_) => gr_caps_v2(&pre_gsp_gr_caps(None), params),
+                Some(_) => gr_caps_v2(&pre_gsp_gr_caps(None, false), params),
                 None => status::NOT_SUPPORTED,
             },
             CMD_GR_GLOBAL_SM_ORDER => match &gpu.gr_fs {
-                Some(fs) => gr_global_sm_order_for_arch(gpu.arch(), fs, params),
+                Some(fs) => gpu
+                    .gr_pes
+                    .filter(|_| gpu.arch()[0] == 0x130)
+                    .and_then(|pes| gr_global_sm_order_pascal(&pes, params))
+                    .unwrap_or_else(|| gr_global_sm_order_for_arch(gpu.arch(), fs, params)),
                 None => status::NOT_SUPPORTED,
             },
             CMD_GR_SET_CTXSW_PREEMPTION_MODE => {
@@ -13716,9 +14518,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             ctrl_ext3::CMD_DEV_FIFO_1701 => match legacy_caps_table(params, self.nested, 2) {
-                Some(table) => ctrl_ext5::fifo_caps_v2(table),
+                Some(table) => ctrl_ext5::fifo_caps_v2(gpu.arch()[0], table),
                 None => status::INVALID_ARGUMENT,
             },
+            ctrl_ext5::CMD_DEV_FIFO17_1713 => ctrl_ext5::fifo_caps_v2(gpu.arch()[0], params),
             // 0x801308 `_nv022261rm` [A]: stores ZBC reference mode (< 4) at Device+0x1dc.
             CMD_FB_SET_ZBC_REFERENCED => {
                 if get(params, 0) < 4 {
@@ -14211,6 +15014,28 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 4, u32::from(gpu.props.rc_clean_err_hist[1] != 0));
                 status::OK
             }
+            // `0x208001ab` `_nv057840rm` -> GPU+0x1b0 `_nv030900rm` -> GPU+0x188: GM107..GM206
+            // bind `_nv030689rm`, which returns NV_ERR_NOT_SUPPORTED (0x56), while GP100 and
+            // later bind `_nv030690rm`, which returns OK with the low bit of the
+            // GPU+0x170[0x1e] read as the status [D].
+            ctrl_ext2::CMD_GPU_01AB if physical_chip_index_between(gpu, 0x18, 0x1c) => {
+                status::NOT_SUPPORTED
+            }
+            // `0x20800160` `_nv057849rm` -> MemorySystem+0xc90: GM107..GM204 bind
+            // `_nv045153rm`, which returns NV_ERR_NOT_SUPPORTED (0x56), while GM206 and later
+            // bind `_nv045155rm`, which copies MemorySystem+0x8be8/+0x8bf0 (the VPR base and
+            // limit) [D].
+            ctrl_ext2::CMD_GPU_0160 if physical_chip_index_between(gpu, 0x18, 0x1b) => {
+                status::NOT_SUPPORTED
+            }
+            // `0x2080016b` `_nv057850rm`: query type 0 goes to MemorySystem+0xc90, type 1 to
+            // +0xca0, and any other type returns 0x56. On GM107..GM204 both slots bind a
+            // refusing function (`_nv045153rm`, `_nv044832rm`), so every type answers
+            // 0x56 [D]. GM206 and later bind real functions at both slots and keep the
+            // replies below.
+            ctrl_ext5::CMD_GPU_016B if physical_chip_index_between(gpu, 0x18, 0x1b) => {
+                status::NOT_SUPPORTED
+            }
             // `_nv057774rm` (`0x20808163`, 4 bytes): resource lock acquire (`0=>8` or unlimited
             // when `unlock_nvenc_sessions` is enabled, `1=>2`, `2=>1`, else 0x69).
             _ => self.subdevice_control_tail(object, &entry, method.id, params),
@@ -14228,9 +15053,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         params: &mut [u8],
     ) -> NvStatus {
         let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) else {
+            if method_id == ctrl_ext5::CMD_GPU_0188 {
+                return max_supported_page_size_control(params, 0);
+            }
             return super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED);
         };
         match method_id {
+            // `_nv057824rm` (`0x20800188`, u64): maximum GMMU page size exposed by the GPU.
+            ctrl_ext5::CMD_GPU_0188 => {
+                max_supported_page_size_control(params, gpu.max_supported_page_size())
+            }
             // `_nv058407rm` (`0x2080a034`, 20 bytes): the VBIOS PERF TEST SPEC record.
             ctrl_ext::CMD_PERF_GET_INFO_A034 => {
                 ctrl_ext::perf_get_info_a034(params, gpu.perf_test_spec.as_ref())
@@ -14282,6 +15114,30 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             }
             // `_nv058703rm` (`0x208001e4`, 1 byte): returns NOT_SUPPORTED unconditionally.
             CMD_GPU_UNSUPPORTED_01E4 => status::NOT_SUPPORTED,
+            // `_nv058661rm` (`0x20800403`, 8 bytes, u64 time_nsec @ +0):
+            // `subdeviceCtrlCmdTimerGetTime_IMPL` -> `tmrGetCurrentTime` -> `tmrGetTimeEx_GM107`
+            // (`_nv059597rm`): TIME_1, a stable TIME_0, TIME_1 again; PTIMER counts nanoseconds.
+            // Stock CPU-RM runs it on the host even on a GSP system (flags 0x10118 have no
+            // ROUTE_TO_PHYSICAL), so the live PTIMER is the answer, read per call.
+            // Any length but 8 is INVALID_ARGUMENT, as in `_rmapiRmControl`.
+            ctrl_ext7::CMD_SUBDEV_0403 => {
+                if params.len() != 8 {
+                    return status::INVALID_ARGUMENT;
+                }
+                match self.engine.read_ptimer_checked(entry.gpu_id) {
+                    Ok(time) => {
+                        put(params, 0, time as u32);
+                        put(params, 4, (time >> 32) as u32);
+                        status::OK
+                    }
+                    Err(st) => {
+                        // stock divergence SD-71: stock answers OK with ~0 or 0 here.
+                        put(params, 0, u32::MAX);
+                        put(params, 4, u32::MAX);
+                        st
+                    }
+                }
+            }
             // `_nv057440rm` (`0x20801817`, 12 bytes): `params[0] = *(bif+0x965)` (0), `params[1] = *(chipset+0x65)` (0).
             CMD_BUS_GET_BIF_CHIPSET_FLAGS => {
                 if params.len() < 2 {
@@ -14552,6 +15408,22 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 }
                 status::OK
             }
+            // NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO{,_V2}: stock CPU-RM
+            // (`nvencsessionCtrlCmdNvencSwSessionUpdateInfo{,V2}_IMPL`) rejects a
+            // timestampBufferSize (+0x10) above NVA0BC_CTRL_CMD_NVENC_MAX_BUFFER_ENTRIES and
+            // otherwise only updates session statistics, which nvdriver does not keep.
+            ctrl_ext10::CMD_CLS_A0BC_0101 | ctrl_ext10::CMD_CLS_A0BC_0102
+                if object.class == CLASS_NVENC_SW_SESSION =>
+            {
+                const NVENC_MAX_BUFFER_ENTRIES: u32 = 60;
+                if params.len() < 32 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                if get(params, 16) > NVENC_MAX_BUFFER_ENTRIES {
+                    return status::INVALID_ARGUMENT;
+                }
+                status::OK
+            }
             // `_nv058100rm` (`0x20800a80`, 16 bytes): `perf+0x8f1f0`, `perf+0x355`, `perf+0x353`.
             ctrl_ext::CMD_INTERNAL_PERF_GET_8F1F0 => {
                 let [architecture, implementation, _] = gpu.arch();
@@ -14560,6 +15432,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     ctrl_ext::perf_sli_gpu_boost_sync_default(architecture, implementation),
                 )
             }
+            // `_nv058697rm` (`0x20802605`, 20 bytes): `0x56` once stock built its VOLT 3.x groups.
+            ctrl_ext::CMD_VOLT_GET_RAIL_INFO_2605 => ctrl_ext::volt_get_rail_info_2605(
+                params,
+                gpu.vbios_volt3x_built,
+                gpu.volt_legacy_block.as_ref(),
+            ),
             // `_nv058610rm` (`0x2080a709`, 8 bytes): GPU+0x6b40 as the HAL sets it at PreInit.
             ctrl_ext::CMD_LPWR_GET_FEATURE_A709 => {
                 let [architecture, implementation, _] = gpu.arch();
@@ -14571,6 +15449,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             _ => super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED),
         }
     }
+}
+
+#[inline(never)]
+fn max_supported_page_size_control(params: &mut [u8], value: u64) -> NvStatus {
+    if params.len() < 8 {
+        return NvStatus(0x3a);
+    }
+    crate::le::idx::put_u64(params, 0, value);
+    status::OK
 }
 
 #[inline(never)]
@@ -14685,6 +15572,7 @@ mod waiter_tests {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         };
         let mk_child = |client: u32, handle: u32, parent: u32, kind: Kind| Entry {
@@ -14707,6 +15595,7 @@ mod waiter_tests {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         };
 
@@ -14995,6 +15884,7 @@ mod waiter_tests {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         };
         let sid1 = classes.alloc_space_id();
@@ -15196,6 +16086,7 @@ mod lowest_indexed_slot_tests {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         };
         let mut entries: Slab<Entry> = Slab::new();
@@ -15388,6 +16279,7 @@ mod lowest_indexed_slot_tests {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         };
         assert!(classes.insert_entry(dev_entry).is_ok());

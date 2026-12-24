@@ -145,8 +145,60 @@ pub const SHARE_ASYNC_PREFER_LOWER: u32 = 3;
 /// captured ASYNC allocation returned 0x3f) and in legacy mode.
 pub const MAX_SUBCONTEXTS: u32 = 64;
 pub const LEGACY_SUBCONTEXTS: u32 = 2;
+
+/// Pick a free VEID in the heap order of kctxshareInitCommon_IMPL (channel REA Q4.3).
+pub fn select_veid(occupied: u64, limit: u32, flags: u32, requested: u32) -> Result<u32, NvStatus> {
+    // The reservation bitmap represents at most 64 subcontexts.
+    let limit = limit.min(MAX_SUBCONTEXTS);
+    let free = |veid: u32| veid < limit && occupied >> veid & 1 == 0;
+    let veid = match flags {
+        SHARE_SYNC => free(0).then_some(0),
+        SHARE_ASYNC => (0..limit).rev().find(|veid| free(*veid)),
+        SHARE_SPECIFIED => free(requested).then_some(requested),
+        // Try zero only when the preferred nonzero range is full.
+        SHARE_ASYNC_PREFER_LOWER => (1..limit)
+            .find(|veid| free(*veid))
+            .or_else(|| free(0).then_some(0)),
+        _ => return Err(status::INVALID_ARGUMENT),
+    };
+    veid.ok_or(status::NO_MEMORY)
+}
 /// `kfifoGetMaxChannelGroupSize_GV100` = `NV_RAMRL_ENTRY_TSG_LENGTH_MAX`.
 pub const MAX_GROUP_CHANNELS: usize = 128;
+
+/// `failure` when there is one, else `result`: the status of a step of a group operation that goes
+/// on after a failure.
+pub fn group_status(result: NvStatus, failure: NvStatus) -> NvStatus {
+    if failure != status::OK {
+        failure
+    } else {
+        result
+    }
+}
+
+/// Runs `op` with `channels`, all of one group, disabled, as stock's preempt does (OBJFIFO+0x650,
+/// then +0x658): the host would load a group with an enabled channel again, and the wait for it to
+/// leave could not end. Enables `staying` afterwards. Every channel is tried, also after a failure.
+///
+/// Returns the status of the stop and that of the enables. The stop is the first failed disable,
+/// else `op`'s own status: after a failed disable the host can load the group again, so neither a
+/// timeout nor an OK of `op` says anything about the group.
+pub fn with_channels_disabled<E: Engine + ?Sized>(
+    engine: &mut E,
+    gpu: u32,
+    channels: impl Iterator<Item = u32>,
+    staying: impl Iterator<Item = u32>,
+    op: impl FnOnce(&mut E) -> NvStatus,
+) -> (NvStatus, NvStatus) {
+    let disabled = channels.fold(status::OK, |failure, channel| {
+        group_status(engine.disable(gpu, channel), failure)
+    });
+    let stopped = group_status(op(engine), disabled);
+    let enabled = staying.fold(status::OK, |failure, channel| {
+        group_status(engine.enable(gpu, channel), failure)
+    });
+    (stopped, enabled)
+}
 /// `kfifoGetNumRunqueues` of a GV100: one fault method buffer each per group.
 pub const RUNQUEUES: usize = 2;
 /// `kfifoChannelGroupGetDefaultTimeslice_GV100`: timeout 128 << scale 3, in microseconds.
@@ -291,11 +343,28 @@ pub trait Engine {
     /// after the first-open spine).
     fn timestamp(&mut self, gpu: u32) -> [u32; 2];
 
+    /// The GPU's PTIMER in nanoseconds for an RM control that returns it
+    /// (`tmrGetCurrentTime`), or the status to return instead of a time. A provider
+    /// that cannot read PTIMER refuses (the default). Unlike [`Self::timestamp`], a
+    /// failed or implausible read is an error, never a zero time.
+    fn read_ptimer_checked(&mut self, _gpu: u32) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+
     /// The dummy page of the zombie-subcontext workaround (`kfifoGetDummyPageMemDesc`,
     /// KernelFifo+0x470; one zeroed 4 KiB page of video memory made by KernelFifo
     /// PostLoad `_nv040427rm`): its physical address. Subcontext 0 of a channel in a
     /// subcontext-mode group points there while no context share holds VEID 0. Level 6.
     fn dummy_page(&mut self, gpu: u32) -> Option<u64>;
+
+    /// Whether replayable MMU faults of `gpu` reach a serviced fault buffer, so a channel in
+    /// a fault-capable space may set `NV_RAMIN_PAGE_DIR_BASE_FAULT_REPLAY_TEX/_GCC`. With the
+    /// bits set and no buffer enabled, a faulting access is neither reported nor cancelled:
+    /// the SM waits for a replay forever and the GPU wedges (#2037). Without them the fault
+    /// is fatal at once and reaches PFIFO as an MMU fault (Xid 31).
+    fn services_replayable_faults(&mut self, _gpu: u32) -> bool {
+        true
+    }
 
     /// `kchangrpAllocFaultMethodBuffers_GV100` + `kchangrpMapFaultMethodBuffers_GV100`:
     /// one zeroed system-memory buffer of `gpuGetCeFaultMethodBufferSize` bytes per
@@ -401,12 +470,16 @@ pub trait Engine {
     /// W the value `| 0x400` (`fifo::ccsr_enable_command(raw, true)`), then the status
     /// read of OBJFIFO+0x390 `_nv027717rm` (R the same register). The disable count of the
     /// physical channel is kept by the caller: this is only called when it is zero.
-    /// Level 6.
+    /// An access that failed is reported on GV100, not on the older chips. Level 6.
     fn enable(&mut self, gpu: u32, channel: u32) -> NvStatus;
+
+    /// A channel that should run could not be enabled again after a stop of its group:
+    /// [`Table::retry_owed_enables`] has to be called later. No hardware access.
+    fn enable_owed(&mut self, _gpu: u32) {}
 
     /// `_nv027688rm` -> KernelFifo+0x2c8 `_nv040204rm`: R `0x800004 + 8 * channel`,
     /// W the value `| 0x800`. Every call writes, also for a channel that is already
-    /// disabled. Level 6.
+    /// disabled. A failed access is reported as for `enable`. Level 6.
     fn disable(&mut self, gpu: u32, channel: u32) -> NvStatus;
 
     /// `chandesIsolateOnDestruct` `_nv019330rm` of a 0xc3b5 object that is being freed:
@@ -497,7 +570,7 @@ pub trait Engine {
     /// W 0x2634 = `0x01000000 | group`; with `wait` the
     /// pending bit 20 is polled (`_nv028338rm`) with the engine and PBDMA status reads
     /// of fifo.md 3.8, for at most `timeout_us` microseconds when given. Level 6
-    /// (`fifo/preempt.rs` has the runlist variant; the TSG wait is not reproduced yet).
+    /// (`fifo/preempt.rs` has the runlist variant and the GV100 status rule).
     fn preempt_group(
         &mut self,
         gpu: u32,
@@ -505,6 +578,12 @@ pub trait Engine {
         wait: bool,
         timeout_us: Option<u32>,
     ) -> NvStatus;
+
+    /// Whether the GPU may still have `group` loaded or be saving it, so nothing it uses can be
+    /// released. `true` when that can't be read. Asked for groups whose preempt was not confirmed.
+    fn group_on_gpu(&mut self, _gpu: u32, _group: u32) -> bool {
+        false
+    }
 
     /// Waits for any earlier pending `runlist_submit` on `(gpu, runlist)` to finish parsing so
     /// channel teardown never unbinds a channel still referenced by an in-flight runlist image.
@@ -527,6 +606,20 @@ pub trait Engine {
         _allow_shared_gr_reset: bool,
     ) -> bool {
         false
+    }
+
+    /// Context-aware variant of [`Self::rc_recover_preempt_timeout`]: supplies a predicate
+    /// identifying instance addresses belonging to the faulting/tearing-down TSG so a shared
+    /// GR0 (`allow_shared_gr_reset == false`) can still be reset when hardware proves
+    /// `FECS_CURRENT_CTX` is physically stuck on that TSG (never another client's context).
+    fn rc_recover_preempt_timeout_for_context(
+        &mut self,
+        gpu: u32,
+        runlist: u32,
+        allow_shared_gr_reset: bool,
+        _is_faulting_context: &dyn Fn(u64) -> bool,
+    ) -> bool {
+        self.rc_recover_preempt_timeout(gpu, runlist, allow_shared_gr_reset)
     }
 
     /// Returns `true` while an asynchronous runtime GR0 reset is prepared, queued, or in flight
@@ -731,6 +824,11 @@ pub trait Engine {
     /// Build a new scrub channel after a clean stop. False: the caller leaves the gpu
     /// on the synchronous alloc path. An engine whose client is still live returns false.
     fn video_scrub_rearm(&mut self, _gpu: u32) -> bool {
+        false
+    }
+    /// Whether re-arm was deferred solely because `SCRUB_VAS` invalidation is still pending,
+    /// so RMAPI can keep allocations on checked CPU zeroing without permanently closing CE scrub.
+    fn video_scrub_rearm_pending(&mut self, _gpu: u32) -> bool {
         false
     }
 
@@ -964,6 +1062,16 @@ pub trait Engine {
         self.unmap_space(gpu, pdb_phys, va, size)
     }
 
+    /// Evicts the GPU's L2 lines that cache system-memory pages of `gpu` before the pages
+    /// behind them are freed (stock `kmemsysCacheOp(FB_CACHE_SYSTEM_MEMORY,
+    /// FB_CACHE_INVALIDATE)` at `memdescFree`). `memory::release` calls it with the engine the
+    /// caller already holds, so the eviction never borrows the live-engine pool again.
+    /// A provider without a hardware side does nothing; a failed eviction is reported by the
+    /// provider, and the pages are freed regardless, as stock does.
+    fn evict_sysmem_from_l2(&mut self, _gpu: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+
     /// Returns `true` if the specific address space `(gpu, pdb_phys, space_id)` may still have
     /// active hardware/GSP PTEs or cached TLB entries.
     fn space_active(&self, gpu: u32, _pdb_phys: u64, _space_id: u64) -> bool {
@@ -1010,6 +1118,22 @@ pub trait Engine {
     /// (`0x00de`) telemetry buffer on `gpu`, if a live GSP session owns one.
     fn user_shared_data_backing(&self, _gpu: u32) -> Option<u64> {
         None
+    }
+
+    /// `0x20801816` `NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS` on `gpu`: the PEX lane error
+    /// status and the four lane error counters, read from BAR0 into `params`.
+    /// Defaults to `NOT_SUPPORTED`, the answer the control dispatch keeps when no engine is
+    /// active for `gpu` (stock answers `0x56` without a bus-interface object).
+    fn pex_lane_counters(&mut self, _gpu: u32, _params: &mut [u8]) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
+    /// `0x20801813` `NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS` on `gpu`: the PEX error
+    /// counters selected by the mask in `params`, read from BAR0 into `params`.
+    /// Defaults to `NOT_SUPPORTED`, the answer the control dispatch keeps when no engine
+    /// is active for `gpu` (stock answers `0x56` without a bus-interface object).
+    fn pex_counters(&mut self, _gpu: u32, _params: &mut [u8]) -> NvStatus {
+        status::NOT_SUPPORTED
     }
 
     /// Returns `true` if `gpu` may still have an active hardware/GSP address space whose PTEs are
@@ -1284,6 +1408,11 @@ fn finish_stopped_scrubber<A: RmAlloc>(
     }
     if !memory.scrub_closed(gpu) && engine.video_scrub_rearm(gpu) {
         let _ = memory.arm_scrub(gpu);
+        memory.clear_video_hold(gpu);
+    } else if !memory.scrub_closed(gpu) && engine.video_scrub_rearm_pending(gpu) {
+        // Temporary VAS-retirement cooldown: keep video grants on checked CPU zeroing without
+        // permanently closing CE scrubbing so recovery can re-arm once SCRUB_VAS retires.
+        memory.drop_scrub_channel(gpu);
         memory.clear_video_hold(gpu);
     } else {
         memory.disarm_scrub(gpu);
@@ -1717,6 +1846,11 @@ pub struct MemoryInfo {
     pub handle: u32,
     pub size: u64,
     pub backing: Backing,
+    /// The GPU the memory was allocated on.
+    pub gpu: u32,
+    /// Where a `ContextDma` alias starts in that memory, and how many bytes it covers
+    /// (`limit + 1`); 0 and `size` for a memory handle.
+    pub window: (u64, u64),
 }
 
 /// The other objects of the client a constructor has to look at (the class table of
@@ -1727,6 +1861,14 @@ pub trait Resolver {
     /// such handle OBJECT_NOT_FOUND, a handle of another class INVALID_OBJECT_HANDLE, 0 on
     /// a device without a default space INVALID_STATE.
     fn space(&self, client: u32, handle: u32) -> Result<SpaceInfo, NvStatus>;
+    /// kctxshareInitCommon checks the address space before the requested VEID.
+    fn share_space(&self, client: u32, handle: u32) -> Result<SpaceInfo, NvStatus> {
+        let space = self.space(client, handle)?;
+        if space.space.externally_owned && space.directory.is_none() {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(space)
+    }
     /// A `Memory`-class object of the client.
     fn memory(&self, client: u32, handle: u32) -> Option<MemoryInfo>;
     /// Whether `handle` names any live object of `client` (used to distinguish
@@ -1794,9 +1936,14 @@ pub struct Share {
 pub struct Notifier {
     pub memory: u32,
     pub pages: OsToken,
+    /// Video address of the notifier array (already past `base`).
     pub video: Option<u64>,
+    /// Bytes of the notifier array.
     pub size: u64,
     pub kernel_mapped: bool,
+    /// Byte offset of the notifier array in `pages` (a context DMA's offset into its memory;
+    /// the 580 Vulkan driver's error notifier is a context DMA at 0x50).
+    pub base: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1812,14 +1959,22 @@ impl XidNotification {
     }
 
     fn write(self, os: &mut dyn OsMemory, gpu: u32, notifier: Notifier) -> NvStatus {
+        // The record has to fit the notifier's window (its callers check this too).
+        if NOTIFICATION_BYTES > notifier.size {
+            return status::INVALID_LIMIT;
+        }
+        let Some(mapped) = notifier.base.checked_add(notifier.size) else {
+            return status::INVALID_LIMIT;
+        };
         let temp_map = !notifier.kernel_mapped;
         if temp_map {
-            if let Err(st) = os.kernel_map(gpu, notifier.pages, notifier.size) {
+            if let Err(st) = os.kernel_map(gpu, notifier.pages, mapped) {
                 return st;
             }
         }
         let mut result = status::OK;
         for (offset, value, bytes) in self.writes() {
+            let offset = notifier.base + offset;
             result = os.kernel_write(gpu, notifier.pages, offset, &value.to_le_bytes()[..bytes]);
             if result != status::OK {
                 break;
@@ -1897,6 +2052,10 @@ pub struct Channel {
     /// True once `schedule` (or `schedule_joined`) has executed the enable/disable-ref step for
     /// this channel in the current scheduled lifetime (cleared on RC recovery or channel stop).
     pub enable_staged: bool,
+    /// The enable after a stop of the group failed, so the channel is off although `enabled` says
+    /// it should run ([`Table::retry_owed_enables`]). Separate from `enable_staged`: the schedule
+    /// step was done, and a schedule retry must not do it again. Never set without `enabled`.
+    pub enable_owed: bool,
     /// Physical channel +0x3b0 (allocation flags bit 6): skips schedule-at-allocation
     /// and skips the `_nv028267rm` teardown ops on channel stop.
     pub flag_3b0: bool,
@@ -1909,6 +2068,14 @@ pub struct Channel {
     /// Teardown could not yet confirm runlist removal because an earlier runlist submission was
     /// still pending; `unbind` and `instance_free` are deferred until recovery completes both.
     pub retire_pending: bool,
+}
+
+impl Channel {
+    /// Records that the channel was switched on or off. Either way no enable is owed any more.
+    fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        self.enable_owed = false;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1987,11 +2154,23 @@ struct UserdReleaseTarget<'a, A: RmAlloc> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RetiredUserd {
+pub struct RetiredUserd {
     gpu: u32,
     aperture: Aperture,
     base: u64,
     pages: OsToken,
+}
+
+impl RetiredUserd {
+    /// The USERD backing that `channel` held.
+    pub fn of(channel: &Channel) -> Self {
+        Self {
+            gpu: channel.gpu,
+            aperture: channel.userd_aperture,
+            base: channel.userd_base,
+            pages: channel.userd_pages,
+        }
+    }
 }
 
 /// Releases an orphaned USERD backing (video or system-coherent) when no live or retired
@@ -2000,21 +2179,19 @@ pub fn release_userd_orphan<A: RmAlloc>(
     channels: &Table<A>,
     memory: &mut memory::Table<A>,
     os: &mut dyn OsMemory,
-    gpu: u32,
-    userd_aperture: Aperture,
-    userd_base: u64,
-    userd_pages: OsToken,
+    engine: &mut dyn Engine,
+    userd: &RetiredUserd,
 ) {
-    match userd_aperture {
+    match userd.aperture {
         Aperture::Video => {
-            if !channels.userd_orphan(gpu, userd_base) {
-                memory.drop_video_orphan(gpu, userd_base);
+            if !channels.userd_orphan(userd.gpu, userd.base) {
+                memory.drop_video_orphan(userd.gpu, userd.base);
             }
         }
-        Aperture::SystemCoherent if !channels.has_sysmem_userd(userd_pages) => {
-            if let Some(orphan) = memory.take_system_orphan(userd_pages) {
+        Aperture::SystemCoherent if !channels.has_sysmem_userd(userd.pages) => {
+            if let Some(orphan) = memory.take_system_orphan(userd.pages) {
                 if !memory.has_backing_ref(orphan.gpu, orphan.backing) {
-                    memory::release(&orphan, os);
+                    memory::release(&orphan, os, engine);
                 }
             }
         }
@@ -2320,6 +2497,28 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    /// Returns `true` when `inst` is the instance block of any channel in `(client, group)`
+    /// on `gpu`, or equals `fallback_inst` (non-zero).
+    pub fn group_owns_instance(
+        &self,
+        gpu: u32,
+        client: u32,
+        group: u32,
+        fallback_inst: u64,
+        inst: u64,
+    ) -> bool {
+        if fallback_inst != 0 && inst == fallback_inst {
+            return true;
+        }
+        group != 0
+            && self.channels.iter().flatten().any(|ch| {
+                ch.gpu == gpu
+                    && ch.client == client
+                    && ch.group == group
+                    && ch.instance.address == inst
+            })
+    }
+
     #[inline(always)]
     pub fn channel(&self, client: u32, handle: u32) -> Option<Channel> {
         self.channels
@@ -2528,19 +2727,7 @@ impl<A: RmAlloc> Table<A> {
         } else {
             MAX_SUBCONTEXTS
         };
-        let free = |veid: u32| veid < limit && group.subcontexts >> veid & 1 == 0;
-        let veid = match flags {
-            SHARE_SYNC => free(0).then_some(0),
-            SHARE_ASYNC => (0..limit).rev().find(|veid| free(*veid)),
-            SHARE_SPECIFIED => free(requested).then_some(requested),
-            // Grows up from 1; when that range is full the whole heap is tried.
-            SHARE_ASYNC_PREFER_LOWER => (1..limit)
-                .find(|veid| free(*veid))
-                .or_else(|| free(0).then_some(0)),
-            _ => return Err(status::INVALID_ARGUMENT),
-        };
-        // eheapAlloc's failure status.
-        let veid = veid.ok_or(status::NO_MEMORY)?;
+        let veid = select_veid(group.subcontexts, limit, flags, requested)?;
         group.subcontexts |= 1 << veid;
         Ok(veid)
     }
@@ -2567,22 +2754,18 @@ impl<A: RmAlloc> Table<A> {
         );
         // A legacy-mode group uses its own space, any other the handle or the device's
         // default; no space is INVALID_STATE.
-        let space = if group.legacy {
-            match group.space {
-                Some(handle) => resolver.space(request.client, handle),
-                None => Err(status::INVALID_STATE),
-            }
+        let handle = if group.legacy {
+            let Some(handle) = group.space else {
+                return status::INVALID_STATE;
+            };
+            handle
         } else {
-            resolver.space(request.client, space_handle)
+            space_handle
         };
-        let space = match space {
+        let space = match resolver.share_space(request.client, handle) {
             Ok(space) => space,
             Err(status) => return status,
         };
-        // kctxshareInitCommon: an externally owned space must have its page directory.
-        if space.space.externally_owned && space.directory.is_none() {
-            return status::INVALID_STATE;
-        }
         if flags > SHARE_ASYNC_PREFER_LOWER {
             return status::INVALID_ARGUMENT;
         }
@@ -2647,10 +2830,14 @@ impl<A: RmAlloc> Table<A> {
     /// The error notifier of a new channel: `hObjectError` or the group's, looked up as
     /// a Memory object. A handle that names no usable memory leaves the channel without
     /// a notifier (the original only asserts), except non-contiguous scattered video memory
-    /// which is explicitly rejected so notifications are never silently dropped.
-    fn notifier(
+    /// which is explicitly rejected so notifications are never silently dropped. Video memory
+    /// is written through the channel GPU's PRAMIN window one 32-bit word at a time, so it has
+    /// to be that GPU's memory, and the notifier array 4-byte aligned (every word a record
+    /// touches is then the record's own); anything else is refused the same way.
+    pub(crate) fn notifier(
         resolver: &dyn Resolver,
         client: u32,
+        gpu: u32,
         handle: u32,
     ) -> Result<Option<Notifier>, NvStatus> {
         if handle == 0 {
@@ -2659,6 +2846,21 @@ impl<A: RmAlloc> Table<A> {
         let Some(memory) = resolver.memory(client, handle) else {
             return Ok(None);
         };
+        // Scattered video memory is refused whatever window a context DMA names in it.
+        if matches!(memory.backing, Backing::Video { scatter_id, .. } if scatter_id != 0) {
+            return Err(status::NOT_SUPPORTED);
+        }
+        // A context DMA names a window of its memory: the notifier array starts there.
+        let (base, window) = memory.window;
+        if base >= memory.size {
+            return Ok(None);
+        }
+        let size = window.min(memory.size - base);
+        if let Backing::Video { offset, .. } = memory.backing {
+            if memory.gpu != gpu || (offset + base) % 4 != 0 {
+                return Err(status::NOT_SUPPORTED);
+            }
+        }
         match memory.backing {
             Backing::System {
                 pages,
@@ -2668,8 +2870,9 @@ impl<A: RmAlloc> Table<A> {
                 memory: handle,
                 pages,
                 video: None,
-                size: memory.size,
+                size,
                 kernel_mapped,
+                base,
             })),
             Backing::Video {
                 offset,
@@ -2678,9 +2881,10 @@ impl<A: RmAlloc> Table<A> {
             } => Ok(Some(Notifier {
                 memory: handle,
                 pages: 0,
-                video: Some(offset),
-                size: memory.size,
+                video: Some(offset + base),
+                size,
                 kernel_mapped: false,
+                base: 0,
             })),
             Backing::Video { .. } => Err(status::NOT_SUPPORTED),
             // Virtual memory with a kernel-mapped DMA mapping is not established here.
@@ -2781,6 +2985,7 @@ impl<A: RmAlloc> Table<A> {
         let notifier = match Self::notifier(
             resolver,
             request.client,
+            request.gpu,
             if error != 0 {
                 error
             } else {
@@ -2967,21 +3172,37 @@ impl<A: RmAlloc> Table<A> {
                     cleanup_rm_group(self, engine);
                     return status::OBJECT_NOT_FOUND;
                 };
-                let slot_offset = userd_offset & !0x1ff;
-                let in_bounds = userd_offset
-                    .checked_add(fifo::USERD_BYTES as u64)
-                    .is_some_and(|end| end <= memory.size);
+                // A context DMA alias names a window of its memory: `userd_offset` counts from the
+                // window's start, and the USERD record has to fit both the window and the memory.
+                // (For a memory handle the window is the whole object.)
+                let (window_start, window_len) = memory.window;
+                let Some(memory_offset) = window_start.checked_add(userd_offset) else {
+                    cleanup_rm_group(self, engine);
+                    return status::INVALID_ADDRESS;
+                };
+                let slot_offset = memory_offset & !0x1ff;
+                // The 512-byte slot USERD is cleared and programmed through is the rounded-down
+                // one: it has to start inside the window too, or setup would clear bytes before it.
+                let in_bounds = slot_offset >= window_start
+                    && userd_offset
+                        .checked_add(fifo::USERD_BYTES as u64)
+                        .is_some_and(|end| end <= window_len)
+                    && memory_offset
+                        .checked_add(fifo::USERD_BYTES as u64)
+                        .is_some_and(|end| end <= memory.size);
                 match memory.backing {
                     Backing::Video {
                         offset: base,
                         scatter_id: 0,
                         ..
                     } => {
-                        let Some(addr) = base.checked_add(userd_offset) else {
+                        let Some(addr) = base.checked_add(memory_offset) else {
                             cleanup_rm_group(self, engine);
                             return status::INVALID_ADDRESS;
                         };
-                        if !in_bounds {
+                        // The slot is rounded in addresses: also for a backing not 512-aligned
+                        // it has to start inside the window.
+                        if !in_bounds || (addr & !0x1ff) < base.saturating_add(window_start) {
                             cleanup_rm_group(self, engine);
                             return status::INVALID_ARGUMENT;
                         }
@@ -3153,6 +3374,7 @@ impl<A: RmAlloc> Table<A> {
             on_runlist: false,
             runlist_removal_state: 0,
             enable_staged: false,
+            enable_owed: false,
             flag_3b0,
             rm_group,
             group_id: group.id,
@@ -3209,7 +3431,7 @@ impl<A: RmAlloc> Table<A> {
         }
         if let Some(channel) = self.channel_mut(client, handle) {
             channel.bound = true;
-            channel.enabled = true;
+            channel.set_enabled(true);
             channel.on_runlist = true;
             channel.enable_staged = true;
         }
@@ -3229,7 +3451,11 @@ impl<A: RmAlloc> Table<A> {
     ) -> Result<Option<usize>, NvStatus> {
         let gpu = physical.gpu;
         let instance = physical.instance;
-        let base = PdbWords::new(&physical.directory, physical.space.space.fault_capable);
+        let replay = engine.services_replayable_faults(gpu);
+        let base = PdbWords::new(
+            &physical.directory,
+            physical.space.space.fault_capable && replay,
+        );
         let mut roots = DynVec::new();
         if !roots.try_push((physical.directory.address, physical.directory.sysmem)) {
             return Err(status::NO_MEMORY);
@@ -3277,7 +3503,10 @@ impl<A: RmAlloc> Table<A> {
             if !roots.contains(&root) && !roots.try_push(root) {
                 return Err(status::NO_MEMORY);
             }
-            Ok(Some(PdbWords::new(&directory, space.fault_capable)))
+            Ok(Some(PdbWords::new(
+                &directory,
+                space.fault_capable && replay,
+            )))
         };
         let mut result = image::directory_words(base, physical.space.space.limit, &mut |op| {
             apply(engine, gpu, instance, op)
@@ -4244,7 +4473,7 @@ impl<A: RmAlloc> Table<A> {
                         bind_err = Some(result);
                         break;
                     }
-                    channel.enabled = true;
+                    channel.set_enabled(true);
                 }
                 channel.enable_staged = true;
             }
@@ -4323,7 +4552,7 @@ impl<A: RmAlloc> Table<A> {
             channel.on_runlist = get_bit(was_on_runlist, m);
             if !get_bit(was_enabled, m) && channel.enabled {
                 let _ = engine.disable(channel.gpu, channel.id);
-                channel.enabled = false;
+                channel.set_enabled(false);
             }
             if get_bit(did_dec_disable, m) {
                 channel.disables = channel.disables.saturating_add(1);
@@ -4367,7 +4596,7 @@ impl<A: RmAlloc> Table<A> {
             let mut target = UserdReleaseTarget { memory, os };
             self.set_timeslice_internal(engine, Some(&mut target), client, handle, params)
         };
-        self.drain_retired_userds(memory, os);
+        self.drain_retired_userds(memory, os, engine);
         st
     }
 
@@ -4450,7 +4679,7 @@ impl<A: RmAlloc> Table<A> {
                 interleave_level,
             )
         };
-        self.drain_retired_userds(memory, os);
+        self.drain_retired_userds(memory, os, engine);
         res
     }
 
@@ -4532,20 +4761,83 @@ impl<A: RmAlloc> Table<A> {
         if !wait {
             return engine.preempt_group(group.gpu, group.id, false, manual.then_some(timeout));
         }
-        let count = self
-            .members(client, handle)
-            .take(MAX_GROUP_CHANNELS)
-            .count();
-        for member in self.members(client, handle).take(count) {
-            let _ = engine.disable(group.gpu, member.id);
+        let (stopped, enabled) = self.with_group_disabled(engine, client, handle, |engine| {
+            engine.preempt_group(group.gpu, group.id, true, manual.then_some(timeout))
+        });
+        // A member that could not be enabled again is the failure to report: the preempt may have
+        // succeeded, but the group is not whole.
+        group_status(stopped, enabled)
+    }
+
+    /// [`with_channels_disabled`] for a whole group; the members that are still `enabled` stay. An
+    /// enable that failed is kept as owed ([`Self::retry_owed_enables`]), so the caller of a stop
+    /// needs its status only to report it.
+    pub fn with_group_disabled<E: Engine + ?Sized>(
+        &mut self,
+        engine: &mut E,
+        client: u32,
+        group: u32,
+        op: impl FnOnce(&mut E) -> NvStatus,
+    ) -> (NvStatus, NvStatus) {
+        let Some(gpu) = self.members(client, group).next().map(|member| member.gpu) else {
+            return (op(engine), status::OK);
+        };
+        let members = || self.members(client, group).take(MAX_GROUP_CHANNELS);
+        let (stopped, enabled) = with_channels_disabled(
+            engine,
+            gpu,
+            members().map(|member| member.id),
+            members()
+                .filter(|member| member.enabled)
+                .map(|member| member.id),
+            op,
+        );
+        self.owe_enables(engine, gpu, client, group, enabled);
+        (stopped, enabled)
+    }
+
+    /// Records the outcome of the enables after a stop of the group: every member that should run was
+    /// tried, so a success leaves nothing owed. After a failure all of them are owed: enabling a
+    /// channel that is on changes nothing.
+    fn owe_enables<E: Engine + ?Sized>(
+        &mut self,
+        engine: &mut E,
+        gpu: u32,
+        client: u32,
+        group: u32,
+        enabled: NvStatus,
+    ) {
+        let owed = enabled != status::OK;
+        if owed {
+            engine.enable_owed(gpu);
         }
-        let result = engine.preempt_group(group.gpu, group.id, true, manual.then_some(timeout));
-        for member in self.members(client, handle).take(count) {
-            if member.enabled {
-                let _ = engine.enable(group.gpu, member.id);
+        for member in self.channels.iter_mut().flatten() {
+            if !member.retire_pending
+                && member.client == client
+                && member.group == group
+                && member.enabled
+            {
+                member.enable_owed = owed;
             }
         }
-        result
+    }
+
+    /// Enables the channels that a stop of their group left off because the enable failed. Returns
+    /// `true` while one is still off. A channel that was stopped or freed, or whose GPU has no
+    /// engine any more, is not owed anything.
+    pub fn retry_owed_enables(&mut self, engine: &mut dyn Engine) -> bool {
+        let mut owed = false;
+        for channel in self.channels.iter_mut().flatten() {
+            if channel.enabled
+                && channel.enable_owed
+                && !channel.retire_pending
+                && engine.present(channel.gpu)
+            {
+                channel.enable_owed = engine.enable(channel.gpu, channel.id) != status::OK;
+                owed |= channel.enable_owed;
+            }
+        }
+        owed
     }
 
     /// 0xa06f0103 `NVA06F_CTRL_CMD_GPFIFO_SCHEDULE` (`_nv039940rm`, 3 bytes) on a channel.
@@ -4682,7 +4974,7 @@ impl<A: RmAlloc> Table<A> {
         let temp_map = !notifier.kernel_mapped;
         if temp_map
             && os
-                .kernel_map(channel.gpu, notifier.pages, notifier.size)
+                .kernel_map(channel.gpu, notifier.pages, notifier.base + notifier.size)
                 .is_err()
         {
             return status::INVALID_STATE;
@@ -4693,6 +4985,7 @@ impl<A: RmAlloc> Table<A> {
             image::notification(index * NOTIFICATION_BYTES, time, token, 0, 0xffff)
         {
             let value = value.to_le_bytes();
+            let offset = notifier.base + offset;
             if os.kernel_write(channel.gpu, notifier.pages, offset, &value[..bytes]) != status::OK {
                 result = status::INVALID_STATE;
                 break;
@@ -4738,9 +5031,15 @@ impl<A: RmAlloc> Table<A> {
     /// Returns `true` if a live (non-retiring) channel on `gpu` currently owns
     /// `instance_address` and resolves to an active TSG.
     pub fn has_live_instance(&self, gpu: u32, instance_address: u64) -> bool {
-        self.channels.iter().flatten().any(|ch| {
+        self.live_instance_tsg(gpu, instance_address).is_some()
+    }
+
+    /// Hardware id of the TSG that [`Self::has_live_instance`] found.
+    pub fn live_instance_tsg(&self, gpu: u32, instance_address: u64) -> Option<u32> {
+        self.channels.iter().flatten().find_map(|ch| {
             Self::is_live_rc_channel(ch, gpu, instance_address)
-                && self.group(ch.client, ch.group).is_some()
+                .then(|| self.group(ch.client, ch.group))?
+                .map(|group| group.id)
         })
     }
 
@@ -4791,7 +5090,7 @@ impl<A: RmAlloc> Table<A> {
             if let Some(ch) = self.channels[idx].as_mut() {
                 if !ch.retire_pending && ch.client == client && ch.group == group_handle {
                     let chid = ch.id;
-                    ch.enabled = false;
+                    ch.set_enabled(false);
                     ch.enable_staged = false;
                     ch.disables = ch.disables.saturating_add(1);
                     if ch.on_runlist || ch.runlist_removal_state != 0 {
@@ -4808,9 +5107,14 @@ impl<A: RmAlloc> Table<A> {
         // 2. Confirm TSG preemption before touching the runlist or unbinding channels.
         let mut preempt_confirmed = engine.preempt_group(gpu, group_id, true, None) == status::OK;
         if !preempt_confirmed {
+            let recovered = engine.rc_recover_preempt_timeout_for_context(
+                gpu,
+                runlist,
+                allow_shared_gr_reset,
+                &|inst| self.group_owns_instance(gpu, client, group_handle, instance_address, inst),
+            );
             preempt_confirmed =
-                engine.rc_recover_preempt_timeout(gpu, runlist, allow_shared_gr_reset)
-                    && engine.preempt_group(gpu, group_id, true, None) == status::OK;
+                recovered && engine.preempt_group(gpu, group_id, true, None) == status::OK;
         }
         engine.bus_flush(gpu);
 
@@ -5149,7 +5453,16 @@ impl<A: RmAlloc> Table<A> {
             (ch.gpu, ch.group, ch.id, ch.instance)
         };
         let group_id = self.group(target_client, group_handle).map_or(0, |g| g.id);
-        let result = engine.evict_ctx(gpu_id, group_id, ch_id, ch_inst);
+        // The channel stays off, whatever the preempt does: no later enable of the group's members
+        // may turn it on again.
+        if let Some(ch) = self.channels[ch_index].as_mut() {
+            ch.set_enabled(false);
+        }
+        let (stopped, enabled) =
+            self.with_group_disabled(engine, target_client, group_handle, |engine| {
+                engine.evict_ctx(gpu_id, group_id, ch_id, ch_inst)
+            });
+        let result = group_status(stopped, enabled);
         if result == status::OK {
             for slot in self.channels.iter_mut().flatten() {
                 if slot.client == target_client && slot.gpu == gpu_id && slot.group == group_handle
@@ -5195,18 +5508,15 @@ impl<A: RmAlloc> Table<A> {
 
     /// Releases any orphaned USERD backings queued by retired-channel finalization when the
     /// caller had no `&mut memory::Table` / `&mut dyn OsMemory` in scope (for instance, `schedule`).
-    pub fn drain_retired_userds(&mut self, memory: &mut memory::Table<A>, os: &mut dyn OsMemory) {
+    pub fn drain_retired_userds(
+        &mut self,
+        memory: &mut memory::Table<A>,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+    ) {
         for i in 0..self.retired_userds.len() {
             let retired = self.retired_userds[i];
-            release_userd_orphan(
-                self,
-                memory,
-                os,
-                retired.gpu,
-                retired.aperture,
-                retired.base,
-                retired.pages,
-            );
+            release_userd_orphan(self, memory, os, engine, &retired);
         }
         self.retired_userds.clear();
     }
@@ -5223,6 +5533,11 @@ impl<A: RmAlloc> Table<A> {
                 continue;
             };
             if ch.retire_pending && ch.gpu == gpu && ch.runlist == runlist {
+                // The stop may have timed out: the group can still save into the instance and
+                // the context until its own status says it left.
+                if engine.group_on_gpu(gpu, ch.group_id) {
+                    continue;
+                }
                 if ch.bound {
                     if engine.unbind(ch.gpu, ch.id) != status::OK {
                         // Keep the channel, its group_id, and its BAR2 method buffers
@@ -5251,23 +5566,11 @@ impl<A: RmAlloc> Table<A> {
                 if ch.userd_aperture == Aperture::Video
                     || (ch.userd_aperture == Aperture::SystemCoherent && ch.userd_pages != 0)
                 {
+                    let userd = RetiredUserd::of(&ch);
                     if let Some(target) = memory_os.as_deref_mut() {
-                        release_userd_orphan(
-                            self,
-                            target.memory,
-                            target.os,
-                            ch.gpu,
-                            ch.userd_aperture,
-                            ch.userd_base,
-                            ch.userd_pages,
-                        );
+                        release_userd_orphan(self, target.memory, target.os, engine, &userd);
                     } else {
-                        let _ = self.retired_userds.try_push(RetiredUserd {
-                            gpu: ch.gpu,
-                            aperture: ch.userd_aperture,
-                            base: ch.userd_base,
-                            pages: ch.userd_pages,
-                        });
+                        let _ = self.retired_userds.try_push(userd);
                     }
                 }
             }
@@ -5316,7 +5619,7 @@ impl<A: RmAlloc> Table<A> {
     ) {
         let mut target = UserdReleaseTarget { memory, os };
         self.recover_retired_channels_internal(engine, Some(&mut target), gpu);
-        self.drain_retired_userds(target.memory, target.os);
+        self.drain_retired_userds(target.memory, target.os, engine);
     }
 
     fn recover_retired_channels_internal(
@@ -5351,6 +5654,36 @@ impl<A: RmAlloc> Table<A> {
                 last_high_rl = Some(rl);
             }
             self.reap_retired_channels_internal(engine, memory_os.as_deref_mut(), gpu, rl);
+        }
+    }
+
+    /// Drops the retired channels of `gpu` without touching the hardware: the runtime that held
+    /// their instance blocks and method buffers is retired. Their USERD backings go back to
+    /// `memory`, and `engine` hears that their page-directory references are gone.
+    pub fn forget_retired(
+        &mut self,
+        engine: &mut dyn Engine,
+        memory: &mut memory::Table<A>,
+        os: &mut dyn OsMemory,
+        gpu: u32,
+    ) {
+        for idx in 0..self.channels.len() {
+            // Only scalars are taken out, as in `stop_channel`.
+            let Some((roots, userd)) = self.channels[idx]
+                .as_ref()
+                .filter(|ch| ch.retire_pending && ch.gpu == gpu)
+                .map(|ch| (ch.roots, RetiredUserd::of(ch)))
+            else {
+                continue;
+            };
+            if let Some(slot) = roots {
+                self.roots.clear_slot(slot);
+            }
+            self.channels.clear_slot(idx);
+            engine.channel_retired(gpu);
+            if userd.aperture == Aperture::Video || userd.pages != 0 {
+                release_userd_orphan(self, memory, os, engine, &userd);
+            }
         }
     }
 
@@ -5417,15 +5750,23 @@ impl<A: RmAlloc> Table<A> {
         let allow_shared_gr_reset = runlist != 0
             || !self.has_other_active_group_on_runlist(gpu, runlist, Some((client, group_handle)));
         let mut removal_confirmed = true;
+        // Not `with_group_disabled`: stock visits the members twice, in creation order and with
+        // status reads in between. The contract is the same: a failed disable makes the stop
+        // unconfirmed, a failed enable is owed.
+        let mut disabled = status::OK;
         if !flag_3b0 {
             if several {
                 self.for_each_member_in_order(client, group_handle, count, |member| {
-                    let _ = engine.disable(gpu, member.id);
+                    disabled = group_status(engine.disable(gpu, member.id), disabled);
                 });
                 if let Some(group_id) = group_id {
                     if engine.preempt_group(gpu, group_id, true, None) != status::OK {
-                        let _ =
-                            engine.rc_recover_preempt_timeout(gpu, runlist, allow_shared_gr_reset);
+                        let _ = engine.rc_recover_preempt_timeout_for_context(
+                            gpu,
+                            runlist,
+                            allow_shared_gr_reset,
+                            &|inst| self.group_owns_instance(gpu, client, group_handle, 0, inst),
+                        );
                     }
                     engine.bus_flush(gpu);
                 }
@@ -5434,17 +5775,22 @@ impl<A: RmAlloc> Table<A> {
             // The teardown table of `_nv028267rm` (`.rodata+0x4c5a930`), in its order:
             // disable, group preempt with its wait, runlist removal, the flush, the status
             // snapshot, the unbind; then the bus flush at its exit.
-            let _ = engine.disable(gpu, id);
+            disabled = group_status(engine.disable(gpu, id), disabled);
             if let Some(channel) = self.channels[index].as_mut() {
-                channel.enabled = false;
+                channel.set_enabled(false);
                 channel.enable_staged = false;
             }
-            let mut preempt_confirmed = true;
+            let mut preempt_confirmed = disabled == status::OK;
             if let Some(group_id) = group_id {
                 if engine.preempt_group(gpu, group_id, true, None) != status::OK {
-                    preempt_confirmed =
-                        engine.rc_recover_preempt_timeout(gpu, runlist, allow_shared_gr_reset)
-                            && engine.preempt_group(gpu, group_id, true, None) == status::OK;
+                    let recovered = engine.rc_recover_preempt_timeout_for_context(
+                        gpu,
+                        runlist,
+                        allow_shared_gr_reset,
+                        &|inst| self.group_owns_instance(gpu, client, group_handle, 0, inst),
+                    );
+                    preempt_confirmed &=
+                        recovered && engine.preempt_group(gpu, group_id, true, None) == status::OK;
                 }
                 engine.bus_flush(gpu);
             }
@@ -5502,12 +5848,14 @@ impl<A: RmAlloc> Table<A> {
         }
         engine.bus_flush(gpu);
         if several && !flag_3b0 {
+            let mut enabled = status::OK;
             self.for_each_member_in_order(client, group_handle, count, |member| {
                 engine.channel_status(gpu, member.id);
                 if member.enabled && member.id != id {
-                    let _ = engine.enable(gpu, member.id);
+                    enabled = group_status(engine.enable(gpu, member.id), enabled);
                 }
             });
+            self.owe_enables(engine, gpu, client, group_handle, enabled);
             if let Some(group_id) = group_id {
                 let _ = engine.preempt_group(gpu, group_id, false, None);
             }
@@ -5551,7 +5899,7 @@ impl<A: RmAlloc> Table<A> {
             let mut target = UserdReleaseTarget { memory, os };
             self.internal_free_internal(engine, Some(&mut target), client, handle);
         }
-        self.drain_retired_userds(memory, os);
+        self.drain_retired_userds(memory, os, engine);
     }
 
     fn internal_free_internal(
@@ -5651,7 +5999,7 @@ impl<A: RmAlloc> Table<A> {
             let mut target = UserdReleaseTarget { memory, os };
             self.channel_free_internal(engine, Some(&mut target), client, handle);
         }
-        self.drain_retired_userds(memory, os);
+        self.drain_retired_userds(memory, os, engine);
     }
 
     fn channel_free_internal(
@@ -5679,12 +6027,15 @@ impl<A: RmAlloc> Table<A> {
         }
         let channel = self.channels[index].expect("slot is live");
         let group_handle = channel.group;
-        if channel.bound {
+        // `physical` goes with a confirmed stop. `bound` alone does not tell: EVICT_CTX clears it
+        // for a whole group, whatever its preempt did.
+        if channel.bound || (channel.physical != 0 && engine.present(channel.gpu)) {
             // Removal from an in-flight runlist could not be confirmed yet; defer unbind and
             // instance release until recovery waits for the pending runlist and submits an
             // updated image without this channel.
             if let Some(ch) = self.channels[index].as_mut() {
                 ch.retire_pending = true;
+                ch.bound = true;
                 ch.on_runlist = false;
                 ch.client = 0;
                 ch.handle = 0;
@@ -5823,7 +6174,7 @@ impl<A: RmAlloc> Table<A> {
         match self.channel_mut(client, channel) {
             Some(channel) => {
                 channel.context_bound = false;
-                channel.enabled = false;
+                channel.set_enabled(false);
                 true
             }
             None => false,
@@ -6165,6 +6516,7 @@ mod unit_tests {
                 on_runlist: false,
                 runlist_removal_state: 0,
                 enable_staged: false,
+                enable_owed: false,
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
@@ -6229,6 +6581,10 @@ mod unit_tests {
 
     struct ScheduleRetryEngine {
         fail_submit: Option<NvStatus>,
+        fail_enable_channel: Option<u32>,
+        fail_disable_channel: Option<u32>,
+        enables_owed: u32,
+        channels_retired: u32,
         fail_first_preempt: bool,
         gr_reset_busy: bool,
         fail_unbind_channel: Option<u32>,
@@ -6244,6 +6600,10 @@ mod unit_tests {
         fn new(fail_submit: Option<NvStatus>) -> Self {
             Self {
                 fail_submit,
+                fail_enable_channel: None,
+                fail_disable_channel: None,
+                enables_owed: 0,
+                channels_retired: 0,
                 fail_first_preempt: false,
                 gr_reset_busy: false,
                 fail_unbind_channel: None,
@@ -6319,12 +6679,26 @@ mod unit_tests {
             self.binds += 1;
             status::OK
         }
-        fn enable(&mut self, _: u32, _: u32) -> NvStatus {
+        fn enable(&mut self, _: u32, channel: u32) -> NvStatus {
             self.enables += 1;
-            status::OK
+            if self.fail_enable_channel == Some(channel) {
+                status::INVALID_STATE
+            } else {
+                status::OK
+            }
         }
-        fn disable(&mut self, _: u32, _: u32) -> NvStatus {
-            status::OK
+        fn enable_owed(&mut self, _: u32) {
+            self.enables_owed += 1;
+        }
+        fn channel_retired(&mut self, _: u32) {
+            self.channels_retired += 1;
+        }
+        fn disable(&mut self, _: u32, channel: u32) -> NvStatus {
+            if self.fail_disable_channel == Some(channel) {
+                status::INVALID_STATE
+            } else {
+                status::OK
+            }
         }
         fn channel_idle(&mut self, _: u32, _: u32) {}
         fn unbind(&mut self, _: u32, channel: u32) -> NvStatus {
@@ -6471,6 +6845,7 @@ mod unit_tests {
             on_runlist: false,
             runlist_removal_state: 0,
             enable_staged: false,
+            enable_owed: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -6490,6 +6865,7 @@ mod unit_tests {
             video: None,
             size: NOTIFICATION_BYTES,
             kernel_mapped: false,
+            base: 0,
         });
         let mut engine = ScheduleRetryEngine::new(None);
         os.busy_write = true;
@@ -6694,6 +7070,7 @@ mod unit_tests {
             on_runlist: false,
             runlist_removal_state: 0,
             enable_staged: false,
+            enable_owed: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -6925,6 +7302,7 @@ mod unit_tests {
                 on_runlist: true,
                 runlist_removal_state: 0,
                 enable_staged: true,
+                enable_owed: false,
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
@@ -7171,6 +7549,7 @@ mod unit_tests {
             on_runlist: true,
             runlist_removal_state: 0,
             enable_staged: true,
+            enable_owed: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -7250,6 +7629,7 @@ mod unit_tests {
             on_runlist: true,
             runlist_removal_state: 0,
             enable_staged: true,
+            enable_owed: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -7264,6 +7644,16 @@ mod unit_tests {
 
     #[test]
     fn recovery_releases_orphaned_video_and_sysmem_userd_backing() {
+        retired_channels_release_userd_backing(false);
+    }
+
+    /// Without an engine, after the GPU's runtime went; only that GPU's channels.
+    #[test]
+    fn forgotten_channels_release_orphaned_video_and_sysmem_userd_backing() {
+        retired_channels_release_userd_backing(true);
+    }
+
+    fn retired_channels_release_userd_backing(runtime_gone: bool) {
         use crate::rmapi::memory::{MappingContext, NoOs, Object as MemObject, Table as MemTable};
         extern crate std;
         use std::vec::Vec;
@@ -7588,6 +7978,7 @@ mod unit_tests {
             on_runlist: true,
             runlist_removal_state: 0,
             enable_staged: true,
+            enable_owed: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -7632,6 +8023,7 @@ mod unit_tests {
             on_runlist: true,
             runlist_removal_state: 0,
             enable_staged: true,
+            enable_owed: false,
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
@@ -7658,7 +8050,15 @@ mod unit_tests {
         assert!(os.freed.is_empty());
 
         eng.pending_blocked = false;
-        table.recover_retired_channels_with_memory(&mut eng, &mut memory, &mut os, 0);
+        if runtime_gone {
+            table.forget_retired(&mut eng.inner, &mut memory, &mut os, 1);
+            assert_eq!(table.channels.iter().flatten().count(), 2);
+            table.forget_retired(&mut eng.inner, &mut memory, &mut os, 0);
+            // The reclaimer of page-directory backings hears of it, as after every retirement.
+            assert_eq!(eng.inner.channels_retired, 2);
+        } else {
+            table.recover_retired_channels_with_memory(&mut eng, &mut memory, &mut os, 0);
+        }
         assert!(table.channels.iter().flatten().count() == 0);
         assert!(!memory.has_system_orphan(0x77));
         assert_eq!(os.freed, [0x77]);
@@ -7746,6 +8146,7 @@ mod unit_tests {
                     on_runlist: true,
                     runlist_removal_state: 0,
                     enable_staged: true,
+                    enable_owed: false,
                     context_bound: true,
                     rm_group: 0,
                     retire_pending: false,
@@ -7772,6 +8173,114 @@ mod unit_tests {
         assert_eq!(eng.enables, 0);
         assert!(table.channel(client, first).is_some_and(|c| !c.enabled));
         assert!(!table.mark_stopped(client, second));
+
+        // EVICT_CTX leaves its channel off as well: neither a preempt of the group nor the free of
+        // the sibling turns it on again.
+        let (mut table, client, first, second) = group_of_two();
+        let group = table.channel(client, first).unwrap().group;
+        let mut eng = ScheduleRetryEngine::new(None);
+        let mut params = [0u8; 20];
+        params[16..20].copy_from_slice(&first.to_le_bytes());
+        assert_eq!(table.evict_ctx(&mut eng, client, &params), status::OK);
+        assert_eq!(
+            table.with_group_disabled(&mut eng, client, group, |_| status::OK),
+            (status::OK, status::OK)
+        );
+        assert_eq!(eng.enables, 2, "the sibling, once each");
+        table.channel_free(&mut eng, client, second);
+        assert_eq!(eng.enables, 2);
+        assert!(table.channel(client, first).is_some_and(|c| !c.enabled));
+
+        // A restore that fails is reported, and the members after it are still tried. The table owes
+        // the enable until it succeeds, but never one of the evicted channel.
+        let (mut table, client, first, second) = group_of_two();
+        let mut third = table.channel(client, second).unwrap();
+        third.handle = 0xc56f_0003;
+        third.id = 9;
+        third.cid = 9;
+        let slot = table.channels.alloc_slot().unwrap();
+        table.channels[slot] = Some(third);
+        let mut eng = ScheduleRetryEngine::new(None);
+        eng.fail_enable_channel = Some(table.channel(client, second).unwrap().id);
+        let st = table.evict_ctx(&mut eng, client, &params);
+        assert_eq!(eng.enables, 2, "the failing member and the one after it");
+        assert_eq!(st, status::INVALID_STATE);
+        assert_eq!(eng.enables_owed, 1);
+        assert!(table.retry_owed_enables(&mut eng), "still owed");
+        eng.fail_enable_channel = None;
+        eng.enables = 0;
+        assert!(!table.retry_owed_enables(&mut eng));
+        assert_eq!(eng.enables, 1, "the failed member");
+        assert!(!table.retry_owed_enables(&mut eng));
+        assert_eq!(eng.enables, 1);
+
+        // The same after the free of a member. A channel stopped in between is owed nothing.
+        eng.fail_enable_channel = Some(table.channel(client, second).unwrap().id);
+        table.channel_free(&mut eng, client, first);
+        assert_eq!(eng.enables_owed, 2);
+        assert!(table.mark_stopped(client, second));
+        eng.enables = 0;
+        assert!(!table.retry_owed_enables(&mut eng));
+        assert_eq!(eng.enables, 1, "only the third channel");
+    }
+
+    /// With a member that could not be disabled the host can load the group again, so nothing
+    /// shows that the group stopped, whatever its preempt answered.
+    #[test]
+    fn a_failed_sibling_disable_leaves_the_stop_unconfirmed() {
+        let (client, group) = (0xc1d0_0001u32, 0xa06c_0001u32);
+        let (first, second) = (0xc56f_0001u32, 0xc56f_0002u32);
+        let two = || {
+            let mut table = Table::new();
+            seed_group_and_channel(&mut table, client, group, first);
+            let member = table.channels.iter_mut().flatten().next().unwrap();
+            member.physical = 0xc572_0001;
+            member.bound = true;
+            member.enabled = true;
+            member.on_runlist = true;
+            member.enable_staged = true;
+            let sibling = Channel {
+                handle: second,
+                physical: 0xc572_0009,
+                id: 9,
+                cid: 9,
+                ..*member
+            };
+            let slot = table.channels.alloc_slot().unwrap();
+            table.channels[slot] = Some(sibling);
+            let mut eng = ScheduleRetryEngine::new(None);
+            eng.fail_disable_channel = Some(9);
+            (table, eng)
+        };
+        // For every status of the operation itself, also a timeout, which UVM takes for a stop.
+        for st in [status::OK, NvStatus(0x65)] {
+            let (mut table, mut eng) = two();
+            assert_eq!(
+                table.with_group_disabled(&mut eng, client, group, |_| st),
+                (status::INVALID_STATE, status::OK)
+            );
+            assert_eq!(eng.enables, 2, "both run again");
+        }
+        let mut wait = [0u8; 8];
+        wait[0] = 1;
+        let (mut table, mut eng) = two();
+        assert_eq!(
+            table.preempt(&mut eng, client, group, &wait),
+            status::INVALID_STATE
+        );
+        let mut params = [0u8; 20];
+        params[16..20].copy_from_slice(&first.to_le_bytes());
+        assert_eq!(
+            table.evict_ctx(&mut eng, client, &params),
+            status::INVALID_STATE
+        );
+        // A free keeps the channel's memory.
+        let (mut table, mut eng) = two();
+        table.channel_free(&mut eng, client, first);
+        assert!(table.channels.iter().flatten().any(|ch| ch.retire_pending));
+        eng.fail_disable_channel = None;
+        table.recover_retired_channels(&mut eng, 0);
+        assert!(!table.channels.iter().flatten().any(|ch| ch.retire_pending));
     }
 
     #[test]
@@ -7800,6 +8309,62 @@ mod unit_tests {
         );
         assert_eq!(eng.enables, 1);
         assert!(!table.channel(client, channel).unwrap().enabled);
+    }
+
+    /// A schedule whose submit timed out is retried for the members whose enable is not staged. An
+    /// enable that is owed after a stop of the group must not look like that: the retry would turn
+    /// on a member that UVM stopped in between, and take a second disable count from the others.
+    #[test]
+    fn an_owed_enable_does_not_let_a_schedule_retry_enable_a_stopped_channel() {
+        let (client, group) = (0xc1d0_0001u32, 0xa06c_0001u32);
+        let (stopped, sibling) = (0xc56f_0001u32, 0xc56f_0002u32);
+        let resolver = DummyResolver;
+        let enable_params = [1u8, 0, 0];
+        let mut wait = [0u8; 8];
+        wait[0] = 1;
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, stopped);
+        let member = *table.channels.iter().flatten().next().unwrap();
+        let slot = table.channels.alloc_slot().unwrap();
+        table.channels[slot] = Some(Channel {
+            handle: sibling,
+            id: 9,
+            cid: 9,
+            ..member
+        });
+        let mut eng = ScheduleRetryEngine::new(Some(NvStatus(0x65)));
+        assert_eq!(
+            table.schedule(&mut eng, &resolver, client, group, &enable_params),
+            NvStatus(0x65)
+        );
+        assert_eq!(eng.enables, 2);
+
+        // The enables after a preempt of the group fail for one member: the group is owed.
+        eng.fail_enable_channel = Some(member.id);
+        assert_eq!(
+            table.preempt(&mut eng, client, group, &wait),
+            status::INVALID_STATE
+        );
+        assert_eq!(eng.enables_owed, 1);
+        assert!(table.mark_stopped(client, stopped));
+
+        eng.fail_enable_channel = None;
+        eng.fail_submit = None;
+        eng.enables = 0;
+        assert_eq!(
+            table.schedule(&mut eng, &resolver, client, group, &enable_params),
+            status::OK
+        );
+        assert_eq!(eng.enables, 0, "every member's schedule enable was done");
+        assert!(!table.channel(client, stopped).unwrap().enabled);
+
+        // The sibling is still owed its enable, once; the stopped channel is owed nothing.
+        assert!(!table.retry_owed_enables(&mut eng));
+        assert_eq!(eng.enables, 1);
+        assert!(table.channel(client, sibling).unwrap().enabled);
+        assert!(!table.channel(client, stopped).unwrap().enabled);
+        assert!(!table.retry_owed_enables(&mut eng));
+        assert_eq!(eng.enables, 1);
     }
 
     #[test]

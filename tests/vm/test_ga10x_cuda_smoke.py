@@ -69,3 +69,47 @@ class VectorSmokeTests(unittest.TestCase):
         for elapsed in (-1.0, float("inf"), float("nan")):
             with self.subTest(elapsed=elapsed), self.assertRaisesRegex(RuntimeError, "elapsed"):
                 self.run_vector(elapsed=elapsed)
+
+
+class SmokeTraceTests(unittest.TestCase):
+    def test_default_is_silent_and_preserves_library(self):
+        with patch.dict(smoke.os.environ, {"GA10X_SMOKE_TRACE": "0"}), \
+             patch.object(smoke.ctypes, "CDLL") as lib, patch.object(smoke.os, "write") as write:
+            self.assertIs(smoke.load_cuda(), lib.return_value)
+            smoke._trace("parent cleanup")
+            write.assert_not_called()
+
+    def test_worker_records_failing_call_before_reporting_error(self):
+        from queue import Queue
+        replies = Queue()
+        with patch.dict(smoke.os.environ, {"GA10X_SMOKE_TRACE": "1"}), \
+             patch.object(smoke.ctypes, "CDLL") as lib, patch.object(smoke.os, "write") as write:
+            lib.return_value.cuInit.return_value = 101
+            smoke._worker(2, replies)
+            self.assertEqual(replies.get_nowait(), (2, "ERR:cuInit failed with CUresult=101"))
+            lib.return_value.cuInit.assert_called_once_with(0)
+            events = []
+            for call in write.call_args_list:
+                fd, line = call.args
+                self.assertEqual(fd, 2)
+                prefix, event = line.decode().split(f" pid={smoke.os.getpid()} ")
+                self.assertRegex(prefix, r"^GA10X_TRACE ns=\d+$")
+                events.append(event)
+            self.assertEqual(events, ["worker=2 begin\n", "enter cuInit\n",
+                                      "leave cuInit rc=101\n", "worker=2 error\n"])
+
+    def test_closed_trace_sink_does_not_prevent_teardown(self):
+        with patch.dict(smoke.os.environ, {"GA10X_SMOKE_TRACE": "1"}), \
+             patch.object(smoke.ctypes, "CDLL") as lib, patch.object(smoke.os, "write", side_effect=BrokenPipeError):
+            lib.return_value.cuCtxDestroy_v2.return_value = 201
+            self.assertEqual(smoke.load_cuda().cuCtxDestroy_v2(None), 201)
+            lib.return_value.cuCtxDestroy_v2.assert_called_once_with(None)
+
+    def test_interrupted_teardown_has_no_return_marker(self):
+        with patch.dict(smoke.os.environ, {"GA10X_SMOKE_TRACE": "1"}), \
+             patch.object(smoke.ctypes, "CDLL") as lib, patch.object(smoke.os, "write") as write:
+            lib.return_value.cuCtxDestroy_v2.side_effect = InterruptedError
+            with self.assertRaises(InterruptedError):
+                smoke.load_cuda().cuCtxDestroy_v2(None)
+            write.assert_called_once()
+            self.assertTrue(write.call_args.args[1].endswith(b" enter cuCtxDestroy_v2\n"))

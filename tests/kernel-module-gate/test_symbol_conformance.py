@@ -41,7 +41,7 @@ class TestSymbolConformance(unittest.TestCase):
         }
 
     def _modeset_base_inputs(self, modversions: bool = True) -> dict:
-        rust_syms = [f"nv_rs_modeset_op{i}" for i in range(8)]
+        rust_syms = [f"nv_rs_modeset_op{i}" for i in range(9)]
         crc = "0xfb08ecf0" if modversions else "0x00000000"
         return {
             "stock_modeset_ko": "/fake/nvidia-modeset.ko",
@@ -61,6 +61,53 @@ class TestSymbolConformance(unittest.TestCase):
             "rust_def": set(rust_syms),
         }
 
+    def test_stock_module_debian_names(self) -> None:
+        for check, names in (
+            (uvm_check, ("nvidia", "nvidia-uvm")),
+            (ms_check, ("nvidia", "nvidia-modeset", "nvidia-drm")),
+        ):
+            for name in names:
+                alias = name.replace("nvidia", "nvidia-current", 1)
+                path = f"/lib/modules/fake/{alias}.ko.xz"
+                with self.subTest(check=check.__name__, name=name), \
+                        mock.patch.dict("os.environ", {}, clear=True), \
+                        mock.patch.object(check, "find_tool", return_value="modinfo"), \
+                        mock.patch.object(check, "run", side_effect=[
+                            subprocess.CalledProcessError(1, ("modinfo", "-n", name)),
+                            path + "\n",
+                        ]) as command:
+                    self.assertEqual(check.stock_module(None, "TEST_STOCK_KO", name), Path(path))
+                    self.assertEqual(command.call_args_list, [
+                        mock.call("modinfo", "-n", name),
+                        mock.call("modinfo", "-n", alias),
+                    ])
+
+    def test_stock_module_preserves_override_and_standard_precedence(self) -> None:
+        for check in (uvm_check, ms_check):
+            with self.subTest(check=check.__name__), \
+                    mock.patch.dict("os.environ", {"TEST_STOCK_KO": "/env.ko"}, clear=True), \
+                    mock.patch.object(check, "find_tool", return_value="modinfo"), \
+                    mock.patch.object(check, "run", return_value="/stock.ko\n") as command:
+                self.assertEqual(check.stock_module("/explicit.ko", "TEST_STOCK_KO", "nvidia"), Path("/explicit.ko"))
+                self.assertEqual(check.stock_module(None, "TEST_STOCK_KO", "nvidia"), Path("/env.ko"))
+                command.assert_not_called()
+                del stock_abi.os.environ["TEST_STOCK_KO"]
+                self.assertEqual(check.stock_module(None, "TEST_STOCK_KO", "nvidia"), Path("/stock.ko"))
+                command.assert_called_once_with("modinfo", "-n", "nvidia")
+
+    def test_stock_module_fails_closed_when_no_module_is_found(self) -> None:
+        for check in (uvm_check, ms_check):
+            for name, expected in (("nvidia", 2), ("unrelated", 1)):
+                with self.subTest(check=check.__name__, name=name), \
+                        mock.patch.dict("os.environ", {}, clear=True), \
+                        mock.patch.object(check, "find_tool", return_value="modinfo"), \
+                        mock.patch.object(check, "run", side_effect=subprocess.CalledProcessError(
+                            1, ("modinfo", "-n", name)
+                        )) as command:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        check.stock_module(None, "TEST_STOCK_KO", name)
+                    self.assertEqual(command.call_count, expected)
+
     def test_target_abi_parsing(self) -> None:
         with mock.patch.dict("os.environ", {}, clear=True):
             self.assertIsNone(stock_abi.target_abi(None))
@@ -71,6 +118,25 @@ class TestSymbolConformance(unittest.TestCase):
         for bad in ("570", "620.x", "abc", "6200", "620.73", "620.73.04.1"):
             with self.subTest(bad=bad), self.assertRaises(SystemExit):
                 stock_abi.target_abi(bad)
+
+    def test_modeset_target_abi_accepts_the_driver_profile_releases(self) -> None:
+        """The modeset bridge also targets the compiled-in driver profiles' releases; the UVM default is unchanged."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            profiles = Path(tmpdir)
+            for name in ("v615_71_09.rs", "v621_73_03.rs", "gmc_keys.rs"):
+                (profiles / name).write_text("")
+            (profiles / "v615_71_09").mkdir()
+            majors = stock_abi.modeset_majors(profiles)
+        self.assertEqual(majors, frozenset({"580", "620", "615", "621"}))
+        with mock.patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(stock_abi.target_abi("615.71.09", majors), "615.71.09")
+            self.assertEqual(stock_abi.target_abi("615", majors), "615")
+            for bad in ("615.71", "570", "615.x"):
+                with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                    stock_abi.target_abi(bad, majors)
+            with self.assertRaises(SystemExit):
+                stock_abi.target_abi("615.71.09")
+        self.assertEqual(set(stock_abi.UVM_SYMBOL_COUNT), {"580", "620"})
 
     def test_target_abi_release_match_and_symbol_count(self) -> None:
         self.assertTrue(stock_abi.matches("620", "620.73.04"))

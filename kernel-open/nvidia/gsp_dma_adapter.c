@@ -8,6 +8,7 @@
 #include <linux/string.h>
 #include <linux/vmalloc.h>
 #include <asm/barrier.h>
+#include "dma_adapter.h"
 #include "gsp_dma_adapter.h"
 #include "pci_adapter.h"
 
@@ -32,6 +33,7 @@ struct nv_rs_gsp_radix3 {
 	size_t num_lvl1;
 	void *lvl0_cpu;
 	dma_addr_t lvl0_dma;
+	struct nv_rs_retained retained;
 };
 
 void nv_rs_gsp_radix3_free(void *handle)
@@ -67,11 +69,16 @@ void nv_rs_gsp_radix3_free(void *handle)
 	kfree(r);
 }
 
+static void nv_rs_gsp_radix3_free_retained(struct nv_rs_retained *r)
+{
+	nv_rs_gsp_radix3_free(container_of(r, struct nv_rs_gsp_radix3, retained));
+}
+
 /*
  * Drop the PCI lease of a radix3 image whose device can no longer be reset or
  * waited for. The pages, their DMA mappings and the table pages stay: firmware
- * may still read them, so this is a deliberate leak, like
- * nv_rs_dma_context_abandon_pci(). The caller verifies PCIe DMA quiescence
+ * may still read them, so they are retained until the device was reset, like
+ * nv_rs_dma_context_abandon_pci()'s. The caller verifies PCIe DMA quiescence
  * before calling; a handle that already lost its lease is left alone.
  */
 void nv_rs_gsp_radix3_abandon_pci(void *handle)
@@ -81,8 +88,12 @@ void nv_rs_gsp_radix3_abandon_pci(void *handle)
 	if (!r)
 		return;
 	if (r->pci) {
-		nv_rs_pci_put(r->pci);
+		struct nv_rs_pci *pci = r->pci;
+
+		/* `r` belongs to the list from here on: the retry worker runs without the device lock. */
 		r->pci = NULL;
+		nv_rs_retain(&r->retained, r->dev, nv_rs_gsp_radix3_free_retained);
+		nv_rs_pci_put(pci);
 	}
 }
 
@@ -225,6 +236,7 @@ struct nv_rs_gsp_queue {
 	dma_addr_t coherent_dma;
 	size_t total_bytes;
 	size_t cmdq_bytes;
+	struct nv_rs_retained retained;
 };
 
 void nv_rs_gsp_queue_free(void *handle)
@@ -241,10 +253,15 @@ void nv_rs_gsp_queue_free(void *handle)
 	kfree(q);
 }
 
+static void nv_rs_gsp_queue_free_retained(struct nv_rs_retained *r)
+{
+	nv_rs_gsp_queue_free(container_of(r, struct nv_rs_gsp_queue, retained));
+}
+
 /*
  * Drop the PCI lease of a GSP shared queue whose device could not be confirmed
  * quiesced. Like nv_rs_gsp_radix3_abandon_pci(), the coherent DMA pages remain
- * mapped and allocated (deliberate leak) so firmware cannot fault or corrupt
+ * mapped and allocated until the device was reset, so firmware cannot fault or corrupt
  * reused host memory. The caller must verify PCIe DMA quiescence first.
  */
 void nv_rs_gsp_queue_abandon_pci(void *handle)
@@ -254,8 +271,11 @@ void nv_rs_gsp_queue_abandon_pci(void *handle)
 	if (!q)
 		return;
 	if (q->pci) {
-		nv_rs_pci_put(q->pci);
+		struct nv_rs_pci *pci = q->pci;
+
 		q->pci = NULL;
+		nv_rs_retain(&q->retained, q->dev, nv_rs_gsp_queue_free_retained);
+		nv_rs_pci_put(pci);
 	}
 }
 

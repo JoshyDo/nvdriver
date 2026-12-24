@@ -14,6 +14,7 @@ use super::rom;
 use super::rom_bit;
 use super::rom_dcb::{
     self, Dcb4xDeviceEntry, DcbConnectorEntry, DcbDeviceType, DcbGpioEntry, DcbI2cEntry,
+    DCB_SIGNATURE,
 };
 use crate::le;
 use nv_rs_abi::NvStatus;
@@ -29,9 +30,6 @@ pub const NV_ERR_INVALID_DATA: NvStatus = NvStatus(0x25);
 pub const NV_ERR_INVALID_OFFSET: NvStatus = NvStatus(0x37);
 /// `NV_ERR_INVALID_STATE` (0x40) — DCB claims a display head beyond the silicon profile.
 pub const NV_ERR_INVALID_STATE: NvStatus = NvStatus(0x40);
-
-/// DCB 4.x signature (`"DCBN"` / `0x4edcbdcb`).
-const DCB_SIGNATURE: u32 = 0x4edc_bdcb;
 
 /// One enumerated physical display output on a board.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

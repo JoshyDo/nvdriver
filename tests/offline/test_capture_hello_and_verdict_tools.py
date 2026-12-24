@@ -26,6 +26,7 @@ CAPTURE_ENV_KEYS = {
     "NV_CAPTURE_LIBRARY_PATH",
     "NV_CAPTURE_PCI_BUS_ID",
     "NV_CAPTURE_ROOT",
+    "NV_CAPTURE_UVM_ABI",
     "NV_RS_CAPTURE_BDF",
     "STOCK_SRC",
 }
@@ -119,6 +120,24 @@ class TestCaptureAndReplayScripts(unittest.TestCase):
             ["sh", script, "restore", "extra"],
             env=capture_env(), capture_output=True, text=True)
         self.assertEqual(res_extra.returncode, 2, res_extra.stdout + res_extra.stderr)
+
+    def test_capture_invalid_uvm_abi_preserves_existing_trace(self) -> None:
+        script = ROOT / "tools/ioctl_capture/capture_stock.sh"
+        with tempfile.TemporaryDirectory() as td:
+            trace = Path(td) / "sample.jsonl"
+            trace.write_text("previous capture")
+            marker = Path(td) / "ran"
+            for value in ("580x", "0620", "unknown"):
+                with self.subTest(value=value):
+                    res = subprocess.run(
+                        ["sh", str(script), "run", "sample", "--", "touch", str(marker)],
+                        env=capture_env(NV_CAPTURE_ROOT=td, NV_CAPTURE_UVM_ABI=value),
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                    self.assertIn("NV_CAPTURE_UVM_ABI", res.stderr)
+                    self.assertFalse(marker.exists())
+                    self.assertEqual(trace.read_text(), "previous capture")
 
     def test_capture_stock_run_propagates_exit_code_and_creates_subdir(self) -> None:
         script = str(ROOT / "tools/ioctl_capture/capture_stock.sh")

@@ -118,13 +118,18 @@ impl LegacyHal {
     }
 }
 
-/// Maxwell (`GM107`..`GM206`) & Pascal (`GP100`..`GP108`) chip identification
-/// and HAL capability profiles.
+/// Kepler (`GK104`..`GK107`), Maxwell (`GM107`..`GM206`) & Pascal (`GP100`..`GP108`)
+/// chip identification and HAL capability profiles. Kepler identity is sourced from
+/// the NVIDIA 470.256.02 oracle and kept in a separate profile table; its pre-GSP
+/// HAL is refused before any register write or firmware request.
 pub mod chip {
-    use super::MAXWELL_PASCAL_PROFILES;
+    use super::{KEPLER_PROFILES, MAXWELL_PASCAL_PROFILES};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum ChipId {
+        Gk104,
+        Gk106,
+        Gk107,
         Gm107,
         Gm108,
         Gm200,
@@ -139,6 +144,13 @@ pub mod chip {
     }
 
     impl ChipId {
+        /// Kepler GK10x (`PMC_BOOT_42` arch `0x0e`, impls 4/6/7). These parts
+        /// predate the 580.178.04 baseline; identity/classes come from 470.256.02
+        /// and the pre-GSP boot path refuses them with `-EOPNOTSUPP`.
+        pub const fn is_kepler(self) -> bool {
+            matches!(self, Self::Gk104 | Self::Gk106 | Self::Gk107)
+        }
+
         pub const fn is_maxwell(self) -> bool {
             matches!(
                 self,
@@ -151,9 +163,10 @@ pub mod chip {
         }
 
         /// Maxwell/Pascal lack Volta's `0xc361` doorbell (`_nv040435rm`) and use BAR1 USERD
-        /// (`GP_PUT` at `+0x8c`, `_nv027839rm`).
+        /// (`GP_PUT` at `+0x8c`, `_nv027839rm`). Kepler's USERD path is not established by
+        /// the 470 REA yet, so it stays false until ported.
         pub const fn uses_bar1_userd(self) -> bool {
-            true
+            !self.is_kepler()
         }
 
         /// Maxwell/Pascal do not support Volta SCG subcontexts (`VEID != 0`).
@@ -162,8 +175,10 @@ pub mod chip {
         }
 
         /// Per-chip pre-GSP firmware pack name for Maxwell/Pascal bring-up.
+        /// Kepler has no 580.178.04 pack; its name is an identifier only.
         pub const fn firmware_pack_name(self) -> &'static str {
             match self {
+                Self::Gk104 | Self::Gk106 | Self::Gk107 => "kepler.fw",
                 Self::Gm107 | Self::Gm108 | Self::Gm200 | Self::Gm204 | Self::Gm206 => "gm20x.fw",
                 Self::Gp100 => "gp100.fw",
                 Self::Gp102 | Self::Gp104 | Self::Gp106 | Self::Gp107 | Self::Gp108 => "gp10x.fw",
@@ -174,6 +189,9 @@ pub mod chip {
         /// Names the `request_firmware` path and `tools/extract_gv100_firmware.py`.
         pub const fn missing_firmware_log(self) -> &'static [u8] {
             match self {
+                Self::Gk104 | Self::Gk106 | Self::Gk107 => {
+                    b"pre-gsp firmware: Kepler GK10x has no 580.178.04 pack; the 470.256.02 HAL port has not landed, so first open is refused with -EOPNOTSUPP before firmware is requested\0"
+                }
                 Self::Gm107 | Self::Gm108 | Self::Gm200 | Self::Gm204 | Self::Gm206 => {
                     b"pre-gsp firmware: nvidia-rs/580.178.04/gm20x.fw failed; extract with tools/extract_gv100_firmware.py --family gm20x, then copy target/firmware/nvidia-rs to /lib/firmware (docs/INSTALL.md)\0"
                 }
@@ -186,11 +204,27 @@ pub mod chip {
             }
         }
 
+        /// NUL-terminated `dev_err` text when this chip's runtime comes up without compute.
+        ///
+        /// The GP100 path starts neither FECS nor GPCCS, so nothing on the graphics runlist
+        /// ever runs: `nvidia-smi` works, but a CUDA program waits forever in
+        /// `cuDevicePrimaryCtxRetain` with no other sign of the reason (#1649).
+        pub const fn no_compute_log(self) -> Option<&'static [u8]> {
+            match self {
+                Self::Gp100 => Some(
+                    b"CUDA does not run on GP100 yet: nvidia-smi works, but creating a CUDA context hangs or fails because FECS and GPCCS are not started\0",
+                ),
+                _ => None,
+            }
+        }
+
         /// REA-verified 580.178.04 `(acr_hs_bundle, acr_sig_bundle)` pair for Maxwell/Pascal
         /// (`_nv016827rm`/`_nv016823rm` GM20x, `_nv016828rm`/`_nv016825rm` GP100, `_nv016888rm` GP10x),
         /// or `None` on GM107/GM108 which do not support ACR (`_nv016915rm`).
         pub const fn acr_firmware_bundles(self) -> Option<(u32, u32)> {
             match self {
+                // Kepler GK10x: ACR/SEC2 absent on GK107 (470 REA B3); no 580 pack.
+                Self::Gk104 | Self::Gk106 | Self::Gk107 => None,
                 Self::Gm107 | Self::Gm108 => None,
                 Self::Gm200 | Self::Gm204 | Self::Gm206 => Some((0x0114_32b8, 0x0114_3200)),
                 Self::Gp100 => Some((0x0114_3290, 0x0114_31b8)),
@@ -205,7 +239,10 @@ pub mod chip {
         }
 
         pub const fn is_pascal(self) -> bool {
-            !self.is_maxwell()
+            matches!(
+                self,
+                Self::Gp100 | Self::Gp102 | Self::Gp104 | Self::Gp106 | Self::Gp107 | Self::Gp108
+            )
         }
     }
 
@@ -257,6 +294,13 @@ pub mod chip {
             }
             i += 1;
         }
+        let mut i = 0;
+        while i < KEPLER_PROFILES.len() {
+            if KEPLER_PROFILES[i].hal_index == hal_index {
+                return Some(&KEPLER_PROFILES[i]);
+            }
+            i += 1;
+        }
         None
     }
 
@@ -269,15 +313,27 @@ pub mod chip {
             }
             i += 1;
         }
+        let mut i = 0;
+        while i < KEPLER_PROFILES.len() {
+            let p = &KEPLER_PROFILES[i];
+            if p.arch == arch && p.impl_id == impl_id {
+                return Some(p);
+            }
+            i += 1;
+        }
         None
     }
 
-    /// Decode `NV_PMC_BOOT_0` (`0x000000`) / `NV_PMC_BOOT_42` (`0x0000a8`) into a
-    /// Maxwell/Pascal profile. On Maxwell/Pascal, `boot_0[28:24]` is arch (`0x11`/`0x12`/`0x13`)
-    /// and `boot_0[23:20]` is impl; when `boot_42` is populated, `boot_42[28:24]` / `[23:20]`
-    /// carry the same fields.
+    /// Decode `NV_PMC_BOOT_0` (`0x000000`) / `NV_PMC_BOOT_42` (`0x0000a8` for
+    /// Maxwell/Pascal, `0x000a00` for Kepler) into a chip profile. `boot_0[28:24]`
+    /// is arch (`0x0e` Kepler, `0x11`/`0x12`/`0x13` Maxwell/Pascal) and
+    /// `boot_0[23:20]` is impl; when `boot_42` is populated, `boot_42[28:24]` /
+    /// `[23:20]` carry the same fields. A `boot_42` that is not a register value is
+    /// ignored: GK107's `0xa8` reads `0xbad0011f`, so Kepler identity comes from
+    /// `boot_0` or the `0xa00` word, never `0xa8`.
     pub fn profile_for_pmc_boot(boot0: u32, boot42: u32) -> Option<&'static ChipProfile> {
-        let word = if (boot42 >> 24) & 0x1f != 0 {
+        let readable = boot42 != u32::MAX && (boot42 >> 20) != 0xbad;
+        let word = if readable && (boot42 >> 24) & 0x1f != 0 {
             boot42
         } else {
             boot0
@@ -292,6 +348,13 @@ pub mod chip {
         while i < MAXWELL_PASCAL_PROFILES.len() {
             if MAXWELL_PASCAL_PROFILES[i].id == id {
                 return &MAXWELL_PASCAL_PROFILES[i];
+            }
+            i += 1;
+        }
+        let mut i = 0;
+        while i < KEPLER_PROFILES.len() {
+            if KEPLER_PROFILES[i].id == id {
+                return &KEPLER_PROFILES[i];
             }
             i += 1;
         }
@@ -1472,11 +1535,11 @@ pub mod pre_gsp_boot {
     pub const NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_1: u32 = 0x0040_9044;
     pub const NV_PGRAPH_PRI_FECS_METHOD_DATA: u32 = 0x0040_9500;
     pub const NV_PGRAPH_PRI_FECS_METHOD_PUSH: u32 = 0x0040_9504;
+    pub const FECS_METHOD_HALT_PIPELINE: u32 = 0x0000_0004;
     pub const FECS_METHOD_WFI_GOLDEN_SAVE: u32 = 0x0000_0009;
     pub const FECS_METHOD_DISCOVER_IMAGE_SIZE: u32 = 0x0000_0010;
     pub const FECS_METHOD_DISCOVER_ZCULL_IMAGE_SIZE: u32 = 0x0000_0016;
     pub const FECS_METHOD_DISCOVER_PM_IMAGE_SIZE: u32 = 0x0000_0025;
-    pub const FECS_METHOD_GOLDEN_IMAGE_SAVE: u32 = 0x0000_0004;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct AcrBootstrapPlan {
@@ -1718,6 +1781,21 @@ pub mod pre_gsp_boot {
                 reg: NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_0,
             },
         ]
+    }
+
+    /// FECS golden context size discovery for Maxwell/Pascal pre-GSP bring-up. Pushes
+    /// `FECS_METHOD_DISCOVER_IMAGE_SIZE` through `exec` (which returns the last read) and no
+    /// other method: stock 580.178.04 does not follow it with `FECS_METHOD_HALT_PIPELINE`
+    /// (#1918). Returns `0x18_0000` when FECS gives no plausible size.
+    pub fn discover_fecs_ctx_size<E>(
+        mut exec: impl FnMut(&[MmioOp]) -> Result<u32, E>,
+    ) -> Result<u64, E> {
+        let size = exec(&fecs_method_push_mmio(FECS_METHOD_DISCOVER_IMAGE_SIZE, 0))?;
+        if size >= 0x1000 && size != u32::MAX && (size & 0xffff_0000) != 0xbadf_0000 {
+            Ok(u64::from(size))
+        } else {
+            Ok(0x18_0000)
+        }
     }
 
     /// Poll iterations for `exec_mmio_ops`. Matches the kernel bring-up loops
@@ -2256,6 +2334,92 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn kepler_gk10x_profiles_match_470_identity_and_fail_closed_fields() {
+        assert_eq!(KEPLER_PROFILES.len(), 3);
+        for (id, arch, implementation_id, hal, gr, compute, copy, gpfifo) in [
+            (
+                chip::ChipId::Gk104,
+                0x0e,
+                0x04,
+                0x0f,
+                0xa097,
+                0xa0c0,
+                0xa0b5,
+                0xa06f,
+            ),
+            (
+                chip::ChipId::Gk106,
+                0x0e,
+                0x06,
+                0x10,
+                0xa097,
+                0xa0c0,
+                0xa0b5,
+                0xa06f,
+            ),
+            (
+                chip::ChipId::Gk107,
+                0x0e,
+                0x07,
+                0x11,
+                0xa097,
+                0xa0c0,
+                0xa0b5,
+                0xa06f,
+            ),
+        ] {
+            let p = chip::profile_for_chip(id);
+            assert_eq!(p.id, id);
+            assert!(id.is_kepler());
+            assert!(!id.is_maxwell());
+            assert!(!id.is_pascal());
+            assert!(!id.uses_bar1_userd());
+            assert_eq!(
+                (p.arch, p.impl_id, p.hal_index),
+                (arch, implementation_id, hal)
+            );
+            assert_eq!(p.mmu_version, chip::MmuVersion::V1);
+            assert_eq!(p.va_bits, 40);
+            assert!(!p.supports_sparse);
+            assert!(!p.supports_per_vas_big_page);
+            assert_eq!(p.acr_target, chip::AcrFalconTarget::None);
+            assert_eq!(p.acr_bundle_offset, 0);
+            assert!(!p.pmu_pri_reset);
+            assert_eq!(p.runlist_entry_bytes, 0);
+            assert_eq!(p.max_channels, 0);
+            assert_eq!(p.fault_buffer_class, 0);
+            assert_eq!(
+                (p.gr_class, p.compute_class, p.copy_class, p.gpfifo_class),
+                (gr, compute, copy, gpfifo)
+            );
+            assert_eq!(id.firmware_pack_name(), "kepler.fw");
+            assert!(id.missing_firmware_log().ends_with(&[0]));
+            assert_eq!(id.acr_firmware_bundles(), None);
+            let boot0 = ((arch as u32) << 24) | ((implementation_id as u32) << 20);
+            assert_eq!(chip::profile_for_pmc_boot(boot0, 0).unwrap().id, id);
+            let boot42 = boot0;
+            assert_eq!(chip::profile_for_pmc_boot(0, boot42).unwrap().id, id);
+            assert_eq!(
+                chip::profile_for_arch_impl(arch, implementation_id)
+                    .unwrap()
+                    .id,
+                id
+            );
+            assert_eq!(chip::profile_for_hal_index(hal).unwrap().id, id);
+        }
+        // The NVS 510 words: `0xa8` is an error value there and must not hide `boot_0`.
+        for unreadable in [0xbad0_011f, u32::MAX] {
+            let profile = chip::profile_for_pmc_boot(0x0e73_d0a2, unreadable);
+            assert_eq!(profile.unwrap().id, chip::ChipId::Gk107);
+        }
+        // Kepler capability fields never enter Maxwell/Pascal paths.
+        assert!(chip::profile_for_arch_impl(0x11, 0x07).unwrap().id == chip::ChipId::Gm107);
+        assert!(chip::profile_for_arch_impl(0x0e, 0x08).is_none());
+        assert!(!chip::ChipId::Gm107.is_pascal());
+        assert!(chip::ChipId::Gp108.is_pascal());
     }
 
     #[test]
@@ -2994,6 +3158,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_gp100_logs_that_cuda_does_not_run() {
+        fn has(hay: &[u8], needle: &[u8]) -> bool {
+            hay.windows(needle.len()).any(|window| window == needle)
+        }
+        let msg = chip::ChipId::Gp100
+            .no_compute_log()
+            .expect("GP100 has no compute runtime");
+        assert_eq!(msg.last().copied(), Some(0));
+        assert_eq!(msg.iter().filter(|&&byte| byte == 0).count(), 1);
+        for needle in [&b"CUDA"[..], b"GP100", b"nvidia-smi works", b"hangs"] {
+            assert!(has(msg, needle), "log does not say {needle:?}");
+        }
+        for id in [
+            chip::ChipId::Gm107,
+            chip::ChipId::Gm200,
+            chip::ChipId::Gp102,
+            chip::ChipId::Gp104,
+            chip::ChipId::Gp107,
+        ] {
+            assert_eq!(id.no_compute_log(), None, "{id:?}");
+        }
+    }
+
     struct MockBar0 {
         mmu: u32,
         ltc: u32,
@@ -3211,5 +3399,291 @@ mod tests {
             bp_pos < acr_pos,
             "GM10x big-page mode init must run before ACR / engine bring-up"
         );
+    }
+
+    #[test]
+    fn fecs_ctx_size_discovery_pushes_only_discover_image_size() {
+        use super::MmioOp;
+
+        // `(FECS readback, context size)`: a plausible size is kept, anything else falls back.
+        for (readback, expected) in [
+            (0x0001_a900, 0x0001_a900),
+            (0x1000, 0x1000),
+            (0x0fff, 0x18_0000),
+            (0, 0x18_0000),
+            (0xbadf_1234, 0x18_0000),
+            (u32::MAX, 0x18_0000),
+        ] {
+            let mut writes = Vec::new();
+            let size = pre_gsp_boot::discover_fecs_ctx_size(|ops| {
+                pre_gsp_boot::exec_mmio_ops(
+                    |op| match op {
+                        MmioOp::Write32 { reg, val } => {
+                            writes.push((reg, val));
+                            Ok(0)
+                        }
+                        MmioOp::Read32 { reg } => {
+                            assert_eq!(reg, pre_gsp_boot::NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_0);
+                            Ok(readback)
+                        }
+                        MmioOp::Poll32 { .. } => Err(-22),
+                    },
+                    ops,
+                    || {},
+                )
+            });
+            assert_eq!(size, Ok(expected), "readback {readback:#x}");
+            // Every register write, so a halt_pipeline (0x04) push fails here however it is
+            // spelled (#1918).
+            assert_eq!(
+                writes,
+                [
+                    (pre_gsp_boot::NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_0, 0),
+                    (pre_gsp_boot::NV_PGRAPH_PRI_FECS_METHOD_DATA, 0),
+                    (pre_gsp_boot::NV_PGRAPH_PRI_FECS_METHOD_PUSH, 0x10),
+                ],
+                "readback {readback:#x}"
+            );
+        }
+
+        assert_eq!(
+            pre_gsp_boot::discover_fecs_ctx_size(|_| Err::<u32, i32>(-5)),
+            Err(-5)
+        );
+
+        // adapter_start.rs is not built for host tests: strip comments before checking that it
+        // goes through the helper and rejects direct pushes or raw writes to the push register.
+        let src = include_str!("../../kernel/adapter_start.rs");
+        assert_eq!(check_adapter_fecs_wiring(src), Ok(()));
+    }
+
+    fn strip_rust_comments(src: &str) -> std::string::String {
+        let b = src.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        let mut keep_from = 0;
+        while i < b.len() {
+            match b[i] {
+                b'/' if b.get(i + 1) == Some(&b'/') => {
+                    out.extend_from_slice(&b[keep_from..i]);
+                    i += 2;
+                    while i < b.len() && b[i] != b'\n' {
+                        i += 1;
+                    }
+                    keep_from = i;
+                }
+                b'/' if b.get(i + 1) == Some(&b'*') => {
+                    out.extend_from_slice(&b[keep_from..i]);
+                    out.push(b' ');
+                    i += 2;
+                    let mut depth = 1usize;
+                    while i < b.len() && depth > 0 {
+                        if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                            depth += 1;
+                            i += 2;
+                        } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                            depth -= 1;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    keep_from = i;
+                }
+                b'"' => {
+                    i += 1;
+                    while i < b.len() {
+                        if b[i] == b'\\' {
+                            i = (i + 2).min(b.len());
+                        } else if b[i] == b'"' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                b'r' if {
+                    let prev = i.checked_sub(1).map(|p| b[p]);
+                    let prev2 = i.checked_sub(2).map(|p| b[p]);
+                    match prev {
+                        None => true,
+                        Some(p) if !(p.is_ascii_alphanumeric() || p == b'_') => true,
+                        Some(b'b' | b'c') => {
+                            !matches!(prev2, Some(p) if p.is_ascii_alphanumeric() || p == b'_')
+                        }
+                        _ => false,
+                    }
+                } =>
+                {
+                    let mut j = i + 1;
+                    while j < b.len() && b[j] == b'#' {
+                        j += 1;
+                    }
+                    if b.get(j) == Some(&b'"') {
+                        let hashes = j - (i + 1);
+                        i = j + 1;
+                        while i < b.len() {
+                            if b[i] == b'"'
+                                && i + 1 + hashes <= b.len()
+                                && b[i + 1..i + 1 + hashes].iter().all(|&c| c == b'#')
+                            {
+                                i += 1 + hashes;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                b'\'' => {
+                    if b.get(i + 1) == Some(&b'\\') && i + 3 <= b.len() {
+                        if let Some(end) = b[i + 3..].iter().position(|&c| c == b'\'') {
+                            if end <= 8 {
+                                i += 3 + end + 1;
+                                continue;
+                            }
+                        }
+                    } else if let Some(&ch) = b.get(i + 1) {
+                        if ch.is_ascii() && b.get(i + 2) == Some(&b'\'') {
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        out.extend_from_slice(&b[keep_from..]);
+        std::string::String::from_utf8(out).expect("ASCII-delimited slice of valid UTF-8")
+    }
+
+    fn contains_hex_u32_literal(code: &str, target: u32) -> bool {
+        let b = code.as_bytes();
+        let target = u64::from(target);
+        let mut i = 0;
+        while i + 2 < b.len() {
+            let prev_is_ident = i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+            if !prev_is_ident && b[i] == b'0' && (b[i + 1] == b'x' || b[i + 1] == b'X') {
+                let mut j = i + 2;
+                let mut val = 0u64;
+                let mut digits = false;
+                let mut overflow = false;
+                while j < b.len() {
+                    let c = b[j];
+                    let d = match c {
+                        b'0'..=b'9' => u64::from(c - b'0'),
+                        b'a'..=b'f' => u64::from(c - b'a' + 10),
+                        b'A'..=b'F' => u64::from(c - b'A' + 10),
+                        b'_' => {
+                            j += 1;
+                            continue;
+                        }
+                        _ => break,
+                    };
+                    digits = true;
+                    if !overflow {
+                        val = (val << 4) | d;
+                        if val > u64::from(u32::MAX) {
+                            overflow = true;
+                        }
+                    }
+                    j += 1;
+                }
+                if digits && !overflow && val == target {
+                    return true;
+                }
+                i = j;
+                continue;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn check_adapter_fecs_wiring(src: &str) -> Result<(), &'static str> {
+        let code = strip_rust_comments(src);
+        if !code.contains("pre_gsp_boot::discover_fecs_ctx_size(") {
+            return Err("missing discover_fecs_ctx_size call");
+        }
+        if code.contains("fecs_method_push_mmio") {
+            return Err("direct fecs_method_push_mmio call");
+        }
+        if code.contains("NV_PGRAPH_PRI_FECS_METHOD_PUSH")
+            || contains_hex_u32_literal(&code, pre_gsp_boot::NV_PGRAPH_PRI_FECS_METHOD_PUSH)
+        {
+            return Err("direct NV_PGRAPH_PRI_FECS_METHOD_PUSH reference");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adapter_fecs_wiring_guard_rejects_comments_and_raw_pushes() {
+        let ok_with_comments = r##"
+            // Avoid fecs_method_push_mmio, NV_PGRAPH_PRI_FECS_METHOD_PUSH, and 0x409504.
+            /* nested /* 0x0040_9504 */ block comment */
+            let _s = "http://example.invalid // keep quote";
+            let _r = r#"keep /* raw */ literal"#;
+            let _c = '/';
+            let _q = '\'';
+            let _sz = pre_gsp_boot::discover_fecs_ctx_size(exec)?;
+        "##;
+        assert_eq!(check_adapter_fecs_wiring(ok_with_comments), Ok(()));
+
+        let ok_other_hex = r#"
+            let _a = 0x4095040;
+            let _b = 0x1409504;
+            let _sz = pre_gsp_boot::discover_fecs_ctx_size(exec)?;
+        "#;
+        assert_eq!(check_adapter_fecs_wiring(ok_other_hex), Ok(()));
+
+        for commented in [
+            "// pre_gsp_boot::discover_fecs_ctx_size(exec)?;\n",
+            "/* pre_gsp_boot::discover_fecs_ctx_size(exec)?; */",
+        ] {
+            assert_eq!(
+                check_adapter_fecs_wiring(commented),
+                Err("missing discover_fecs_ctx_size call"),
+                "{commented:?}"
+            );
+        }
+
+        assert_eq!(
+            check_adapter_fecs_wiring(
+                "let _sz = pre_gsp_boot::discover_fecs_ctx_size(exec)?;\n\
+                 let _ = pre_gsp_boot::fecs_method_push_mmio(4, 0);"
+            ),
+            Err("direct fecs_method_push_mmio call")
+        );
+
+        for raw_push in [
+            "MmioOp::Write32 { reg: NV_PGRAPH_PRI_FECS_METHOD_PUSH, val: 4 }",
+            "MmioOp::Write32 { reg: 0x409504, val: 4 }",
+            "MmioOp::Write32 { reg: 0x0040_9504, val: 4 }",
+            "MmioOp::Write32 { reg: 0x0000_0040_9504u32, val: 4 }",
+            "MmioOp::Write32 { reg: 0X409504, val: 4 }",
+        ] {
+            let src = std::format!(
+                "let _sz = pre_gsp_boot::discover_fecs_ctx_size(exec)?;\nlet _ = {raw_push};"
+            );
+            assert_eq!(
+                check_adapter_fecs_wiring(&src),
+                Err("direct NV_PGRAPH_PRI_FECS_METHOD_PUSH reference"),
+                "{raw_push}"
+            );
+        }
+    }
+
+    #[test]
+    fn fecs_method_constants_match_nvgpu_hardware_ids() {
+        // nvgpu hw_gr_*.h: halt_pipeline = 0x04, wfi_golden_save = 0x09,
+        // discover_image_size = 0x10.
+        assert_eq!(pre_gsp_boot::FECS_METHOD_HALT_PIPELINE, 0x04);
+        assert_eq!(pre_gsp_boot::FECS_METHOD_WFI_GOLDEN_SAVE, 0x09);
+        assert_eq!(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0x10);
+        let ops = pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_HALT_PIPELINE, 0);
+        assert_eq!(ops.len(), 4);
     }
 }

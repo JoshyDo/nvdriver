@@ -825,27 +825,19 @@ pub fn closing_mask(block: &Block, live: &PageMask, start: u64, end: u64) -> Pag
 // through these functions, so the tests below check the ones it runs.
 // ---------------------------------------------------------------------------------------------------------------
 
-/// The bound of an eagerly backed managed mmap (`uvm_managed` 0 and 1, and a mode-2 mmap that runs as mode 1): every
-/// page is allocated at mmap, so one mmap may not take more than 256 MiB at once. Stock has no such bound (its mmap
-/// allocates only the block table); a lazy range has none either.
-pub const EAGER_MAX_BYTES: u64 = 256 << 20;
-
 /// Pages a managed range may hold: the kernel keeps them in a `u32` (16 TiB of VA).
 pub const RANGE_MAX_PAGES: u64 = u32::MAX as u64;
 
 /// Whether a managed mmap of `length` bytes may be backed (the kernel's `managed_map_cpu_gpu`, which answers
-/// NV_ERR_NO_MEMORY otherwise): a non-zero multiple of 4 KiB; eager at most [`EAGER_MAX_BYTES`]; lazy bounded only by
-/// the VA (at most [`RANGE_MAX_PAGES`] pages) and the block table's own allocation, which may fail as stock's
+/// NV_ERR_NO_MEMORY otherwise): a non-zero multiple of 4 KiB, with at most [`RANGE_MAX_PAGES`] pages (16 TiB of VA).
+/// Stock `nvidia-uvm` imposes no 256 MiB per-mapping cap; an eager range's live pages are bounded by the host-RAM
+/// budget in `eager_pages_admit`, and a lazy range by its block table's own allocation, which may fail as stock's
 /// `uvm_kvmalloc_zero` of the table does (uvm_va_range.c:226-233, NV_ERR_NO_MEMORY at :252-253).
-pub fn mmap_length_ok(lazy: bool, length: u64) -> bool {
+pub fn mmap_length_ok(_lazy: bool, length: u64) -> bool {
     if length == 0 || !length.is_multiple_of(PAGE_SIZE) {
         return false;
     }
-    if lazy {
-        length / PAGE_SIZE <= RANGE_MAX_PAGES
-    } else {
-        length <= EAGER_MAX_BYTES
-    }
+    length / PAGE_SIZE <= RANGE_MAX_PAGES
 }
 
 /// Default `uvm_managed` mode (stage S4b lazy sysmem; stages S5/S6 modes 3 and 4 are opt-in until hardware-validated).
@@ -1711,7 +1703,7 @@ pub fn select_block_page_residency(
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Stage S5: Pure `UvmPmmPool` VRAM chunk ring & quarantine state machine (managed plan S5).
+// Stage S5: Pure `UvmPmmPool` free VRAM chunk pool & quarantine state machine (managed plan S5).
 // ---------------------------------------------------------------------------------------------------------------
 
 /// High-water mark of free 2 MiB VRAM chunks kept in `UvmPmmPool` (512 MiB; managed plan S5).
@@ -1755,7 +1747,7 @@ impl VramChunk {
 pub enum PoolPushError {
     /// `UvmCh` is `Invalid` (pool is permanently quarantined): caller must release this untouched chunk and stop.
     Invalid,
-    /// Free ring is already at [`VRAM_POOL_HIGH_WATER`].
+    /// The free pool is already at [`VRAM_POOL_HIGH_WATER`].
     Full,
     /// Adding this chunk would exceed `vram_cap_mb`.
     CapExceeded,
@@ -1775,7 +1767,7 @@ pub enum ChunkReleaseAction {
 /// Summary returned by [`UvmPmmPool::drain_for_session_stop`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SessionDrainStats {
-    /// Free ring chunks handed to `on_release` (always 0 when the pool was invalidated).
+    /// Free chunks handed to `on_release` (always 0 when the pool was invalidated).
     pub released: u32,
     /// Quarantined chunks dropped with the session without ever returning to `Table`.
     pub quarantined: u32,
@@ -1783,7 +1775,14 @@ pub struct SessionDrainStats {
     pub in_use_abandoned: u32,
 }
 
-/// Pure, zero-heap-allocation ring/free-chunk state machine for S5 VRAM chunks (`UvmPmm`, managed plan S5).
+/// Pure, zero-heap-allocation free-chunk state machine for S5 VRAM chunks (`UvmPmm`, managed plan S5).
+///
+/// `free[..len]` is a binary min-heap on `phys_base`, so a block always gets the lowest free chunk of the pool.
+/// Stock's `free_root_chunk` returns each 2 MiB chunk to PMA, and `alloc_root_chunk` asks PMA for up to 64 new ones
+/// without `PMA_ALLOCATE_REVERSE_ALLOC`, which scans upwards from the lowest free frame. An application that frees
+/// and allocates again therefore mostly gets the same chunks back, and a FIFO here would hand it different ones each
+/// time (memory throughput depends on which chunks back a buffer). The heap only orders the chunks that are in the
+/// pool, at most `HIGH_WATER`.
 ///
 /// Protected in the kernel by the leaf spinlock [`super::lock_order::Lock::VramPool`]. The fault servicer ONLY pops
 /// chunks here (never calls RM inline); a dedicated refill work item takes `RmapiNode` without any UVM lock, grants
@@ -1793,8 +1792,7 @@ pub struct SessionDrainStats {
 /// permanently quarantined and NEVER returned to RM `Table` (invariant I4).
 #[derive(Clone, Debug)]
 pub struct UvmPmmPool {
-    ring: [VramChunk; VRAM_POOL_HIGH_WATER],
-    head: u16,
+    free: [VramChunk; VRAM_POOL_HIGH_WATER],
     len: u16,
     in_use: u32,
     quarantined: u32,
@@ -1807,8 +1805,7 @@ impl UvmPmmPool {
     /// Const constructor for static / zero-stack initialization.
     pub const fn new(vram_cap_mb: u32) -> Self {
         Self {
-            ring: [VramChunk::EMPTY; VRAM_POOL_HIGH_WATER],
-            head: 0,
+            free: [VramChunk::EMPTY; VRAM_POOL_HIGH_WATER],
             len: 0,
             in_use: 0,
             quarantined: 0,
@@ -1820,7 +1817,6 @@ impl UvmPmmPool {
 
     /// Initializes or resets the pool in place for a fresh GSP session without constructing a large stack temporary.
     pub fn init_in_place(&mut self, vram_cap_mb: u32) {
-        self.head = 0;
         self.len = 0;
         self.in_use = 0;
         self.quarantined = 0;
@@ -1850,7 +1846,7 @@ impl UvmPmmPool {
         self.quarantined
     }
 
-    /// Total 2 MiB chunks held against `cap_chunks` (free ring + in-use blocks + permanently quarantined).
+    /// Total 2 MiB chunks held against `cap_chunks` (free pool + in-use blocks + permanently quarantined).
     pub const fn total_held(&self) -> u32 {
         (self.len as u32)
             .saturating_add(self.in_use)
@@ -1875,15 +1871,56 @@ impl UvmPmmPool {
             && self.total_held() >= self.cap_chunks
     }
 
-    /// Pops one free 2 MiB VRAM chunk for a block. Returns `None` if the pool is empty or `UvmCh` is `Invalid`.
-    pub fn pop_chunk(&mut self) -> Option<VramChunk> {
-        if self.invalid || self.len == 0 {
+    /// Adds `chunk` to the free heap. The caller has checked `len < VRAM_POOL_HIGH_WATER`.
+    fn heap_push(&mut self, chunk: VramChunk) {
+        let mut hole = self.len as usize;
+        self.len += 1;
+        while hole > 0 {
+            let parent = (hole - 1) / 2;
+            if self.free[parent].phys_base <= chunk.phys_base {
+                break;
+            }
+            self.free[hole] = self.free[parent];
+            hole = parent;
+        }
+        self.free[hole] = chunk;
+    }
+
+    /// Takes the chunk with the lowest `phys_base` out of the free heap.
+    fn heap_pop(&mut self) -> Option<VramChunk> {
+        if self.len == 0 {
             return None;
         }
-        let idx = self.head as usize;
-        let chunk = self.ring[idx];
-        self.head = ((idx + 1) % VRAM_POOL_HIGH_WATER) as u16;
         self.len -= 1;
+        let len = self.len as usize;
+        let lowest = self.free[0];
+        let moved = self.free[len];
+        let mut hole = 0usize;
+        loop {
+            let mut child = 2 * hole + 1;
+            if child >= len {
+                break;
+            }
+            if child + 1 < len && self.free[child + 1].phys_base < self.free[child].phys_base {
+                child += 1;
+            }
+            if moved.phys_base <= self.free[child].phys_base {
+                break;
+            }
+            self.free[hole] = self.free[child];
+            hole = child;
+        }
+        self.free[hole] = moved;
+        Some(lowest)
+    }
+
+    /// Pops the lowest free 2 MiB VRAM chunk for a block. Returns `None` if the pool is empty or `UvmCh` is
+    /// `Invalid`.
+    pub fn pop_chunk(&mut self) -> Option<VramChunk> {
+        if self.invalid {
+            return None;
+        }
+        let chunk = self.heap_pop()?;
         self.in_use = self.in_use.saturating_add(1);
         Some(chunk)
     }
@@ -1927,7 +1964,7 @@ impl UvmPmmPool {
         self.refill_queued = false;
     }
 
-    /// Pushes one freshly RM-granted chunk into the free ring.
+    /// Puts one RM-granted or recycled chunk into the free pool.
     pub fn push_refilled(&mut self, chunk: VramChunk) -> Result<(), PoolPushError> {
         if self.invalid {
             return Err(PoolPushError::Invalid);
@@ -1938,9 +1975,7 @@ impl UvmPmmPool {
         if self.total_held() >= self.cap_chunks {
             return Err(PoolPushError::CapExceeded);
         }
-        let tail = (self.head as usize + self.len as usize) % VRAM_POOL_HIGH_WATER;
-        self.ring[tail] = chunk;
-        self.len += 1;
+        self.heap_push(chunk);
         Ok(())
     }
 
@@ -1968,14 +2003,13 @@ impl UvmPmmPool {
 
     /// Called when `UvmCh` hits a CE timeout or RC (`UvmCh::Invalid`): permanently invalidates the pool and moves
     /// every buffered free chunk into permanent quarantine so no chunk ever returns to RM `Table` (invariant I4).
-    /// Returns the number of free ring chunks newly quarantined.
+    /// Returns the number of free chunks newly quarantined.
     pub fn quarantine_all_on_invalid(&mut self) -> u32 {
         self.invalid = true;
         self.refill_queued = false;
         let moved = u32::from(self.len);
         self.quarantined = self.quarantined.saturating_add(moved);
         self.len = 0;
-        self.head = 0;
         moved
     }
 
@@ -1996,16 +2030,11 @@ impl UvmPmmPool {
         if self.invalid {
             stats.quarantined = stats.quarantined.saturating_add(u32::from(self.len));
         } else {
-            while self.len > 0 {
-                let idx = self.head as usize;
-                let chunk = self.ring[idx];
-                self.head = ((idx + 1) % VRAM_POOL_HIGH_WATER) as u16;
-                self.len -= 1;
+            while let Some(chunk) = self.heap_pop() {
                 on_release(chunk);
                 stats.released += 1;
             }
         }
-        self.head = 0;
         self.len = 0;
         self.in_use = 0;
         self.quarantined = 0;
@@ -2321,6 +2350,7 @@ pub const fn make_vid_pte(phys: u64, prot: Protection) -> u64 {
 }
 
 /// Encodes a managed remote SYS PTE (`SYS_COH`, `VOL=1` uncached, `PTE_KIND_PITCH`, `uvm_va_block.c:131-156`).
+/// Stock writes GENERIC_MEMORY from Turing on (stock divergence SD-52).
 pub const fn make_sys_pte(dma: u64, prot: Protection) -> u64 {
     super::mmu_v2::make_pte_4k_kind(dma, false, prot, false, super::mmu_v2::PTE_KIND_PITCH)
 }

@@ -379,8 +379,8 @@ impl<R: FaultRegisters> Backing for FaultOwner<R> {
     fn header(&mut self, index: u32) -> Result<u32, NvStatus> {
         self.live_backing()?.header(index)
     }
-    fn acquire_payload(&mut self) -> Result<(), NvStatus> {
-        self.live_backing()?.acquire_payload()
+    fn acquire_payload(&mut self, index: u32) -> Result<(), NvStatus> {
+        self.live_backing()?.acquire_payload(index)
     }
     fn packet(&mut self, index: u32) -> Result<Packet, NvStatus> {
         self.live_backing()?.packet(index)

@@ -28,6 +28,7 @@ pub(crate) struct Allocation {
 #[derive(Default)]
 pub(crate) struct Model {
     pub(crate) reads: BTreeMap<u32, Vec<u32>>,
+    pub(crate) read_errors: BTreeMap<u32, NvStatus>,
     pub(crate) checks: Vec<u32>,
     pub(crate) inputs: BTreeMap<String, String>,
     pub(crate) trace: Vec<String>,
@@ -95,6 +96,10 @@ impl Model {
 
 impl RegisterIo for Model {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if let Some(status) = self.read_errors.get(&offset).copied() {
+            self.trace.push(format!("r:{offset:x}:err:{:x}", status.0));
+            return Err(status);
+        }
         let values = self
             .reads
             .get_mut(&offset)

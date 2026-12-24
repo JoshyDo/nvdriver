@@ -770,7 +770,8 @@ pub struct Fault {
     pub is_virtual: bool,
     pub in_protected_mode: bool,
     pub replayable_fault_en: bool,
-    /// `is_fatal` (uvm_gpu_replayable_faults.c:905-906): a fatal type that is not a prefetch.
+    /// `is_fatal`: a fatal type that is not a prefetch (620.85.02 uvm_gpu_replayable_faults.c:905-906), or any fatal type
+    /// with [`DecodeCtx::prefetch_fatal`] (615.71.09, :900).
     pub is_fatal: bool,
     // ---- the fetch's coalescing (uvm_gpu_replayable_faults.c:737-804) ----
     pub filtered: bool,
@@ -788,6 +789,10 @@ pub struct DecodeCtx {
     pub utlb_count: u16,
     /// `uvm_cpu_num_va_bits()`: `fls64(TASK_SIZE - 1) + 1` (uvm_common.h:360-363): 48 with 4-level paging, 57 with 5.
     pub cpu_va_bits: u8,
+    /// The release's `is_fatal` rule (`profile::UvmFaults::prefetch_fatal`): true where a prefetch fault of a fatal
+    /// type is fatal too (615.71.09, uvm_gpu_replayable_faults.c:900), false where a prefetch is never fatal (620.85.02
+    /// and later, :905-906). [`super::r620_service::decode_ctx`] gives false; the kernel side sets it from the profile.
+    pub prefetch_fatal: bool,
 }
 
 /// `num_va_bits_turing` (uvm_turing_mmu.c:201-204), Ada's through the Ampere MMU mode (uvm_ampere_mmu.c:63-76).
@@ -917,7 +922,7 @@ pub fn decode(w: &[u32; 8], ctx: &DecodeCtx) -> Fault {
         }
         ClientType::Hub => 0,
     };
-    let is_fatal = fault_type.is_fatal_type() && access != Access::Prefetch;
+    let is_fatal = fault_type.is_fatal_type() && (ctx.prefetch_fatal || access != Access::Prefetch);
     Fault {
         inst_aperture,
         inst_ptr: pkt.inst_ptr,

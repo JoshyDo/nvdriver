@@ -15,13 +15,22 @@ nvidia_rs-y := nvidia/diagnostic.o nvidia/rmapi_node.o nvidia/uvm_node.o nvidia/
 # find ... (inlined_subroutine)". Strip the Rust object's debug info there; code,
 # relocations and the exported interface are unchanged. Without BTF keep it, so
 # CONFIG_DEBUG_INFO kernels still have the Rust frames for kgdb.
+# Invalidate old command metadata before replacing the object. If interrupted
+# before objtool completes, Kbuild must rebuild even if the copied ELF survives
+# and is newer than every prerequisite. if_changed saves new metadata only
+# after the complete recipe succeeds.
 ifeq ($(CONFIG_DEBUG_INFO_BTF),y)
 quiet_cmd_rustcopy = RUSTOBJ $@
-      cmd_rustcopy = $(OBJCOPY) --strip-debug $< $@
+      cmd_rustcopy = rm -f $(dot-target).cmd; $(OBJCOPY) --strip-debug $< $@
 else
 quiet_cmd_rustcopy = RUSTOBJ $@
-      cmd_rustcopy = cp $< $@
+      cmd_rustcopy = rm -f $(dot-target).cmd; cp $< $@
 endif
+# Older Kbuild commands omit the leading semicolon used by newer kernels.
+# Reuse the target kernel's flags and deferred objtool policy.
+cmd_rustcopy += $(if $(strip $(cmd_objtool)),; $(patsubst ;%,%,$(strip $(cmd_objtool))))
+
 targets += nvidia/rust-core.o
-$(obj)/nvidia/rust-core.o: $(src)/nvidia/nv-rust.o_binary FORCE
+.SECONDEXPANSION:
+$(obj)/nvidia/rust-core.o: $(src)/nvidia/nv-rust.o_binary $$(objtool_dep) $$(wildcard $$(objtool)) FORCE
 	$(call if_changed,rustcopy)

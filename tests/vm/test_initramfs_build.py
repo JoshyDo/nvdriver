@@ -2,6 +2,7 @@
 
 import fcntl
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -32,6 +33,10 @@ class ArchiveBuildTests(unittest.TestCase):
             artifact.parent.mkdir(parents=True, exist_ok=True)
             artifact.write_text("synthetic fixture\n", encoding="utf-8")
 
+        self.module = self.root / "target/vm-module/nv_rs_edu_test.ko"
+        self.report = self.root / "reports/vm-rust-object-validation.json"
+        self.report.parent.mkdir()
+        self.verify_fixture()
         self.output = self.root / "target/vm/initramfs.cpio.gz"
         self.kernel_output = self.output.with_name("edu-vmlinuz")
         self.shared_kernel = self.output.with_name("vmlinuz")
@@ -53,6 +58,27 @@ class ArchiveBuildTests(unittest.TestCase):
         self.assertNotIn("unexpected sudo invocation", result.stderr)
         self.assertFalse(list(self.output.parent.glob(".initramfs.*")))
         return result
+
+    def verify_fixture(self, passed=True):
+        digest = hashlib.sha256(self.module.read_bytes()).hexdigest()
+        self.report.write_text(json.dumps({"passed": passed, "module_sha256": digest}))
+
+    def test_unverified_module_preserves_previous_archive(self):
+        self.stub("cpio", 'cat >/dev/null\nprintf "new archive"')
+        self.output.write_bytes(b"previous archive")
+        for case in ("missing", "invalid", "failed", "replaced"):
+            with self.subTest(case=case):
+                self.verify_fixture(passed=case != "failed")
+                if case == "missing":
+                    self.report.unlink()
+                elif case == "invalid":
+                    self.report.write_text("{")
+                elif case == "replaced":
+                    self.module.write_bytes(b"new build")
+                result = self.build()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("guest", result.stderr)
+                self.assertEqual(self.output.read_bytes(), b"previous archive")
 
     def test_publication_failure_preserves_previous_kernels_and_archive(self):
         for writer in ("cpio", "gzip", "ln"):
@@ -91,7 +117,6 @@ class ArchiveBuildTests(unittest.TestCase):
         self.stub("mv", 'if [ "${2##*/}" = "${STOP_BEFORE:-}" ]; then exit 73; fi\nexec /bin/mv "$@"')
         self.stub("qemu-system-x86_64", "exit 42")
         self.shared_kernel.write_bytes(b"host kernel")
-        module = self.root / "target/vm-module/nv_rs_edu_test.ko"
         image = self.root / "kernel"
 
         def boot():
@@ -106,10 +131,12 @@ class ArchiveBuildTests(unittest.TestCase):
         for stop_before, retry in (("edu-initramfs.cpio.gz", False), ("initramfs.cpio.gz", True)):
             with self.subTest(stop_before=stop_before):
                 image.write_bytes(b"kernel A")
-                module.write_bytes(b"module A")
+                self.module.write_bytes(b"module A")
+                self.verify_fixture()
                 self.assertEqual(self.build(KERNEL_UNAME="release-A").returncode, 0)
                 image.write_bytes(b"kernel B")
-                module.write_bytes(b"module B")
+                self.module.write_bytes(b"module B")
+                self.verify_fixture()
                 self.assertEqual(self.build(KERNEL_UNAME="release-B", STOP_BEFORE=stop_before).returncode, 73)
                 self.assertEqual(gzip.decompress(self.output.read_bytes()), b"module A")
                 report = boot()

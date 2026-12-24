@@ -18,3 +18,4 @@
 - [ ] `python3 tests/kernel-module-gate/test_gate_cases.py` + `test_kernel_archive.py`
 - [ ] QEMU EDU non-IOMMU & `--iommu` guest tests (required for kernel C/adapter/DMA/lifecycle changes)
 - [ ] No artificial NVIDIA software locks reintroduced; MIT clean-room only
+- [ ] All commits are signed off (`git commit -s`, recommended; see CONTRIBUTING.md)

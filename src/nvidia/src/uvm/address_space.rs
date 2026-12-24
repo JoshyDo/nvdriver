@@ -18,10 +18,10 @@
 //! the original's handler records the root and touches no register: no instance block is
 //! written and no TLB invalidate is issued (see `analysis/closed-driver-580/uvm.md`).
 //!
-//! Refused here: a GPU with MIG in use, a VA space whose parent is not a device (the
-//! original dereferences a null `Device` there), and channels of the session's own client
-//! bound to the space (the disable/enable control around the commit; needs kernel
-//! channel objects, and never happens for a user's space).
+//! Refused here: a GPU with MIG in use, and channels of the session's own client bound to
+//! the space (the disable/enable control around the commit; needs kernel channel objects,
+//! and never happens for a user's space). A VA space whose parent is not a device gets
+//! `NV_ERR_INVALID_OBJECT`, as from 620.73.04 on (580 and 615 dereference a null `Device`).
 use super::device::{Device, Devices};
 use super::gpu_ops::{AllocParams, Interface, RmApi, Unavailable};
 use super::objects::{LockSet, Locks, Objects, ResourceKind};
@@ -192,11 +192,9 @@ pub fn dup_address_space(
     if reference.kind != ResourceKind::VaSpace {
         return Ok(Err(status::INVALID_OBJECT));
     }
+    // 620.73.04 nvGpuOpsDupAddressSpace; 580 and 615 dereference a null Device here.
     let Some(instance) = reference.parent_device_instance else {
-        return Err(Unavailable(
-            "VA space whose parent is not a device: nvGpuOpsDupAddressSpace dereferences \
-             a null Device there",
-        ));
+        return Ok(Err(status::INVALID_OBJECT));
     };
     if instance != device.device_instance {
         return Ok(Err(status::OTHER_DEVICE_FOUND));
@@ -530,4 +528,147 @@ fn unset_locked(
         toggle_channels(objects, device, space)?;
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::device::{Device, Devices, FbInfo};
+    use super::super::gpu_ops::{
+        AllocParams, DeviceClasses, GpuInfo, RmApi, Session, Unavailable, GPU_INFO_SIZE,
+    };
+    use super::super::objects::{GpuProps, Objects, ResourceKind, ResourceRef, VaSpaceView};
+    use super::*;
+
+    struct NoApi;
+
+    impl RmApi for NoApi {
+        fn alloc(
+            &mut self,
+            _client: u32,
+            _parent: u32,
+            _object: &mut u32,
+            _class: u32,
+            _params: AllocParams<'_>,
+        ) -> Result<NvStatus, Unavailable> {
+            unreachable!("no RM allocation in this path")
+        }
+
+        fn control(
+            &mut self,
+            _client: u32,
+            _object: u32,
+            _command: u32,
+            _params: &mut [u8],
+        ) -> Result<NvStatus, Unavailable> {
+            unreachable!("no RM control in this path")
+        }
+
+        fn class_list(
+            &mut self,
+            _client: u32,
+            _device: u32,
+            _count: &mut u32,
+            _classes: Option<&mut [u32]>,
+        ) -> Result<NvStatus, Unavailable> {
+            unreachable!("no RM class list in this path")
+        }
+
+        fn free(&mut self, _client: u32, _object: u32) -> Result<NvStatus, Unavailable> {
+            unreachable!("no RM free in this path")
+        }
+
+        fn share(
+            &mut self,
+            _client: u32,
+            _object: u32,
+            _policy: &[u8; 12],
+        ) -> Result<NvStatus, Unavailable> {
+            unreachable!("no RM share in this path")
+        }
+    }
+
+    struct ParentIsClient;
+
+    impl Objects for ParentIsClient {
+        fn gpu_of_device(
+            &mut self,
+            _client: u32,
+            _device: u32,
+        ) -> Result<Result<GpuProps, NvStatus>, Unavailable> {
+            unreachable!("resource_ref alone is consulted")
+        }
+
+        fn resource_ref(
+            &mut self,
+            _client: u32,
+            _object: u32,
+        ) -> Result<Result<ResourceRef, NvStatus>, Unavailable> {
+            Ok(Ok(ResourceRef {
+                kind: ResourceKind::VaSpace,
+                parent: 0xc1d0_0001,
+                parent_kind: ResourceKind::Client,
+                parent_device_instance: None,
+            }))
+        }
+
+        fn va_space(
+            &mut self,
+            _client: u32,
+            _device: u32,
+            _va_space: u32,
+        ) -> Result<Result<VaSpaceView, NvStatus>, Unavailable> {
+            unreachable!("resource_ref alone is consulted")
+        }
+
+        fn channels_of_va_space(
+            &mut self,
+            _client: u32,
+            _device: u32,
+            _va_space: u32,
+            _out: &mut [(u32, u32)],
+        ) -> Result<Result<usize, NvStatus>, Unavailable> {
+            unreachable!("resource_ref alone is consulted")
+        }
+    }
+
+    #[test]
+    fn dup_address_space_refuses_a_parent_that_is_not_a_device() {
+        let device = Device {
+            at: (0, 0),
+            session: Session {
+                handle: 0xc1d0_0001,
+            },
+            handle: 0xde00_0001,
+            subhandle: 0xde00_0002,
+            device_instance: 0,
+            subdevice_instance: 0,
+            gpu_id: 0x0007_0001,
+            classes: DeviceClasses::default(),
+            is_tcc_mode: false,
+            is_wddm_mode: false,
+            is_mig_device: false,
+            fb: FbInfo::default(),
+            info: GpuInfo([0; GPU_INFO_SIZE]),
+            paging_channel_mutex: false,
+        };
+        let mut out = AddressSpaceInfo([0xa5; ADDRESS_SPACE_INFO_SIZE]);
+        let mut scratch = Scratch::new();
+        assert_eq!(
+            dup_address_space(
+                &mut NoApi,
+                &mut ParentIsClient,
+                &Devices::new(),
+                &device,
+                0xc1d0_0004,
+                0xbeef_0001,
+                &mut out,
+                &mut scratch,
+            ),
+            Ok(Err(status::INVALID_OBJECT))
+        );
+        assert_eq!(
+            out.0, [0; ADDRESS_SPACE_INFO_SIZE],
+            "output cleared on refusal"
+        );
+    }
 }

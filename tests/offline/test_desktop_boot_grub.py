@@ -22,6 +22,13 @@ udevadm() { :; }
 systemctl() { :; }
 update-grub() { :; }
 grub-set-default() { :; }
+# the built bridge is of the 580 form (its MODULE_VERSION); every other query goes to the real modinfo
+modinfo() {
+    case "$*" in
+        *'-F version '*nvidia_rs_modeset_bridge.ko) echo 580.178.04 ;;
+        *) command modinfo "$@" ;;
+    esac
+}
 findmnt() {
     case "$*" in
         '-no UUID /') echo root-uuid ;;

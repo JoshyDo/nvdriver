@@ -94,6 +94,19 @@ class FakeCuda:
         return 0
 
 
+class NoopDtoHCuda(FakeCuda):
+    def __init__(self, noop_calls, corrupt_d2h=False):
+        super().__init__(corrupt_d2h=corrupt_d2h)
+        self.noop_dtoh_calls = set(noop_calls)
+        self.dtoh_calls = 0
+
+    def cuMemcpyDtoH_v2(self, dst_addr, src, nbytes):
+        self.dtoh_calls += 1
+        if self.dtoh_calls in self.noop_dtoh_calls:
+            return 0
+        return super().cuMemcpyDtoH_v2(dst_addr, src, nbytes)
+
+
 class FakePinnedCuda(FakeCuda):
     def __init__(self, corrupt_d2h=False, host_alloc_rc=0):
         super().__init__(corrupt_d2h=corrupt_d2h)
@@ -532,6 +545,45 @@ class GateTests(unittest.TestCase):
             self.assertIs(summary["passed"], False)
             self.assertGreaterEqual(summary["bit_flips_detected"], 1)
             self.assertEqual(summary["first_mismatch"]["chunk"], 1)
+
+    def test_main_sweep_detects_noop_dtoh_on_second_fixed_chunk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cu = NoopDtoHCuda({2})
+            summary = gate.run_gate(
+                cu,
+                self._args(tmp, size_mib=2, chunk_mib=1, passes=1, patterns="zero", d2d_iters=1),
+            )
+        self.assertIs(summary["passed"], False)
+        self.assertGreaterEqual(summary["bit_flips_detected"], 1)
+        self.assertEqual(summary["first_mismatch"]["chunk"], 1)
+        self.assertEqual(summary["first_mismatch"]["pattern"], "zero")
+
+    def test_post_d2d_detects_noop_dtoh_readback(self):
+        for noop_call, expected_chunk in ((3, 1), (4, 0)):
+            with tempfile.TemporaryDirectory() as tmp:
+                cu = NoopDtoHCuda({noop_call})
+                summary = gate.run_gate(
+                    cu,
+                    self._args(
+                        tmp,
+                        size_mib=2,
+                        chunk_mib=1,
+                        passes=1,
+                        patterns="zero",
+                        d2d_iters=1,
+                    ),
+                )
+            self.assertIs(summary["passed"], False)
+            self.assertGreaterEqual(summary["bit_flips_detected"], 1)
+            self.assertEqual(summary["first_mismatch"]["chunk"], expected_chunk)
+
+    def test_multi_context_detects_noop_dtoh_on_second_context(self):
+        cu = NoopDtoHCuda({2})
+        with self.assertRaisesRegex(
+            gate.GateError, "multi-context check mismatch on context 1"
+        ):
+            gate._check_multi_context(cu, 0)
+        self.assertEqual(cu.dtoh_calls, 2)
 
     def test_run_gate_detects_corrupt_d2d_on_addr_xor_only(self):
         class CorruptD2DCuda(FakeCuda):

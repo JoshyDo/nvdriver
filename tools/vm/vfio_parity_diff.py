@@ -37,7 +37,8 @@ HWMON_START = "NV_PARITY_HWMON_START"
 HWMON_END = "NV_PARITY_HWMON_END"
 
 # ga10x_cuda_smoke.py output: `NAME: OK ...`, `GA10X_CUDA_SMOKE_PASS`, `GA10X_CUDA_SMOKE_FAIL: <why>`.
-SMOKE_LINE_RE = re.compile(r"^(?:([A-Z][A-Z0-9_]*):\s+(OK)\b|(GA10X_CUDA_SMOKE_PASS)$|(GA10X_CUDA_SMOKE_FAIL)\b:?)\s*(.*)$")
+# Custom workloads can also report `NAME: FAIL ...`.
+SMOKE_LINE_RE = re.compile(r"^(?:([A-Z][A-Z0-9_]*):\s+(OK|FAIL)\b|(GA10X_CUDA_SMOKE_PASS)$|(GA10X_CUDA_SMOKE_FAIL)\b:?)\s*(.*)$")
 BASELINE_STOCK_VERSION = "580.178.04"  # the only stock driver this parity baseline is defined against
 GSP_UP_RE = re.compile(r"ga10x:\s*GSP-RM up:.*?result\s+([0-9a-fA-F]+)\s+")
 DEVICE_LINE_RE = re.compile(r"^DEVICE:\s+(.+)$")  # name, compute capability, VRAM: must be the same device
@@ -174,33 +175,29 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
     suite_jsons = rvg.parse_suite_summaries(log_text)
     suite_json = suite_jsons[-1] if suite_jsons else None
     checks: dict[str, dict[str, str]] = {}
+    occurrences: dict[str, int] = {}
     for raw_line in log_text.splitlines():
         s = raw_line.strip()
         m = PARITY_LINE_RE.match(s)
         sm = None if m else SMOKE_LINE_RE.match(s)
         if sm:
             name = sm.group(1) or sm.group(3) or sm.group(4)
-            status, detail = ("FAIL" if sm.group(4) else "PASS"), sm.group(5).strip()
+            status = "FAIL" if sm.group(2) == "FAIL" or sm.group(4) else "PASS"
+            detail = sm.group(5).strip()
             m = None
         unparsed = not (m or sm) and re.match(r"FAIL\b", s) is not None  # a FAIL line of any other shape is still a failure
         dm = DEVICE_LINE_RE.match(s)
         if dm and not (m or sm):
-            m, sm = None, None
-            checks["DEVICE" if "DEVICE" not in checks else f"DEVICE#{sum(k.startswith('DEVICE') for k in checks) + 1}"] = {
-                "status": "INFO", "detail": dm.group(1).strip()}
-            continue
-        if m or sm or unparsed:
+            name, status, detail = "DEVICE", "INFO", dm.group(1).strip()
+        if m or sm or unparsed or dm:
             # Every occurrence is its own instance (per-GPU repeats of one check name must not
             # overwrite each other): name, name#2, name#3 ... in log order.
             if m:
                 name, status, detail = m.group(2), m.group(1), (m.group(3) or "").strip()
             elif unparsed:
                 name, status, detail = "FAIL_UNPARSED", "FAIL", s
-            key = name
-            n = 1
-            while key in checks:
-                n += 1
-                key = f"{name}#{n}"
+            n = occurrences[name] = occurrences.get(name, 0) + 1
+            key = name if n == 1 else f"{name}#{n}"
             checks[key] = {"status": status, "detail": detail}
     gsp_match = GSP_UP_RE.search(log_text)
     gsp_init_ms = int(gsp_match.group(1), 16) if gsp_match else None
@@ -226,27 +223,43 @@ def _as_dict(v: Any) -> dict[str, Any]:
     return v if isinstance(v, dict) else {}
 
 
-def _parse_num_unit(val: Any) -> float | None:
+# The unit belongs to the value: keeping the digits alone made "512 MiB" and "512 GiB" one reading, and let
+# a watts or celsius figure land in a field whose name promises MiB. A bare number is already in that unit
+# (nvidia-smi has printed `8188` for `8188 MiB`), another accepted spelling of the same quantity is
+# converted onto it, and any other unit yields None - the same "missing telemetry" answer "N/A" gets, never
+# a guessed scale.
+_UNIT_FAMILIES: dict[str, dict[str, float]] = {
+    "mib": {"kib": 1 / 1024, "mib": 1.0, "gib": 1024.0, "tib": 1024.0 ** 2},
+    "w": {"mw": 0.001, "w": 1.0, "kw": 1000.0},
+}
+
+
+def _parse_num_unit(val: Any, family: str = "mib") -> float | None:
+    """The number of a "<number>[ unit]" reading, in `family`'s canonical unit; None when the value does not
+    parse or carries a unit the family does not know."""
     if not isinstance(val, str):
         return None
-    m = re.match(r"^\s*(-?\d+(?:\.\d+)?)\s*(?:MiB|GiB|W|C|MHz|%)?\s*$", val)
-    return float(m.group(1)) if m else None
+    m = re.match(r"^\s*(-?\d+(?:\.\d+)?)\s*([A-Za-z]*)\s*$", val)
+    if not m:
+        return None
+    scale = 1.0 if not m.group(2) else _UNIT_FAMILIES[family].get(m.group(2).lower())
+    return round(float(m.group(1)) * scale, 6) if scale is not None else None
 
 
 POWER_KEYS = ("power_draw", "average_power_draw", "instant_power_draw")
 
 def _power_fields(pwr: dict[str, Any]) -> dict[str, float]:
-    """Every numeric power reading by its field name (a delta is taken from one field both arms report)."""
-    return {k: v for k in POWER_KEYS if (v := _parse_num_unit(pwr.get(k))) is not None}
+    """Every power reading in watts by its field name (a delta is taken from one field both arms report)."""
+    return {k: v for k in POWER_KEYS if (v := _parse_num_unit(pwr.get(k), "w")) is not None}
 
 def _power_diff(a: dict[str, float], b: dict[str, float]) -> float | None:
     """Delta of the first field both arms report; None when they share none (never average minus instantaneous)."""
     return next((round(b[k] - a[k], 2) for k in POWER_KEYS if k in a and k in b), None)
 
 def _power_w(pwr: dict[str, Any]) -> float | None:
-    """First numeric power reading; a key that says N/A falls through to the next (older drivers print only `power_draw`)."""
+    """First power reading in watts; a key that says N/A falls through to the next (older drivers print only `power_draw`)."""
     for key in POWER_KEYS:
-        v = _parse_num_unit(pwr.get(key))
+        v = _parse_num_unit(pwr.get(key), "w")
         if v is not None:
             return v
     return None
@@ -358,7 +371,11 @@ def diff_nested(
 
     if isinstance(stock, dict) and isinstance(rust, dict):
         for k in sorted(set(stock.keys()) | set(rust.keys())):
-            path = f"{prefix}.{k}" if prefix else k
+            # A literal suite key like "verified.elapsed_ms" is not a nested timing field.
+            if leaf_only and "." in k:
+                path = f"{prefix}[{json.dumps(k)}]"
+            else:
+                path = f"{prefix}.{k}" if prefix else k
             if k not in stock:
                 strict.append({"field": path, "stock": None, "rust": rust[k]})  # presence is never volatile
             elif k not in rust:
@@ -472,6 +489,12 @@ def resolve_default_workload_cmd() -> str:
 
 REQUIRED_CONFIG = ("cmd", "kernel_sha256", "ignored_inputs", "host_firmware", "guest_devices")
 
+# The CLI options run_vfio_guest.py records for every arm whatever their value, so an absent name is a report
+# from an older runner rather than an option nobody used: REQUIRED_CONFIG cannot carry them (its empty-is-unknown
+# rule would refuse a legitimate `--modparams ""`), and the equality loop below only sees keys at least one arm
+# wrote, so a name missing from both reports would read as agreement.
+OPTION_CONFIG = ("modparams", "acpi_pr3", "with_companions", "pass_audio", "rombar_off", "home_mount", "extra_blk")
+
 
 def _has_unknown(v: Any) -> bool:
     """True when `v` is None or a dict or list holding a None anywhere below."""
@@ -497,8 +520,17 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
     s_bdfs, r_bdfs = (r.get("bdfs") for r in (stock_report, rust_report))
     if not s_bdfs or s_bdfs != r_bdfs:
         out.append({"field": "bdfs", "stock": s_bdfs, "rust": r_bdfs})
-    for k in sorted(set(s_cfg) | set(r_cfg)):
-        if s_cfg.get(k) != r_cfg.get(k):
+    # A report written before --acpi-rom existed carries neither key, and every runner since has written
+    # both, so an absent pair says exactly what the recorded false/null says. Comparing the raw dicts would
+    # turn that into a config.acpi_rom mismatch between an old arm and a new one - the same experiment,
+    # refused by the diff while the per-arm check below accepts it. Only these two keys read as their
+    # default: a value that is actually in a report is compared as it stands.
+    def _comparable(cfg: dict) -> dict:
+        return {"acpi_rom": False, "acpi_rom_sha256": None, **cfg}
+
+    s_cmp, r_cmp = _comparable(s_cfg), _comparable(r_cfg)
+    for k in sorted(set(s_cmp) | set(r_cmp)):
+        if s_cmp.get(k) != r_cmp.get(k):
             out.append({"field": f"config.{k}", "stock": s_cfg.get(k), "rust": r_cfg.get(k)})
     for arm, rep, cfg in (("stock", stock_report, s_cfg), ("rust", rust_report, r_cfg)):
         for where, holder in (("report", rep), ("config", cfg)):
@@ -508,6 +540,11 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
             v = cfg.get(k)
             if v in (None, "", {}, []) or _has_unknown(v):
                 out.append({"field": f"config.{k}.{arm}", "problem": "missing or unknown in the recorded configuration"})
+            elif k == "kernel_sha256" and not (isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v)):  # a digest, not a name
+                out.append({"field": f"config.kernel_sha256.{arm}", "problem": "not a sha256 hex digest"})
+        for k in OPTION_CONFIG:  # "neither arm said" is not "the two arms agreed", and a missing home_mount would
+            if k not in cfg:     # also hide an unhashed host input from the --home-mount/--extra-blk refusal below
+                out.append({"field": f"config.{k}.{arm}", "problem": "the report does not record this option"})
         if not isinstance(cfg.get("cmd"), str) and cfg.get("cmd") is not None:  # the runner writes the command as one string
             out.append({"field": f"config.cmd.{arm}", "problem": "not a string (the runner never writes this)"})
         rom, rom_hash = cfg.get("romfile"), cfg.get("romfile_sha256")
@@ -517,6 +554,24 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
             out.append({"field": f"config.romfile_sha256.{arm}", "problem": "a ROM file was used but its hash is unknown"})
         elif not rom and rom_hash is not None:
             out.append({"field": f"config.romfile_sha256.{arm}", "problem": "a hash is recorded although no ROM file was used"})
+        # --acpi-rom is recorded the same way and means the same thing: served implies a known digest, and a
+        # digest implies something was served. Unlike --romfile the field did not always exist, so a report
+        # carrying neither half of the pair stays comparable - a half-recorded pair is the doubt worth refusing.
+        # The exception is keyed on the keys being absent, not on their value: a report that writes
+        # "acpi_rom": null has said nothing, which is the very thing this check exists to catch.
+        acpi, acpi_hash = cfg.get("acpi_rom"), cfg.get("acpi_rom_sha256")
+        if "acpi_rom" not in cfg and "acpi_rom_sha256" not in cfg:
+            pass  # an older runner: no ACPI ROM was served, and the option it would have come from did not exist
+        elif ("acpi_rom" in cfg) != ("acpi_rom_sha256" in cfg):
+            # outside the legacy both-absent case both halves must be present: an image flag written without
+            # its digest (or a digest without the flag) is exactly the doubt this pair check exists to catch
+            out.append({"field": f"config.acpi_rom.{arm}", "problem": "only one half of the acpi_rom/acpi_rom_sha256 pair is recorded"})
+        elif type(acpi) is not bool:
+            out.append({"field": f"config.acpi_rom.{arm}", "problem": "the report does not say whether an ACPI ROM was served"})
+        elif acpi and not (isinstance(acpi_hash, str) and re.fullmatch(r"[0-9a-f]{64}", acpi_hash)):
+            out.append({"field": f"config.acpi_rom_sha256.{arm}", "problem": "an ACPI ROM was served but its hash is unknown"})
+        elif not acpi and acpi_hash is not None:
+            out.append({"field": f"config.acpi_rom_sha256.{arm}", "problem": "a hash is recorded although no ACPI ROM was served"})
         if not isinstance(cfg.get("host_userspace"), dict) or not cfg.get("host_userspace") or _has_unknown(cfg.get("host_userspace")):
             out.append({"field": f"config.host_userspace.{arm}", "problem": "missing, or a host userspace file could not be hashed"})
         tree = cfg.get("tree")
@@ -526,6 +581,24 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
             out.append({"field": f"config.host_inputs.{arm}", "problem": (
                 "--home-mount/--extra-blk contents are not hashed, so such reports are refused; only the two arms of one "
                 "parity invocation (which passes neither option) are accepted")})
+    # Verify the Rust report's staged rust_module.sha256 is present and matches
+    # config.ignored_inputs["kernel-open/nvidia_rs.ko"].
+    rust_mod = rust_report.get("rust_module")
+    r_ignored = r_cfg.get("ignored_inputs")
+    staged_sha = rust_mod.get("sha256") if isinstance(rust_mod, dict) else None
+    live_sha = r_ignored.get("kernel-open/nvidia_rs.ko") if isinstance(r_ignored, dict) else None
+    if (
+        not isinstance(staged_sha, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", staged_sha)
+        or not isinstance(live_sha, str)
+        or staged_sha != live_sha
+    ):
+        out.append({
+            "field": "rust_module.sha256",
+            "rust_module": staged_sha,
+            "ignored_inputs": live_sha,
+            "problem": "staged rust_module.sha256 missing or does not match config.ignored_inputs['kernel-open/nvidia_rs.ko']",
+        })
     return out
 
 
@@ -615,9 +688,10 @@ def compare_artifacts(
             if len(ids) != want or not want:  # one SMI GPU per selected card, in every arm
                 smi_strict.append({"field": f"smi.coverage.{arm}", "problem": f"{len(ids)} GPU(s) in nvidia-smi for {want} selected card(s)"})
         for arm, smi in (("stock", stock_smi), ("rust", rust_smi)):
-            dv = smi.get("driver_version")  # "missing in both", or "N/A" in both, must not read as "equal"
-            if not isinstance(dv, str) or not re.fullmatch(r"\d+(?:\.\d+)+", dv.strip()):
-                smi_strict.append({"field": f"smi.driver_version.{arm}", "problem": f"nvidia-smi reported no driver version number ({dv!r})"})
+            for field, label in (("driver_version", "driver"), ("cuda_version", "CUDA")):
+                version = smi.get(field)  # missing or N/A in both arms must not read as equal
+                if not isinstance(version, str) or not re.fullmatch(r"\d+(?:\.\d+)+", version.strip()):
+                    smi_strict.append({"field": f"smi.{field}.{arm}", "problem": f"nvidia-smi reported no {label} version number ({version!r})"})
         if ids_ok:
             # The ids are guest PCI addresses; config.guest_devices (compared in config_problems) says both arms gave
             # the same slot to the same card, so GPUs are matched by id, not by their order in the XML.
@@ -1097,7 +1171,7 @@ def _main(argv: list[str] | None, flag: Any) -> int:
             ap.error(f"--stock-kmods-dir not a directory: {args.stock_kmods_dir}")
         if args.cmd is None and len(bdfs) > 1:
             ap.error("the default workload exercises only the first GPU; pass --cmd for several --bdf")
-        why = _rvg().root_refusal()
+        why = _rvg().root_refusal("tools/vm/vfio_parity_diff.py", "--compare-only")
         if why:
             ap.error(why)
         workload_cmd = resolve_default_workload_cmd() if args.cmd is None else args.cmd

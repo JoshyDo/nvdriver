@@ -123,6 +123,36 @@ pub const GM10X_FAMILY: Family = Family {
     attribute: Attribute::Maxwell1,
 };
 
+/// GP106 (Pascal GP10x, 2 GPCs x 5 TPCs, 2 PPCs/GPC, 3 TPCs/PPC max).
+pub const GP106: Chip = Chip {
+    id_14: 2,
+    id_17: 5,
+    id_1c: 2,
+    id_1e: 3,
+    id_25: 2,
+    id_2f: 0,
+};
+
+/// GP106 (Pascal GP10x: bundle CB `0x3000`, pagepool `0x20000`, attribute CB `0x207c00`).
+pub const GP106_FAMILY: Family = Family {
+    chip: GP106,
+    buffers: Buffers {
+        grinfo_c: 0xba8,
+        grinfo_14: 0x4b0,
+        grinfo_18: 0xc00,
+        grinfo_1c: 0x800,
+        grinfo_20: 0xba8,
+        grinfo_28: 0x320,
+        grinfo_2c: 0,
+        grinfo_40: 0x200,
+    },
+    grinfo_34: 0x30,
+    gr_15c0: true,
+    gr_15c1: false,
+    kgr_1a8: false,
+    attribute: Attribute::Volta,
+};
+
 /// GV100 (chip HAL 0x23).
 pub const GV100_FAMILY: Family = Family {
     chip: fecs::GV100,

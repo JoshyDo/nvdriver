@@ -35,6 +35,7 @@ fn rtx4090_bus_info_of_the_615_cpu_rm() {
         root: 0x73_7904,
         gpu_ctrl_status: 0x1104_0040,
         root_ctrl_status: 0x3104_0040,
+        irq: 37,
     };
     patch_bus_info_list(&mut b, 4, entries.len(), None, || {
         asked += 1;
@@ -67,6 +68,7 @@ fn indices_left_to_gsp_rm_and_config_space_not_read_without_need() {
         root: 8,
         gpu_ctrl_status: 9,
         root_ctrl_status: 10,
+        irq: 37,
     });
     assert_eq!((data(&b, 0), data(&b, 1), data(&b, 2)), (7, 8, 7));
     // a count past the buffer stops at its end
@@ -122,6 +124,7 @@ fn bus_info_link_ctrl_status_uses_gpu_and_root_config_regs() {
         root: 0x0073_7904,
         gpu_ctrl_status: 0x1104_0040, // Gen4 x16 (bits 19:16=4, 25:20=16)
         root_ctrl_status: 0x3104_0040, // Root port Gen4 x16
+        irq: 37,
     };
     patch_bus_info_list(&mut b, 4, entries.len(), None, || {
         reads += 1;
@@ -134,4 +137,15 @@ fn bus_info_link_ctrl_status_uses_gpu_and_root_config_regs() {
     assert_eq!(data(&b, 3), regs.root_ctrl_status);
     assert_eq!(data(&b, 4), regs.gpu_ctrl_status);
     assert_eq!(data(&b, 5), 0x0033_3000);
+}
+
+#[test]
+fn interrupt_line_is_the_hosts_not_gsp_rms() {
+    // Quadro RTX 6000 (TU102): stock 580.178.04 answers the number of /proc/interrupts [O], GSP-RM answers 0 [R]
+    let mut b = list(&[(BUS_INFO_INDEX_INTLINE, 0), (0x00, 3)]);
+    patch_bus_info_list(&mut b, 4, 2, None, || LinkCaps {
+        irq: 37,
+        ..LinkCaps::default()
+    });
+    assert_eq!((data(&b, 0), data(&b, 1)), (37, 3));
 }

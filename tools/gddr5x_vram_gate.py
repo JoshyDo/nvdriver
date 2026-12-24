@@ -381,6 +381,7 @@ def _check_multi_context(cu, device: int) -> None:
     tx = bytearray(size)
     rx = bytearray(size)
     fill_pattern(tx, "addr_xor", 0, 0)
+    poison_byte = int(tx[0]) ^ 0xFF
     tx_view = (ctypes.c_ubyte * size).from_buffer(tx)
     rx_view = (ctypes.c_ubyte * size).from_buffer(rx)
     tx_addr = ctypes.addressof(tx_view)
@@ -396,6 +397,7 @@ def _check_multi_context(cu, device: int) -> None:
             _check_rc(cu.cuMemAlloc_v2(ctypes.byref(ptr), size), "cuMemAlloc_v2")
             ptr_value = int(ptr.value)
             _check_rc(cu.cuMemcpyHtoD_v2(ptr_value, tx_addr, size), "cuMemcpyHtoD_v2")
+            _poison_buffer(rx, poison_byte)
             _check_rc(cu.cuMemcpyDtoH_v2(rx_addr, ptr_value, size), "cuMemcpyDtoH_v2")
             _check_rc(cu.cuCtxSynchronize(), "cuCtxSynchronize")
             if not _buffers_equal(memoryview(rx), memoryview(tx)):
@@ -442,6 +444,34 @@ def _d2d_poison_pattern(pattern: str) -> str:
         "aa55": "55aa",
         "55aa": "aa55",
     }.get(pattern, "ones")
+
+
+def _poison_byte_for_pattern(pattern: str) -> int:
+    return {
+        "zero": 0xA5,
+        "ones": 0x5A,
+        "aa55": 0x33,
+        "55aa": 0xCC,
+    }.get(pattern, 0xA5)
+
+
+def _poison_buffer(buf, fill_byte: int) -> None:
+    view = memoryview(buf)
+    if view.format != "B":
+        view = view.cast("B")
+    n = len(view)
+    if n == 0:
+        return
+    fill_byte &= 0xFF
+    try:
+        anchor = ctypes.c_char.from_buffer(view)
+    except (TypeError, BufferError):
+        block = bytes([fill_byte]) * min(n, 1 << 20)
+        for start in range(0, n, len(block)):
+            part = block if start + len(block) <= n else block[: n - start]
+            view[start : start + len(part)] = part
+        return
+    ctypes.memset(ctypes.addressof(anchor), fill_byte, n)
 
 
 def run_gate(cu, args) -> dict:
@@ -552,6 +582,7 @@ def run_gate(cu, args) -> dict:
                                 pass_index,
                             )
                         addr_xor_state = (chunk_index, pass_index)
+                    _poison_buffer(rx_buf, _poison_byte_for_pattern(pattern))
                     started = time.perf_counter()
                     _check_rc(cu.cuMemcpyDtoH_v2(rx_addr, ptr, chunk_bytes), "cuMemcpyDtoH_v2")
                     _check_rc(cu.cuCtxSynchronize(), "cuCtxSynchronize")
@@ -608,6 +639,7 @@ def run_gate(cu, args) -> dict:
                                         pass_index,
                                     )
                                 addr_xor_state = (src_idx, pass_index)
+                            _poison_buffer(rx_buf, _poison_byte_for_pattern(pattern))
                             started = time.perf_counter()
                             _check_rc(
                                 cu.cuMemcpyDtoH_v2(rx_addr, ptrs[dst_idx], chunk_bytes),
@@ -640,6 +672,7 @@ def run_gate(cu, args) -> dict:
                                         pass_index,
                                     )
                                 addr_xor_state = (src_idx, pass_index)
+                            _poison_buffer(rx_buf, _poison_byte_for_pattern(pattern))
                             started = time.perf_counter()
                             _check_rc(
                                 cu.cuMemcpyDtoH_v2(rx_addr, ptrs[src_idx], chunk_bytes),

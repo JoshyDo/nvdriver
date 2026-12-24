@@ -160,6 +160,21 @@ drop_stale_lib_dir_links "$FS"
 cp "$BUSYBOX_BIN" "$FS/bin/busybox"
 stage_elf_deps "$BUSYBOX_BIN" "$FS"
 cp "$ROOT/target/vm-module/nv_rs_edu_test.ko" "$FS/test.ko"
+# Check the staged bytes. A separate module build may replace the source after verification.
+python3 - "$FS/test.ko" "$ROOT/reports/vm-rust-object-validation.json" <<'PYTHON'
+import hashlib, json, sys
+from pathlib import Path
+
+module, report = map(Path, sys.argv[1:])
+try:
+    verdict = json.loads(report.read_text())
+except (OSError, ValueError) as exc:
+    sys.exit(f"error: cannot read guest verification report: {exc}")
+if not isinstance(verdict, dict) or verdict.get("passed") is not True:
+    sys.exit("error: guest module did not pass verification")
+if verdict.get("module_sha256") != hashlib.sha256(module.read_bytes()).hexdigest():
+    sys.exit("error: staged guest module differs from the verified build")
+PYTHON
 cp "$ROOT/target/vm-module/rmapi_user_test" "$FS/rmapi_test"
 stage_elf_deps "$FS/rmapi_test" "$FS"
 

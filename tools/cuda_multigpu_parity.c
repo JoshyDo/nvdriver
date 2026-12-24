@@ -397,19 +397,13 @@ int main(void) {
     uint64_t expected_allreduce_digest = fnv1a_64(h_expected_sum, BYTES);
 
     /* Bidirectional ring P2P setup: i -> (i+1)%N and (i+1)%N -> i. */
-    int can_fwd[MAX_GPUS], can_bwd[MAX_GPUS];
-    CUresult rc_can_fwd[MAX_GPUS], rc_can_bwd[MAX_GPUS];
-    CUresult rc_en_fwd[MAX_GPUS], rc_en_bwd[MAX_GPUS];
-    int peer_enabled[MAX_GPUS][MAX_GPUS];
-    memset(can_fwd, -1, sizeof(can_fwd));
-    memset(can_bwd, -1, sizeof(can_bwd));
-    memset(peer_enabled, 0, sizeof(peer_enabled));
-    for (int g = 0; g < MAX_GPUS; g++) {
-        rc_can_fwd[g] = -1;
-        rc_can_bwd[g] = -1;
-        rc_en_fwd[g] = -1;
-        rc_en_bwd[g] = -1;
-    }
+    struct peer_setup {
+        int can;
+        CUresult query, ctx, enable;
+    } peer_setup[MAX_GPUS][MAX_GPUS];
+    for (int src = 0; src < ngpus; src++)
+        for (int dst = 0; dst < ngpus; dst++)
+            peer_setup[src][dst] = (struct peer_setup){-1, -1, -1, -1};
 
     /* A skipped call has rc -1. Keep the allocation status separate from the
      * copy: the first allocation after enabling peer access can itself fail. */
@@ -455,30 +449,21 @@ int main(void) {
         all_peer_enabled = 1;
         for (int g = 0; g < ngpus; g++) {
             int next = (g + 1) % ngpus;
-            rc_can_fwd[g] = p_cuDeviceCanAccessPeer(&can_fwd[g], devs[g], devs[next]);
-            rc_can_bwd[g] = p_cuDeviceCanAccessPeer(&can_bwd[g], devs[next], devs[g]);
-
-            if (rc_can_fwd[g] == 0 && can_fwd[g]) {
-                if (!peer_enabled[g][next]) {
-                    p_cuCtxSetCurrent(ctxs[g]);
-                    rc_en_fwd[g] = p_cuCtxEnablePeerAccess(ctxs[next], 0);
-                    if (rc_en_fwd[g] == 0) peer_enabled[g][next] = 1;
-                } else {
-                    rc_en_fwd[g] = 0;
+            /* In a two-device ring the second edge repeats the first in reverse.
+             * Keep both original results, including failures. */
+            if (ngpus == 2 && g == 1) break;
+            struct peer_setup *fwd = &peer_setup[g][next], *bwd = &peer_setup[next][g];
+            fwd->query = p_cuDeviceCanAccessPeer(&fwd->can, devs[g], devs[next]);
+            bwd->query = p_cuDeviceCanAccessPeer(&bwd->can, devs[next], devs[g]);
+            for (int back = 0; back < 2; back++) {
+                int src = back ? next : g;
+                int dst = back ? g : next;
+                struct peer_setup *p = &peer_setup[src][dst];
+                if (p->query == 0 && p->can == 1) {
+                    p->ctx = p_cuCtxSetCurrent(ctxs[src]);
+                    if (p->ctx == 0) p->enable = p_cuCtxEnablePeerAccess(ctxs[dst], 0);
                 }
-            }
-            if (rc_can_bwd[g] == 0 && can_bwd[g]) {
-                if (!peer_enabled[next][g]) {
-                    p_cuCtxSetCurrent(ctxs[next]);
-                    rc_en_bwd[g] = p_cuCtxEnablePeerAccess(ctxs[g], 0);
-                    if (rc_en_bwd[g] == 0) peer_enabled[next][g] = 1;
-                } else {
-                    rc_en_bwd[g] = 0;
-                }
-            }
-            if (rc_can_fwd[g] != 0 || !can_fwd[g] || rc_en_fwd[g] != 0 ||
-                rc_can_bwd[g] != 0 || !can_bwd[g] || rc_en_bwd[g] != 0) {
-                all_peer_enabled = 0;
+                if (p->enable != 0) all_peer_enabled = 0;
             }
         }
 
@@ -688,8 +673,7 @@ int main(void) {
         /* Disable all enabled peer access links cleanly. */
         for (int i = 0; i < ngpus; i++) {
             for (int j = 0; j < ngpus; j++) {
-                if (peer_enabled[i][j]) {
-                    p_cuCtxSetCurrent(ctxs[i]);
+                if (peer_setup[i][j].enable == 0 && p_cuCtxSetCurrent(ctxs[i]) == 0) {
                     p_cuCtxDisablePeerAccess(ctxs[j]);
                 }
             }
@@ -731,14 +715,12 @@ int main(void) {
     for (int g = 0; g < ngpus; g++) {
         int next = (g + 1) % ngpus;
         if (g > 0) printf(",");
-        printf("{\"src\":%d,\"dst\":%d,"
-               "\"rc_can_fwd\":%d,\"can_fwd\":%d,\"rc_en_fwd\":%d,"
-               "\"rc_can_bwd\":%d,\"can_bwd\":%d,\"rc_en_bwd\":%d",
-               g, next,
-               rc_can_fwd[g], can_fwd[g], rc_en_fwd[g],
-               rc_can_bwd[g], can_bwd[g], rc_en_bwd[g]);
+        printf("{\"src\":%d,\"dst\":%d", g, next);
         for (int back = 0; back < 2; back++) {
             const char *dir = back ? "bwd" : "fwd";
+            const struct peer_setup *p = back ? &peer_setup[next][g] : &peer_setup[g][next];
+            printf(",\"rc_can_%s\":%d,\"can_%s\":%d,\"rc_en_ctx_%s\":%d,\"rc_en_%s\":%d",
+                   dir, p->query, dir, p->can, dir, p->ctx, dir, p->enable);
             const struct ring_copy *r = &ring[g][back];
             printf(",\"rc_ctx_%s\":%d,\"rc_alloc_%s\":%d,\"rc_memcpy_%s\":%d,"
                    "\"rc_sync_%s\":%d,\"rc_dtoh_%s\":%d,\"rc_free_%s\":%d,"

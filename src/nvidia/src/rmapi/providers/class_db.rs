@@ -89,9 +89,11 @@ impl Stage {
 
 /// Translates a GV100 class ID to the corresponding Maxwell (`0x110`/`0x120`), Pascal (`0x130`),
 /// Turing (`0x160`), Ampere (`0x170`), Hopper (`0x180`), Ada (`0x190`), Blackwell
-/// (`0x1a0`/`0x1b0`), or Rubin (`0x1c0`) class ID using the shared `chip_arch::primary_classes`
-/// table, or returns `None` when the class does not exist on that architecture (e.g. `0xc361`
-/// Volta doorbell / `0xc369` fault buffer on Maxwell).
+/// (`0x1a0`/`0x1b0`), or Rubin (`0x1c0`) class ID using the shared `chip_arch::primary_classes`,
+/// `chip_arch::ChipProfile::usermode_class` and `gpu::display::MediaEngineProfile` tables, or
+/// returns `None` when the class does not exist on that architecture (e.g. the Kepler/Maxwell/
+/// Pascal doorbell `0xc361`, the Maxwell fault buffer `0xc369`, or NVENC on GA100/Hopper).
+/// Turing's usermode doorbell is `0xc461` and its NVDEC/NVENC classes are `0xc4b0`/`0xc4b7`.
 ///
 /// 3D graphics classes (`0xc397` -> `0xb097`/`0xb197`/`0xc097`/`0xc197`/`0xc597`/`0xc697`/`0xc797`/
 /// `0xc997`/`0xcb97`/`0xcd97`/`0xce97`/`0xcf97`) are attached to GR (`0xd334df00`), not
@@ -99,6 +101,7 @@ impl Stage {
 /// expose 3D render classes for PRIME offload (#172).
 pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
     use crate::gpu::chip_arch::{primary_classes_for_chip, ArchFamily};
+    use crate::gpu::display::MediaEngineProfile;
     if (arch[0] & 0xf) != 0 {
         return Some(class);
     }
@@ -112,8 +115,14 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
         0xc397 => Some(classes.graphics as u32),
         0xc3b5 => Some(classes.copy as u32),
         0xc361 => match family {
-            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => None,
-            _ => Some(class),
+            ArchFamily::Kepler
+            | ArchFamily::Maxwell1
+            | ArchFamily::Maxwell2
+            | ArchFamily::Pascal => None,
+            ArchFamily::Volta => Some(0xc361),
+            ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => Some(0xc461),
+            ArchFamily::Hopper | ArchFamily::Blackwell1 => Some(0xc661),
+            ArchFamily::Blackwell2 | ArchFamily::Rubin => Some(0xc761),
         },
         0xc369 => match family {
             ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => None,
@@ -126,6 +135,24 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
         // Stock 580.178.04 on GM107 lists NVA0B0 (decoder) and NVC0B7 (encoder).
         0xc3b0 if arch[0] == 0x110 && arch[1] == 7 => Some(0xa0b0),
         0xc3b7 if arch[0] == 0x110 && arch[1] == 7 => Some(0xc0b7),
+        // Only map the media classes through the chip profile for families whose channel
+        // allocation path accepts those IDs (Turing and later). On Kepler/Maxwell/Pascal,
+        // keep the previous pass-through IDs: GM204/GP100 advertise 0xb6b0/0xd0b7 or
+        // 0xc1b0/0xc1b7 under the profile, which their allocator does not accept (#1894).
+        0xc3b0 => match family {
+            ArchFamily::Kepler
+            | ArchFamily::Maxwell1
+            | ArchFamily::Maxwell2
+            | ArchFamily::Pascal => Some(class),
+            _ => Some(MediaEngineProfile::for_chip(family, arch[1]).nvdec_class),
+        },
+        0xc3b7 => match family {
+            ArchFamily::Kepler
+            | ArchFamily::Maxwell1
+            | ArchFamily::Maxwell2
+            | ArchFamily::Pascal => Some(class),
+            _ => MediaEngineProfile::for_chip(family, arch[1]).nvenc_class,
+        },
         other => Some(other),
     }
 }
@@ -137,12 +164,16 @@ pub(super) fn stage_records(arch: [u32; 3], stage: Stage) -> impl Iterator<Item 
     } else {
         &DESCRIPTORS
     };
-    // GM107 has a single NVENC; the GV100 list has three.
+    // GM107 has a single NVENC (`0xe97b_6c00`), GP102 has two (`0xe97b_6c00..=1`,
+    // matching stock 580.178.04 `_nv046387rm` / `_nv046358rm`), and GV100 has three.
+    // Drop absent encoder descriptors so GP102 never advertises a phantom NVENC2.
     let gm107 = matches!(arch, [0x110, 7, _]);
+    let gp102 = matches!(arch, [0x130, 2, _]);
     descriptors.iter().copied().filter(move |(class, engine)| {
         *class != u32::MAX
             && *engine != ENGINE_INVALID
             && !(gm107 && matches!(*engine, 0xe97b_6c01 | 0xe97b_6c02))
+            && !(gp102 && *engine == 0xe97b_6c02)
             && !stage.removed(*engine)
     })
 }
@@ -363,6 +394,128 @@ mod tests {
     }
 
     #[test]
+    fn map_class_for_arch_maps_doorbell_and_media_classes_per_chip_profile() {
+        use crate::gpu::chip_arch::profile_for;
+        use crate::gpu::display::MediaEngineProfile;
+        // Discrete chips covering every family, with TU102/TU104/TU106 and the TU116/TU117
+        // split called out explicitly so a Turing regression that only checks TU102 is caught.
+        let cases = [
+            (0x0e, 4),   // GK104 (Kepler)
+            (0x11, 7),   // GM107: stock 580 reports NVA0B0 / NVC0B7 (special case)
+            (0x11, 8),   // GM108
+            (0x12, 4),   // GM204
+            (0x13, 0),   // GP100
+            (0x13, 2),   // GP102
+            (0x13, 4),   // GP104
+            (0x14, 0),   // GV100
+            (0x16, 2),   // TU102
+            (0x16, 4),   // TU104
+            (0x16, 6),   // TU106
+            (0x16, 7),   // TU117
+            (0x16, 8),   // TU116
+            (0x17, 0),   // GA100 (no NVENC)
+            (0x17, 2),   // GA102
+            (0x18, 0),   // GH100 (no NVENC)
+            (0x19, 2),   // AD102
+            (0x1a, 0),   // GB100
+            (0x1b, 2),   // GB202
+            (0x1b, 0xb), // GB20B
+            (0x1c, 0),   // GR100 (Rubin)
+        ];
+        for (boot42_arch, boot42_impl) in cases {
+            let profile = profile_for(boot42_arch, boot42_impl).expect("profile");
+            let arch = [boot42_arch << 4, boot42_impl, 0xa1];
+            assert_eq!(
+                map_class_for_arch(arch, 0xc361),
+                profile.usermode_class.map(u32::from),
+                "usermode class for arch {boot42_arch:#x} impl {boot42_impl:#x}"
+            );
+            if (boot42_arch, boot42_impl) == (0x11, 7) {
+                assert_eq!(map_class_for_arch(arch, 0xc3b0), Some(0xa0b0));
+                assert_eq!(map_class_for_arch(arch, 0xc3b7), Some(0xc0b7));
+                continue;
+            }
+            let legacy = matches!(
+                profile.family,
+                crate::gpu::chip_arch::ArchFamily::Kepler
+                    | crate::gpu::chip_arch::ArchFamily::Maxwell1
+                    | crate::gpu::chip_arch::ArchFamily::Maxwell2
+                    | crate::gpu::chip_arch::ArchFamily::Pascal
+            );
+            let media = MediaEngineProfile::for_chip(profile.family, boot42_impl);
+            let (nvdec, nvenc) = if legacy {
+                (Some(0xc3b0), Some(0xc3b7))
+            } else {
+                (Some(media.nvdec_class), media.nvenc_class)
+            };
+            assert_eq!(
+                map_class_for_arch(arch, 0xc3b0),
+                nvdec,
+                "NVDEC class for arch {boot42_arch:#x} impl {boot42_impl:#x}"
+            );
+            assert_eq!(
+                map_class_for_arch(arch, 0xc3b7),
+                nvenc,
+                "NVENC class for arch {boot42_arch:#x} impl {boot42_impl:#x}"
+            );
+        }
+        // #1894 follow-up: GM204 and GP100 keep the legacy media IDs their allocator accepts;
+        // their MediaEngineProfile IDs (0xb6b0/0xd0b7, 0xc1b0/0xc1b7) must not be advertised.
+        for (boot42_arch, boot42_impl) in [(0x12u32, 4u32), (0x13, 0)] {
+            let arch = [boot42_arch << 4, boot42_impl, 0xa1];
+            assert_eq!(map_class_for_arch(arch, 0xc3b0), Some(0xc3b0));
+            assert_eq!(map_class_for_arch(arch, 0xc3b7), Some(0xc3b7));
+            let prof = MediaEngineProfile::for_chip(
+                profile_for(boot42_arch, boot42_impl).unwrap().family,
+                boot42_impl,
+            );
+            if (boot42_arch, boot42_impl) == (0x12, 4) {
+                assert_eq!(prof.nvdec_class, 0xb6b0);
+                assert_eq!(prof.nvenc_class, Some(0xd0b7));
+            } else {
+                assert_eq!(prof.nvdec_class, 0xc1b0);
+                assert_eq!(prof.nvenc_class, Some(0xc1b7));
+            }
+        }
+        // Turing's class IDs differ from Volta's for all three media/usermode classes.
+        let tu106 = [0x160, 6, 0xa1];
+        assert_eq!(map_class_for_arch(tu106, 0xc3b0), Some(0xc4b0));
+        assert_eq!(map_class_for_arch(tu106, 0xc3b7), Some(0xc4b7));
+        assert_eq!(map_class_for_arch(tu106, 0xc361), Some(0xc461));
+        // GA100 has no NVENC class; Hopper exposes none either.
+        assert_eq!(map_class_for_arch([0x170, 0, 0xa1], 0xc3b7), None);
+        assert_eq!(map_class_for_arch([0x180, 0, 0xa1], 0xc3b7), None);
+    }
+
+    #[test]
+    fn tu106_class_list_maps_turing_media_and_usermode_classes() {
+        let classes_for = |impl_: u32| {
+            let mut list = [0u8; 800];
+            let count =
+                class_list_for_arch([0x160, impl_, 0xa1], Stage::Swept(PRESENT), 200, &mut list)
+                    .expect("Turing class list");
+            (0..count as usize)
+                .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        for impl_ in [2u32, 4, 6] {
+            let classes = classes_for(impl_);
+            for expected in [0xc46f, 0xc5c0, 0xc597, 0xc5b5, 0xc4b0, 0xc4b7, 0xc461] {
+                assert!(
+                    classes.contains(&expected),
+                    "arch 0x160 impl {impl_:#x} missing {expected:#x}"
+                );
+            }
+            for stale in [0xc36f, 0xc3c0, 0xc397, 0xc3b5, 0xc3b0, 0xc3b7, 0xc361] {
+                assert!(
+                    !classes.contains(&stale),
+                    "arch 0x160 impl {impl_:#x} kept Volta class {stale:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn gp102_class_list_and_records_expose_both_pascal_dma_copy_a_and_b() {
         // GP102 (#371): present CE mask 0x0f (CE0..CE3 active, CE4..CE8 stubbed).
         let stage = Stage::Loaded(PRESENT, 0x1f0);
@@ -448,6 +601,46 @@ mod tests {
         assert_eq!(engines(0xc0b7), [0xe97b_6c00]);
         assert!(engines(0xc3b0).is_empty());
         assert!(engines(0xc3b7).is_empty());
+    }
+
+    #[test]
+    fn gp102_advertises_dual_nvenc_instances_and_drops_nvenc2() {
+        let nvenc_records = |arch: [u32; 3], stage: Stage| -> Vec<(u32, u32)> {
+            records_for_arch(arch, stage)
+                .filter(|&(_, engine)| (engine & 0xffff_ff00) == 0xe97b_6c00)
+                .collect()
+        };
+
+        // GP102 exposes NVENC0 and NVENC1 (keeping legacy Pascal media class 0xc3b7 per #2156)
+        // and drops GV100's phantom NVENC2 descriptor across all stages.
+        assert_eq!(
+            nvenc_records([0x130, 2, 0xa1], Stage::Swept(ABSENT)),
+            [(0xc3b7, 0xe97b_6c00), (0xc3b7, 0xe97b_6c01)]
+        );
+        assert_eq!(
+            nvenc_records([0x130, 2, 0xa1], Stage::Swept(PRESENT)),
+            [(0xc3b7, 0xe97b_6c00), (0xc3b7, 0xe97b_6c01)]
+        );
+        assert_eq!(
+            nvenc_records([0x130, 2, 0xa1], Stage::Constructed),
+            [(0xc3b7, 0xe97b_6c00), (0xc3b7, 0xe97b_6c01)]
+        );
+        // GV100 retains all three Volta NVENC descriptors.
+        assert_eq!(
+            nvenc_records([0x140, 0, 0xa1], Stage::Swept(ABSENT)),
+            [
+                (0xc3b7, 0xe97b_6c00),
+                (0xc3b7, 0xe97b_6c01),
+                (0xc3b7, 0xe97b_6c02),
+            ]
+        );
+        let mut list = [0u8; 200 * 4];
+        let count = class_list_for_arch([0x130, 2, 0xa1], Stage::Swept(ABSENT), 200, &mut list)
+            .expect("GP102 class list must succeed");
+        let classes: Vec<u32> = (0..count as usize)
+            .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+            .collect();
+        assert!(classes.contains(&0xc3b7));
     }
 
     #[test]

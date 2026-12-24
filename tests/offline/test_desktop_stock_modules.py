@@ -13,7 +13,7 @@ def _render_boot_loader_580() -> str:
     installer = (ROOT / "tools/install_desktop_boot.sh").read_text()
     renderer = installer.split("\n{\n    cat <<'EOF'\n#!/usr/bin/env bash\n", 1)
     renderer = "{\n    cat <<'EOF'\n#!/usr/bin/env bash\n" + renderer[1]
-    renderer = renderer.split("\n} > /usr/local/sbin/nvidia-rs-boot.sh\n", 1)[0] + "\n}\n"
+    renderer = renderer.split('\n} > "$(nv_rs_staged /usr/local/sbin/nvidia-rs-boot.sh)"\n', 1)[0] + "\n}\n"
     script = '. "$1"\nPCI_BDF=0000:01:00.0\nNV_RS_FORM=580\n' + renderer
     return subprocess.check_output(
         ["bash", "-c", script, "render", str(ROOT / "tools/desktop_release.sh")], text=True)

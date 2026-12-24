@@ -67,6 +67,7 @@ pub(crate) enum DevinitProgress {
     Fresh,
     Idle,
     LaunchIncomplete,
+    PostUnconfirmed,
     BusPending,
     DmaRetained,
 }
@@ -106,6 +107,9 @@ pub struct KernelGpu {
     gv100_owner_gen: u64,
     gv100_silicon_uuid: Cell<Option<[u8; 16]>>,
     gv100_slot_owned: Cell<bool>,
+    // This binding observed a valid Devinit word proving a cold reset; keep the
+    // fact until removal so a later UUID read cannot import superseded state.
+    gv100_verified_cold_reset_seen: Cell<bool>,
     // Retained GV100 P0 baseline and/or pending PMU VOLT rollback when a session teardown
     // could not confirm full restoration, so a subsequent session or device removal can retry.
     retained_gv100_p0: Cell<Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>>,
@@ -830,6 +834,14 @@ impl LockedGpuRegisters {
                 return;
             }
             let uuid = read_or_cached_gv100_silicon_uuid(gpu);
+            retire_waiting_after_late_uuid_if_verified_reset(
+                (*gpu).gv100_verified_cold_reset_seen.get(),
+                (*gpu).gv100_slot_owned.get(),
+                uuid,
+                (*gpu).boot.boot0,
+                (*gpu).gv100_owner_gen,
+                real_gv100_module_put,
+            );
             let (p0, volt, pcie, claimed) = claim_retained_gv100_recovery_payload_on_probe(
                 uuid,
                 (*gpu).boot.boot0,
@@ -866,6 +878,14 @@ impl LockedGpuRegisters {
             let Some(uuid) = read_or_cached_gv100_silicon_uuid(gpu) else {
                 return false;
             };
+            retire_waiting_after_late_uuid_if_verified_reset(
+                (*gpu).gv100_verified_cold_reset_seen.get(),
+                (*gpu).gv100_slot_owned.get(),
+                Some(uuid),
+                (*gpu).boot.boot0,
+                (*gpu).gv100_owner_gen,
+                real_gv100_module_put,
+            );
             let (ok, p0, volt, pcie) = reserve_gv100_recovery_payload_for_owner(
                 uuid,
                 (*gpu).boot.boot0,
@@ -931,6 +951,15 @@ impl LockedGpuRegisters {
             (*gpu).retained_gv100_pmu_volt.set(None);
             (*gpu).retained_gv100_idle_pcie_gen.set(None);
             self.release_clean_gv100_recovery_slot();
+        }
+    }
+    pub(crate) fn mark_gv100_verified_cold_reset_seen(&mut self) {
+        // SAFETY: the register guard retains a live GPU lease and serializes this state update.
+        unsafe {
+            let gpu = self.registers.gpu.raw.as_ptr();
+            if (*gpu).boot.boot0 == nv_rs_core::gpu::gv100_p0_boost::BOOT0_GV100 {
+                (*gpu).gv100_verified_cold_reset_seen.set(true);
+            }
         }
     }
     pub(crate) fn retained_gv100_p0(&self) -> Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State> {
@@ -1157,19 +1186,9 @@ impl KernelGpu {
             }
             let architecture = (info.boot42 >> 24) & 63;
             let implementation = (info.boot42 >> 20) & 15;
-            let soc = hardware::soc_key(info.boot0);
             // Tuple admission does not establish a live HAL factory or hardware
             // state. Never fabricate factory slots/readiness from this match.
-            if !hardware::CHIPS.iter().any(|t| {
-                if t.soc == 0 {
-                    info.boot42 != 0
-                        && t.architecture != 0
-                        && t.architecture == architecture
-                        && t.implementation == implementation
-                } else {
-                    t.soc == soc
-                }
-            }) {
+            if !hardware::runtime_chip_admitted(info.boot0, info.boot42) {
                 return Err(-95);
             }
             // Original PCI probe begins with a conservative 32-bit DMA mask. A
@@ -1198,6 +1217,7 @@ impl KernelGpu {
                 gv100_owner_gen: NEXT_GV100_OWNER_GEN.fetch_add(1, Ordering::Relaxed),
                 gv100_silicon_uuid: Cell::new(None),
                 gv100_slot_owned: Cell::new(false),
+                gv100_verified_cold_reset_seen: Cell::new(false),
                 retained_gv100_p0: Cell::new(None),
                 retained_gv100_pmu_volt: Cell::new(None),
                 retained_gv100_idle_pcie_gen: Cell::new(None),
@@ -1342,6 +1362,10 @@ impl KernelGpu {
                 self.gv100_slot_owned,
             );
             ptr::write(
+                ptr::addr_of_mut!((*storage).gv100_verified_cold_reset_seen),
+                self.gv100_verified_cold_reset_seen,
+            );
+            ptr::write(
                 ptr::addr_of_mut!((*storage).retained_gv100_p0),
                 self.retained_gv100_p0,
             );
@@ -1412,6 +1436,7 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
             ) == 0
                 && is_verified_cold_reset_word(devinit_word);
             if verified_cold_reset {
+                (*storage).gv100_verified_cold_reset_seen.set(true);
                 retire_waiting_gv100_recovery_after_verified_reset(
                     silicon_uuid,
                     boot0,
@@ -1866,6 +1891,51 @@ fn has_any_waiting_gv100_recovery() -> bool {
     slots.iter().any(|slot| slot.occupied && !slot.reserved)
 }
 
+#[cfg(test)]
+pub(crate) unsafe fn fixture_seed_waiting_gv100_recovery(
+    storage: *mut KernelGpu,
+    uuid: [u8; 16],
+) -> u64 {
+    // SAFETY: caller provides a live fixture GPU while holding its operation guard.
+    unsafe { (*storage).gv100_silicon_uuid.set(Some(uuid)) };
+    // SAFETY: the same live fixture GPU owns this generation for the call.
+    let (boot0, generation) = unsafe { ((*storage).boot.boot0, (*storage).gv100_owner_gen) };
+    let (ok, _, _, _) = reserve_gv100_recovery_payload_with_hooks(
+        uuid,
+        boot0,
+        generation,
+        real_gv100_module_get,
+        real_gv100_module_put,
+    );
+    assert!(ok);
+    handoff_gv100_recovery_payload_at_removal_with_hooks(
+        generation,
+        None,
+        Some(PendingPmuVoltRestore { cur_uv: 900_000, target_uv: 850_000 }),
+        None,
+        real_gv100_module_put,
+    );
+    generation
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_waiting_gv100_recovery(uuid: [u8; 16]) -> bool {
+    let _guard = Gv100RetentionGuard::lock();
+    // SAFETY: the retention guard excludes concurrent mutation of this table.
+    let slots = unsafe { &*RETAINED_GV100_RECOVERY.0.get() };
+    slots.iter().any(|slot| slot.occupied && !slot.reserved && slot.silicon_uuid == uuid)
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_retire_gv100_recovery(uuid: [u8; 16], generation: u64) -> bool {
+    retire_waiting_gv100_recovery_after_verified_reset_with_hooks(
+        Some(uuid),
+        nv_rs_core::gpu::gv100_p0_boost::BOOT0_GV100,
+        generation,
+        real_gv100_module_put,
+    )
+}
+
 /// Returns `true` when `REG_DEVINIT_COMPLETED` (`0x2240c`) reads a valid non-PRI-error
 /// register value with `DEVINIT_COMPLETED_BIT` (bit 1) clear, proving a hardware cold reset
 /// wiped prior P0 clock and PMU VOLT overrides.
@@ -1873,6 +1943,26 @@ pub(crate) const fn is_verified_cold_reset_word(word: u32) -> bool {
     word != u32::MAX
         && (word >> 20) != 0xbad
         && (word & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT) == 0
+}
+
+fn retire_waiting_after_late_uuid_if_verified_reset(
+    verified_cold_reset_seen: bool,
+    slot_owned: bool,
+    silicon_uuid: Option<[u8; 16]>,
+    boot0: u32,
+    owner_gen: u64,
+    module_put: fn(),
+) -> bool {
+    if verified_cold_reset_seen && !slot_owned {
+        retire_waiting_gv100_recovery_after_verified_reset_with_hooks(
+            silicon_uuid,
+            boot0,
+            owner_gen,
+            module_put,
+        )
+    } else {
+        false
+    }
 }
 
 /// Retires a waiting GV100 recovery record (and releases its `THIS_MODULE` pin) for this
@@ -2494,16 +2584,36 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_resume_fail(storage: *mut KernelGpu) {
     }
 }
 
+/// The references that count against a runtime suspend: all but the first-open `GpuLease` of
+/// the parked `nvidia_rs_rtN` worker, which the suspend retires. A live GPU has at least its
+/// owner's reference, so none is an error.
+///
+/// The GV100 worker also parks with its `LockedGpuRegisters`. The lease in that guard must
+/// count: the guard holds the operation lock, and `nv_rs_gpu_pm_verify_alive` would wait for
+/// it before the suspend stops the worker. A GV100 that was opened therefore stays in D0.
+#[inline]
+const fn effective_runtime_suspend_refs(refs: u32, worker_parked: bool) -> Result<u32, i32> {
+    match refs {
+        0 => Err(-22),
+        2.. if worker_parked => Ok(refs - 1),
+        _ => Ok(refs),
+    }
+}
+
 /// RTD3 dynamic runtime suspend (`nv_pmops_runtime_suspend` -> `rm_transition_dynamic_power`).
-/// Returns `1` to perform D3hot transition, `0` for no-op, `-11` (`-EAGAIN`) if
+/// Returns `1` to perform D3 transition, `0` for no-op, `-11` (`-EAGAIN`) if
 /// active leases hold the GPU, or negative errno.
 /// # Safety
-/// `storage` is a live `KernelGpu` owned by the PCI driver.
+/// `storage` is a live `KernelGpu` owned by the PCI driver, and `worker_parked` is
+/// `nv_rs_gpu_owner_runtime_pm_parked()` of its owner.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_suspend(
     storage: *mut KernelGpu,
     runtime_was_active: bool,
+    worker_parked: *const AtomicBool,
 ) -> i32 {
+    // SAFETY: the caller keeps `storage` and the owner that `worker_parked` points into live, and
+    // the worker only accesses that flag atomically.
     unsafe {
         if !valid(storage) {
             return -22;
@@ -2512,10 +2622,16 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_suspend(
         if state & (REMOVED | CLOSED) != 0 {
             return -19;
         }
-        let refs = state & REFERENCES;
+        // After the references: a retiring worker clears the flag before it drops its lease, so
+        // a set flag means that `state` counts that lease.
+        let parked = (*worker_parked).load(Ordering::Acquire);
+        let effective_refs = match effective_runtime_suspend_refs(state & REFERENCES, parked) {
+            Ok(refs) => refs,
+            Err(errno) => return errno,
+        };
         let pm = &*ptr::addr_of!((*storage).pm);
-        let _ = pm.evaluate_rtd3_policy(0, refs);
-        match pm.runtime_suspend(refs, runtime_was_active) {
+        let _ = pm.evaluate_rtd3_policy(0, effective_refs);
+        match pm.runtime_suspend(effective_refs, runtime_was_active) {
             Ok(RuntimeSuspendDecision::Noop) => 0,
             Ok(RuntimeSuspendDecision::Perform) => 1,
             Err(errno) => errno,
@@ -2663,6 +2779,28 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_has_resume_failed(storage: *const KernelGp
             return false;
         }
         (&*ptr::addr_of!((*storage).pm)).has_resume_failed()
+    }
+}
+
+/// Returns true for GPUs bound solely for read-only diagnostics (Kepler GK10x,
+/// whose first open refuses with `-EOPNOTSUPP` before enabling PCI Bus Master).
+/// PM resume and AER recovery must not enable Bus Master for these devices.
+/// # Safety
+/// `storage` is a live `KernelGpu` or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_is_diagnostic_only(storage: *const KernelGpu) -> bool {
+    unsafe {
+        if !valid(storage) {
+            return false;
+        }
+        let (Ok(arch), Ok(impl_id)) = (
+            u8::try_from((*storage).architecture),
+            u8::try_from((*storage).implementation),
+        ) else {
+            return false;
+        };
+        nv_rs_core::gpu::legacy_hal::chip::profile_for_arch_impl(arch, impl_id)
+            .is_some_and(|p| p.id.is_kepler())
     }
 }
 
@@ -3576,6 +3714,142 @@ mod pm_tests {
         handoff_gv100_recovery_at_removal_with_hooks(63, None, None, test_module_put);
         assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 0);
 
+        // 6d) Same-binding UUID resolution after a verified reset retires the matching
+        //     waiting payload before either runtime reservation or PMU retry can import it.
+        assert_eq!(
+            reserve_gv100_recovery_slot_with_hooks(
+                uuid_a,
+                boot0,
+                70,
+                test_module_get,
+                test_module_put,
+            ),
+            (true, None, None)
+        );
+        handoff_gv100_recovery_at_removal_with_hooks(
+            70,
+            Some(saved_p0_a),
+            Some(pending_volt_a),
+            test_module_put,
+        );
+        assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 1);
+        assert!(retire_waiting_after_late_uuid_if_verified_reset(
+            true,
+            false,
+            Some(uuid_a),
+            boot0,
+            71,
+            test_module_put,
+        ));
+        assert!(!fixture_waiting_gv100_recovery(uuid_a), "verified-reset reservation must retire the superseded waiting record");
+        assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 0, "verified-reset retirement must release the old record pin");
+        assert_eq!(
+            reserve_gv100_recovery_slot_with_hooks(
+                uuid_a,
+                boot0,
+                71,
+                test_module_get,
+                test_module_put,
+            ),
+            (true, None, None),
+            "verified-reset reservation must not import the superseded payload"
+        );
+        assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 1, "fresh reservation must balance the retired pin");
+        handoff_gv100_recovery_at_removal_with_hooks(71, None, None, test_module_put);
+        assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 0);
+
+        // PMU retry uses the same pre-import retirement rule, then observes no claimable slot.
+        assert_eq!(
+            reserve_gv100_recovery_slot_with_hooks(
+                uuid_a,
+                boot0,
+                72,
+                test_module_get,
+                test_module_put,
+            ),
+            (true, None, None)
+        );
+        handoff_gv100_recovery_at_removal_with_hooks(
+            72,
+            Some(saved_p0_a),
+            Some(pending_volt_a),
+            test_module_put,
+        );
+        assert!(retire_waiting_after_late_uuid_if_verified_reset(
+            true,
+            false,
+            Some(uuid_a),
+            boot0,
+            73,
+            test_module_put,
+        ));
+        assert_eq!(
+            claim_retained_gv100_recovery_on_probe(Some(uuid_a), boot0, 73),
+            (None, None, false),
+            "verified-reset PMU retry must not import the superseded payload"
+        );
+        assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 0, "PMU retry retirement must release exactly one old pin");
+
+        // Without verified-reset evidence, legitimate waiting recovery remains claimable.
+        assert_eq!(
+            reserve_gv100_recovery_slot_with_hooks(
+                uuid_a,
+                boot0,
+                74,
+                test_module_get,
+                test_module_put,
+            ),
+            (true, None, None)
+        );
+        handoff_gv100_recovery_at_removal_with_hooks(
+            74,
+            Some(saved_p0_a),
+            Some(pending_volt_a),
+            test_module_put,
+        );
+        assert!(!retire_waiting_after_late_uuid_if_verified_reset(
+            false,
+            false,
+            Some(uuid_a),
+            boot0,
+            75,
+            test_module_put,
+        ));
+        let (unverified_p0, unverified_volt, unverified_claimed) =
+            claim_retained_gv100_recovery_on_probe(Some(uuid_a), boot0, 75);
+        assert!(unverified_claimed, "unverified reset must preserve legitimate recovery import");
+        assert_eq!(unverified_p0, Some(saved_p0_a));
+        assert_eq!(unverified_volt, Some(pending_volt_a));
+        handoff_gv100_recovery_at_removal_with_hooks(75, None, None, test_module_put);
+        assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 0);
+
+        // Late resolution for one die cannot retire a different die's waiting record.
+        assert_eq!(
+            reserve_gv100_recovery_slot_with_hooks(
+                uuid_b,
+                boot0,
+                76,
+                test_module_get,
+                test_module_put,
+            ),
+            (true, None, None)
+        );
+        handoff_gv100_recovery_at_removal_with_hooks(76, Some(saved_p0_b), None, test_module_put);
+        assert!(!retire_waiting_after_late_uuid_if_verified_reset(
+            true,
+            false,
+            Some(uuid_a),
+            boot0,
+            77,
+            test_module_put,
+        ));
+        assert!(fixture_waiting_gv100_recovery(uuid_b), "verified reset for another die must leave its record untouched");
+        assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 1, "unrelated waiting record must retain its module pin");
+        let (_, _, unrelated_claimed) = claim_retained_gv100_recovery_on_probe(Some(uuid_b), boot0, 77);
+        assert!(unrelated_claimed);
+        handoff_gv100_recovery_at_removal_with_hooks(77, None, None, test_module_put);
+        assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 0);
+
         // 7) Full 32-slot recovery table holds 32 pins, rejects a 33rd unique UUID without
         //    leaking a pin, and releases all 32 pins on clean handoff.
         for i in 0u8..32 {
@@ -3616,5 +3890,34 @@ mod pm_tests {
         }
         assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 0);
         assert!(!has_any_waiting_gv100_recovery());
+    }
+    #[test]
+    fn runtime_suspend_accounts_for_parked_worker_internal_lease() {
+        let pm = PmState::new();
+        let suspend = |refs, runtime_was_active, worker_parked| {
+            effective_runtime_suspend_refs(refs, worker_parked)
+                .and_then(|refs| pm.runtime_suspend(refs, runtime_was_active))
+        };
+        // No reference at all is an accounting error, with or without a parked worker.
+        assert_eq!(suspend(0, true, true), Err(-22));
+        assert_eq!(suspend(0, false, false), Err(-22));
+        // The owner's own reference is never discounted.
+        assert_eq!(effective_runtime_suspend_refs(1, true), Ok(1));
+        // Without a runtime worker, refs == 2 means an external lease -> -EAGAIN (-11).
+        assert_eq!(suspend(2, false, false), Err(-11));
+        // A worker that starts, or stopped and is not joined yet, holds no lease to discount:
+        // the second reference is an external lease.
+        assert_eq!(suspend(2, true, false), Err(-11));
+        // Owner (1) + parked worker (1) + live external lease, or the register guard that the
+        // GV100 worker parks with (1) = refs 3 -> -EAGAIN (-11).
+        assert_eq!(suspend(3, true, true), Err(-11));
+        // Owner (1) + parked runtime worker internal GpuLease (1) = refs 2 -> Perform.
+        assert_eq!(suspend(2, true, true), Ok(RuntimeSuspendDecision::Perform));
+        assert_eq!(
+            pm.runtime_resume(),
+            RuntimeResumeDecision::Perform {
+                restart_runtime: true
+            }
+        );
     }
 }

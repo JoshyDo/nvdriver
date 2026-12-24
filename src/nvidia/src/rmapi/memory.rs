@@ -29,6 +29,7 @@
 //! or depth attributes.
 use super::mem_mapper::ObjectIdentities;
 use crate::gpu::gv100_ce_scrub::scrub_seq_reached;
+use crate::rmapi::channel::Engine;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
@@ -359,7 +360,8 @@ fn resources_for_arch(
     // On pre-Turing (GV100), a depth surface (type 1) needs a valid depth bit-width
     // (`NVOS32_ATTR_DEPTH` in 1..=6, rejecting UNKNOWN=0 and invalid encoding 7; Z24S8 is 4).
     // On Turing+ (`memmgrChooseKindZ_TU102`), depth (1) and stencil (16) select a Turing Z/S PTE
-    // kind from `NVOS32_ATTR_{DEPTH,Z_TYPE,ZS_PACKING}`.
+    // kind from `NVOS32_ATTR_{DEPTH,Z_TYPE,ZS_PACKING}`. No depth is refused there, UNKNOWN included:
+    // `memmgrVerifyDepthSurfaceAttrs_88bc07` is always true (580.178.04 g_mem_mgr_nvoc.h:2584).
     if params.kind > 17 || (!turing_plus && params.kind == 1 && !matches!(params.attr & 0x7, 1..=6))
     {
         return Err(status::INVALID_ARGUMENT);
@@ -408,21 +410,28 @@ fn resources_for_arch(
     if (space == Space::System || backing_is_system) && compr_req == 1 {
         return Err(status::NOT_SUPPORTED);
     }
+    // `memmgrChooseKind_TU102` has no kind for FONT (4), INSTANCE (7) and ZCULL (9): it leaves
+    // NV_MMU_PTE_KIND_INVALID, logs that and succeeds. Not compressible, so COMPR becomes NONE.
+    let no_kind = turing_plus && matches!(params.kind, 4 | 7 | 9);
     // Turing+ (`memmgrAllocHal_GM107` + `memmgrChooseKind_TU102` + `kmemsysAllocComprResources_KERNEL`):
     // 1:1 physical-address CBC compression is backed by GSP-RM for non-4 KiB FB/Virtual surfaces.
-    let effective_compr =
-        if turing_plus && !backing_is_system && space != Space::System && compr_req != 0 {
-            if page == PAGE_4K {
-                if compr_req == 1 {
-                    return Err(status::NOT_SUPPORTED);
-                }
-                0
-            } else {
-                compr_req
+    let effective_compr = if turing_plus
+        && !no_kind
+        && !backing_is_system
+        && space != Space::System
+        && compr_req != 0
+    {
+        if page == PAGE_4K {
+            if compr_req == 1 {
+                return Err(status::NOT_SUPPORTED);
             }
-        } else {
             0
-        };
+        } else {
+            compr_req
+        }
+    } else {
+        0
+    };
     // Pre-Turing (`580.196.07` `_nv043849rm` -> `_nv043847rm` -> `_nv043846rm`):
     // BLOCK_LINEAR (`(attr >> 16) & 3 == 2`) DEPTH (1) / STENCIL (16) selects a Fermi–Volta
     // Z/S PTE kind (`S8` 0x2a, `Z16` 0x01, `S8Z24` 0x11, `Z24S8` 0x46, `ZF32` 0x7b,
@@ -431,11 +440,10 @@ fn resources_for_arch(
     // Turing+ (`memmgrChooseKind_TU102` / `memmgrChooseKindZ_TU102` / `memmgrChooseKindCompressZ_TU102`)
     // selects uncompressed or compressible Z/S kinds for DEPTH (1) / STENCIL (16) and
     // GENERIC_MEMORY (0x06) / GENERIC_MEMORY_COMPRESSIBLE (0x08) / DISABLE_PLC (0x09) otherwise.
-    params.format = if turing_plus && matches!(params.kind, 1 | 16) {
+    params.format = if no_kind {
+        0x07 // NV_MMU_PTE_KIND_INVALID
+    } else if turing_plus && matches!(params.kind, 1 | 16) {
         let depth = params.attr & 7;
-        if params.kind == 1 && depth == 0 {
-            return Err(status::INVALID_ARGUMENT);
-        }
         let zformat = (params.attr >> 18) & 1;
         let zspacking = (params.attr >> 19) & 7;
         if effective_compr != 0 {
@@ -473,7 +481,7 @@ fn resources_for_arch(
         }
     } else if !turing_plus && matches!(params.kind, 1 | 16) && ((params.attr >> 16) & 3) == 2 {
         choose_legacy_z_kind(params.attr).ok_or(status::INVALID_ARGUMENT)?
-    } else if turing_plus && space != Space::System && !backing_is_system {
+    } else if turing_plus {
         match effective_compr {
             0 => 0x06, // NV_MMU_PTE_KIND_GENERIC_MEMORY
             3 => 0x09, // NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC
@@ -487,11 +495,6 @@ fn resources_for_arch(
     if effective_compr != 0 && space == Space::Framebuffer {
         // kmemsysAllocComprResources_KERNEL: granted compression returns COMPR_REQUIRED (1).
         params.attr = (params.attr & !(3 << 12)) | (1 << 12);
-    } else if effective_compr == 1 && space == Space::Virtual {
-        // Virtual allocations reserve VA space without physical backing or CBC comptags;
-        // actual compression at map time is conditional on the mapped backing
-        // (`virtual_mem.c:1264-1299`), so report COMPR_ANY (2) instead of COMPR_REQUIRED (1).
-        params.attr = (params.attr & !(3 << 12)) | (2 << 12);
     } else if effective_compr == 0 {
         params.attr &= !(3 << 12);
     }
@@ -596,10 +599,6 @@ fn merge_sorted_extents(extents: &mut [Extent]) -> usize {
     write + 1
 }
 
-/// Maximum overlapping/duped video extents tracked individually before falling back to
-/// exact cache rebuild on removal (typical Wayland desktop holds ~3–12 swapchain aliases).
-const MAX_VIDEO_ALIASES: usize = 256;
-
 /// Number of per-`(client, space)` virtual address-space extent caches (avoids thrashing
 /// between concurrent clients such as a game and the Wayland compositor).
 const VIRT_CACHE_SLOTS: usize = 4;
@@ -611,10 +610,6 @@ fn push_video_alias<A: RmAlloc>(
     ext: Extent,
 ) {
     if *overflow {
-        return;
-    }
-    if *len >= MAX_VIDEO_ALIASES {
-        *overflow = true;
         return;
     }
     if *len == aliases.len() && !aliases.try_push(ext) {
@@ -1737,65 +1732,6 @@ pub struct System {
     pub smmu_refused: bool,
 }
 
-/// The attribute words a memory-class constructor derives from the request flags
-/// (`_nv015907rm` calls `_nv000741rm` with the `NV_MEMORY_ALLOCATION_PARAMS` of the
-/// request): LOCATION from the class (`NV01_MEMORY_SYSTEM` is system, everything else is
-/// framebuffer), physicality from LOCATION_HINT (flags 4:7; 0 means contiguous; REA
-/// of `_nv000741rm` in the stock 580.196.07 object reads `shr 4; and 0xf`), and
-/// coherency from CACHE_TYPE (flags 12:15). `attr` (+0x18) and `attr2` (+0x1c) are
-/// replaced, and the request flags (+0x08) are rewritten as the constructor does.
-///
-/// User clients reach this through `NV_ESC_RM_ALLOC_MEMORY`, whose handler already builds
-/// the attribute words; a memory class allocated through `NV_ESC_RM_ALLOC` carries the
-/// block untouched, so the constructor rule has to run before the class sees it.
-pub fn derive_attrs(block: &mut [u8], class: u32, flags: u32) -> Result<(), NvStatus> {
-    let location = if class == CLASS_SYSTEM { 1u32 << 25 } else { 0 };
-    let physicality = if (flags >> 4) & 0xf == 0 {
-        2u32 << 27
-    } else {
-        1u32 << 27
-    };
-    let coherency = match (flags >> 12) & 0xf {
-        0 => 0u32,
-        1 => 1u32 << 29,
-        2 => 2u32 << 29,
-        3 => 3u32 << 29,
-        4 => 4u32 << 29,
-        5 => 5u32 << 29,
-        _ => return Err(status::INVALID_FLAGS),
-    };
-    put(block, 24, location | physicality | coherency);
-    let mut attr2 = if (flags & 0x4_0000) == 0 { 8u32 } else { 4u32 };
-    if (flags & 0x10_0000) != 0 {
-        attr2 |= 0x1_0000;
-    }
-    if (flags & 0x20_0000) != 0 {
-        attr2 |= 0x40_0000;
-    }
-    if (flags & 0x40_0000) != 0 {
-        attr2 |= 0x80_0000;
-    }
-    if (flags & 0x800_0000) != 0 {
-        attr2 |= 0x8000_0000;
-    }
-    match (flags >> 25) & 3 {
-        1 => attr2 |= 0x200_0000,
-        2 => attr2 |= 0x400_0000,
-        _ => {}
-    }
-    put(block, 28, attr2);
-    put(
-        block,
-        8,
-        if (flags & 0x8_0000) != 0 {
-            0x200_0000
-        } else {
-            0
-        },
-    );
-    Ok(())
-}
-
 /// `sysmemConstruct` up to the page allocation. On success the block holds the reply.
 pub fn system(block: &mut [u8]) -> Result<System, NvStatus> {
     system_for_arch(block, false)
@@ -1836,7 +1772,7 @@ pub fn system_for_arch(block: &mut [u8], turing_plus: bool) -> Result<System, Nv
         page,
         contiguous,
         cache,
-        gpu_cacheable: params.attr2 >> 2 & 3 == 1,
+        gpu_cacheable: attr2_gpu_cacheable(params.attr2),
         kernel_mapping: params.kind == 13,
         node: if params.attr2 & 0x80 != 0 {
             word(block, 120) as i32
@@ -2419,16 +2355,19 @@ pub trait OsMemory {
     fn kernel_map_video(&mut self, _gpu: u32, _offset: u64, _length: u64) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
-    /// Dynamic-BAR1-aware variant of [`Self::kernel_map_video`] returning `(va, bar1_cookie)`.
+    /// Dynamic-BAR1-aware variant of [`Self::kernel_map_video`] returning
+    /// `(va, bar1_cookie, runtime_bar1)`. `runtime_bar1` is true whenever the mapping belongs
+    /// to a dynamic/hybrid BAR1 runtime (including a static-prefix fast path with `bar1_cookie == 0`)
+    /// so runtime stop releases its `ioremap` and record before BAR1 teardown.
     fn kernel_map_video_with_cookie(
         &mut self,
         gpu: u32,
         offset: u64,
         length: u64,
         _read_only: bool,
-    ) -> Result<(u64, u64), NvStatus> {
+    ) -> Result<(u64, u64, bool), NvStatus> {
         self.kernel_map_video(gpu, offset, length)
-            .map(|addr| (addr, 0))
+            .map(|addr| (addr, 0, false))
     }
     /// Live `(avail_bytes, max_contiguous_avail_bytes)` of a dynamic BAR1 aperture for
     /// `0x2080_1301` / `0x2080_1303` (`BAR1_AVAIL_SIZE` / `BAR1_MAX_CONTIGUOUS_AVAIL_SIZE`),
@@ -2586,16 +2525,18 @@ pub trait OsMemory {
     ) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
-    /// Dynamic-BAR1-aware variant of [`Self::kernel_video_phys`] returning `(phys, bar1_cookie)`.
+    /// Dynamic-BAR1-aware variant of [`Self::kernel_video_phys`] returning
+    /// `(phys, bar1_cookie, runtime_bar1)`. `runtime_bar1` is true whenever the mapping belongs
+    /// to a dynamic/hybrid BAR1 runtime (including a static-prefix fast path with `bar1_cookie == 0`).
     fn kernel_video_phys_with_cookie(
         &mut self,
         gpu: u32,
         offset: u64,
         length: u64,
         _read_only: bool,
-    ) -> Result<(u64, u64), NvStatus> {
+    ) -> Result<(u64, u64, bool), NvStatus> {
         self.kernel_video_phys(gpu, offset, length)
-            .map(|addr| (addr, 0))
+            .map(|addr| (addr, 0, false))
     }
     /// Reads an 8-byte little-endian value from a system-memory allocation at `offset`.
     fn kernel_read_u64(&self, _pages: OsToken, _offset: u64) -> Option<u64> {
@@ -2638,6 +2579,11 @@ pub trait OsMemory {
     /// Resolves (and lazily DMA-maps for `gpu`) the 4 KiB-aligned GPU-visible address of
     /// `page_index` inside a system-memory allocation (`nv_rs_rmapi_os_page_dma`).
     fn page_dma(&mut self, _gpu: u32, _pages: OsToken, _page_index: u64) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Number of 4 KiB pages of a system-memory allocation, at most `max`; stores their `struct page *` at the
+    /// kernel address `out` unless it is 0.
+    fn page_structs(&mut self, _pages: OsToken, _out: u64, _max: u32) -> Result<u32, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
     /// Signals an OS/RM notification handle associated with a deferred semaphore waiter.
@@ -2769,6 +2715,7 @@ pub enum Backing {
         lock: OsToken,
         pages: OsToken,
         writable: bool,
+        gpu_cacheable: bool,
     },
 }
 
@@ -2921,6 +2868,12 @@ fn sparse_ext_key(gpu: u32, ext: Extent) -> (u32, u32) {
 
 pub const ATTR2_PROTECTION_DEVICE_READ_ONLY: u32 = 1 << 23;
 
+/// `NVOS32_ATTR2_GPU_CACHEABLE` (bits 3:2): `1` is `_YES`, `0` (`_DEFAULT`) and `2` (`_NO`) are
+/// non-cacheable (`os_desc_mem.c:94` -> `rmapi_deprecated_utils.c:269-281`, `osmemdesc.c:234-250`).
+pub const fn attr2_gpu_cacheable(attr2: u32) -> bool {
+    attr2 >> 2 & 3 == 1
+}
+
 /// One memory object (the resource server holds its handle).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Object {
@@ -2995,6 +2948,9 @@ pub struct Mapping {
     /// Stored separately from `address` so `NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO` (`0x5e`) never
     /// corrupts BAR1 teardown.
     pub bar1_cookie: u64,
+    /// True when this video mapping belongs to a dynamic/hybrid BAR1 runtime (even if it used the
+    /// permanent static BAR1 prefix with `bar1_cookie == 0`) and must be cleaned up on runtime stop.
+    pub runtime_bar1: bool,
 }
 
 impl Mapping {
@@ -3610,14 +3566,14 @@ impl<A: RmAlloc> Table<A> {
 
     /// nvidia_rs: drops a pin [`Table::pin_object`] gave and releases the memory when no
     /// object or pin holds it any more (as the free of its last handle would have).
-    pub fn unpin_object(&mut self, pin: u32, os: &mut dyn OsMemory) {
+    pub fn unpin_object(&mut self, pin: u32, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
         if pin & 0xf000_0000 != PIN_HANDLES {
             return;
         }
         if let Some(object) = self.remove(0, pin) {
             if !self.has_backing_ref(object.gpu, object.backing) {
                 self.release_video_scatter(object.backing);
-                release(&object, os);
+                release(&object, os, engine);
             }
         }
     }
@@ -3815,6 +3771,8 @@ impl<A: RmAlloc> Table<A> {
     /// Registers InfoROM `PBL` retired 4 KiB physical VRAM page frame numbers for `gpu`
     /// (`phys_byte_addr = u64::from(pfn) << 12`), excluding `[phys, phys + 0xfff]` from
     /// all future contiguous and scatter video allocations on `gpu` (#1683).
+    /// Page 0 is a page like the others: stock's list builder `_nv043894rm` and its heap
+    /// (`_nv035534rm`, `_nv035539rm`) skip no zero, only the count limits the list.
     ///
     /// Reserves storage before mutating the ledger so an OOM error leaves both the
     /// existing retired-page list and `video_cache` coherent.
@@ -3828,9 +3786,6 @@ impl<A: RmAlloc> Table<A> {
         let mut add_count = 0usize;
         for (idx, &raw_pfn) in pfns.iter().enumerate() {
             let pfn = raw_pfn & 0x0fff_ffff;
-            if pfn == 0 {
-                continue;
-            }
             let mut dup = false;
             for &prev in &pfns[..idx] {
                 if (prev & 0x0fff_ffff) == pfn {
@@ -3865,9 +3820,6 @@ impl<A: RmAlloc> Table<A> {
         }
         for (idx, &raw_pfn) in pfns.iter().enumerate() {
             let pfn = raw_pfn & 0x0fff_ffff;
-            if pfn == 0 {
-                continue;
-            }
             let mut dup = false;
             for &prev in &pfns[..idx] {
                 if (prev & 0x0fff_ffff) == pfn {
@@ -7320,18 +7272,19 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    /// Releases all dynamic BAR1 mappings recorded for `gpu` before runtime BAR1 hardware is
-    /// torn down (`deactivate_runtime`): unmaps any live kernel `ioremap_wc` virtual mapping,
-    /// releases each mapping's dynamic BAR1 cookie via [`release_video_mapping`], and removes the
-    /// stale dynamic BAR1 mapping records so later unmap/free neither double-`iounmap`s nor
-    /// leaves orphaned dynamic BAR1 spans blocking teardown.
+    /// Releases all runtime BAR1 mappings recorded for `gpu` before runtime BAR1 hardware is
+    /// torn down (`deactivate_runtime`): unmaps any live kernel `ioremap_wc` virtual mapping
+    /// (including static-prefix hybrid runtime mappings with `bar1_cookie == 0`), releases each
+    /// mapping's dynamic BAR1 cookie via [`release_video_mapping`], and removes the stale BAR1
+    /// mapping records so later unmap/free neither double-`iounmap`s nor leaves orphaned BAR1
+    /// spans blocking teardown.
     pub fn release_bar1_mappings_for_gpu(&mut self, os: &mut dyn OsMemory, gpu: u32) {
         if self.mappings_live == 0 {
             return;
         }
         for i in 0..self.mappings.len() {
             if let Some(mapping) = self.mappings[i] {
-                if mapping.gpu == gpu && mapping.bar1_cookie != 0 {
+                if mapping.gpu == gpu && (mapping.bar1_cookie != 0 || mapping.runtime_bar1) {
                     release_video_mapping(os, gpu, &mapping);
                     if self.mappings.clear_slot(i).is_some() {
                         self.mapping_index.remove(mapping.client, mapping.memory, i);
@@ -7344,7 +7297,9 @@ impl<A: RmAlloc> Table<A> {
 }
 
 /// Releases what an object holds, in the order the original calls the operating system.
-pub fn release(object: &Object, os: &mut dyn OsMemory) {
+/// `engine` is the caller's engine for the object's GPU: the L2 eviction of GPU-cacheable
+/// system memory runs through it, never through a second borrow of the live-engine pool.
+pub fn release(object: &Object, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
     match object.backing {
         Backing::Video { .. }
         | Backing::Virtual { .. }
@@ -7363,6 +7318,9 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
                 os.kernel_unmap(object.gpu, pages);
             }
             if gpu_cacheable {
+                // The hardware side evicts the GPU's L2 lines; a provider reports its own
+                // failure, and the pages are freed anyway (stock `memdescFree`).
+                let _ = engine.evict_sysmem_from_l2(object.gpu);
                 os.flush_gpu_cache(object.gpu);
             }
             if shared {
@@ -7375,6 +7333,7 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
             lock,
             pages,
             writable,
+            ..
         } => {
             os.unregister_user_pages(object.gpu, pages, object.size / PAGE_4K);
             os.unlock_user_pages(lock, object.size / PAGE_4K, writable);
@@ -7667,23 +7626,59 @@ pub fn usable_on_gpu(obj: &Object, gpu: u32) -> bool {
     obj.gpu == gpu
 }
 
-/// The share of a global `NV_MEMORY_MAPPER` table (`total` entries: mapper slots or queued
-/// operation nodes) that one owner (the kernel glue keys it on the uid) may hold. Stock gives each
-/// mapper its own queue (`memmapperConstruct_IMPL`, mem_mgr/mem_mapper.c), so one tenant cannot
-/// starve another.
-/// ponytail: 1024 nodes and 32 mappers per uid, not measured against a real Vulkan client; set 2
-/// if a real client trips it.
+/// Per-UID share divisor for `NV_MEMORY_MAPPER` tables (`1/4` of `total`): preserves strict
+/// multi-tenant isolation (two non-kernel UIDs can hold at most `50%` of the table, matching the
+/// original quota on both the 2,048-slot mapper table -> 512 mappers/UID and the 4,096-node
+/// pending queue -> 1,024 queued ops/UID).
 pub const MEM_MAPPER_OWNER_SHARE: usize = 4;
+/// Kernel-modeset headroom strictly reserved at shared-table admission (`total / 16`, clamped to
+/// `[1, 64]`), so even 4+ concurrent non-kernel UIDs cannot exhaust the last `64` mapper slots or
+/// `64` pending queue nodes needed by kernel modeset.
+pub const MEM_MAPPER_KERNEL_RESERVE_DIV: usize = 16;
+pub const MEM_MAPPER_KERNEL_RESERVE_MAX: usize = 64;
 
-/// Whether an owner that already holds `owner_used` of `total` entries may take one more.
-/// The kernel's own owner (`kernel`) is not limited.
-pub fn mem_mapper_owner_may_take(owner_used: usize, total: usize, kernel: bool) -> bool {
-    kernel || owner_used < total / MEM_MAPPER_OWNER_SHARE
+/// Entries strictly reserved for kernel modeset in a shared mapper or queue table of size `total`.
+pub fn mem_mapper_kernel_reserve(total: usize) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let max_reserve = if total > 1 {
+        MEM_MAPPER_KERNEL_RESERVE_MAX.min(total - 1)
+    } else {
+        1
+    };
+    (total / MEM_MAPPER_KERNEL_RESERVE_DIV).clamp(1, max_reserve)
+}
+
+/// Collective cap across all non-kernel UIDs combined in a table of size `total`.
+pub fn mem_mapper_non_kernel_cap(total: usize) -> usize {
+    total.saturating_sub(mem_mapper_kernel_reserve(total))
+}
+
+/// Maximum entries (mapper slots or queued ops) one non-kernel UID may hold in a table of size `total`.
+pub fn mem_mapper_owner_cap(total: usize) -> usize {
+    (total / MEM_MAPPER_OWNER_SHARE).min(mem_mapper_non_kernel_cap(total))
+}
+
+/// Whether a caller holding `owner_used` entries may take one more entry in a shared table of
+/// `total` entries where all non-kernel tenants together currently hold `non_kernel_used` entries.
+/// The kernel's own owner (`kernel`) is not limited; non-kernel callers must stay within both
+/// their per-UID share (`total / 4`) and the collective non-kernel cap (`total - kernel_reserve`).
+pub fn mem_mapper_owner_may_take(
+    owner_used: usize,
+    non_kernel_used: usize,
+    total: usize,
+    kernel: bool,
+) -> bool {
+    kernel
+        || (owner_used < mem_mapper_owner_cap(total)
+            && non_kernel_used < mem_mapper_non_kernel_cap(total))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rmapi::channel::NoEngine;
     extern crate std;
 
     #[test]
@@ -7788,6 +7783,7 @@ mod tests {
             lock: 0x1234,
             pages: 0x5678,
             writable: true,
+            gpu_cacheable: false,
         };
         let object = |handle| Object {
             client: 1,
@@ -7811,6 +7807,7 @@ mod tests {
                 lock: 0x9abc,
                 pages: 0x5678,
                 writable: true,
+                gpu_cacheable: false,
             }
         ));
         assert!(!table.has_backing_ref(
@@ -9044,14 +9041,13 @@ mod tests {
             Err(status::INVALID_ARGUMENT)
         );
 
-        // Turing+ Virtual allocation with COMPR_REQUIRED (1) downgrades the returned attr
-        // field to COMPR_ANY (2) because compression is conditional on the mapped backing,
-        // while keeping the compressible virtual PTE kind (0x08).
+        // A Turing+ virtual allocation keeps COMPR_REQUIRED (1) as sent: memmgrAllocHal_GM107
+        // skips the compression resources, and with them the attr update, for FLAG_VIRTUAL.
         let mut virt_req = make_video_block(PAGE_64K, 1, FLAG_VIRTUAL, 0);
         let mut virt_params = Params::read(&virt_req);
         virt_params.attr = (2 << 23) | (1 << 12); // PAGE_64K + COMPR_REQUIRED (1)
         let _ = resources_for_arch(&mut virt_params, Space::Virtual, true, false).unwrap();
-        assert_eq!((virt_params.attr >> 12) & 3, 2);
+        assert_eq!((virt_params.attr >> 12) & 3, 1);
         assert_eq!(virt_params.format, 0x08);
         virt_params.write(&mut virt_req);
     }
@@ -9210,6 +9206,119 @@ mod tests {
             .unwrap();
         check(&mut table, 1);
         check(&mut table, 0);
+    }
+
+    fn video_object(gpu: u32, handle: u32, offset: u64, bytes: u64, scatter_id: u32) -> Object {
+        Object {
+            client: 1,
+            handle,
+            gpu,
+            size: bytes,
+            backing: Backing::Video {
+                offset,
+                bytes,
+                page: PAGE_2M,
+                pte_kind: 0,
+                scatter_id,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        }
+    }
+
+    #[test]
+    fn video_cache_survives_frees_with_many_aliases() {
+        const BUFFERS: u32 = 300;
+        let backing = |i: u32| Backing::Video {
+            offset: u64::from(i) * 0x40_0000,
+            bytes: 0x20_0000,
+            page: PAGE_2M,
+            pte_kind: 0,
+            scatter_id: 0,
+        };
+        // Each buffer is held by its object, a duplicate handle and a dma-buf export pin.
+        let fill = |table: &mut Table| {
+            for i in 0..BUFFERS {
+                let offset = u64::from(i) * 0x40_0000;
+                for handle in [1 + i, 0x1000 + i] {
+                    table
+                        .insert(video_object(7, handle, offset, 0x20_0000, 0))
+                        .unwrap();
+                }
+                assert!(table.pin_export(7, backing(i)));
+            }
+        };
+        let cached = |table: &mut Table| {
+            table.ensure_video_cache(7).unwrap();
+            table.video_cache.as_slice()[..table.video_cache_len].to_vec()
+        };
+        let rebuilt = |table: &mut Table| {
+            let _ = table.collect_video_extents(7).unwrap();
+            sort_extents_by_base(table.scratch.as_mut_slice());
+            let len = merge_sorted_extents(table.scratch.as_mut_slice());
+            table.scratch.as_slice()[..len].to_vec()
+        };
+
+        // Aliases recorded one by one on a live cache.
+        let mut table: Table = Table::new();
+        table.ensure_video_cache(7).unwrap();
+        fill(&mut table);
+        assert!(table.video_cache_valid && !table.video_aliases_overflow);
+        assert_eq!(table.video_aliases_len, 2 * BUFFERS as usize);
+        assert_eq!(cached(&mut table), rebuilt(&mut table));
+        for i in 0..BUFFERS {
+            table.remove(1, 1 + i).unwrap();
+            if i % 3 == 0 {
+                table.unpin_export(7, backing(i));
+            }
+            if i % 5 == 0 {
+                table.remove(1, 0x1000 + i).unwrap();
+            }
+            assert!(table.video_cache_valid);
+            assert_eq!(cached(&mut table), rebuilt(&mut table));
+        }
+
+        // Aliases recorded by a rebuild.
+        let mut table: Table = Table::new();
+        fill(&mut table);
+        assert_eq!(cached(&mut table), rebuilt(&mut table));
+        assert!(!table.video_aliases_overflow);
+        assert_eq!(table.video_aliases_len, 2 * BUFFERS as usize);
+        table.remove(1, 1).unwrap();
+        table.unpin_export(7, backing(0));
+        assert!(table.video_cache_valid);
+        assert_eq!(cached(&mut table), rebuilt(&mut table));
+        table.remove(1, 0x1000).unwrap();
+        assert!(table.video_cache_valid);
+        assert_eq!(table.video_cache_len, BUFFERS as usize - 1);
+        assert_eq!(cached(&mut table), rebuilt(&mut table));
+
+        // An overlap the alias list cannot describe still ends in the exact rebuild.
+        table
+            .insert(video_object(7, 0x9000, 0x50_0000, 0x20_0000, 0))
+            .unwrap();
+        assert!(table.video_cache_valid && table.video_aliases_overflow);
+        table.remove(1, 3).unwrap();
+        table.remove(1, 0x1002).unwrap();
+        assert!(table.video_cache_valid);
+        table.unpin_export(7, backing(2));
+        assert!(!table.video_cache_valid);
+        assert_eq!(cached(&mut table), rebuilt(&mut table));
+        table.remove(1, 0x9000).unwrap();
+        assert!(!table.video_cache_valid);
+        assert_eq!(cached(&mut table), rebuilt(&mut table));
+        assert!(!table.video_aliases_overflow);
+        // A freed buffer that still covers a smaller live one does too.
+        table
+            .insert(video_object(7, 0x9001, 0x5000_0000, 0x10_0000, 0))
+            .unwrap();
+        table
+            .insert(video_object(7, 0x9002, 0x5000_0000, 0x1_0000, 0))
+            .unwrap();
+        table.remove(1, 0x9001).unwrap();
+        assert!(!table.video_cache_valid);
+        assert_eq!(cached(&mut table), rebuilt(&mut table));
     }
 
     #[test]
@@ -9660,21 +9769,40 @@ mod tests {
         assert!(!usable_on_gpu(&duped, 1));
     }
 
-    /// One owner may hold at most 1/MEM_MAPPER_OWNER_SHARE of a mapper table; the kernel
-    /// owner is not limited.
+    /// One non-kernel UID may take up to `mem_mapper_owner_cap(total)` (`total / 4`) entries, and
+    /// all non-kernel UIDs combined may take at most `mem_mapper_non_kernel_cap(total)` entries
+    /// (strictly reserving `mem_mapper_kernel_reserve(total)` entries for kernel modeset).
     #[test]
     fn mem_mapper_owner_quota() {
-        for total in [128usize, 4096] {
-            let cap = total / MEM_MAPPER_OWNER_SHARE;
-            assert!(mem_mapper_owner_may_take(0, total, false));
-            assert!(mem_mapper_owner_may_take(cap - 1, total, false));
+        assert!(!mem_mapper_owner_may_take(0, 0, 0, false));
+        assert!(mem_mapper_owner_may_take(0, 0, 0, true));
+        for total in [128usize, 1024, 2048, 4096] {
+            let cap = mem_mapper_owner_cap(total);
+            let shared_cap = mem_mapper_non_kernel_cap(total);
+            assert!(cap < shared_cap && shared_cap < total, "total {total}");
+            assert!(mem_mapper_owner_may_take(0, 0, total, false));
+            assert!(mem_mapper_owner_may_take(cap - 1, cap - 1, total, false));
             assert!(
-                !mem_mapper_owner_may_take(cap, total, false),
+                !mem_mapper_owner_may_take(cap, cap, total, false),
                 "total {total}"
             );
-            assert!(!mem_mapper_owner_may_take(total, total, false));
-            assert!(mem_mapper_owner_may_take(cap, total, true));
+            assert!(!mem_mapper_owner_may_take(0, shared_cap, total, false));
+            assert!(!mem_mapper_owner_may_take(total, total, total, false));
+            assert!(mem_mapper_owner_may_take(cap, shared_cap, total, true));
         }
+        // CTS-1/CTS-2 scaling + strict multi-tenant & kernel-headroom isolation:
+        // 2048 mapper slots -> 512/UID (16x old 32 cap), 1984 collective non-kernel cap (64 kernel reserve).
+        // 4096 pending queue nodes -> 1024/UID (merge-base isolation), 4032 collective cap (64 kernel reserve).
+        assert_eq!(mem_mapper_owner_cap(2048), 512);
+        assert_eq!(mem_mapper_non_kernel_cap(2048), 1984);
+        assert_eq!(mem_mapper_owner_cap(4096), 1024);
+        assert_eq!(mem_mapper_non_kernel_cap(4096), 4032);
+        assert!(mem_mapper_owner_may_take(128, 128, 2048, false));
+        assert!(mem_mapper_owner_may_take(511, 511, 2048, false));
+        assert!(!mem_mapper_owner_may_take(512, 512, 2048, false));
+        assert!(mem_mapper_owner_may_take(0, 1983, 2048, false));
+        assert!(!mem_mapper_owner_may_take(0, 1984, 2048, false));
+        assert!(mem_mapper_owner_may_take(0, 1984, 2048, true));
     }
 
     /// An OS side that counts page frees and user-page unlocks.
@@ -9775,17 +9903,17 @@ mod tests {
         // The user frees its handle: the pins keep the pages.
         let freed = table.remove(1, 2).unwrap();
         assert!(table.has_backing_ref(freed.gpu, freed.backing));
-        table.unpin_object(first, &mut os);
+        table.unpin_object(first, &mut os, &mut NoEngine);
         assert!(table.has_backing_ref(freed.gpu, freed.backing));
         assert_eq!(os.0, 0);
-        table.unpin_object(second, &mut os);
+        table.unpin_object(second, &mut os, &mut NoEngine);
         assert!(!table.has_backing_ref(freed.gpu, freed.backing));
         assert_eq!(os.0, 1);
         // A pin is dropped once; a handle outside the pin range is not a pin.
-        table.unpin_object(second, &mut os);
+        table.unpin_object(second, &mut os, &mut NoEngine);
         assert_eq!(os.0, 1);
         table.insert(system).unwrap();
-        table.unpin_object(2, &mut os);
+        table.unpin_object(2, &mut os, &mut NoEngine);
         assert!(table.find(1, 2).is_some());
         // A missing object or a kind that holds no pages gives no pin.
         assert_eq!(table.pin_object(1, 9), Err(status::OBJECT_NOT_FOUND));
@@ -9812,6 +9940,7 @@ mod tests {
                 lock: 1,
                 pages: 2,
                 writable: true,
+                gpu_cacheable: false,
             },
             p2p: 0,
             device_read_only: false,
@@ -9835,7 +9964,7 @@ mod tests {
         let object = user_pages_object(0, 2);
         table.insert(object).unwrap();
         let mut os = CountFree(0);
-        table.unpin_object(object.handle, &mut os);
+        table.unpin_object(object.handle, &mut os, &mut NoEngine);
         assert_eq!(table.find(0, object.handle), Some(object));
         assert_eq!(os.0, 0);
     }
@@ -9851,6 +9980,7 @@ mod tests {
                 lock,
                 pages: 0x5678,
                 writable: true,
+                gpu_cacheable: false,
             },
             p2p: 0,
             device_read_only: false,
@@ -9908,8 +10038,55 @@ mod tests {
         let pin = table.pin_object(1, 2).unwrap();
         let _ = table.remove(1, 2).unwrap();
         assert_eq!(table.video_allocated_bytes(5), Ok(granted.size));
-        table.unpin_object(pin, &mut NoOs);
+        table.unpin_object(pin, &mut NoOs, &mut NoEngine);
         assert_eq!(table.video_allocated_bytes(5), Ok(0));
+    }
+
+    /// `memmgrChooseKindZ_TU102` / `memmgrChooseKindCompressZ_TU102` (580.178.04
+    /// mem_mgr_tu102.c:46-181) look at the depth only to tell S8 from Z24S8.
+    #[test]
+    fn turing_depth_surface_accepts_every_depth() {
+        let resolve = |attr: u32, space, turing_plus| {
+            let mut params = Params::read(&[0u8; PARAMS]);
+            params.size = 0x0040_0000;
+            params.kind = 1; // NVOS32_TYPE_DEPTH
+            params.attr = attr;
+            resources_for_arch(&mut params, space, turing_plus, space == Space::System)
+                .map(|_| (params.format, params.attr & 0x007f_ffff))
+        };
+        // (ZS_PACKING and Z_TYPE bits, plain kind, compressible kind)
+        let layouts = [
+            (0u32, 0x05u32, 0x0eu32),        // Z24S8
+            (1 << 19, 0x03, 0x0c),           // S8Z24
+            (3 << 19, 0x05, 0x0e),           // Z24X8
+            (4 << 19, 0x03, 0x0c),           // X8Z24
+            (7 << 19, 0x01, 0x0b),           // Z16
+            (2 << 19 | 1 << 18, 0x06, 0x09), // Z32
+            (5 << 19 | 1 << 18, 0x04, 0x0d), // Z32_X24S8
+        ];
+        for (layout, plain, compressible) in layouts {
+            for depth in 0..=7 {
+                let (plain, compressible) = match (layout, depth) {
+                    (0, 1) => (0x02, 0x0a), // S8
+                    _ => (plain, compressible),
+                };
+                let attr = layout | depth;
+                for space in [Space::Framebuffer, Space::Virtual, Space::System] {
+                    assert_eq!(resolve(attr, space, true), Ok((plain, attr)), "{attr:#x}");
+                }
+                // COMPR_ANY comes back as COMPR_REQUIRED
+                assert_eq!(
+                    resolve(attr | 2 << 12, Space::Framebuffer, true),
+                    Ok((compressible, attr | 1 << 12)),
+                    "{attr:#x}"
+                );
+            }
+        }
+        // Before Turing the plain request stays refused, as recorded on GV100.
+        assert_eq!(
+            resolve(0, Space::Framebuffer, false),
+            Err(status::INVALID_ARGUMENT)
+        );
     }
 
     #[test]
@@ -9991,6 +10168,7 @@ mod tests {
             lock: 0xcafe_0001,
             pages: 16,
             writable: true,
+            gpu_cacheable: false,
         };
         let empty_vid = Backing::Video {
             offset: 0,
@@ -10075,19 +10253,53 @@ mod tests {
             kernel_io: false,
             userd_cookie: 0,
             bar1_cookie,
+            runtime_bar1: bar1_cookie != 0,
         };
         table.add_mapping(mk_map(10, 50, 0x1000, 0)).unwrap();
         table.add_mapping(mk_map(10, 51, 0x2000, 0)).unwrap();
         table.add_mapping(mk_map(10, 51, 0x3000, 0)).unwrap();
         table.add_mapping(mk_map(10, 51, 0x4000, 0)).unwrap();
         table.add_mapping(mk_map(10, 52, 0x5000, 0xba11)).unwrap();
-        assert_eq!(table.mappings_live, 5);
+        // Hybrid static-prefix kernel ioremap and phys_only mappings (cookie 0, runtime_bar1=true).
+        table
+            .add_mapping(Mapping {
+                client: 10,
+                memory: 53,
+                gpu: 1,
+                address: 0x6000,
+                video: true,
+                kernel: true,
+                phys_only: false,
+                kernel_io: true,
+                userd_cookie: 0,
+                bar1_cookie: 0,
+                runtime_bar1: true,
+            })
+            .unwrap();
+        table
+            .add_mapping(Mapping {
+                client: 10,
+                memory: 54,
+                gpu: 1,
+                address: 0x7000,
+                video: true,
+                kernel: true,
+                phys_only: true,
+                kernel_io: false,
+                userd_cookie: 0,
+                bar1_cookie: 0,
+                runtime_bar1: true,
+            })
+            .unwrap();
+        assert_eq!(table.mappings_live, 7);
 
-        // release_bar1_mappings_for_gpu updates mapping_index and mappings_live cleanly.
-        let mut os = NoOs;
-        table.release_bar1_mappings_for_gpu(&mut os, 1);
+        // release_bar1_mappings_for_gpu releases dynamic AND hybrid static-prefix kernel mappings
+        // while leaving non-hybrid (`runtime_bar1: false`) mappings untouched.
+        table.release_bar1_mappings_for_gpu(&mut NoOs, 1);
         assert_eq!(table.mappings_live, 4);
         assert!(table.take_mapping(10, 52, 0x5000).is_none());
+        assert!(table.take_mapping(10, 53, 0x6000).is_none());
+        assert!(table.take_mapping(10, 54, 0x7000).is_none());
 
         // Single-mapping fast path.
         table.drop_mappings(10, 50, |m| seen.push(m.address));
@@ -10539,17 +10751,23 @@ mod tests {
     fn retired_pfns_are_excluded_from_video_extents() {
         let mut table: Table = Table::new();
         // Retire physical 4 KiB page at 0x0010_0000 (pfn = 0x100) on GPU 7.
-        table.set_retired_pfns(7, &[0x100, 0x100, 0]).unwrap();
+        table.set_retired_pfns(7, &[0x100, 0x100]).unwrap();
         table.ensure_video_cache(7).unwrap();
         let cached = &table.video_cache.as_slice()[..table.video_cache_len];
-        assert_eq!(cached.len(), 1);
-        assert_eq!(
-            cached[0],
-            Extent {
-                base: 0x0010_0000,
-                last: 0x0010_0fff,
-            }
-        );
+        let retired = Extent {
+            base: 0x0010_0000,
+            last: 0x0010_0fff,
+        };
+        assert_eq!(cached, &[retired]);
+        // Page 0 is a retired page too, not padding: the count of the list says what is valid.
+        table.set_retired_pfns(7, &[0x100, 0]).unwrap();
+        table.ensure_video_cache(7).unwrap();
+        let cached = &table.video_cache.as_slice()[..table.video_cache_len];
+        let page_zero = Extent {
+            base: 0,
+            last: 0xfff,
+        };
+        assert_eq!(cached, &[page_zero, retired]);
         // Unrelated GPU 8 sees no retired pages from GPU 7.
         table.ensure_video_cache(8).unwrap();
         assert_eq!(table.video_cache_len, 0);

@@ -22,7 +22,7 @@ explanation.
 **Exit criteria.** `tools/validate_all.sh` on a quiet tree reports PASS for every step it currently runs (the
 script prints one PASS/FAIL/SKIP line per step and no aggregate summary; the documented SKIP reasons for the
 stock-binary parity ledger and for `--offline` do not count as failures, and a step added to the script must be
-added here and to AGENTS.md §1.4 together); the field reports for every enabled pre-GSP tuple reach `nvidia-smi`
+added here and to AGENTS.md §1.5 together); the field reports for every enabled pre-GSP tuple reach `nvidia-smi`
 and a CUDA round trip with stock parity digests; GPU support matrix rows for Maxwell 1/2, Pascal and Volta show
 "verified" in every column cell the matrix defines for the tuple (boot, MMU mapping, CUDA, UVM, hwmon, display where
 applicable), not "partial" in any of them; and every open pre-GSP issue named in the target is either fixed with a field report or

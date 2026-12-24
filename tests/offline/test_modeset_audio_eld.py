@@ -409,6 +409,85 @@ int main(void)
             )
             subprocess.run([str(exe)], check=True)
 
+    def test_hdmi_packet_bytes_and_core_idle_poll(self) -> None:
+        src = MODESET_C.read_text(encoding="utf-8")
+        fns = "\n\n".join(
+            extract_function(src, sig)
+            for sig in (
+                "static bool kms_wait_core_idle_gsp(",
+                "static u32 kms_set_od_packet_gsp(",
+                "static void kms_send_hdmi_packets_gsp(",
+            )
+        )
+        harness = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+#define NV_KMS_H_DISP_COMMON 0x00080003U
+#define NV_KMS_H_NVDISPLAY 0x00080004U
+#define NV0073_CMD_SPECIFIC_SET_OD_PACKET 0x00730288U
+#define NVC370_CMD_GET_CHANNEL_INFO 0xc3700104U
+#define pr_warn_ratelimited(...) (warnings++)
+#define usleep_range(a, b) ((void)0)
+struct nv_rs_kms_device { u32 h_client; struct { u32 core_channel_class; } caps; };
+static u32 warnings, polls, idle_after, status, npkt;
+static u8 pkt[2][60];
+static u32 kms_rm_control(u32 client, u32 object, u32 cmd, void *params, u32 size)
+{
+    u32 *w = params;
+    assert(client == 7U);
+    if (cmd == NVC370_CMD_GET_CHANNEL_INFO) {
+        assert(object == NV_KMS_H_NVDISPLAY && size == 20U && w[1] == 0xc77dU);
+        w[4] = ++polls > idle_after ? 1U : 2U;
+    } else {
+        assert(object == NV_KMS_H_DISP_COMMON && cmd == NV0073_CMD_SPECIFIC_SET_OD_PACKET);
+        assert(size == 60U && npkt < 2U);
+        memcpy(pkt[npkt++], params, size);
+    }
+    return status;
+}
+""" + fns + r"""
+int main(void)
+{
+    struct nv_rs_kms_device dev = { 7U, { 0xc77dU } };
+    static const u8 avi_head[4] = { 0x82, 0x02, 0x0d, 0x6f }, gcp_head[4] = { 0x03, 0, 0, 0x10 };
+    u32 h[5], i;
+    u8 sum = 0;
+
+    idle_after = 3U;
+    assert(kms_wait_core_idle_gsp(&dev) && polls == 4U);
+    polls = 0; idle_after = ~0U;
+    assert(!kms_wait_core_idle_gsp(&dev) && polls == 250U);
+    polls = 0; status = 0x56U;
+    assert(!kms_wait_core_idle_gsp(&dev) && polls == 1U);
+
+    status = 0;
+    kms_send_hdmi_packets_gsp(&dev, 0x400U, 2U);
+    assert(npkt == 2U && !warnings);
+    memcpy(h, pkt[0], sizeof(h));
+    assert(h[0] == 0 && h[1] == 0x400U && h[2] == 1U && h[3] == 17U && h[4] == 2U);
+    assert(!pkt[0][0x14] && !memcmp(pkt[0] + 0x15, avi_head, 4));
+    for (i = 0; i < 17U; i++)
+        sum += pkt[0][0x15 + i];
+    assert(sum == 0);
+    memcpy(h, pkt[1], sizeof(h));
+    assert(h[3] == 10U && h[4] == 2U && !memcmp(pkt[1] + 0x15, gcp_head, 4));
+
+    npkt = 0; status = 0x1fU;
+    kms_send_hdmi_packets_gsp(&dev, 0x400U, 0);
+    assert(npkt == 2U && warnings == 1U);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            c, exe = Path(tmp) / "t.c", Path(tmp) / "t"
+            c.write_text(harness, encoding="utf-8")
+            subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-o", exe, c], check=True)
+            subprocess.run([exe], check=True)
+
 
 if __name__ == "__main__":
     unittest.main()

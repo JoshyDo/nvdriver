@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["src/common/abi", "src/nvidia", "src/tools/nvdriver-tune"]
+members = ["src/common/abi", "src/nvidia", "src/tools/nvdriver-tune", "src/tools/nv-rs-rmapi-probe"]
 
 [workspace.package]
 edition = "2024"

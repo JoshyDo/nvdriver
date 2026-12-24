@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
+from desktop_profile_sandbox import profile_registry_binds
 from test_uninstall_unbind_order import sandbox_works
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -25,6 +26,7 @@ systemctl() { :; }
 grub-set-default() { :; }
 modinfo() {
     case "$*" in
+        *"-F nv_rs_profiles"*) echo 615.71.09 620.85.02 621.73.03 ;;
         *"-F version"*) echo 615.71.09 ;;
         *"-F depends"*) echo "${STOCK_DEPENDS:-}" ;;
         *nvidia-modeset*) echo /work/stock/nvidia-modeset.ko ;;
@@ -153,7 +155,7 @@ class DesktopInstallRetryTests(unittest.TestCase):
                  "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
                  "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                  "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-                 "--bind", tmp, "/work", "--bind", str(work / "etc"), "/etc",
+                 "--bind", tmp, "/work", *profile_registry_binds(), "--bind", str(work / "etc"), "/etc",
                  "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
                  "--bind", str(work / "sbin"), "/usr/local/sbin",
                  "--bind", str(work / "boot"), "/boot", "--dir", "/run/systemd/system",

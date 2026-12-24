@@ -22,6 +22,7 @@ pub mod device;
 pub mod external_ptes;
 pub mod fault_packet;
 pub mod gpu_ops;
+pub mod gpu_slots;
 pub mod hmm;
 pub mod interface_abi;
 pub mod interface_dispatch;
@@ -43,6 +44,8 @@ pub mod r620_service;
 pub mod range_cursor;
 pub mod replayable_faults;
 pub mod status;
+mod table;
+pub mod tools;
 pub mod va_space;
 
 #[cfg(test)]
@@ -65,5 +68,7 @@ mod r620_nonreplay_tests;
 mod r620_poll_tests;
 #[cfg(test)]
 mod r620_service_tests;
+#[cfg(test)]
+mod tools_tests;
 #[cfg(test)]
 mod va_space_tests;

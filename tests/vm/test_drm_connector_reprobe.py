@@ -34,6 +34,9 @@ static int query(void *dev, struct nv_rs_kms_connector_info *out, u32 capacity, 
     return query_error;
 }
 static const struct { __typeof__(&query) query_connectors; } nv_kms = { query };
+struct nv_rs_kms_device;
+static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *d, int *idx) { *idx = 0; return d->kms_dev; }
+static void nv_rs_kms_exit(int idx) { (void)idx; }
 '''
 CASES = r'''
 int main(void) {
@@ -61,10 +64,15 @@ int main(void) {
 class ConnectorReprobeTests(unittest.TestCase):
     def test_detect_reflects_completed_snapshots(self):
         source = SOURCE.read_text()
-        start = source.index("static enum drm_connector_status nv_rs_conn_detect(")
-        callback = source[start:source.index("\n}", start) + 2]
+        start = source.index("static enum drm_connector_status nv_rs_conn_detect_kms(")
+        wrapper = source.index("static enum drm_connector_status nv_rs_conn_detect(", start)
+        callback = source[start:source.index("\n}", wrapper) + 2]
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "probe"
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                            input="\n".join((MOCK, callback, CASES)), text=True, check=True)
             subprocess.run([probe], cwd=tmp, check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -20,11 +20,14 @@ def main():
     text = source.read_text()
     method = re.search(r'^    fn libos_init\([^{}]*\{.*?^    \}', text, re.M | re.S)
     logs = re.search(r'^const LOGS_GMC:.*?^\];', text, re.M | re.S)
-    if method is None or logs is None:
-        raise RuntimeError('Actual native LibOS method/log table missing')
+    zfb_heap = re.search(r'^const ZERO_FB_GSP_HEAP_BYTES:[^\n]+;', text, re.M)
+    uses_heap = method is not None and 'ZERO_FB_GSP_HEAP_BYTES' in method[0]
+    if method is None or logs is None or (uses_heap and zfb_heap is None):
+        raise RuntimeError('Actual native LibOS method/log table/heap constant missing')
     extra = re.search(r'^    fn append_oom_report\([^{}]*\{.*?^    \}', text, re.M | re.S)
     # Absence is allowed only to execute the original missing-buffer regression.
-    code = logs[0] + '\nimpl Ga10xGsp {\n' + method[0] + '\n' + (extra[0] if extra else '') + '\n}\n'
+    code = ((zfb_heap[0] if uses_heap else '') + '\n' + logs[0] + '\nimpl Ga10xGsp {\n'
+            + method[0] + '\n' + (extra[0] if extra else '') + '\n}\n')
     build = subprocess.run(['cargo', 'build', '--offline', '-p', 'nv-rs-core', '--message-format=json'],
                            cwd=root, text=True, capture_output=True)
     print(build.stderr, end='')
@@ -43,6 +46,7 @@ def main():
         (tmp / 'libos_oom_production.inc').write_text(code)
         (tmp / fixture.name).write_bytes(fixture.read_bytes())
         subprocess.run([os.environ.get('RUSTC', 'rustc'), '--edition=2024', '-Dwarnings',
+                        *(['--cfg', 'zero_fb_heap'] if uses_heap else []),
                         str(tmp / fixture.name), '--extern', 'nv_rs_core=' + str(rlib),
                         *[x for directory in search for x in ('-L', 'dependency=' + directory)],
                         '-o', str(tmp / 'fixture')], check=True)

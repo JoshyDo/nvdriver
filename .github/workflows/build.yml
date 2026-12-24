@@ -94,8 +94,14 @@ jobs:
           rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
       - name: Install python dependencies of the offline checks
         run: python3 -m pip install --disable-pip-version-check -r requirements-ci.txt
+      - name: Check workflow security policy
+        run: python3 tools/check_workflow_policy.py
       - name: unittest discover tests/offline
+        id: discovery
         run: python3 -m unittest discover -s tests/offline -v
+      - name: nv-nice offline CLI tests
+        if: ${{ !cancelled() && steps.discovery.outcome != 'skipped' }}
+        run: python3 tools/test_nv_nice.py -v
 
   kernel-modules:
     name: kernel module build (nvidia_rs)
@@ -174,9 +180,9 @@ jobs:
         run: actionlint
       # Only syntax errors and undefined names (E9, F63, F7, F82); no style
       # rules and no ruff format. reports/ and analysis/ hold recorded evidence.
-      # The 14 tools/ files below already fail F821 on master (1946 findings;
-      # per-file counts are in the commit message that added this list). They are
-      # a baseline, not an endorsement: fix a file, then delete its line here.
+      # The 12 tools/ files below still fail F821 on master (baseline reduced
+      # after fixing hbm_gate.py and perf_bench.py). They are a baseline, not
+      # an endorsement: fix a file, then delete its line here.
       - name: ruff check (error subset)
         run: |
           set -euo pipefail
@@ -193,8 +199,6 @@ jobs:
             --extend-exclude tools/check_gpu_pmu_ls_start_binary.py \
             --extend-exclude tools/check_gpu_pmu_service_binary.py \
             --extend-exclude tools/check_gpu_pmu_unbind_binary.py \
-            --extend-exclude tools/hbm_gate.py \
-            --extend-exclude tools/perf_bench.py \
             --extend-exclude tools/pmu_original_environment.py
 
   build-gate:

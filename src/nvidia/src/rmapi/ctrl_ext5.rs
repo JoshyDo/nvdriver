@@ -564,14 +564,35 @@ fn internal_0abf(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x00801713` (`_nv022181rm`): writes GV100 FIFO engine caps `[6, 32]`, returns `OK`.
+/// `0x00801713` (`_nv022181rm` -> `_nv013941rm` -> `_nv040294rm`): FIFO caps, returns `OK`.
+///
+/// Byte 0 is `0x06` (PCI_PB | VID_PB) on bare metal. Byte 1 comes from KernelFifo flags
+/// that the property initializer `_nv005792rm` sets per chip:
+/// - `kfifo+0x44c` (`0x10`, HAS_HOST_LB_OVERFLOW_BUG_1667921): GM10x/GM20x (`0x6d417a6`);
+/// - `kfifo+0x44d` (`0x20`, MULTI_VAS_PER_CHANGRP): GV100 only, from mask `0xf9f8ffe8`
+///   (`0x6d41915`); both are 0 on GP100..GP108 (`0x6d418a8`, `0x6d418af`, `0x6d419a9`).
+///
+/// The attach-only Unicorn worlds answer `[0x06, 0x10]` (GM107) and `[0x06, 0x20]` (GV100).
+/// The mask evidence covers ChipHal 0x18..0x23 (GM107..GV100); any other architecture
+/// keeps the previous GV100 answer, which is not verified for it (e.g. GV11B, Kepler).
+///
+/// Not modelled (bare-metal values assumed): byte 0 is `0x02` instead of `0x06` when
+/// `gpu+0x52f7` is set, and gains `0x80` on a virtual function (`gpu+0xe00`) unless
+/// `gpu+0x53f8` is set; `kfifo+0x453` adds byte 0 `0x40`; `kfifo+0x454` and `kfifo+0x452` add
+/// byte 1 `0x01` and `0x40` (`_nv005792rm` writes neither). Only the device method
+/// (`gpu.rs`) answers this control, with the chip's architecture; the batch dispatch has no
+/// arm for it, so no caller can get a chip-blind answer.
 #[inline(never)]
-pub(super) fn fifo_caps_v2(params: &mut [u8]) -> NvStatus {
+pub(super) fn fifo_caps_v2(architecture: u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 2 {
         return status::INVALID_PARAM_STRUCT;
     }
-    params[0] = 6;
-    params[1] = 32;
+    params[0] = 0x06;
+    params[1] = match architecture {
+        0x110 | 0x120 => 0x10,
+        0x130 => 0x00,
+        _ => 0x20,
+    };
     status::OK
 }
 
@@ -746,7 +767,6 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
     let st = match cmd {
         CMD_DEV_GPU_0294 | CMD_GPU_0140 => zero_and_return(params, 4, status::OK),
         CMD_DEV_FIFO17_1707 => dev_fifo_1707(params),
-        CMD_DEV_FIFO17_1713 => fifo_caps_v2(params),
         CMD_DEV_FIFO17_1714 => dev_fifo_1714(params),
         CMD_DEV_INTERNAL_2007 => {
             if params.is_empty() {
@@ -769,7 +789,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_GPU_015F => gpu_015f(params),
         CMD_GPU_016B => gpu_016b(params),
         CMD_GPU_016C => gpu_016c(params),
-        CMD_GPU_0188 | CMD_MC_0809 => zero_and_return(params, 8, status::OK),
+        CMD_MC_0809 => zero_and_return(params, 8, status::OK),
         CMD_GPU_018B => gpu_018b(params),
         CMD_I2C_0601 | CMD_I2C_0602 | CMD_I2C_0603 | CMD_I2C_0604 => i2c_0601_0604(params),
         CMD_MC_0808 => zero_and_return(params, 44, status::OK),

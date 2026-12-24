@@ -780,12 +780,17 @@ mod tests {
         pbl[8] = 12; // 4 KiB page size
         pbl[9] = 2; // 2 retired entries
         pbl[10] = 64; // v3 max cap
-                      // Entry 0: ECC-on PFN 0x12345, ECC-off PFN 0x23456, cause=DBE (2 << 29)
+                      // Entry 0: ECC-on PFN 0x12345, ECC-off PFN 0x23456, cause=DBE (2 << 29), RBC 0xdeadbeef
         pbl[11..15].copy_from_slice(&0x0001_2345u32.to_le_bytes());
         pbl[523..527].copy_from_slice(&(0x0002_3456u32 | (2u32 << 29)).to_le_bytes());
-        // Entry 1: ECC-on PFN 0x34567, ECC-off PFN 0x45678, cause=SBE (1 << 29)
+        pbl[527..531].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        // Entry 1: ECC-on PFN 0x34567, ECC-off PFN 0x45678, cause=SBE (1 << 29), RBC 0x12345678
         pbl[19..23].copy_from_slice(&0x0003_4567u32.to_le_bytes());
         pbl[531..535].copy_from_slice(&(0x0004_5678u32 | (1u32 << 29)).to_le_bytes());
+        pbl[535..539].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        // v3.00 timestamps follow the 128 qwords (2 * 64 * 8 bytes after +11).
+        pbl[1035..1039].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        pbl[1039..1043].copy_from_slice(&0x5566_7788u32.to_le_bytes());
 
         let mut im = Image::new(0x2_0000);
         let mut off = 0usize;
@@ -806,31 +811,27 @@ mod tests {
         );
         assert_eq!(got, Some(1292));
 
-        let mut ecc_on = [0u32; 64];
-        let mut ecc_off = [0u32; 64];
-        let mut sources = [0u8; 64];
+        let mut entries = crate::gpu::vbios_devinit::PblEntries::new();
         // Strict flat-ROM parser still rejects the stale inner checksum.
-        assert!(crate::gpu::vbios_devinit::parse_inforom_pbl_entries(
-            &buf[..1292],
-            &mut ecc_on,
-            &mut ecc_off,
-            &mut sources,
-        )
-        .is_err());
+        assert!(
+            crate::gpu::vbios_devinit::parse_inforom_pbl_entries(&buf[..1292], &mut entries)
+                .is_err()
+        );
         // Block-FS parser accepts it and decodes both entries.
         let (hdr, count) = crate::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
             &buf[..1292],
             false,
-            &mut ecc_on,
-            &mut ecc_off,
-            &mut sources,
+            &mut entries,
         )
         .expect("block-FS PBL should parse without inner checksum");
         assert_eq!((hdr.version, hdr.subversion, hdr.size), (3, 0, 1292));
         assert_eq!(count, 2);
-        assert_eq!(&ecc_on[..2], &[0x12345, 0x34567]);
-        assert_eq!(&ecc_off[..2], &[0x23456, 0x45678]);
-        assert_eq!(&sources[..2], &[2, 1]);
+        assert_eq!(entries.count, 2);
+        assert_eq!(&entries.ecc_on[..2], &[0x12345, 0x34567]);
+        assert_eq!(&entries.ecc_off[..2], &[0x23456, 0x45678]);
+        assert_eq!(&entries.sources[..2], &[2, 1]);
+        assert_eq!(&entries.rbc[..2], &[0xdead_beef, 0x1234_5678]);
+        assert_eq!(&entries.timestamps[..2], &[0x1122_3344, 0x5566_7788]);
 
         // Also verify short chunks (64 bytes each -> 21 chunks, well beyond 8 per range).
         let mut short_im = Image::new(0x2_0000);

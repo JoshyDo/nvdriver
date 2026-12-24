@@ -82,7 +82,7 @@ def main():
                 f.write(src)
         subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(d, "libEGL.so.1"), os.path.join(d, "egl.c")], check=True)
         subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(d, "libGLESv2.so.2"), os.path.join(d, "gles.c"),
-                        os.path.join(d, "libEGL.so.1"), "-Wl,-rpath," + d], check=True)
+                        os.path.join(d, "libEGL.so.1"), "-Xlinker", "-rpath", "-Xlinker", d], check=True)
         subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(d, "libgbm.so.1"), os.path.join(d, "gbm.c")], check=True)
         exe = os.path.join(d, "probe")
         subprocess.run(["gcc", "-O0", "-Wall", "-Wextra", "-Werror", "-o", exe,

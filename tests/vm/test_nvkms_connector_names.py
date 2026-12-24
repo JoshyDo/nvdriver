@@ -19,7 +19,9 @@ typedef uint16_t u16;
 typedef uint8_t u8;
 #define U32_MAX UINT32_MAX
 #define __user
-#define copy_from_user(d, s, n) (memcpy(d, s, n), 0)
+/* No user copy may run while the query holds a KMS reference: the GPU's removal waits for every one of them. */
+static int kms_refs;
+#define copy_from_user(d, s, n) (assert(kms_refs == 0), memcpy(d, s, n), 0)
 #define copy_to_user copy_from_user
 #define mutex_lock(l) ((void)0)
 #define mutex_unlock(l) ((void)0)
@@ -29,8 +31,8 @@ typedef uint8_t u8;
 #define kzalloc kvzalloc
 #define kfree free
 #define kvfree free
-#define kms_dev_get(x) (x)
-#define kms_close_device(x) ((void)(x))
+#define kms_dev_get(x) ((x) ? (kms_refs++, (x)) : (x))
+#define kms_close_device(x) ((void)(x), assert(kms_refs > 0), kms_refs--)
 #define kms_get_edid(...) 0
 #define strscpy(d,s,n) snprintf(d,n,"%s",s)
 #define NV_RS_KMS_EDID_MAX_BYTES 2048
@@ -40,7 +42,8 @@ static size_t nv_rs_nvkms_edid_name(const u8 *edid, u32 len, u8 *name, size_t ma
 }
 '''
 FIXTURE = r'''
-struct nv_rs_kms_device {};
+struct nv_rs_kms_device { int unused; };
+static struct nv_rs_kms_device mock_kms;
 struct nv_rs_kms_device_slot { u32 num_disps, num_conns; struct nv_rs_kms_device *kms_dev; struct nv_rs_kms_connector_info conns[8]; };
 struct nv_rs_modeset_file { struct nv_rs_kms_device_slot dev; };
 struct nv_rs_kms_ioctl_params { uintptr_t address; u32 size; };
@@ -48,7 +51,7 @@ struct nv_rs_kms_ioctl_params { uintptr_t address; u32 size; };
 '''
 CASES = r'''
 int main(void) {
-    struct nv_rs_modeset_file file = { .dev = { .num_disps = 1, .num_conns = 8 } };
+    struct nv_rs_modeset_file file = { .dev = { .num_disps = 1, .num_conns = 8, .kms_dev = &mock_kms } };
     const u32 types[] = {NV_RS_KMS_CONN_HDMI, NV_RS_KMS_CONN_DP, NV_RS_KMS_CONN_DP, NV_RS_KMS_CONN_VGA,
                          NV_RS_KMS_CONN_EDP, NV_RS_KMS_CONN_DP, NV_RS_KMS_CONN_DVI, NV_RS_KMS_CONN_HDMI};
     const u32 legacy[] = {0, 1, 2, 0, 3, 1, 4, 1}, index[] = {0, 0, 1, 0, 2, 0, 0, 1};
@@ -77,6 +80,7 @@ int main(void) {
         char expected[32];
         snprintf(expected, sizeof(expected), "ABCDEFGHIJKLM (%s)", names[i]);
         assert(strcmp(name, expected) == 0);
+        assert(kms_refs == 0);
     }
 }
 '''
@@ -99,3 +103,7 @@ class ConnectorNamesTests(unittest.TestCase):
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                            input="\n".join(parts), text=True, check=True)
             subprocess.run([probe], cwd=tmp, check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

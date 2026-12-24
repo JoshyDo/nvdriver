@@ -20,6 +20,7 @@ struct Scripted {
     chunks: Vec<(u64, u64, u32)>,
     fault: Option<bool>,
     rearm_ok: bool,
+    rearm_pending: bool,
     waits: Vec<u32>,
     zeros: Vec<(u64, u64)>,
     rearms: u32,
@@ -47,6 +48,7 @@ impl Scripted {
             chunks: Vec::new(),
             fault: None,
             rearm_ok: true,
+            rearm_pending: false,
             waits: Vec::new(),
             zeros: Vec::new(),
             rearms: 0,
@@ -239,13 +241,16 @@ impl Engine for Scripted {
     }
     fn video_scrub_rearm(&mut self, _: u32) -> bool {
         self.rearms += 1;
-        if !self.rearm_ok || self.unclean {
+        if !self.rearm_ok || self.unclean || self.rearm_pending {
             return false;
         }
         self.active = true;
         self.sem = 0;
         self.chunks.clear();
         true
+    }
+    fn video_scrub_rearm_pending(&mut self, _: u32) -> bool {
+        self.rearm_pending
     }
     fn video_scrub_sync_zero(&mut self, _: u32, offset: u64, bytes: u64) -> NvStatus {
         if self.fail_zeros > 0 {
@@ -1707,4 +1712,31 @@ fn heap_stats_count_a_pinned_span_after_the_pin_retires() {
         table.video_allocated_bytes_with_engine(&mut engine, 7),
         Ok(PAGE_64K)
     );
+}
+
+#[test]
+fn vas_retire_pending_keeps_scrub_unclosed_until_rearm_succeeds() {
+    let (mut table, mut engine) = armed();
+    free_frame(&mut table, &mut engine);
+    engine.active = false;
+    engine.fault = Some(true);
+    engine.rearm_pending = true;
+
+    // While VAS retirement is pending, video grants use checked CPU zeroing without
+    // permanently closing CE scrubbing.
+    let g1 = grant(&mut table, &mut engine).unwrap();
+    match g1 {
+        memory::ScrubGrant::Fallback(v) => assert_eq!(v.offset, 0),
+        other => panic!("expected Fallback while VAS retire pending, got {other:?}"),
+    }
+    assert!(!table.scrub_closed(7));
+    assert!(!table.scrub_armed(7));
+
+    // Once VAS retirement finishes, a later fault settlement re-arms CE scrubbing.
+    engine.rearm_pending = false;
+    engine.fault = Some(true);
+    let g2 = grant(&mut table, &mut engine).unwrap();
+    assert_clean_at(g2, 0);
+    assert!(!table.scrub_closed(7));
+    assert!(table.scrub_armed(7));
 }

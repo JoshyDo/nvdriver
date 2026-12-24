@@ -30,9 +30,10 @@ step() {
     if "$@" >"$LOGS/$name.log" 2>&1; then
         echo "PASS $name"
     else
+        local status=$?
         echo "FAIL $name (see $LOGS/$name.log)"
         rc=1
-        return 1
+        return "$status"
     fi
 }
 skip77_step() {
@@ -59,6 +60,10 @@ optional_step() {
     fi
 }
 STOCK_KMODS_DIR=${NV_RS_STOCK_KMODS_DIR:-target/stock-580-kmods}
+ORACLE_PYTHON=${REA_PYTHON:-python3}
+if [ "$ORACLE_PYTHON" = "python3" ] && [ -x "$HOME/.local/opt/rea-python/bin/python" ]; then
+    ORACLE_PYTHON="$HOME/.local/opt/rea-python/bin/python"
+fi
 if [ -f "$STOCK_KMODS_DIR/nvidia/nv-kernel.o_binary" ]; then
     step parity_ledger_strict python3 tools/build_parity_ledger.py --strict --check || exit "$rc"
 else
@@ -66,7 +71,24 @@ else
 fi
 step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
-step test cargo test --workspace
+test_status=0
+step test cargo test --workspace || test_status=$?
+step validate_all_summary python3 tests/offline/test_validate_all_summary.py
+# Stock clock-gating oracle: exit 2 (SKIP) when Unicorn, pyelftools or the 580.178.04 object
+# is unavailable, as tools/gp106/check.sh does; an oracle mismatch still fails (exit 1).
+clock_gating_oracle() {
+    if ! "$ORACLE_PYTHON" -c 'import unicorn, elftools' >/dev/null 2>&1; then
+        echo "SKIP: $ORACLE_PYTHON cannot import Unicorn and pyelftools (set REA_PYTHON to run)"
+        return 2
+    fi
+    if ! "$ORACLE_PYTHON" -c 'import sys; sys.path.insert(0, "tools"); from _binary_path import resolve_580_binary; sys.exit(0 if resolve_580_binary().is_file() else 1)' >/dev/null 2>&1; then
+        echo "SKIP: reference 580.178.04 object not found (set NV_RS_580_BINARY to run)"
+        return 2
+    fi
+    "$ORACLE_PYTHON" tools/check_gpu_clock_gating_binary.py --chip-hal "$1" --check || return 1
+}
+optional_step gpu_clock_gating_gv100 clock_gating_oracle 0x23
+optional_step gpu_clock_gating_gm200 clock_gating_oracle 0x1a
 step dev_health_module_state python3 tests/offline/test_dev_health_module_state.py
 step generation_integration env NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
 step test_uninstall_unbind_order python3 tests/offline/test_uninstall_unbind_order.py
@@ -87,6 +109,8 @@ step test_ioctl_capture python3 tests/offline/test_ioctl_capture.py
 step test_capture_verdict_tools python3 tests/offline/test_capture_hello_and_verdict_tools.py
 step desktop_output_route python3 tests/vm/test_desktop_output_route.py
 step connector_edid python3 tests/vm/test_connector_edid.py
+step drm_imported_framebuffer python3 tests/vm/test_drm_imported_framebuffer.py
+step nvkms_boot_displays python3 tests/vm/test_nvkms_boot_displays.py
 step gl_vk_probe_args python3 tests/vm/test_gl_vk_probe_args.py
 step gl_vk_probe_egl_device python3 tests/vm/test_gl_vk_probe_egl_device.py
 step desktop_smoke_args python3 tests/vm/test_desktop_smoke_args.py
@@ -101,6 +125,7 @@ step test_kernel_module_gate python3 tests/kernel-module-gate/test_gate_cases.py
 step test_symbol_conformance python3 tests/kernel-module-gate/test_symbol_conformance.py
 step test_replay_uvm_status python3 tests/offline/test_replay_uvm_status.py
 step test_kernel_archive python3 tests/kernel-module-gate/test_kernel_archive.py
+skip77_step test_rust_kbuild python3 tests/kernel-module-gate/test_rust_kbuild.py
 step test_first_open_verdict python3 tests/first-open-verdict/test_runner.py
 step test_parity_ledger python3 tests/parity-ledger/test_ledger_integrity.py
 step composable_qualification python3 tests/offline/test_qualify_composable_hardware.py
@@ -111,6 +136,7 @@ step evidence_json python3 tests/offline/test_evidence_json.py
 for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.sh; done
 step ctrl_ext_commands python3 tools/check_ctrl_ext_commands.py
 step test_nvkms_idle_base_channel python3 tests/vm/test_nvkms_idle_base_channel.py
+step test_drm_bar1_wc python3 tests/modeset/test_drm_bar1_wc.py
 step modules make modules
 step audit make -C src/nvidia audit-codegen
 step native_codegen python3 tools/check_native_codegen.py
@@ -150,7 +176,15 @@ elif [ ! -x target/compat32-rust-driver ] && ! step compat32_build python3 tools
 else
     step live sudo -n python3 tools/run_live_control.py
 fi
-grep -h "test result" "$LOGS/test.log" | awk '{p+=$4; f+=$6} END{print "tests passed",p,"failed",f}'
+echo "cargo test exit status: $test_status (see $LOGS/test.log)"
+awk -v status="$test_status" '
+    /^test result: (ok|FAILED)\. [0-9]+ passed; [0-9]+ failed;/ {p+=$4; f+=$6; n++}
+    END {
+        if (n) print "observed tests passed",p+0,"failed",f+0,"(completed suites only)"
+        else print "test counts unavailable (no completed suite summaries)"
+        if (status != 0) print "test results partial; cargo test failed"
+    }
+' "$LOGS/test.log"
 MODINFO=$(command -v modinfo 2>/dev/null || ([ -x /sbin/modinfo ] && echo /sbin/modinfo) || ([ -x /usr/sbin/modinfo ] && echo /usr/sbin/modinfo) || true)
 if [ -n "$MODINFO" ]; then
     "$MODINFO" -F vermagic kernel-open/nvidia_rs.ko

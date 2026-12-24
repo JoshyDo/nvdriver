@@ -61,6 +61,7 @@ use super::{
     firmware_signature,
     firmware_unpack::Workspace,
     nvdec_hs_run::{self as flcn, Falcon, GpuFlags},
+    registers::RegisterIo,
     wpr_blob::{self, Composed, Gv100Inputs},
 };
 use nv_rs_abi::NvStatus;
@@ -1394,14 +1395,24 @@ pub const PMU_STATE_RUNNING: u32 = 1;
 /// Scratch register 1 and the bit PMU+2f0 sets in it.
 pub const SCRATCH_PMU_REQUEST: u32 = 1;
 pub const PMU_STOP_REQUEST: u32 = 0x200;
+/// GV100 `_nv028552rm` reads PMU Falcon `+0x548` (`0x10a000`) plus `0x100`.
+pub const PMU_HALT_STATUS_REGISTER: u32 = 0x10a100;
+/// `_nv028552rm` accepts the PMU halt status only when bit 4 is set.
+pub const PMU_HALT_STATUS_BIT: u32 = 1 << 4;
 /// Interval _nv052403rm passes to the wait, in microseconds.
 pub const PMU_STOP_WAIT_US: u32 = 10_000;
 /// Line _nv052260rm passes to _nv059505rm.
 pub const PMU_WAIT_CHECK_LINE: u32 = 0x101;
 
+/// `_nv028552rm(gpu, PMU Falcon)`: test the configured GV100 halt register.
+/// As in stock, only bit 4 counts: an all-ones word ends the PREOS wait. The release of the Devinit
+/// DMA uses `devinit_bringup::pmu_cpuctl_is_halted`, which refuses error words.
+pub fn pmu_falcon_halted<I: RegisterIo>(io: &mut I) -> Result<bool, NvStatus> {
+    Ok(io.read32(PMU_HALT_STATUS_REGISTER)? & PMU_HALT_STATUS_BIT != 0)
+}
+
 fn pmu_halted<S: Services>(io: &mut S) -> Result<bool, Error> {
-    // _nv028552rm on the PMU Falcon.
-    Ok(io.read32(PMU_BASE + flcn::CPUCTL)? & flcn::CPUCTL_HALTED != 0)
+    Ok(pmu_falcon_halted(io)?)
 }
 
 /// PMU+2f0, _nv052403rm(gpu, pmu): bit 9 of scratch register 1 is set
@@ -1410,6 +1421,7 @@ fn pmu_halted<S: Services>(io: &mut S) -> Result<bool, Error> {
 /// halted. A wait that ends by time calls the PMU class function at vtable
 /// +508 and returns 0x65; a time check that returns another status does not
 /// end the wait, and that status is returned once the PMU reads as halted.
+/// `_nv052403rm` sets scratch 1 before the wait without a CPUCTL precondition.
 pub fn pmu_slot_2f0<S: Services>(io: &mut S) -> Result<NvStatus, Error> {
     let word = io.vbios_slot_238(SCRATCH_PMU_REQUEST)?;
     io.vbios_slot_240(SCRATCH_PMU_REQUEST, word | PMU_STOP_REQUEST)?;

@@ -291,6 +291,60 @@ impl<T, H: Heap> KernelVec<T, H> {
         self.cap = 0;
     }
 
+    /// Reallocates backing storage to `new_cap` zero-initialized slots and populates it via
+    /// `fill(old_slice, new_slice) -> Option<new_len>`. On allocation failure or `None`,
+    /// preserves the existing buffer untouched and returns `false`.
+    ///
+    /// # Safety
+    /// The all-zero byte pattern must represent a valid initialized `T` (e.g. POD slot structs),
+    /// and `T` must not require `Drop` on discarded elements.
+    #[inline(never)]
+    pub unsafe fn reallocate_zeroed_with(
+        &mut self,
+        new_cap: usize,
+        fill: impl FnOnce(&[T], &mut [T]) -> Option<usize>,
+    ) -> bool {
+        let elem_size = mem::size_of::<T>();
+        if new_cap == 0 || elem_size == 0 {
+            return false;
+        }
+        let Some(new_bytes) = new_cap.checked_mul(elem_size) else {
+            return false;
+        };
+        let new_raw = H::alloc(new_bytes);
+        if new_raw.is_null() {
+            return false;
+        }
+        struct RawGuard<H: Heap>(*mut c_void, PhantomData<H>);
+        impl<H: Heap> Drop for RawGuard<H> {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` came from `H::alloc` and was not transferred to `self`.
+                    unsafe { H::free(self.0) };
+                }
+            }
+        }
+        let mut guard = RawGuard::<H>(new_raw, PhantomData);
+        if !guard.0.cast::<T>().is_aligned() {
+            return false;
+        }
+        // SAFETY: `H::alloc` returns `new_bytes` zeroed bytes aligned for `T`, and caller
+        // guarantees all-zero bytes are a valid initialized `T`.
+        let new_slice = unsafe { slice::from_raw_parts_mut(guard.0.cast::<T>(), new_cap) };
+        let Some(new_len) = fill(self.as_slice(), new_slice) else {
+            return false;
+        };
+        let committed = mem::replace(&mut guard.0, ptr::null_mut());
+        if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` was allocated by `H::alloc`.
+            unsafe { H::free(self.ptr.cast()) };
+        }
+        self.ptr = committed.cast::<T>();
+        self.len = new_len.min(new_cap);
+        self.cap = new_cap;
+        true
+    }
+
     /// Resets `len` to 0 while keeping the allocated buffer for reuse.
     #[inline]
     pub fn clear_len(&mut self) {
@@ -455,14 +509,38 @@ pub(crate) mod test_oom {
 
     std::thread_local! {
         static FAIL_REMAINING: Cell<Option<usize>> = const { Cell::new(None) };
+        static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+        static FREE_COUNT: Cell<usize> = const { Cell::new(0) };
+        static ALLOC_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn reset_attempts() {
+        ALLOC_ATTEMPTS.with(|cell| cell.set(0));
+    }
+
+    pub(crate) fn attempts() -> usize {
+        ALLOC_ATTEMPTS.with(Cell::get)
     }
 
     pub(crate) fn should_fail() -> bool {
+        ALLOC_ATTEMPTS.with(|cell| cell.set(cell.get() + 1));
         FAIL_REMAINING.with(|cell| cell.get() == Some(0))
     }
 
     pub(crate) fn record_success() {
         FAIL_REMAINING.with(|cell| cell.set(cell.get().map(|remaining| remaining - 1)));
+        ALLOC_COUNT.with(|cell| cell.set(cell.get().saturating_add(1)));
+    }
+
+    pub(crate) fn record_free() {
+        FREE_COUNT.with(|cell| cell.set(cell.get().saturating_add(1)));
+    }
+
+    pub(crate) fn alloc_free_counts() -> (usize, usize) {
+        (
+            ALLOC_COUNT.with(|cell| cell.get()),
+            FREE_COUNT.with(|cell| cell.get()),
+        )
     }
 
     pub(crate) struct FailAfterGuard(Option<usize>);
@@ -521,6 +599,7 @@ mod tests {
         if p.is_null() {
             return;
         }
+        test_oom::record_free();
         unsafe {
             let base = p.cast::<u8>().sub(HDR);
             let total = *(base.cast::<usize>());
@@ -669,5 +748,106 @@ mod tests {
         assert!(v.is_empty());
         assert_eq!(v.cap(), cap_before);
         v.clear_and_free();
+    }
+
+    #[test]
+    fn reallocate_zeroed_with_shrinks_and_preserves_old_buffer_on_oom() {
+        let mut v: KernelVec<u64> = KernelVec::new();
+        for i in 0..64u64 {
+            assert!(v.push(i + 1).is_some());
+        }
+        assert_eq!(v.cap(), 64);
+
+        // OOM during reallocation leaves existing storage untouched.
+        {
+            let _oom = test_oom::FailAfterGuard::fail_after(0);
+            // SAFETY: `u64` is a POD integer where all-zero bytes are valid and discarding
+            // replaced elements without running `Drop` is sound.
+            let ok = unsafe {
+                v.reallocate_zeroed_with(16, |_old, _new| {
+                    panic!("fill must not run on OOM");
+                })
+            };
+            assert!(!ok);
+        }
+        assert_eq!(v.cap(), 64);
+        assert_eq!(v.len(), 64);
+        assert_eq!(v.as_slice()[63], 64);
+
+        // Returning None from fill frees the new allocation and leaves old storage intact.
+        // SAFETY: `u64` is valid when zero-initialized and has no `Drop`.
+        let cancelled = unsafe { v.reallocate_zeroed_with(16, |_old, _new| None) };
+        assert!(!cancelled);
+        assert_eq!(v.cap(), 64);
+        assert_eq!(v.len(), 64);
+
+        // Successful shrink replaces the backing slab cleanly.
+        // SAFETY: `u64` is valid when zero-initialized and discarding old elements without
+        // running `Drop` is sound.
+        let shrunk = unsafe {
+            v.reallocate_zeroed_with(16, |old, new| {
+                new[0] = old[0];
+                new[1] = old[63];
+                Some(2)
+            })
+        };
+        assert!(shrunk);
+        assert_eq!(v.cap(), 16);
+        assert_eq!(v.as_slice(), &[1, 64]);
+        v.clear_and_free();
+    }
+
+    #[test]
+    fn reallocate_zeroed_with_frees_replacement_buffer_if_fill_panics() {
+        std::thread_local! {
+            static LIVE_ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        struct CountingHeap;
+        // SAFETY: delegates directly to `UvmHeap`, preserving zeroed allocation and alignment contracts.
+        unsafe impl Heap for CountingHeap {
+            const INITIAL_CAP: usize = 8;
+            fn alloc(bytes: usize) -> *mut c_void {
+                let p = UvmHeap::alloc(bytes);
+                if !p.is_null() {
+                    LIVE_ALLOCS.with(|c| c.set(c.get() + 1));
+                }
+                p
+            }
+            unsafe fn free(ptr: *mut c_void) {
+                if !ptr.is_null() {
+                    LIVE_ALLOCS.with(|c| c.set(c.get() - 1));
+                }
+                // SAFETY: `ptr` was allocated via `CountingHeap::alloc` -> `UvmHeap::alloc`.
+                unsafe { UvmHeap::free(ptr) };
+            }
+        }
+
+        LIVE_ALLOCS.with(|c| c.set(0));
+        let mut v: KernelVec<u64, CountingHeap> = KernelVec::empty();
+        for i in 0..16u64 {
+            assert!(v.push(i + 1).is_some());
+        }
+        assert_eq!(LIVE_ALLOCS.with(|c| c.get()), 1);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `u64` is valid when zero-initialized and has no `Drop`.
+            let _ = unsafe {
+                v.reallocate_zeroed_with(8, |_old, _new| -> Option<usize> {
+                    panic!("simulated unwind in fill");
+                })
+            };
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            LIVE_ALLOCS.with(|c| c.get()),
+            1,
+            "replacement buffer must be freed when fill unwinds"
+        );
+        assert_eq!(v.len(), 16);
+        assert_eq!(v.cap(), 16);
+        assert_eq!(v.as_slice()[15], 16);
+
+        v.clear_and_free();
+        assert_eq!(LIVE_ALLOCS.with(|c| c.get()), 0);
     }
 }

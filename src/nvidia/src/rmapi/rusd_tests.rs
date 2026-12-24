@@ -601,3 +601,281 @@ fn shadow_gsp_dma_is_where_refresh_shadow_reads_for_any_page_size() {
         assert_eq!((p.shadow(2312), p.shadow(2320)), (SEQ_START + 2, 0x2e00));
     }
 }
+
+#[test]
+fn the_kernel_poll_mask_joins_every_request() {
+    let mut t = table();
+    let mut gsp = Gsp::new();
+    t.add_kernel_mask(GPU, 0x1b);
+    assert_eq!(t.link(GPU, gsp.send()), status::OK);
+    // bits already recorded add nothing
+    t.add_kernel_mask(GPU, 0x0b);
+    // an object's mask is united with the kernel's, as stock unites the permanent mask
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x4, gsp.send()), status::OK);
+    // without objects the link sends one request, with the kernel bits
+    assert_eq!(gsp.sent, [(GPU, req(0x1b, 500)), (GPU, req(0x1f, 500))]);
+    assert_eq!(t.buffer(GPU).unwrap().kernel_mask, 0x1b);
+    // a GPU without a buffer
+    t.add_kernel_mask(OTHER, 0x1b);
+    assert!(t.buffer(OTHER).is_none());
+    assert_eq!(t.link(OTHER, gsp.send()), status::NOT_SUPPORTED);
+}
+
+#[test]
+fn an_object_request_carries_only_kernel_bits_gsp_rm_confirmed() {
+    let mut t = table();
+    let mut sent = Vec::new();
+    // this GSP-RM refuses any request with the kernel side's bits
+    let mut send = |gpu, r: PollRequest| {
+        sent.push((gpu, r));
+        if r.mask & 0x18 != 0 {
+            REFUSED
+        } else {
+            status::OK
+        }
+    };
+    // recorded, never confirmed
+    t.add_kernel_mask(GPU, 0x18);
+    // the object's request does not ask for the unconfirmed kernel bits, so it is not refused because of them
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x4, &mut send), status::OK);
+    assert!(t.kernel_subscribed(GPU, 0x4) && !t.kernel_subscribed(GPU, 0x18));
+    assert_eq!(t.buffer(GPU).unwrap().kernel_mask, 0x18);
+    assert!(!t.needs_reconcile());
+    assert_eq!(sent, [(GPU, req(0x4, 500))]);
+}
+
+#[test]
+fn a_link_falls_back_to_the_objects_union_when_the_kernel_mask_is_refused() {
+    let mut t = table();
+    let mut sent = Vec::new();
+    // a restarted GSP-RM that refuses the kernel side's bits
+    let mut send = |gpu, r: PollRequest| {
+        sent.push((gpu, r));
+        if r.mask & 0x18 != 0 {
+            REFUSED
+        } else {
+            status::OK
+        }
+    };
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x4, &mut send), status::OK);
+    t.add_kernel_mask(GPU, 0x18);
+    assert_eq!(t.link(GPU, &mut send), status::OK);
+    assert_eq!(t.buffer(GPU).unwrap().kernel_mask, 0);
+    assert!(t.kernel_subscribed(GPU, 0x4));
+    assert!(!t.needs_reconcile());
+    assert_eq!(
+        sent,
+        [
+            (GPU, req(0x4, 500)),
+            (GPU, req(0, 500)),
+            (GPU, req(0x1c, 500)),
+            (GPU, req(0x4, 500))
+        ]
+    );
+}
+
+#[test]
+fn freeing_the_last_object_falls_back_to_the_empty_mask_when_the_kernel_mask_is_refused() {
+    let mut t = table();
+    let mut sent = Vec::new();
+    // this GSP-RM takes the kernel side's bits with an object's but refuses them alone
+    let mut send = |gpu, r: PollRequest| {
+        sent.push((gpu, r));
+        if r.mask == 0x18 {
+            REFUSED
+        } else {
+            status::OK
+        }
+    };
+    t.add_kernel_mask(GPU, 0x18);
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x4, &mut send), status::OK);
+    // the link subscribes the kernel side: confirmed, so the objects' updates carry it from now on
+    assert_eq!(t.link(GPU, &mut send), status::OK);
+    assert!(t.kernel_subscribed(GPU, 0x18));
+    t.remove_object(1, 0x10);
+    t.reconcile(&mut send);
+    // GSP-RM no longer polls the freed object's bit; the kernel side asks again later
+    assert!(!t.needs_reconcile());
+    assert_eq!(t.buffer(GPU).unwrap().last_mask, 0);
+    assert_eq!(t.buffer(GPU).unwrap().kernel_mask, 0);
+    assert_eq!(
+        sent,
+        [
+            (GPU, req(0x4, 500)),
+            (GPU, req(0, 500)),
+            (GPU, req(0x1c, 500)),
+            (GPU, req(0x18, 500)),
+            (GPU, req(0, 500))
+        ]
+    );
+}
+
+#[test]
+fn freeing_the_last_object_falls_back_to_the_empty_mask_when_the_kernel_mask_goes_unanswered() {
+    let mut t = table();
+    let mut sent = Vec::new();
+    // this GSP-RM takes the kernel side's bits with an object's but never answers them alone
+    let mut send = |gpu, r: PollRequest| {
+        sent.push((gpu, r));
+        if r.mask == 0x18 {
+            UNCONFIRMED
+        } else {
+            status::OK
+        }
+    };
+    t.add_kernel_mask(GPU, 0x18);
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x4, &mut send), status::OK);
+    assert_eq!(t.link(GPU, &mut send), status::OK);
+    assert!(t.kernel_subscribed(GPU, 0x18));
+    t.remove_object(1, 0x10);
+    t.reconcile(&mut send);
+    // the empty request is taken right after the unanswered one: nothing left to retry
+    assert!(!t.needs_reconcile());
+    assert_eq!(t.buffer(GPU).unwrap().last_mask, 0);
+    assert!(!t.buffer(GPU).unwrap().unconfirmed);
+    assert_eq!(t.buffer(GPU).unwrap().kernel_mask, 0);
+    assert_eq!(
+        sent,
+        [
+            (GPU, req(0x4, 500)),
+            (GPU, req(0, 500)),
+            (GPU, req(0x1c, 500)),
+            (GPU, req(0x18, 500)),
+            (GPU, req(0, 500))
+        ]
+    );
+}
+
+#[test]
+fn an_unconfirmed_link_subscription_leaves_the_objects_agreement_alone() {
+    let mut t = table();
+    let mut gsp = Gsp::new();
+    t.add_kernel_mask(GPU, 0x18);
+    // the kernel side's subscription is not answered
+    gsp.reply = UNCONFIRMED;
+    assert_eq!(t.link(GPU, gsp.send()), UNCONFIRMED);
+    // no reconcile retry: only the next link asks for the kernel bits again
+    assert!(!t.needs_reconcile());
+    assert!(!t.kernel_subscribed(GPU, 0x18));
+    // the objects' requests carry only what GSP-RM confirmed, and an unchanged one is a local success
+    gsp.reply = status::OK;
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+    assert_eq!(t.alloc_poll(1, 0x10, 0x4, gsp.send()), status::OK);
+    assert_eq!(t.request_data_poll(1, 0x10, 0x4, gsp.send()), status::OK);
+    assert!(t.kernel_subscribed(GPU, 0x4) && !t.kernel_subscribed(GPU, 0x18));
+    // GSP-RM started again: its link asks for the whole kernel mask with the objects'
+    assert_eq!(t.link(GPU, gsp.send()), status::OK);
+    assert!(t.kernel_subscribed(GPU, 0x1c));
+    assert!(!t.needs_reconcile());
+    // the first link, without objects, sent one request; the second, under an object, the empty one and the union
+    assert_eq!(
+        gsp.sent,
+        [
+            (GPU, req(0x18, 500)),
+            (GPU, req(0x4, 500)),
+            (GPU, req(0, 500)),
+            (GPU, req(0x1c, 500))
+        ]
+    );
+}
+
+#[test]
+fn a_kernel_mask_recorded_before_the_link_is_part_of_its_request() {
+    let mut t = table();
+    let mut gsp = Gsp::new();
+    t.add_kernel_mask(GPU, 0x1b);
+    assert!(!t.kernel_subscribed(GPU, 0x1b));
+    assert_eq!(t.link(GPU, gsp.send()), status::OK);
+    assert!(t.kernel_subscribed(GPU, 0x1b));
+    // one request, as a link without the kernel bits: nothing else runs under the node's lock at bring-up
+    assert_eq!(gsp.sent, [(GPU, req(0x1b, 500))]);
+}
+
+#[test]
+fn a_refused_first_request_is_followed_by_the_empty_one() {
+    let mut t = table();
+    let mut sent = Vec::new();
+    let mut send = |gpu, r: PollRequest| {
+        sent.push((gpu, r));
+        if r.mask != 0 {
+            REFUSED
+        } else {
+            status::OK
+        }
+    };
+    t.add_kernel_mask(GPU, 0x1b);
+    assert_eq!(t.link(GPU, &mut send), status::OK);
+    assert_eq!(t.buffer(GPU).unwrap().kernel_mask, 0);
+    assert!(!t.kernel_subscribed(GPU, 0x1b));
+    assert!(!t.needs_reconcile());
+    assert_eq!(sent, [(GPU, req(0x1b, 500)), (GPU, req(0, 500))]);
+}
+
+/// A RUSD buffer: `timestamps` answers the timestamp loads in turn (then the buffer's own value).
+struct View {
+    mem: Vec<u8>,
+    timestamps: Vec<u64>,
+    copies: u32,
+}
+
+impl View {
+    fn new(ts: u64) -> Self {
+        let mut mem = std::vec![0u8; 64];
+        mem[..8].copy_from_slice(&ts.to_le_bytes());
+        mem[8..16].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        Self {
+            mem,
+            timestamps: Vec::new(),
+            copies: 0,
+        }
+    }
+}
+
+impl SectionAccess for View {
+    fn timestamp(&mut self, offset: u64) -> Result<u64, NvStatus> {
+        if !self.timestamps.is_empty() {
+            return Ok(self.timestamps.remove(0));
+        }
+        let o = offset as usize;
+        Ok(u64::from_le_bytes(self.mem[o..o + 8].try_into().unwrap()))
+    }
+    fn copy(&mut self, offset: u64, out: &mut [u8]) -> NvStatus {
+        self.copies += 1;
+        let o = offset as usize;
+        out.copy_from_slice(&self.mem[o..o + out.len()]);
+        status::OK
+    }
+}
+
+#[test]
+fn read_section_takes_a_copy_between_equal_timestamps() {
+    let mut out = [0u8; 16];
+    // a polled timestamp that holds across the copy
+    let mut v = View::new(0x1234);
+    assert!(read_section(&mut v, 0, &mut out));
+    assert_eq!(&out[8..16], &0x1122_3344_5566_7788u64.to_le_bytes());
+    assert_eq!(v.copies, 1);
+    // no data yet: nothing copied
+    let mut v = View::new(TIMESTAMP_INVALID);
+    assert!(!read_section(&mut v, 0, &mut out));
+    assert_eq!(v.copies, 0);
+    // a sequence number while a write is in progress, then a settled one
+    let mut v = View::new(SEQ_START + 2);
+    v.timestamps = std::vec![SEQ_START + 1, SEQ_START + 2];
+    assert!(read_section(&mut v, 0, &mut out));
+    assert_eq!(v.copies, 1);
+    // RUSD_TIMESTAMP_WRITE_IN_PROGRESS is an odd sequence number
+    let mut v = View::new(0x10);
+    v.timestamps = std::vec![u64::MAX];
+    assert!(read_section(&mut v, 0, &mut out));
+    // a timestamp that moves on every read: the attempts run out
+    let mut v = View::new(0x10);
+    v.timestamps = (1..=2 * u64::from(READ_ATTEMPTS) + 2).collect();
+    assert!(!read_section(&mut v, 0, &mut out));
+    assert_eq!(v.copies, READ_ATTEMPTS);
+}

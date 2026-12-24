@@ -62,10 +62,22 @@ pub const PMU_IDLE_CTRL_IDLE: u32 = 0x0000_0001;
 pub const PMU_IDLE_CTRL_BUSY: u32 = 0x0000_0002;
 pub const PMU_IDLE_CTRL_ALWAYS: u32 = 0x0000_0003;
 
-/// Exact GV100 `IDLE_MASK` bits from `_nv050374rm` (`0x6a5c190`):
-/// - bit 0 (`0x0000_0001`): GR / Compute busy
-/// - bit 7 (`0x0000_0080`) | bit 29 (`0x2000_0000`): FB / LTC memory busy
-pub const IDLE_MASK_GR: u32 = 0x0000_0001;
+/// Second and third mask word of an idle counter: `0x10aa34 + 8 * i` and `0x10a840 + 4 * i`.
+pub const PMU_IDLE_MASK_1_BASE: u32 = 0x0010_aa34;
+pub const PMU_IDLE_MASK_1_STRIDE: u32 = 8;
+pub const PMU_IDLE_MASK_2_BASE: u32 = 0x0010_a840;
+pub const PMU_IDLE_MASK_2_STRIDE: u32 = 4;
+
+/// Stock's GV100 mask for the compute counter: GR (bit 0) and the copy engines. Three functions
+/// write one word each (`_nv050376rm`, `_nv050377rm`, `_nv050379rm`; `Perf` HAL slot `0x158`), and
+/// a V100 trace of stock has the same three words. envytools (GT215 names) calls bits 19..21 of
+/// the first word PCOPY0..2; that they mean the same on GV100, and that the other two words are
+/// PCOPY3..8, is an inference from the count of nine engines.
+pub const IDLE_MASK_GR: u32 = 0x0038_0001;
+pub const IDLE_MASK_1_GR: u32 = 0x0070_0000;
+pub const IDLE_MASK_2_GR: u32 = 0x0000_0007;
+/// Bit 7 is FB / LTC memory busy, bit 29 is PCIE. stock divergence SD-67: stock's GV100 memory
+/// counter has bit 7 only. This counter also gates HBM PLL writes, so bit 29 stays.
 pub const IDLE_MASK_FB: u32 = 0x2000_0080;
 
 /// Parsed summary of a single VBIOS `BIT 'P'` `P[10]` Power Device entry (v2.0).
@@ -583,7 +595,7 @@ pub fn parse_pwr_channel_status(
 
 /// Configures GV100 hardware PMU idle counters 0 (total), 1 (GR/compute), and 2 (FB/memory).
 ///
-/// Matches `_nv050374rm` (`0x6a5c190`) and `_nv050960rm` (`0x6a5c670`) exactly.
+/// The compute counter has stock's three GV100 mask words, in stock's order.
 pub fn init_hw_idle_counters<R: RegisterIo>(regs: &mut R) {
     // Counter 0: total reference cycles (always counting).
     let _ = regs.write32(PMU_IDLE_MASK_BASE, 0);
@@ -592,6 +604,14 @@ pub fn init_hw_idle_counters<R: RegisterIo>(regs: &mut R) {
 
     // Counter 1: GR / Compute busy cycles.
     let _ = regs.write32(PMU_IDLE_MASK_BASE + PMU_IDLE_STRIDE, IDLE_MASK_GR);
+    let _ = regs.write32(
+        PMU_IDLE_MASK_1_BASE + PMU_IDLE_MASK_1_STRIDE,
+        IDLE_MASK_1_GR,
+    );
+    let _ = regs.write32(
+        PMU_IDLE_MASK_2_BASE + PMU_IDLE_MASK_2_STRIDE,
+        IDLE_MASK_2_GR,
+    );
     let _ = regs.write32(PMU_IDLE_CTRL_BASE + PMU_IDLE_STRIDE, PMU_IDLE_CTRL_BUSY);
     let _ = regs.write32(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE, PMU_IDLE_COUNT_RESET);
 
@@ -805,6 +825,69 @@ mod tests {
             regs.map[&(PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE)],
             PMU_IDLE_COUNT_RESET
         );
+    }
+
+    /// A counter counts while one of the signals in its three mask words is busy. That is the
+    /// model of this test, not a hardware result.
+    struct MaskedBusyRegs {
+        map: BTreeMap<u32, u32>,
+        signals: [u32; 3],
+    }
+
+    impl RegisterIo for MaskedBusyRegs {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            let i = match offset {
+                PMU_IDLE_COUNT_BASE => return Ok(1_000_000),
+                0x10_a518 => 1,
+                0x10_a528 => 2,
+                _ => return Ok(*self.map.get(&offset).unwrap_or(&0)),
+            };
+            let words = [0x10_a504 + 0x10 * i, 0x10_aa34 + 8 * i, 0x10_a840 + 4 * i];
+            let busy = words
+                .iter()
+                .zip(self.signals)
+                .any(|(reg, signal)| self.map.get(reg).unwrap_or(&0) & signal != 0);
+            Ok(if busy { 1_000_000 } else { 0 })
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.map.insert(offset, value);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn gv100_compute_counter_has_the_three_mask_words_of_stock() {
+        let mut regs = MockRegs {
+            map: BTreeMap::new(),
+        };
+        init_hw_idle_counters(&mut regs);
+        // Stock's counter 3 in a V100 trace: 0x10a534, 0x10aa4c, 0x10a84c. Here it is counter 1.
+        assert_eq!(regs.map[&0x10_a514], 0x0038_0001);
+        assert_eq!(regs.map[&0x10_aa3c], 0x0070_0000);
+        assert_eq!(regs.map[&0x10_a844], 0x0000_0007);
+    }
+
+    #[test]
+    fn a_long_copy_on_any_engine_does_not_step_down() {
+        let engines = (19..22)
+            .map(|bit| [1 << bit, 0, 0])
+            .chain((20..23).map(|bit| [0, 1 << bit, 0]))
+            .chain((0..3).map(|bit| [0, 0, 1 << bit]));
+        for signals in engines.chain([[0; 3]]) {
+            let mut regs = MaskedBusyRegs {
+                map: BTreeMap::new(),
+                signals,
+            };
+            init_hw_idle_counters(&mut regs);
+            let mut gov = IdlePstateGovernor::new();
+            for _ in 0..8 {
+                let sample = sample_hw_idle_counters(&mut regs).unwrap();
+                let _ = gov.tick(true, 5, sample.gpu_pct);
+            }
+            // Only the card with no busy engine steps down after the 5 s delay.
+            let low = gov.mode() == IdlePstateMode::LowPower;
+            assert_eq!(low, signals == [0; 3], "{signals:x?}");
+        }
     }
 
     #[test]

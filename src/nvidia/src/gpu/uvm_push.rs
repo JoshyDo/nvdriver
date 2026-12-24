@@ -1,5 +1,5 @@
-//! The methods stock nvidia-uvm pushes on a copy-engine channel of an Ada GPU (managed plan S2 step A2), as pure
-//! encoders for the UVM kernel channel of step B: nothing in the driver calls them yet.
+//! The methods stock nvidia-uvm pushes on a copy-engine channel of an Ada GPU (managed plan S2 step A2), and the CE
+//! ones also as it pushes them on a Turing GPU, as pure encoders for the UVM kernel channel of step B (`uvm_kchan`).
 //!
 //! Stock (open-gpu-kernel-modules 620.73.04, kernel-open/nvidia-uvm; file:line citations are to that tree). An AD10x
 //! GPU reports CE class AMPERE_DMA_COPY_B (0xC7B5) and host class AMPERE_CHANNEL_GPFIFO_A (0xC56F); uvm_hal.c's
@@ -8,6 +8,9 @@
 //! - CE: `init`, `semaphore_release`, `offset_out`, `offset_in_out`, `memcopy`, `memset_1/4/8` from TURING_DMA_COPY_A
 //!   (uvm_turing_ce.c), `phys_mode` from AMPERE_DMA_COPY_A (`uvm_hal_ampere_ce_phys_mode`, uvm_ampere_ce.c:85-111),
 //!   `plc_mode` from AMPERE_DMA_COPY_B (`uvm_hal_ampere_ce_plc_mode_c7b5`, uvm_ampere_ce.c:113-116: DISABLE_PLC);
+//!   a TU10x GPU reports TURING_DMA_COPY_A (0xC5B5), whose own `phys_mode` pushes the same methods and whose
+//!   `plc_mode` is 0 (`uvm_hal_turing_ce_plc_mode`, uvm_turing_ce.c:199-203; in 580.178.04 the Maxwell row's,
+//!   uvm_maxwell_ce.c:207-211): [`Push::new`] takes the CE class for that one difference;
 //! - host: `wait_for_idle`, `membar_sys/gpu`, `noop`, `semaphore_release/acquire`, `set_gpfifo_entry/noop`,
 //!   `replay_faults`, `cancel_faults_global`, `cancel_faults_va` from TURING_CHANNEL_GPFIFO_A (uvm_turing_host.c),
 //!   `tlb_invalidate_all/va` from AMPERE_CHANNEL_GPFIFO_A (uvm_ampere_host.c:209-372).
@@ -164,6 +167,18 @@ pub mod ce {
     pub const LAUNCH_DMA_DST_TYPE_PHYSICAL: u32 = 1 << 13;
     pub const LAUNCH_DMA_FLUSH_TYPE_GL: u32 = 1 << 25;
     pub const LAUNCH_DMA_DISABLE_PLC: u32 = 1 << 26;
+    pub const TURING_DMA_COPY_A: u32 = 0xc5b5;
+    pub const AMPERE_DMA_COPY_B: u32 = 0xc7b5;
+
+    /// `ce_hal->plc_mode()` of a GPU with CE class `class`: 0 up to AMPERE_DMA_COPY_A, DISABLE_PLC from
+    /// AMPERE_DMA_COPY_B on (the rows of `ce_table`, uvm_hal.c, inherit it from their parent class).
+    pub const fn plc_mode(class: u32) -> u32 {
+        if class >= AMPERE_DMA_COPY_B {
+            LAUNCH_DMA_DISABLE_PLC
+        } else {
+            0
+        }
+    }
     /// SET_REMAP_COMPONENTS (clc5b5.h:159-206): DST_X 2:0 and DST_Y 6:4 (CONST_A 4, CONST_B 5), COMPONENT_SIZE 17:16
     /// (ONE 0, FOUR 3), NUM_DST_COMPONENTS 25:24 (ONE 0, TWO 1).
     pub const REMAP_DST_X_CONST_A: u32 = 4;
@@ -317,16 +332,20 @@ pub struct Push<S: Sink> {
     next: u32,
     limit: u32,
     flags: u8,
+    /// `ce_hal->plc_mode()` of the channel's GPU, a LAUNCH_DMA field.
+    plc_mode: u32,
 }
 
 impl<S: Sink> Push<S> {
-    /// An empty push of at most `limit` dwords, no flag set (`uvm_push_begin` starts with a zeroed push).
-    pub const fn new(sink: S, limit: u32) -> Self {
+    /// An empty push of at most `limit` dwords, no flag set (`uvm_push_begin` starts with a zeroed push), on a channel
+    /// of a GPU with CE class `ce_class` (`rm_info.ceClass`).
+    pub const fn new(sink: S, limit: u32, ce_class: u32) -> Self {
         Self {
             sink,
             next: 0,
             limit,
             flags: 0,
+            plc_mode: ce::plc_mode(ce_class),
         }
     }
 
@@ -434,7 +453,7 @@ impl<S: Sink> Push<S> {
     }
 
     /// `uvm_hal_turing_ce_semaphore_release` (uvm_turing_ce.c:61-81): the semaphore's address and payload, then a
-    /// LAUNCH_DMA without data releasing a one-word semaphore, flushed as the push membar says, DISABLE_PLC.
+    /// LAUNCH_DMA without data releasing a one-word semaphore, flushed as the push membar says, and the PLC mode.
     pub fn ce_semaphore_release(&mut self, gpu_va: u64, payload: u32) -> Result<()> {
         if (gpu_va >> 32) > u64::from(ce::UPPER_MAX) {
             return Err(PushError::Invalid);
@@ -448,7 +467,7 @@ impl<S: Sink> Push<S> {
             let launch = p.flush_value()
                 | ce::LAUNCH_DMA_DATA_TRANSFER_TYPE_NONE
                 | ce::LAUNCH_DMA_SEMAPHORE_TYPE_RELEASE_ONE_WORD
-                | ce::LAUNCH_DMA_DISABLE_PLC;
+                | p.plc_mode;
             p.methods(SUBCHANNEL_CE, ce::LAUNCH_DMA, &[launch])
         })
     }
@@ -537,7 +556,7 @@ impl<S: Sink> Push<S> {
     }
 
     /// `uvm_hal_turing_ce_memcopy` (uvm_turing_ce.c:230-291) with Ada's ops: no copy type, no source patch
-    /// (`uvm_hal_ce_memcopy_patch_src_stub`), Ampere's physical modes, DISABLE_PLC; pipelined if the push says so;
+    /// (`uvm_hal_ce_memcopy_patch_src_stub`), Ampere's physical modes, the PLC mode; pipelined if the push says so;
     /// copies of at most 0xFFFFFFFF bytes each, the later ones pipelined, the last one flushed as the push membar
     /// says. A size 0 still pushes one copy of 0 bytes, as stock's do-while does.
     pub fn memcopy(&mut self, dst: Address, src: Address, size: u64) -> Result<()> {
@@ -564,7 +583,7 @@ impl<S: Sink> Push<S> {
                         | ce::LAUNCH_DMA_DST_MEMORY_LAYOUT_PITCH
                         | flush
                         | launch_type
-                        | ce::LAUNCH_DMA_DISABLE_PLC
+                        | p.plc_mode
                         | pipelined],
                 )?;
                 pipelined = ce::LAUNCH_DMA_DATA_TRANSFER_TYPE_PIPELINED;
@@ -580,7 +599,7 @@ impl<S: Sink> Push<S> {
 
     /// `memset_common` (uvm_turing_ce.c:323-373) for `elements` elements of `element_size` bytes:
     /// `turing_memset_push_phys_mode` (:314-321) for a physical destination, then memsets of at most 0xFFFFFFFF
-    /// elements, REMAP_ENABLE, DISABLE_PLC, the first one pipelined if the push says so and the later ones not, the
+    /// elements, REMAP_ENABLE, the PLC mode, the first one pipelined if the push says so and the later ones not, the
     /// last one flushed as the push membar says.
     fn memset_common(&mut self, dst: Address, elements: u64, element_size: u64) -> Result<()> {
         let dst_type = match dst {
@@ -613,7 +632,7 @@ impl<S: Sink> Push<S> {
                     | ce::LAUNCH_DMA_REMAP_ENABLE
                     | flush
                     | dst_type
-                    | ce::LAUNCH_DMA_DISABLE_PLC
+                    | self.plc_mode
                     | pipelined],
             )?;
             d = d.wrapping_add(this.wrapping_mul(element_size));

@@ -23,6 +23,7 @@
 #include <linux/idr.h>
 #include <linux/io.h>
 #include <linux/ioctl.h>
+#include <linux/hrtimer.h>
 #include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/miscdevice.h>
@@ -47,6 +48,15 @@
 #include <uapi/drm/drm_mode.h>
 
 #include "nv_rs_kms_abi.h"
+#include "dp_sink_caps.h"
+
+/* A display path that fails says why, named by the failing function. */
+#define kms_fail(rc, fmt, ...)                                                          \
+	({                                                                              \
+		pr_warn_ratelimited("nvidia_rs_modeset: %s: " fmt "\n", __func__,       \
+				    ##__VA_ARGS__);                                     \
+		(rc);                                                                   \
+	})
 
 /* Exported by nvidia_rs.ko (modeset_iface_exports.c). */
 extern u32 nv_rs_modeset_get_rm_ops(void *rm_ops);
@@ -75,11 +85,12 @@ extern void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie);
 extern void nv_rs_modeset_register_bar1_revoke(void (*fn)(u32 gpu_id));
 extern int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
 				      struct nv_rs_modeset_vram_alloc *out);
-extern int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_memory,
-						 struct page ***out_pages,
-						 u32 *out_page_count,
-						 u64 *out_size,
-						 u64 *out_pin_token);
+extern int nv_rs_modeset_acquire_rm_sysmem_pages_v2(u32 h_client, u32 h_memory,
+						    struct page ***out_pages,
+						    u32 *out_page_count,
+						    u64 *out_size,
+						    u32 *out_cache,
+						    u64 *out_pin_token);
 extern int nv_rs_modeset_read_semsurf(u32 h_client, u32 h_semsurf,
 				      u64 index, u64 *out_value);
 extern int nv_rs_rmapi_register_kms_pages(u32 client, u32 device, u32 handle,
@@ -98,6 +109,10 @@ extern u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
  * released with their retention slots instead of waiting for a second free that handle cannot
  * answer. */
 extern void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
+/* Hands the host backing of a retained scanout entry to the core module at unload; its free follows
+ * the same evidence as a parked buffer's. */
+extern void nv_rs_modeset_sysmem_park(struct nv_rs_modeset_sysmem_park *p, u32 gpu_id,
+				      u32 h_client);
 /* True while the core module still records that the last teardown of this GPU confirmed the
  * firmware stopped and has not yet settled its parked buffers with that verdict. */
 extern bool nv_rs_modeset_dma_gpu_stop_confirmed(u32 gpu_id);
@@ -382,6 +397,19 @@ struct nv_rs_dp_dsc_plan {
 	u32 pps[32];
 };
 
+static bool ca_multi;
+module_param(ca_multi, bool, 0444);
+MODULE_PARM_DESC(ca_multi, "CA7D independent secondary display tiles");
+static bool ca_rgb8;
+module_param(ca_rgb8, bool, 0444);
+MODULE_PARM_DESC(ca_rgb8, "Prefer an 8 bpc SDR link on CA7D external DP and HDMI");
+static bool ca_sst;
+module_param(ca_sst, bool, 0444);
+MODULE_PARM_DESC(ca_sst, "CA7D firmware DisplayPort SST handover");
+/* Backward compatibility for existing installations and boot profiles. */
+module_param_named(hp_x34_165, ca_rgb8, bool, 0444);
+module_param_named(hp_sst_trial, ca_sst, bool, 0444);
+
 static bool virtual_display = true;
 module_param(virtual_display, bool, 0444);
 MODULE_PARM_DESC(virtual_display,
@@ -413,6 +441,21 @@ static bool modeset_sysfs_compat = true;
 module_param(modeset_sysfs_compat, bool, 0444);
 MODULE_PARM_DESC(modeset_sysfs_compat,
 		 "Expose /sys/module/nvidia_modeset when /dev/nvidia-modeset compat node is registered (default 1)");
+
+/* Stock sends this once from the EvoMainLink constructor (dp_evoadapter.cpp:159-165).
+ * Off unless asked: it latches manual DP for the whole GPU. stock divergence SD-19. */
+static bool dp_manual_at_init;
+module_param(dp_manual_at_init, bool, 0644);
+MODULE_PARM_DESC(dp_manual_at_init,
+		 "Send SET_MANUAL_DISPLAYPORT once when a DP connector is probed (stock EvoMainLink ctor; default 0)");
+
+/* Stock 620 brackets training with NV0073_CTRL_CMD_DP_NOTIFY_LT (dp_evoadapter.cpp
+ * ~1446 and ~1676). The control is absent on 580, so it also requires the GMC ABI.
+ * stock divergence SD-20. */
+static bool dp_notify_lt;
+module_param(dp_notify_lt, bool, 0644);
+MODULE_PARM_DESC(dp_notify_lt,
+		 "Bracket DP_CTRL with NV0073_CTRL_CMD_DP_NOTIFY_LT 0x73138f (stock 620 train; default 0)");
 static bool nv_rs_sysfs_nvidia_modeset_linked;
 
 
@@ -422,6 +465,11 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV_RM_OP_DUP_OBJECT 0x37U
 
 /* Exact NV0073 control IDs (580.178.04 & 620.73.04 SDK headers). */
+/* Hotplug event of a subdevice, as nvkms-rm.c registers it (nvRmRegisterCallback, AllocDisplays). */
+#define NV01_EVENT_KERNEL_CALLBACK_EX         0x0000007eU
+#define NV2080_NOTIFIERS_HOTPLUG              1U
+#define NV2080_CMD_EVENT_SET_NOTIFICATION     0x20800301U
+#define NV2080_EVENT_SET_NOTIFICATION_REPEAT  2U
 #define NV0073_CMD_SYSTEM_GET_NUM_HEADS       0x00730102U
 #define NV0073_CMD_SYSTEM_GET_SUPPORTED       0x00730107U
 #define NV0073_CMD_SYSTEM_GET_CONNECT_STATE   0x00730108U
@@ -432,6 +480,8 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV0073_CMD_SPECIFIC_GET_CONNECTOR     0x00730250U
 #define NV0073_CMD_DFP_GET_INFO               0x00731140U
 #define NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE   0x00730273U
+#define NV0073_CMD_SPECIFIC_SET_OD_PACKET     0x00730288U
+#define NVC370_CMD_GET_CHANNEL_INFO           0xc3700104U
 #define NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM 0x00730275U
 #define NV0073_CMD_SPECIFIC_OR_GET_INFO       0x0073028bU
 #define NV0073_CMD_SPECIFIC_SET_MONITOR_POWER 0x00730295U
@@ -446,6 +496,7 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV0073_CMD_DP_SET_MANUAL_DISPLAYPORT  0x00731365U
 #define NV0073_CMD_DP_GET_CAPS                0x00731369U
 #define NV0073_CMD_DP_CONFIGURE_FEC           0x0073137aU
+#define NV0073_CMD_DP_NOTIFY_LT               0x0073138fU
 #define NV0073_CMD_DP2X_LINK_TRAINING_CTRL    0x00731383U
 #define NV5070_CMD_SET_SOR_FLUSH_MODE         0x50700457U
 
@@ -460,18 +511,26 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 
 /* NV0073 DP 1.4a DSC / FEC / AUX constants (ogkm-620.73.04 ctrl0073dp.h & dpcd14.h). */
 #define NV0073_DP_CMD_ENABLE_FEC_TRUE         (1U << 15)
+#define NV0073_DP_CMD_DISABLE_DOWNSPREAD      (1U << 2)
+#define NV0073_DP_CMD_USE_DOWNSPREAD_FORCE    (1U << 8)
+#define NV0073_DP_CMD_TRAIN_PHY_REPEATER      (1U << 13)
+#define NV0073_DP_CMD_FALLBACK_CONFIG         (1U << 14)
 #define NV0073_DP_ERR_ENABLE_FEC              (1U << 7)
 #define NV0073_DP_AUXCH_CMD_NATIVE_WRITE      0x08U
 #define NV0073_DP_AUXCH_CMD_NATIVE_READ       0x09U
+#define NV_ERR_NO_MEMORY                      0x00000051U
 #define NV_ERR_BUSY_RETRY                     0x00000003U
 #define NV_ERR_TIMEOUT                        0x00000065U
 #define NV_ERR_TIMEOUT_RETRY                  0x00000066U
+#define NV_DPCD_REV                           0x00000U
 #define NV_DPCD_MAX_LINK_RATE                 0x00001U
 #define NV_DPCD_MAIN_LINK_CODING_CAP          0x00006U
 #define NV_DPCD_MAX_LANE_COUNT                0x00002U
 #define NV_DPCD14_TRAINING_AUX_RD_INTERVAL    0x0000eU
 #define NV_DPCD14_EXTENDED_RX_CAP_BIT         0x80U
+#define NV_DPCD14_EXTENDED_REV                0x02200U
 #define NV_DPCD14_EXTENDED_MAX_LINK_RATE      0x02201U
+#define NV_DPCD14_LTTPR_REV                   0xf0000U
 #define NV_DPCD14_DSC_CAPS_BASE               0x00060U
 #define NV_DPCD14_DSC_CAPS_LEN                16U
 #define NV_DPCD14_FEC_CAPABILITY              0x00090U
@@ -500,6 +559,7 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 /* Exact NvDisplay Core / Window / CursorImm method byte offsets (580.178.04 REA). */
 #define NVDISP_CORE_UPDATE             0x0200U
 #define NVDISP_CORE_SOR_SET_CTRL_BASE  0x0300U
+#define NVDISP_SOR_NONE                0xffffffffU
 #define NVDISP_CORE_WIN_SET_CTRL_BASE  0x1000U
 #define NVDISP_CORE_WIN_FMT_BOUNDS_OFF 0x0004U
 #define NVDISP_CORE_WIN_MAX_SCALE_OFF  0x000cU
@@ -556,6 +616,7 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_WIN_SET_PLANAR_STRG0    0x0230U
 #define NVDISP_WIN_SET_CTX_DMA_ISO0    0x0240U
 #define NVDISP_WIN_SET_OFFSET_ISO0     0x0260U
+#define NVDISP_WIN_SET_POINT_IN0       0x0290U /* NVC37E..NVCC7E_SET_POINT_IN(0): (y << 16) | x */
 #define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0298U
 #define NVDISP_WIN_SET_SIZE_OUT        0x02a4U
 #define NVDISP_WIN_SET_CONTROL         0x0308U
@@ -565,6 +626,12 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_WIN_PRESENT_CTRL_IMMEDIATE   (1U << 4)
 #define NVDISP_WIN_SET_SURF_HI_ISO0    0x0658U
 #define NVDISP_WIN_SET_SURF_LO_ISO0    0x0670U
+/* A window channel's 4 KiB user area is 2 KiB of assembly state (what was pushed), then 2 KiB of armed
+ * state (what the display uses): 580.178.04 kern_disp_0300.c:233-236. */
+#define NVDISP_WIN_ARMED               0x0800U
+/* Window ring space that a commit reserves. A window-off before a detach reserves the same: a detach in the middle of
+ * a modeset must not use up the space of the flip that follows it. */
+#define NVDISP_WIN_COMMIT_BYTES        128U
 
 /* Standard DRM fourcc codes (inline so nvidia_rs_modeset.ko has zero DRM dependency). */
 #define NV_FOURCC(a, b, c, d) \
@@ -586,6 +653,7 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV_KMS_H_DISP_COMMON     0x00080003U
 #define NV_KMS_H_NVDISPLAY       0x00080004U
 #define NV_KMS_H_SF_USER         0x00080005U
+#define NV_KMS_H_HOTPLUG_EVENT   0x00080006U
 #define NV_KMS_H_CORE_PB_MEM     0x00080008U
 #define NV_KMS_H_CORE_PB_CTX     0x00080009U
 #define NV_KMS_H_WIN_PB_MEM_BASE 0x00080010U
@@ -752,7 +820,24 @@ struct nv_rs_kms_mem_entry {
 	struct sg_table *sysmem_dma_sgt;
 	struct device *sysmem_dma_dev;
 	bool exported;
+	/* Off its device's mem_list (kms_disown_memory): only its host backing is left, freed by
+	 * kms_free_memory() without a device. Under nv_rs_kms_lock. */
+	bool disowned;
+	/* Disowned with a scanout DMA mapping whose RM free was not confirmed: the mapping and its pages have
+	 * two owners, the device's retained-memory list (then its retained session) for the RM side and the
+	 * DRM consumer for the pages. `rm_pending` holds until the client's free is confirmed
+	 * (kms_release_retained_mem_list), `consumer_held` until the consumer's final kms_free_memory(); the
+	 * one that clears the last of them frees the backing. `link` is the RM side's then. Under
+	 * nv_rs_kms_disowned_lock. */
+	bool dma_unconfirmed;
+	bool rm_pending;
+	bool consumer_held;
+	/* Filled only when this module unloads with the entry still retained (kms_park_retained_mem_list):
+	 * the core module then owns the backing and the entry's allocation, and frees both. */
+	struct nv_rs_modeset_sysmem_park park;
 };
+
+static DEFINE_SPINLOCK(nv_rs_kms_disowned_lock);
 
 #define NV_SEMSURF_CMD_REF_MEMORY        0x00da0001U
 #define NV_SEMSURF_CMD_REGISTER_WAITER   0x00da0003U
@@ -775,6 +860,7 @@ struct nv_rs_kms_semsurf_waiter {
 	unsigned long id;
 	u64 index;
 	u64 wait_value;
+	u64 post;
 	nv_rs_kms_semsurf_cb_t cb;
 	void *ctx;
 	bool armed;
@@ -792,6 +878,7 @@ struct nv_rs_kms_semsurf {
 	u32 rm_sem_mem_handle;
 	u32 rm_max_mem_handle;
 	struct list_head waiters;
+	struct nv_rs_kms_semsurf_waiter *last_advance;
 };
 
 struct nv_rs_modeset_file;
@@ -827,6 +914,10 @@ struct nv_rs_kms_head_state {
 	s32 layer_y;
 	int vblank_irq_slot;
 	struct delayed_work vblank_work;
+	/* Platform heads only. Both fields are protected by vblank_work_lock. */
+	struct hrtimer virtual_timer;
+	u64 virtual_deadline_ns;
+	u64 virtual_period_ns;
 	struct list_head vblank_waiters;
 	atomic_t vblank_waiters_count;
 	atomic64_t hw_vblank_seq;
@@ -836,11 +927,15 @@ struct nv_rs_kms_head_state {
 	/* Last programmed hardware display state so page flips skip full modeset/link training. */
 	bool hw_active;
 	u32  hw_dpy_id;
-	u32  hw_sor;
+	u32  hw_sor; /* NVDISP_SOR_NONE: another head has taken the SOR this head had */
 	u32  hw_sor_proto;
 	u64  hw_cursor_handle_id;
 	u32  hw_cursor_w;
 	u32  hw_fb_format;
+	/* The last window update sent turned the window off. False = it may hold a surface, also one from
+	 * before this driver. */
+	bool hw_win_off;
+	bool hw_win_off_unconfirmed; /* sent, but not seen to take effect: the window may still show the old surface */
 	struct nv_rs_kms_mode_timings hw_mode;
 	/* Per-head DP 1.4a DSC state (stored in head_state to keep kernel stack tiny). */
 	bool hw_detach_pending;          /* Core disable timed out; force quiesce + full modeset */
@@ -878,7 +973,6 @@ struct nv_rs_kms_retained_session {
 	u32 unquiesced_sink_mask;
 	u32 unquiesced_fec_mask;
 	u32 unquiesced_fec_ready_mask;
-	u32 unquiesced_power_off_mask;
 	struct nv_rs_modeset_dma_buf core_pb;
 	struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
 	struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
@@ -892,6 +986,10 @@ struct nv_rs_kms_device {
 	u32 gpu_id;
 	u32 h_client;
 	bool rm_open;
+	/* The removal of the GPU instance this device was opened on has begun: set by kms_set_gpu_removing for a listed
+	 * device, or when the device is listed after a removal that began during its creation (kms_open_device,
+	 * nv_rs_kms_creating). Never cleared: a probe that brings the GPU back gets a new device. Under nv_rs_kms_lock. */
+	bool removing;
 	bool is_placeholder;
 	bool rm_disp_ready;
 	bool hw_channels_ready;
@@ -900,9 +998,16 @@ struct nv_rs_kms_device {
 	 * client cascade is exactly what wedged the display engine. */
 	bool core_ch_ready;
 	bool has_physical_connectors;
+	u32 dp_dpy_mask;                 /* DP/eDP displayIds from the last connector probe */
 	bool connector_probe_ok;
 	bool dp_manual_enabled;
 	bool dp_uhbr_capable;
+	/* Per-display sink caps. Refreshed on probe and hotplug; atomic_check
+	 * and link training read this and do not issue AUX. */
+	struct nv_rs_kms_dp_sink dp_sink[32];
+	/* Observation generation from the connection sample. A later sample
+	 * bumps this under conn_probe_lock; a store with an older gen is dropped. */
+	u32 dp_sink_gen[32];
 	struct nv_rs_kms_gpu_caps caps;
 	bool notify_ready;
 	void __iomem *disp_bar0;
@@ -920,11 +1025,12 @@ struct nv_rs_kms_device {
 	bool cursor_ready[NV_RS_KMS_MAX_HEADS];
 	u32 num_heads;
 	u32 boot_display_mask;
+	/* Captured before the first KMS client. Zero means no unique DP owner. */
+	u32 ca_boot_dpy, ca_boot_head, ca_boot_sor;
 	u32 dsc_teardown_sink_mask;      /* displayId bits needing DPCD 0x00160 = 0 */
 	u32 dsc_teardown_fec_mask;       /* displayId bits needing DP_CONFIGURE_FEC(false) */
 	u32 dsc_teardown_fec_ready_mask; /* displayId bits needing DPCD 0x00120 = 0 */
 	u32 dsc_disconnected_mask;       /* displayId bits confirmed disconnected by probe */
-	u32 dsc_pending_power_off_mask;  /* displayId bits needing DPMS off after DSC cleanup */
 	u64 dsc_teardown_gen;            /* bumped under nv_rs_kms_lock on cleanup/reuse */
 	struct mutex conn_probe_lock;    /* serializes RM GET_CONNECT_STATE sample + publish */
 	struct nv_rs_kms_retained_session *session_retention;
@@ -945,6 +1051,9 @@ struct nv_rs_kms_device {
 
 static DEFINE_MUTEX(nv_rs_kms_open_lock);
 static DEFINE_MUTEX(nv_rs_kms_lock);
+/* Sink slots are read from kms_validate_mode(), which already holds nv_rs_kms_lock.
+ * A second lock on that mutex would deadlock, so the cache has its own. */
+static DEFINE_MUTEX(nv_rs_dp_sink_lock);
 /*
  * Module-wide lock guarding Rust NVKMS global state tables (OwnershipTable,
  * SurfaceRegistry, PermissionTable, DeferredFifoRegistry, SwapGroupRegistry,
@@ -971,10 +1080,85 @@ struct nv_rs_kms_retained_dsc_cleanup {
 	u32 sink_mask;
 	u32 fec_mask;
 	u32 fec_ready_mask;
-	u32 power_off_mask;
 };
 static struct nv_rs_kms_retained_dsc_cleanup
 	nv_rs_retained_dsc_cleanups[NV_RS_KMS_MAX_RETAINED_DSC];
+
+/* The display engine's instance-memory pointer, FE registers 0x610010 (enable and
+ * aperture) and 0x610014 (address >> 16), as RM left it.  RM programs them once, at
+ * GPU state init, through NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM
+ * (620.85.02 disp_inst_mem.c:362-399 instmemStateInitLocked), and never on a channel
+ * allocation.  Teardown stops the FE by clearing both, so the next display session on
+ * the same GPU writes back what RM had there; without it the new core channel never
+ * reads its push buffer.  Kept per GPU across devices, like the retained DSC cleanups.
+ * stock divergence SD-98. */
+#define NV_RS_KMS_MAX_SAVED_INSTMEM 8
+struct nv_rs_kms_saved_instmem {
+	bool active;
+	u32 gpu_id;
+	u32 cfg;
+	u32 addr;
+};
+static struct nv_rs_kms_saved_instmem nv_rs_saved_instmem[NV_RS_KMS_MAX_SAVED_INSTMEM];
+static DEFINE_SPINLOCK(nv_rs_saved_instmem_lock);
+
+static void kms_save_disp_instmem(u32 gpu_id, u32 cfg, u32 addr)
+{
+	struct nv_rs_kms_saved_instmem *dst = NULL;
+	unsigned long flags;
+	u32 i;
+
+	if (cfg == 0U)
+		return;
+	spin_lock_irqsave(&nv_rs_saved_instmem_lock, flags);
+	for (i = 0; i < NV_RS_KMS_MAX_SAVED_INSTMEM; i++) {
+		if (nv_rs_saved_instmem[i].active && nv_rs_saved_instmem[i].gpu_id == gpu_id) {
+			dst = &nv_rs_saved_instmem[i];
+			break;
+		}
+		if (!nv_rs_saved_instmem[i].active && !dst)
+			dst = &nv_rs_saved_instmem[i];
+	}
+	if (dst) {
+		dst->active = true;
+		dst->gpu_id = gpu_id;
+		dst->cfg = cfg;
+		dst->addr = addr;
+	}
+	spin_unlock_irqrestore(&nv_rs_saved_instmem_lock, flags);
+	if (!dst)
+		pr_warn("nvidia_rs_modeset: no slot to keep the display instance memory pointer of gpu_id=%u\n",
+			gpu_id);
+}
+
+/* Writes back the pointer kms_save_disp_instmem() kept, when both registers still
+ * read 0 (the value teardown left).  Anything else came from RM and is left alone. */
+static void kms_restore_disp_instmem(struct nv_rs_kms_device *dev)
+{
+	struct nv_rs_kms_saved_instmem saved = { 0 };
+	unsigned long flags;
+	u32 i;
+
+	if (!dev->disp_fe)
+		return;
+	spin_lock_irqsave(&nv_rs_saved_instmem_lock, flags);
+	for (i = 0; i < NV_RS_KMS_MAX_SAVED_INSTMEM; i++) {
+		if (nv_rs_saved_instmem[i].active && nv_rs_saved_instmem[i].gpu_id == dev->gpu_id) {
+			saved = nv_rs_saved_instmem[i];
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&nv_rs_saved_instmem_lock, flags);
+	if (!saved.active)
+		return;
+	if (readl(dev->disp_fe + 0x10010U) != 0U || readl(dev->disp_fe + 0x10014U) != 0U)
+		return;
+	/* Address first, so the enable bit never points the engine at address 0. */
+	writel(saved.addr, dev->disp_fe + 0x10014U);
+	writel(saved.cfg, dev->disp_fe + 0x10010U);
+	pr_info("nvidia_rs_modeset: display instance memory pointer restored: cfg 0x%08x addr 0x%08x\n",
+		readl(dev->disp_fe + 0x10010U), readl(dev->disp_fe + 0x10014U));
+}
 static LIST_HEAD(nv_rs_retained_session_list);
 static LIST_HEAD(nv_rs_kms_retiring_sessions);
 static atomic64_t nv_rs_retire_seq_gen = ATOMIC64_INIT(0);
@@ -983,13 +1167,108 @@ static struct nv_rs_kms_drm_callbacks nv_rs_drm_cbs;
 static bool nv_rs_drm_cbs_set;
 static struct workqueue_struct *nv_rs_kms_wq;
 
+/*
+ * GPUs whose removal has begun (nv_rs_ms_cb_remove) and that no probe has brought back: no new KMS device is opened
+ * for them. Their live devices carry the mark themselves (nv_rs_kms_device::removing), so no further reference to
+ * one is handed out, by an open or by an ioctl's temporary hold, whatever happens to this table. The removal itself
+ * retires every modeset file's reference (nv_rs_modeset_revoke_gpu_devices); the DRM device gives its own back when
+ * it is unplugged (nv_rs_drm_detach_kms). Under nv_rs_kms_lock.
+ */
+static u32 nv_rs_kms_removing_gpus[NV_RS_KMS_MAX_GPUS];
+static u32 nv_rs_kms_removing_count;
+
+/*
+ * The device kms_open_device is creating, from its decision to create one (under nv_rs_kms_lock, after the removal
+ * check) until it is listed or dropped. There is at most one: creation runs under nv_rs_kms_open_lock. A removal of
+ * its GPU that begins meanwhile cannot mark it on the device list, so it marks it here, and the open carries the mark
+ * into the device when it lists it. This holds when a probe has brought the GPU back by then and cleared its entry
+ * in the removal table: the device belongs to the removed instance either way. Under nv_rs_kms_lock.
+ */
+static bool nv_rs_kms_creating;
+static u32 nv_rs_kms_creating_gpu;
+static bool nv_rs_kms_creating_removed;
+
+static void kms_creating_begin_locked(u32 gpu_id)
+{
+	lockdep_assert_held(&nv_rs_kms_lock);
+	nv_rs_kms_creating = true;
+	nv_rs_kms_creating_gpu = gpu_id;
+	nv_rs_kms_creating_removed = false;
+}
+
+/* Ends the creation; returns whether its GPU's removal began since kms_creating_begin_locked. */
+static bool kms_creating_end_locked(void)
+{
+	lockdep_assert_held(&nv_rs_kms_lock);
+	nv_rs_kms_creating = false;
+	return nv_rs_kms_creating_removed;
+}
+
+static void kms_creating_drop(void)
+{
+	mutex_lock(&nv_rs_kms_lock);
+	(void)kms_creating_end_locked();
+	mutex_unlock(&nv_rs_kms_lock);
+}
+
+static bool kms_gpu_removing_locked(u32 gpu_id)
+{
+	u32 i;
+
+	lockdep_assert_held(&nv_rs_kms_lock);
+	for (i = 0; i < nv_rs_kms_removing_count; i++) {
+		if (nv_rs_kms_removing_gpus[i] == gpu_id)
+			return true;
+	}
+	return false;
+}
+
+static bool kms_dev_removing_locked(const struct nv_rs_kms_device *dev)
+{
+	lockdep_assert_held(&nv_rs_kms_lock);
+	return dev->removing || kms_gpu_removing_locked(dev->gpu_id);
+}
+
+static void kms_set_gpu_removing(u32 gpu_id, bool removing)
+{
+	struct nv_rs_kms_device *dev;
+	u32 i;
+
+	mutex_lock(&nv_rs_kms_lock);
+	for (i = 0; i < nv_rs_kms_removing_count; i++) {
+		if (nv_rs_kms_removing_gpus[i] == gpu_id)
+			break;
+	}
+	if (removing && i == nv_rs_kms_removing_count) {
+		/* full only with more removed, never reprobed GPUs than the module drives at once: the oldest goes. Its
+		 * live devices keep their own mark (below); a device opened for it afterwards gets no RM open, which
+		 * the core refuses for a GPU being removed (nv_rs_modeset_unregister_gpu), so it holds no removal. */
+		if (nv_rs_kms_removing_count == NV_RS_KMS_MAX_GPUS) {
+			memmove(&nv_rs_kms_removing_gpus[0], &nv_rs_kms_removing_gpus[1],
+				(NV_RS_KMS_MAX_GPUS - 1) * sizeof(nv_rs_kms_removing_gpus[0]));
+			nv_rs_kms_removing_count--;
+		}
+		nv_rs_kms_removing_gpus[nv_rs_kms_removing_count++] = gpu_id;
+	} else if (!removing && i < nv_rs_kms_removing_count) {
+		nv_rs_kms_removing_gpus[i] = nv_rs_kms_removing_gpus[--nv_rs_kms_removing_count];
+	}
+	if (removing) {
+		list_for_each_entry(dev, &nv_rs_kms_devices, link) {
+			if (dev->gpu_id == gpu_id)
+				dev->removing = true;
+		}
+		if (nv_rs_kms_creating && nv_rs_kms_creating_gpu == gpu_id)
+			nv_rs_kms_creating_removed = true;
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+}
+
 static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32 size);
 static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *dev, u32 sink_bits,
 				    u32 fec_bits, u32 fec_ready_bits);
 static u32 kms_dp_pending_dsc_mask_locked(const struct nv_rs_kms_device *dev);
 static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev);
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id);
-static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool on);
 static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs);
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head);
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev,
@@ -1120,28 +1399,137 @@ static u32 kms_rm_dup(u32 h_client, u32 h_parent, u32 h_object,
 	return cmd.status;
 }
 
-static unsigned long kms_vblank_delay_jiffies(const struct nv_rs_kms_head_state *hs)
+static u64 kms_vblank_ticks(const struct nv_rs_kms_head_state *hs, u32 frequency)
 {
 	u64 clock_hz, ticks;
 	u32 htotal, vtotal, flags;
 
 	if (!hs)
-		return msecs_to_jiffies(16);
+		return 0;
 	htotal = READ_ONCE(hs->mode.htotal);
 	vtotal = READ_ONCE(hs->mode.vtotal);
 	clock_hz = (u64)READ_ONCE(hs->mode.pixel_clock_khz) * 1000;
 	if (!htotal || !vtotal || !clock_hz)
-		return msecs_to_jiffies(16);
+		return 0;
 
-	/* DRM supplies full-frame totals. An interlaced field takes half a
-	 * frame and double-scan repeats each line. Round only in timer ticks. */
+	/* DRM totals are 16-bit. This also keeps double-scan nanoseconds
+	 * representable if a non-DRM caller supplies malformed timings. */
+	if (htotal > U16_MAX || vtotal > U16_MAX)
+		return 0;
 	flags = READ_ONCE(hs->mode.flags);
-	ticks = (u64)htotal * vtotal * HZ;
+	ticks = (u64)htotal * vtotal * frequency;
 	if (flags & DRM_MODE_FLAG_INTERLACE)
 		clock_hz *= 2;
 	if (flags & DRM_MODE_FLAG_DBLSCAN)
 		ticks *= 2;
-	return max_t(unsigned long, div64_u64(ticks + clock_hz / 2, clock_hz), 1UL);
+	return max_t(u64, div64_u64(ticks + clock_hz / 2, clock_hz), 1);
+}
+
+static unsigned long kms_vblank_delay_jiffies(const struct nv_rs_kms_head_state *hs)
+{
+	return kms_vblank_ticks(hs, HZ) ?: msecs_to_jiffies(16);
+}
+
+/* gpu_id == 0 is the standalone platform device. Never substitute this
+ * clock for a real GPU, even if its connectors temporarily disappear. */
+static void kms_virtual_arm_locked(struct nv_rs_kms_head_state *hs, u64 deadline)
+{
+	hs->virtual_deadline_ns = deadline;
+	hrtimer_start(&hs->virtual_timer, ns_to_ktime(deadline), HRTIMER_MODE_ABS);
+}
+
+static void kms_start_vblank_locked(struct nv_rs_kms_head_state *hs)
+{
+	if (hs->dev->gpu_id)
+		queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work,
+				   kms_vblank_delay_jiffies(hs));
+	else if (!hs->virtual_deadline_ns)
+		kms_virtual_arm_locked(hs, ktime_get_ns() + hs->virtual_period_ns);
+}
+
+/* A modeset may publish its timings after DRM has already enabled vblank.
+ * Ordinary flips at the same rate must leave the current deadline alone. */
+static void kms_virtual_set_period(struct nv_rs_kms_head_state *hs)
+{
+	unsigned long flags;
+	u64 period;
+
+	if (hs->dev->gpu_id)
+		return;
+	period = kms_vblank_ticks(hs, NSEC_PER_SEC) ?: 16 * NSEC_PER_MSEC;
+	spin_lock_irqsave(&hs->vblank_work_lock, flags);
+	if (hs->virtual_period_ns != period) {
+		hs->virtual_period_ns = period;
+		if (hs->virtual_deadline_ns)
+			kms_virtual_arm_locked(hs, ktime_get_ns() + period);
+	}
+	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
+}
+
+/* A stale work item after disable or a mode change cannot signal an
+ * early frame. Skip missed periods without firing a burst of callbacks
+ * or accumulating the time spent waiting for the worker and KMS lock. */
+static bool kms_virtual_tick(struct nv_rs_kms_head_state *hs)
+{
+	unsigned long flags;
+	u64 now, late;
+	bool due;
+
+	if (hs->dev->gpu_id)
+		return true;
+	spin_lock_irqsave(&hs->vblank_work_lock, flags);
+	now = ktime_get_ns();
+	due = hs->virtual_deadline_ns && now >= hs->virtual_deadline_ns;
+	if (due) {
+		if (atomic_read(&hs->vblank_enabled)) {
+			div64_u64_rem(now - hs->virtual_deadline_ns,
+				      hs->virtual_period_ns, &late);
+			kms_virtual_arm_locked(hs, now + hs->virtual_period_ns - late);
+		} else {
+			/* A one-shot NOTIFY_VBLANK is the only consumer. */
+			hs->virtual_deadline_ns = 0;
+		}
+	}
+	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
+	return due;
+}
+
+static enum hrtimer_restart kms_virtual_timer_fn(struct hrtimer *timer)
+{
+	struct nv_rs_kms_head_state *hs =
+		container_of(timer, struct nv_rs_kms_head_state, virtual_timer);
+
+	/* Delivery of DRM events and NVKMS waiters requires process context. */
+	queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work, 0);
+	return HRTIMER_NORESTART;
+}
+
+static void kms_virtual_timer_init(struct nv_rs_kms_head_state *hs)
+{
+	if (hs->dev->gpu_id)
+		return;
+	hs->virtual_period_ns = 16 * NSEC_PER_MSEC;
+#ifdef NV_RS_HAVE_HRTIMER_SETUP
+	hrtimer_setup(&hs->virtual_timer, kms_virtual_timer_fn,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
+#else
+	hrtimer_init(&hs->virtual_timer, CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
+	hs->virtual_timer.function = kms_virtual_timer_fn;
+#endif
+}
+
+static void kms_virtual_timer_fini(struct nv_rs_kms_head_state *hs)
+{
+	unsigned long flags;
+
+	if (hs->dev->gpu_id)
+		return;
+	/* Invalidate the work item's right to rearm before synchronously
+	 * draining the timer, then the caller drains the work itself. */
+	spin_lock_irqsave(&hs->vblank_work_lock, flags);
+	hs->virtual_deadline_ns = 0;
+	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
+	hrtimer_cancel(&hs->virtual_timer);
 }
 
 static void nv_rs_modeset_signal_unicast_file(struct file *ev_filp);
@@ -1164,6 +1552,11 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	 * synchronize with already-detached waiters without cancelling other clients. */
 	mutex_lock(&hs->vblank_deliver_lock);
 	mutex_lock(&nv_rs_kms_lock);
+	if (!kms_virtual_tick(hs)) {
+		mutex_unlock(&nv_rs_kms_lock);
+		mutex_unlock(&hs->vblank_deliver_lock);
+		return;
+	}
 	cur_hw_seq = (u64)atomic64_read(&hs->hw_vblank_seq);
 	list_for_each_entry_safe(w, tmp, &hs->vblank_waiters, link) {
 		/* On physical heads, deliver only waiters armed BEFORE the IRQ that
@@ -1201,7 +1594,8 @@ static void kms_vblank_work_fn(struct work_struct *work)
 		up_read(&nv_rs_drm_cbs_rwsem);
 	}
 
-	if ((atomic_read(&hs->vblank_enabled) || need_virtual_rearm) && nv_rs_kms_wq) {
+	if (dev->gpu_id && nv_rs_kms_wq &&
+	    (atomic_read(&hs->vblank_enabled) || need_virtual_rearm)) {
 		unsigned long delay = kms_vblank_delay_jiffies(hs);
 
 		/* Consume hw_vblank_seen on each work pass: while real HW vblank IRQs keep
@@ -1230,12 +1624,40 @@ static void kms_vblank_irq_trampoline(unsigned long user_data, u32 head)
 
 static void nv_rs_modeset_broadcast_hotplug_event(u32 gpu_id, u32 dpy_mask);
 
+static void kms_dp_refresh_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
+					   bool connected, u32 gen);
+static u32 kms_dp_sink_bump_obs_locked(struct nv_rs_kms_device *dev, u32 bit);
+static u32 kms_dp_sink_begin_obs(struct nv_rs_kms_device *dev, u32 dpy_id);
+static bool kms_enable_dp_manual_mode_gsp(struct nv_rs_kms_device *dev);
+
 static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask)
 {
 	struct nv_rs_kms_device *dev = (struct nv_rs_kms_device *)user_data;
+	u32 dp_mask, bit;
 
 	if (!dev)
 		return;
+	pr_info("nvidia_rs_modeset: hotplug/IRQ_HPD gpu=%u dpy_mask=0x%x boot_ns=%llu\n",
+		dev->gpu_id, dpy_mask,
+		(unsigned long long)ktime_get_boottime_ns());
+	/* IRQ thread (ga10x_events), so the AUX refresh may sleep. The callback
+	 * only carries the plug mask; disconnected sinks are faked from probe. */
+	if (dev->h_client && dev->rm_disp_ready && dpy_mask != 0U) {
+		mutex_lock(&dev->conn_probe_lock);
+		dp_mask = dev->dp_dpy_mask;
+		mutex_unlock(&dev->conn_probe_lock);
+		for (bit = 0; bit < 32U; bit++) {
+			u32 id = 1U << bit;
+			u32 gen;
+
+			if ((dpy_mask & id) == 0U)
+				continue;
+			if (dp_mask != 0U && (dp_mask & id) == 0U)
+				continue;
+			gen = kms_dp_sink_begin_obs(dev, id);
+			kms_dp_refresh_sink_caps_gsp(dev, id, true, gen);
+		}
+	}
 	nv_rs_modeset_broadcast_hotplug_event(dev->gpu_id, dpy_mask);
 	down_read(&nv_rs_drm_cbs_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.hotplug)
@@ -1243,12 +1665,62 @@ static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask)
 	up_read(&nv_rs_drm_cbs_rwsem);
 }
 
+/* Kernel callback of the NV2080_NOTIFIERS_HOTPLUG event. It has nothing to do: nvidia_rs.ko reads the plug
+ * and unplug masks from the same GSP-RM post and delivers them through the hotplug IRQ slot, which runs
+ * kms_hotplug_irq_trampoline(). The event exists because GSP-RM posts hotplugs only to a registered one. */
+static void kms_rm_hotplug_event(void *arg, void *data, u32 h_event, u32 data_val, u32 status)
+{
+}
+
+static struct nv_rs_rm_kernel_cb_ex kms_rm_hotplug_kcb = { .func = kms_rm_hotplug_event };
+
+/* NV0005_ALLOC_PARAMETERS (24 bytes). */
+struct nv_rs_kms_event_alloc_params {
+	u32 h_parent_client;
+	u32 h_src_resource;
+	u32 h_class;
+	u32 notify_index;
+	u64 data;
+};
+
+/* Ask GSP-RM for hotplug events of the subdevice: the event object, then EVENT_SET_NOTIFICATION with
+ * ACTION_REPEAT (nvkms-rm.c AllocDisplays). Without both, GSP-RM posts nothing when a monitor is plugged
+ * in or pulled. A failure is logged and the session goes on without hotplug, as stock does. */
+static void kms_register_hotplug_event(u32 h_client)
+{
+	struct nv_rs_kms_event_alloc_params ev = {
+		.h_parent_client = h_client,
+		.h_class = NV01_EVENT_KERNEL_CALLBACK_EX,
+		.notify_index = NV2080_NOTIFIERS_HOTPLUG,
+		.data = (u64)(uintptr_t)&kms_rm_hotplug_kcb,
+	};
+	/* NV2080_CTRL_EVENT_SET_NOTIFICATION_PARAMS (20 bytes): event, action, bNotifyState, info32, info16. */
+	u32 set[5] = { NV2080_NOTIFIERS_HOTPLUG, NV2080_EVENT_SET_NOTIFICATION_REPEAT, 0, 0, 0 };
+	u32 st;
+
+	BUILD_BUG_ON(sizeof(ev) != 24);
+	st = kms_rm_alloc_sized(h_client, NV_KMS_H_SUBDEVICE, NV_KMS_H_HOTPLUG_EVENT,
+				NV01_EVENT_KERNEL_CALLBACK_EX, &ev, sizeof(ev));
+	if (st != 0) {
+		pr_warn("nvidia_rs_modeset: failed to register the display hotplug event: 0x%x\n", st);
+		return;
+	}
+	st = kms_rm_control(h_client, NV_KMS_H_SUBDEVICE, NV2080_CMD_EVENT_SET_NOTIFICATION,
+			    set, sizeof(set));
+	if (st != 0)
+		pr_warn("nvidia_rs_modeset: failed to enable display hotplug notifications: 0x%x\n", st);
+}
+
 /* ---- Callbacks from nvidia_rs.ko ---- */
+
+static void nv_rs_modeset_revoke_gpu_devices(u32 gpu_id);
 
 static void nv_rs_ms_cb_probe(const struct nv_rs_modeset_gpu_info *info)
 {
 	if (!info)
 		return;
+	/* a GPU registered again at this address takes opens again */
+	kms_set_gpu_removing(info->gpu_id, false);
 	down_read(&nv_rs_drm_lifecycle_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_probe)
 		nv_rs_drm_cbs.gpu_probe(info->gpu_id);
@@ -1257,8 +1729,17 @@ static void nv_rs_ms_cb_probe(const struct nv_rs_modeset_gpu_info *info)
 
 static void kms_revoke_bar1(u32 gpu_id, bool include_static);
 
+/*
+ * The GPU goes (nvidia_rs's removal, before it waits for this GPU's modeset opens to be given back). No new reference
+ * to its KMS device is admitted from here on, and every modeset file's device on this GPU is freed as by FREE_DEVICE,
+ * so no /dev/nvidia-modeset file keeps the KMS device, and with it the GPU's RM open, after the removal. The DRM device
+ * gives its own reference back when it is unplugged (nv_rs_drm_detach_kms), as stock nvidia-drm frees its device at
+ * the removal. Stock NVKMS instead leaves its clients to userspace and the removal waits for them (615.71.09
+ * nvidia-modeset-linux.c:889-896, nv-pci.c:2822-2858).
+ */
 static void nv_rs_ms_cb_remove(u32 gpu_id)
 {
+	kms_set_gpu_removing(gpu_id, true);
 	down_read(&nv_rs_drm_lifecycle_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_remove)
 		nv_rs_drm_cbs.gpu_remove(gpu_id);
@@ -1267,6 +1748,7 @@ static void nv_rs_ms_cb_remove(u32 gpu_id)
 	 * static BAR1 kernel vmap holders) BEFORE nv_rs_rmapi_gpu_remove() releases
 	 * device-bound VRAM (#1525). */
 	kms_revoke_bar1(gpu_id, true);
+	nv_rs_modeset_revoke_gpu_devices(gpu_id);
 }
 
 static void nv_rs_ms_cb_suspend(u32 gpu_id)
@@ -1404,6 +1886,87 @@ static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev)
 	return dev->caps.core_channel_class >= 0xc97dU;
 }
 
+/* A connector ID and a serializer index are independent of the head.
+ * Only adopt an unambiguous external DP owner; never detach a guessed SOR. */
+static bool ca_dp_route_matches(u32 ctrl, u32 head)
+{
+	u32 proto = (ctrl >> 8) & 0xfU;
+
+	return head < 4U && (ctrl & 0xffU) == BIT(head) &&
+	       (proto == NVDISP_SOR_PROTO_DP_A || proto == NVDISP_SOR_PROTO_DP_B);
+}
+
+static void ca_capture_boot_route(struct nv_rs_kms_device *dev, u32 heads)
+{
+	u32 dpy = dev->boot_display_mask;
+	u32 count = dev->caps.max_sors ? dev->caps.max_sors : 4U;
+	u32 head, sor, found = 0;
+	void __iomem *bar = dev->disp_bar0;
+
+	dev->ca_boot_dpy = 0;
+	if (!ca_sst || dev->caps.core_channel_class != 0xca7dU ||
+	    !bar || !dev->hw_channels_ready || !dpy || (dpy & (dpy - 1U)))
+		return;
+	for (sor = 0; sor < count && sor < 4U; sor++) {
+		u32 ctrl = readl(bar + NVDISP_CORE_SOR_SET_CTRL_BASE + sor * 0x20U);
+
+		for (head = 0; head < heads && head < 4U; head++) {
+			u32 id;
+
+			if (!ca_dp_route_matches(ctrl, head))
+				continue;
+			id = readl(bar + NVDISP_CORE_HEAD_BASE + head * 0x800U +
+				   NVDISP_HEAD_SET_DISPLAY_ID0);
+			if (id && id != dpy)
+				continue;
+			if (++found > 1U)
+				return;
+			dev->ca_boot_head = head;
+			dev->ca_boot_sor = sor;
+		}
+	}
+	if (found == 1U)
+		dev->ca_boot_dpy = dpy;
+}
+
+/* Keep the firmware head available for its monitor even if a client lists
+ * HDMI first. Other displays can use either of the two single-tile heads. */
+static u32 ca_possible_heads(const struct nv_rs_kms_device *dev, u32 dpy,
+			     u32 connected, u32 mask)
+{
+	u32 primary, others;
+
+	if (!ca_multi || !dev->ca_boot_dpy || !(connected & dev->ca_boot_dpy))
+		return mask;
+	primary = BIT(dev->ca_boot_head);
+	others = mask & ~primary;
+	if (!(mask & primary) || !others)
+		return mask;
+	if (dpy == dev->ca_boot_dpy)
+		return primary;
+	/* Reserve only as many secondary heads as we have free tiles. */
+	mask = others & -others;
+	others &= ~mask;
+	return mask | (others & -others);
+}
+
+/* Manual mode persists until reset. An inactive software head alone
+ * does not prove its SOR detached after a failed modeset. */
+static bool ca_can_switch_sst(struct nv_rs_kms_device *dev)
+{
+	u32 i, count = dev->caps.max_sors ? dev->caps.max_sors : 4U;
+
+	if (dev->dp_uhbr_capable || !dev->disp_bar0 || count > 4U)
+		return false;
+	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
+		if (dev->heads[i].hw_active || dev->heads[i].hw_detach_pending)
+			return false;
+	for (i = 0; i < count; i++)
+		if (readl(dev->disp_bar0 + NVDISP_CORE_SOR_SET_CTRL_BASE + i * 0x20U) & 0xffU)
+			return false;
+	return true;
+}
+
 static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 {
 	u32 h_client = 0;
@@ -1433,6 +1996,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 		dev->gpu_id, dev_inst, dev->caps.core_channel_class,
 		dev->caps.window_channel_class, dev->caps.display_present,
 		dev->disp_bar0 ? 1U : 0U);
+	kms_restore_disp_instmem(dev);
 
 	/* Root client (NV01_ROOT_CLIENT = 0x0000): capture RM-assigned client handle. */
 	st = kms_rm_alloc_root(&h_client);
@@ -1460,6 +2024,8 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 			  0x0073U, NULL);
 	if (st != 0)
 		goto done;
+
+	kms_register_hotplug_event(h_client);
 
 	/* Arch NvDisplay object (e.g. 0xc570/0xc670/0xc770/0xc970/0xca70/0xcb70; 0-byte params). */
 	if (dev->caps.disp_class != 0) {
@@ -1594,26 +2160,26 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 				}
 				if (!core_init_ok)
 					pr_warn("nvidia_rs_modeset: core channel init did not complete\n");
-				for (h = 0; h < head_count; h++) {
+				for (h = 0; core_init_ok && h < head_count; h++) {
 					u32 h_pb_mem = NV_KMS_H_WIN_PB_MEM_BASE + h;
 					u32 h_pb_ctx = NV_KMS_H_WIN_PB_CTX_BASE + h;
 
 					if (nv_rs_modeset_dma_alloc(dev->gpu_id,
 								    NVDISP_PB_RING_BYTES,
 								    &dev->win_pb[h]) != 0)
-						continue;
+						break;
 					if (nv_rs_modeset_gsp_register_mem(
 						    dev->gpu_id, h_client, NV_KMS_H_DEVICE,
 						    h_pb_mem, 0x003eU,
 						    dev->win_pb[h].dma_addr,
 						    dev->win_pb[h].size, 0, 0) != 0)
-						continue;
+						break;
 					if (nv_rs_modeset_gsp_alloc_ctxdma(
 						    dev->gpu_id, h_client, NV_KMS_H_DEVICE,
 						    NV_KMS_H_SUBDEVICE, h_pb_ctx,
 						    h_pb_mem, 0, 0,
 						    dev->win_pb[h].size - 1) != 0)
-						continue;
+						break;
 					memset(&ch_p, 0, sizeof(ch_p));
 					ch_p.channel_instance = h;
 					ch_p.h_object_buffer = h_pb_ctx;
@@ -1659,7 +2225,11 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 						}
 win_crc_notifier:
 						/* Allocate & bind per-head CRC32 DMA notifier (clc37dcrcnotif.h). */
-						if (nv_rs_modeset_dma_alloc(
+						/* C97D/CA7D have CRC surface addresses at 0x2150/54, not
+						 * SET_CONTEXT_DMA_CRC at 0x2180. Leave optional CRC off
+						 * until the address-based notifier is implemented. */
+						if (!nvdisp_core_is_c9_plus(dev) &&
+						    nv_rs_modeset_dma_alloc(
 							    dev->gpu_id, PAGE_SIZE,
 							    &dev->heads[h].crc_notifier_buf) == 0) {
 							u32 h_crc_mem = NV_KMS_H_CRC_MEM_BASE + h;
@@ -1693,6 +2263,8 @@ win_crc_notifier:
 									&dev->heads[h].crc_notifier_buf);
 							}
 						}
+					} else {
+						break;
 					}
 					if (dev->caps.cursor_channel_class != 0) {
 						memset(&cur_p, 0, sizeof(cur_p));
@@ -1704,11 +2276,11 @@ win_crc_notifier:
 							dev->cursor_ready[h] = true;
 					}
 				}
-				/* Hardware channel readiness means the core engine
-				 * completed its setup; the windows are useless without
-				 * it.  win_ready[] stays set so teardown still frees
-				 * every object that was allocated. */
+				/* Keep the initialized Core and each allocated Window visible
+				 * to teardown even after a later allocation fails. */
 				dev->hw_channels_ready = core_init_ok;
+				if (core_init_ok && h == head_count)
+					ca_capture_boot_route(dev, head_count);
 			} else {
 				pr_warn("nvidia_rs_modeset: core channel alloc failed rc=0x%x\n", st);
 			}
@@ -1718,11 +2290,6 @@ win_crc_notifier:
 	} else if (dev->caps.display_present && dev->caps.core_channel_class != 0 &&
 		   dev->caps.window_channel_class != 0) {
 		pr_warn("nvidia_rs_modeset: core push buffer DMA alloc failed\n");
-	}
-
-	for (h = 0; h < head_count; h++) {
-		if (!dev->win_ready[h])
-			pr_warn("nvidia_rs_modeset: win ch %u not allocated\n", h);
 	}
 
 	dev->rm_disp_ready = true;
@@ -1741,7 +2308,7 @@ static struct nv_rs_kms_device *kms_dev_get(struct nv_rs_kms_device *dev)
 	if (!dev)
 		return NULL;
 	mutex_lock(&nv_rs_kms_lock);
-	if (dev->refcount == 0) {
+	if (dev->refcount == 0 || kms_dev_removing_locked(dev)) {
 		mutex_unlock(&nv_rs_kms_lock);
 		return NULL;
 	}
@@ -1809,14 +2376,27 @@ static void kms_map_disp_bar0(struct nv_rs_kms_device *dev)
 		dev->disp_fe = ioremap(dev->caps.bar0_phys + 0x600000ULL, 0x40000UL);
 }
 
+/* Drops both mappings of kms_map_disp_bar0(). */
+static void kms_unmap_disp_bar0(struct nv_rs_kms_device *dev)
+{
+	if (dev->disp_bar0) {
+		iounmap(dev->disp_bar0);
+		dev->disp_bar0 = NULL;
+	}
+	if (dev->disp_fe) {
+		iounmap(dev->disp_fe);
+		dev->disp_fe = NULL;
+	}
+}
+
 static void kms_dp_retain_masks_locked(u32 gpu_id, u32 sink, u32 fec,
-				       u32 fec_ready, u32 power_off)
+				       u32 fec_ready)
 {
 	struct nv_rs_kms_retained_dsc_cleanup *dst = NULL;
 	struct nv_rs_kms_device *live;
 	u32 i;
 
-	if ((sink | fec | fec_ready | power_off) == 0U)
+	if ((sink | fec | fec_ready) == 0U)
 		return;
 	/* If a live device for this GPU already holds an active RM client,
 	 * deliver newly-retired masks directly so it never misses them. */
@@ -1825,9 +2405,7 @@ static void kms_dp_retain_masks_locked(u32 gpu_id, u32 sink, u32 fec,
 			live->dsc_teardown_sink_mask |= sink;
 			live->dsc_teardown_fec_mask |= fec;
 			live->dsc_teardown_fec_ready_mask |= fec_ready;
-			live->dsc_pending_power_off_mask |= power_off;
-			if (power_off != 0U)
-				live->heads[0].hw_pending_cleanup_dpy_mask |= power_off;
+			live->heads[0].hw_pending_cleanup_dpy_mask |= sink | fec | fec_ready;
 			live->dsc_teardown_gen++;
 			return;
 		}
@@ -1847,14 +2425,13 @@ static void kms_dp_retain_masks_locked(u32 gpu_id, u32 sink, u32 fec,
 		dst->sink_mask |= sink;
 		dst->fec_mask |= fec;
 		dst->fec_ready_mask |= fec_ready;
-		dst->power_off_mask |= power_off;
 	}
 }
 
 static void kms_dp_retain_pending_cleanups(struct nv_rs_kms_device *dev,
 					   u32 exclude_mask)
 {
-	u32 sink, fec, fec_ready, power_off;
+	u32 sink, fec, fec_ready;
 
 	if (!dev)
 		return;
@@ -1862,19 +2439,17 @@ static void kms_dp_retain_pending_cleanups(struct nv_rs_kms_device *dev,
 	sink = dev->dsc_teardown_sink_mask & ~exclude_mask;
 	fec = dev->dsc_teardown_fec_mask & ~exclude_mask;
 	fec_ready = dev->dsc_teardown_fec_ready_mask & ~exclude_mask;
-	power_off = dev->dsc_pending_power_off_mask & ~exclude_mask;
-	kms_dp_retain_masks_locked(dev->gpu_id, sink, fec, fec_ready, power_off);
+	kms_dp_retain_masks_locked(dev->gpu_id, sink, fec, fec_ready);
 	dev->dsc_teardown_sink_mask &= exclude_mask;
 	dev->dsc_teardown_fec_mask &= exclude_mask;
 	dev->dsc_teardown_fec_ready_mask &= exclude_mask;
-	dev->dsc_pending_power_off_mask &= exclude_mask;
 	mutex_unlock(&nv_rs_kms_lock);
 }
 
 /* The client is gone: either the firmware confirmed its free or the teardown of its GPU confirmed
  * the firmware stopped.  The record can go, but the sink-side work it still holds cannot: a stopped
- * firmware proves nothing about whether the monitor was told to disable DSC or FEC, or to power
- * off, so those masks move to the retained-DSC table where the next device on this GPU adopts them
+ * firmware proves nothing about whether the monitor was told to disable DSC or FEC,
+ * so those masks move to the retained-DSC table where the next device on this GPU adopts them
  * and retries the link work.  The caller has already marked the record retiring and linked it into
  * the retiring list, so a concurrent open cannot pick the same record. */
 static void kms_release_retained_mem_list(struct list_head *list);
@@ -1891,8 +2466,7 @@ static void kms_retained_session_release(struct nv_rs_kms_retained_session *s)
 	list_del_init(&s->link);
 	kms_dp_retain_masks_locked(s->gpu_id, s->unquiesced_sink_mask,
 				   s->unquiesced_fec_mask,
-				   s->unquiesced_fec_ready_mask,
-				   s->unquiesced_power_off_mask);
+				   s->unquiesced_fec_ready_mask);
 	mutex_unlock(&nv_rs_kms_lock);
 	if (s->core_pb.os_handle)
 		nv_rs_modeset_dma_free(&s->core_pb);
@@ -2078,7 +2652,7 @@ static bool kms_has_unquiesced_retained_session_locked(u32 gpu_id)
 	list_for_each_entry(s, &nv_rs_retained_session_list, link) {
 		if (s->gpu_id == gpu_id &&
 		    (s->unquiesced_sink_mask | s->unquiesced_fec_mask |
-		     s->unquiesced_fec_ready_mask | s->unquiesced_power_off_mask) != 0U)
+		     s->unquiesced_fec_ready_mask) != 0U)
 			return true;
 	}
 	return false;
@@ -2099,26 +2673,11 @@ static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *dev)
 		dev->dsc_teardown_sink_mask |= r->sink_mask;
 		dev->dsc_teardown_fec_mask |= r->fec_mask;
 		dev->dsc_teardown_fec_ready_mask |= r->fec_ready_mask;
-		dev->dsc_pending_power_off_mask |= r->power_off_mask;
-		if (r->power_off_mask != 0U)
-			dev->heads[0].hw_pending_cleanup_dpy_mask |= r->power_off_mask;
-		if ((r->sink_mask | r->fec_mask | r->fec_ready_mask | r->power_off_mask) != 0U)
+		dev->heads[0].hw_pending_cleanup_dpy_mask |=
+			r->sink_mask | r->fec_mask | r->fec_ready_mask;
+		if ((r->sink_mask | r->fec_mask | r->fec_ready_mask) != 0U)
 			dev->dsc_teardown_gen++;
 		memset(r, 0, sizeof(*r));
-	}
-}
-
-static void kms_dp_cancel_pending_power_off_locked(struct nv_rs_kms_device *dev,
-						   u32 dpy_id)
-{
-	u32 hi;
-
-	if (!dev || dpy_id == 0U)
-		return;
-	dev->dsc_pending_power_off_mask &= ~dpy_id;
-	if ((kms_dp_pending_dsc_mask_locked(dev) & dpy_id) == 0U) {
-		for (hi = 0; hi < NV_RS_KMS_MAX_HEADS; hi++)
-			dev->heads[hi].hw_pending_cleanup_dpy_mask &= ~dpy_id;
 	}
 }
 
@@ -2138,6 +2697,8 @@ static bool kms_has_closing_device(u32 gpu_id)
 	spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
 	return found;
 }
+
+static void kms_put_device_locked(struct nv_rs_kms_device *dev);
 
 static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 {
@@ -2163,8 +2724,13 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	 * while an unretired session still holds unquiesced DSC/power-off work. */
 	for (;;) {
 		mutex_lock(&nv_rs_kms_lock);
+		/* the GPU's removal has begun: neither the live device nor a new one is handed out */
+		if (kms_gpu_removing_locked(gpu_id)) {
+			mutex_unlock(&nv_rs_kms_lock);
+			return -ENODEV;
+		}
 		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
-			if (existing->gpu_id == gpu_id && existing->refcount > 0 &&
+			if (existing->gpu_id == gpu_id && existing->refcount > 0 && !existing->removing &&
 			    !(gpu_bound && existing->is_placeholder)) {
 				if (existing->h_client != 0U)
 					kms_dp_adopt_retained_cleanups_locked(existing);
@@ -2187,8 +2753,13 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		mutex_lock(&nv_rs_kms_open_lock);
 		settled = kms_release_stopped_retained_sessions(gpu_id);
 		mutex_lock(&nv_rs_kms_lock);
+		if (kms_gpu_removing_locked(gpu_id)) {
+			mutex_unlock(&nv_rs_kms_lock);
+			mutex_unlock(&nv_rs_kms_open_lock);
+			return -ENODEV;
+		}
 		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
-			if (existing->gpu_id == gpu_id && existing->refcount > 0 &&
+			if (existing->gpu_id == gpu_id && existing->refcount > 0 && !existing->removing &&
 			    !(gpu_bound && existing->is_placeholder)) {
 				if (existing->h_client != 0U)
 					kms_dp_adopt_retained_cleanups_locked(existing);
@@ -2215,16 +2786,19 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		}
 		break;
 	}
+	kms_creating_begin_locked(gpu_id);
 	mutex_unlock(&nv_rs_kms_lock);
 
 	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
 	if (!dev) {
+		kms_creating_drop();
 		mutex_unlock(&nv_rs_kms_open_lock);
 		return -ENOMEM;
 	}
 	dev->session_retention = kzalloc(sizeof(*dev->session_retention), GFP_KERNEL);
 	if (!dev->session_retention) {
 		kfree(dev);
+		kms_creating_drop();
 		mutex_unlock(&nv_rs_kms_open_lock);
 		return -ENOMEM;
 	}
@@ -2234,6 +2808,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	ida_init(&dev->fb_slot_ida);
 	mutex_init(&dev->scanout_bind_lock);
 	mutex_init(&dev->commit_lock);
+	INIT_LIST_HEAD(&dev->link); /* Also valid for rollback before publication. */
 	dev->refcount = 1;
 	dev->gpu_id = gpu_id;
 	dev->hotplug_irq_slot = -1;
@@ -2251,6 +2826,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		dev->heads[i].vblank_irq_slot = -1;
 		INIT_LIST_HEAD(&dev->heads[i].vblank_waiters);
 		INIT_DELAYED_WORK(&dev->heads[i].vblank_work, kms_vblank_work_fn);
+		kms_virtual_timer_init(&dev->heads[i]);
 	}
 
 	if (gpu_id != 0) {
@@ -2271,15 +2847,13 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				/* The front-end mapping is separate and may have come
 				 * up while the user area did not; nothing else owns it
 				 * once the device is dropped here. */
-				if (dev->disp_fe) {
-					iounmap(dev->disp_fe);
-					dev->disp_fe = NULL;
-				}
+				kms_unmap_disp_bar0(dev);
 				ida_destroy(&dev->fb_slot_ida);
 				mutex_destroy(&dev->scanout_bind_lock);
 	mutex_destroy(&dev->commit_lock);
 				kfree(dev->session_retention);
 				kfree(dev);
+				kms_creating_drop();
 				mutex_unlock(&nv_rs_kms_open_lock);
 				return -ENODEV;
 			}
@@ -2292,6 +2866,12 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				 * to a live client of ours. */
 				nv_rs_modeset_dma_reclaim(gpu_id);
 				kms_init_rm_display_session(dev);
+			} else {
+				/* The device is published without a display session, so a
+				 * failed RM open costs no DRM node. It holds no power
+				 * reference: the GPU may sleep (rtd3_enable), and the
+				 * teardown reads whatever is still mapped. */
+				kms_unmap_disp_bar0(dev);
 			}
 		} else {
 			/* Fallback defaults for non-registered / synthetic PCI device. */
@@ -2323,6 +2903,26 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 			dev->num_heads = 1;
 	}
 
+	/* 580.178.04 _nv003147kms -> _nv002625kms: a failed Window
+	 * allocation tears down the whole session. Once RM has granted Core,
+	 * every exposed head needs its primary Window. Keep software and
+	 * non-Core devices on their existing paths. Never publish or register
+	 * callbacks for a partial session: another open must be able to retry. */
+	if (dev->core_ch_ready) {
+		for (i = 0; i < (int)dev->num_heads; i++) {
+			if (!dev->win_ready[i]) {
+				pr_warn("nvidia_rs_modeset: gpu_id=%u missing Window for head %d\n",
+					gpu_id, i);
+				break;
+			}
+		}
+		if (!dev->hw_channels_ready || i != (int)dev->num_heads) {
+			kms_put_device_locked(dev);
+			mutex_unlock(&nv_rs_kms_open_lock);
+			return -EIO;
+		}
+	}
+
 	/* NvDisplay user area (0x680000..0x6e0000: Core, Window, WindowImm,
 	 * CursorImm) is already mapped above, before the display session that needs
 	 * it; the mapping is idempotent and gated on its own pointers. */
@@ -2343,6 +2943,12 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	mutex_lock(&nv_rs_kms_lock);
 	if (dev->h_client != 0U)
 		kms_dp_adopt_retained_cleanups_locked(dev);
+	/* A removal that began while this device was being set up found it on no list: it marked the creation
+	 * (kms_set_gpu_removing), and the device takes that mark here, under the same lock, before anything can reach
+	 * it. ALLOC_DEVICE and kms_dev_get then refuse it, whether the GPU's table entry is still there, was evicted,
+	 * or was cleared by a probe that brought the GPU back. */
+	if (kms_creating_end_locked())
+		dev->removing = true;
 	list_add_tail(&dev->link, &nv_rs_kms_devices);
 	mutex_unlock(&nv_rs_kms_lock);
 	mutex_unlock(&nv_rs_kms_open_lock);
@@ -2471,10 +3077,64 @@ static void kms_release_retained_mem_list(struct list_head *list)
 
 	list_for_each_entry_safe(entry, tmp, list, link) {
 		list_del_init(&entry->link);
+		if (entry->dma_unconfirmed) {
+			unsigned long flags;
+			bool held;
+
+			/* the client's free is confirmed: a consumer still using the pages frees them at its release */
+			spin_lock_irqsave(&nv_rs_kms_disowned_lock, flags);
+			entry->rm_pending = false;
+			held = entry->consumer_held;
+			spin_unlock_irqrestore(&nv_rs_kms_disowned_lock, flags);
+			if (held)
+				continue;
+		}
 		kms_release_sysmem_dma(entry);
 		kms_release_sysmem_pages(entry);
 		kms_destroy_mem_entry_sync(entry);
 		kfree(entry);
+	}
+}
+
+/* This module is unloading while a retained session's client free is still unconfirmed, so the
+ * backings on its list cannot be released yet and nothing here outlives the unload to release them
+ * later.  The core module takes each over (nv_rs_modeset_sysmem_park) with the entry that embeds its
+ * record, and releases it on the evidence the session would have waited for: a confirmed free of the
+ * client on the next open of the GPU, or the GPU's stop verdict.  No DRM consumer can still hold one
+ * here: nvidia_rs_drm links against this module, so it is gone and its last kms_free_memory() has
+ * cleared `consumer_held`.  An entry that still claims a consumer is left alone; it leaks, but
+ * nothing is freed under a holder. */
+static void kms_park_retained_mem_list(struct list_head *list, u32 gpu_id, u32 h_client)
+{
+	struct nv_rs_kms_mem_entry *entry, *tmp;
+
+	list_for_each_entry_safe(entry, tmp, list, link) {
+		struct nv_rs_modeset_sysmem_park *p = &entry->park;
+
+		list_del_init(&entry->link);
+		if (entry->dma_unconfirmed) {
+			unsigned long flags;
+			bool held;
+
+			spin_lock_irqsave(&nv_rs_kms_disowned_lock, flags);
+			held = entry->consumer_held;
+			spin_unlock_irqrestore(&nv_rs_kms_disowned_lock, flags);
+			if (WARN_ON_ONCE(held))
+				continue;
+		}
+		INIT_LIST_HEAD(&p->link);
+		p->pages = entry->mem.pages;
+		p->page_count = entry->mem.page_count;
+		p->pin_token = entry->mem.sysmem_pin_token;
+		p->sgt = entry->sysmem_dma_sgt;
+		p->dma_dev = entry->sysmem_dma_dev;
+		p->owner = entry;
+		entry->mem.pages = NULL;
+		entry->mem.sysmem_pin_token = 0;
+		entry->sysmem_dma_sgt = NULL;
+		entry->sysmem_dma_dev = NULL;
+		kms_destroy_mem_entry_sync(entry);
+		nv_rs_modeset_sysmem_park(p, gpu_id, h_client);
 	}
 }
 
@@ -2515,6 +3175,24 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 		 * mapping. Confirm the RM/GSP free before unmapping DMA or releasing
 		 * page references; on refusal, transfer ownership to the GPU session's
 		 * retained-memory list so cleanup runs once client teardown is confirmed. */
+		if (entry->dma_unconfirmed) {
+			unsigned long flags;
+			bool pending;
+
+			/* the consumer's final release: until the client's free is confirmed, the RM side's owner
+			 * (the retained-memory list) keeps the entry and frees it then */
+			spin_lock_irqsave(&nv_rs_kms_disowned_lock, flags);
+			entry->consumer_held = false;
+			pending = entry->rm_pending;
+			spin_unlock_irqrestore(&nv_rs_kms_disowned_lock, flags);
+			if (pending)
+				return;
+			kms_release_sysmem_dma(entry);
+			kms_release_sysmem_pages(entry);
+			kms_destroy_mem_entry_sync(entry);
+			kfree(entry);
+			return;
+		}
 		if (!kms_release_entry_rm_handles(dev, entry, false)) {
 			if (dev) {
 				unsigned long flags;
@@ -2539,29 +3217,18 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 	kfree(entry);
 }
 
-static void kms_close_device(struct nv_rs_kms_device *dev)
+/* Called with nv_rs_kms_open_lock held throughout close or open rollback. */
+static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_kms_mem_entry *entry, *tmp;
 	bool client_freed = true;
 	u32 client_h = 0;
 	int i;
 
-	if (!dev)
-		return;
-
-	/* Final close programs the same display registers a concurrent open
-	 * would initialize for a new session on this GPU.  The device is off the
-	 * list by then, so the open side cannot see it; holding the open lock
-	 * across the whole teardown makes the next open wait until the hardware
-	 * is quiet.  Openers take this lock first, and close is always entered
-	 * with no other nv_rs lock held. */
-	mutex_lock(&nv_rs_kms_open_lock);
-
 	mutex_lock(&nv_rs_kms_lock);
 	if (dev->refcount > 1) {
 		dev->refcount--;
 		mutex_unlock(&nv_rs_kms_lock);
-		mutex_unlock(&nv_rs_kms_open_lock);
 		return;
 	}
 	dev->refcount = 0;
@@ -2577,6 +3244,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 		atomic_set(&dev->heads[i].vblank_enabled, 0);
+		kms_virtual_timer_fini(&dev->heads[i]);
 		if (dev->heads[i].vblank_irq_slot >= 0) {
 			nv_rs_modeset_unregister_irq_callback(
 				(u32)dev->heads[i].vblank_irq_slot);
@@ -2669,6 +3337,8 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			u32 cfg_before = readl(dev->disp_fe + 0x10010U);
 			u32 addr_before = readl(dev->disp_fe + 0x10014U);
 
+			/* stock divergence SD-98: the next session writes it back. */
+			kms_save_disp_instmem(dev->gpu_id, cfg_before, addr_before);
 			writel(0U, dev->disp_fe + 0x10010U);
 			writel(0U, dev->disp_fe + 0x10014U);
 			/* Read back: the write is posted only once the
@@ -2714,7 +3384,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		bool root_freed = true;
 
 		if (h_client != 0U) {
-			u32 pending_mask, pwr_off_mask;
+			u32 pending_mask;
 			bool need_quiesce = (kms_dp_pending_dsc_mask(dev) != 0U);
 
 			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
@@ -2816,18 +3486,6 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 					pending_mask &= ~dpy_bit;
 				}
 			}
-			pwr_off_mask = dev->dsc_pending_power_off_mask &
-				       ~unquiesced_mask &
-				       ~kms_dp_pending_dsc_mask(dev);
-			for (i = 0; i < 32 && pwr_off_mask != 0U; i++) {
-				u32 dpy_bit = 1U << i;
-
-				if (pwr_off_mask & dpy_bit) {
-					if (kms_set_monitor_power_gsp(dev, dpy_bit, false) == 0)
-						dev->dsc_pending_power_off_mask &= ~dpy_bit;
-					pwr_off_mask &= ~dpy_bit;
-				}
-			}
 			{
 				u32 root_st = 0xffffU;
 				u32 tries = 0;
@@ -2920,8 +3578,6 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 						dev->dsc_teardown_fec_mask & unquiesced_mask;
 					ret->unquiesced_fec_ready_mask =
 						dev->dsc_teardown_fec_ready_mask & unquiesced_mask;
-					ret->unquiesced_power_off_mask =
-						dev->dsc_pending_power_off_mask & unquiesced_mask;
 					ret->core_pb = dev->core_pb;
 					memset(&dev->core_pb, 0, sizeof(dev->core_pb));
 					for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
@@ -2941,7 +3597,6 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			dev->dsc_teardown_sink_mask = 0U;
 			dev->dsc_teardown_fec_mask = 0U;
 			dev->dsc_teardown_fec_ready_mask = 0U;
-			dev->dsc_pending_power_off_mask = 0U;
 		}
 		/* notify_pb is not part of the upstream retained-session set: GSP-RM
 		 * reaches it through a ctxdma of the client that is going away, so it
@@ -2966,6 +3621,21 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	mutex_destroy(&dev->scanout_bind_lock);
 	mutex_destroy(&dev->commit_lock);
 	kfree(dev);
+}
+
+static void kms_close_device(struct nv_rs_kms_device *dev)
+{
+	if (!dev)
+		return;
+
+	/* Final close programs the same display registers a concurrent open
+	 * would initialize for a new session on this GPU.  The device is off the
+	 * list by then, so the open side cannot see it; holding the open lock
+	 * across the whole teardown makes the next open wait until the hardware
+	 * is quiet.  Openers take this lock first, and close is always entered
+	 * with no other nv_rs lock held. */
+	mutex_lock(&nv_rs_kms_open_lock);
+	kms_put_device_locked(dev);
 	mutex_unlock(&nv_rs_kms_open_lock);
 }
 
@@ -3021,8 +3691,11 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 	u32 connected_mask = 0;
 	u32 count = 0;
 	u32 head_mask;
-	u32 bit;
+	u32 bit, dp_mask = 0;
+	u32 sink_obs_gen[32];
 	bool probe_ok = false;
+
+	memset(sink_obs_gen, 0, sizeof(sink_obs_gen));
 
 	if (!dev || !out_conns || !out_count || max_conns == 0)
 		return -EINVAL;
@@ -3051,6 +3724,19 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 				*out_count = 0;
 				return -EIO;
 			}
+		}
+		/* Without the Core and Window channels no commit can reach a monitor (kms_hw_commit_head() returns -EIO).
+		 * Report no connector, and no virtual one in place of a real display.
+		 * stock divergence SD-62: stock does not register the DRM device at all. */
+		if (supported_mask != 0 && !dev->hw_channels_ready) {
+			mutex_lock(&dev->conn_probe_lock);
+			dev->has_physical_connectors = true;
+			dev->connector_probe_ok = true;
+			mutex_unlock(&dev->conn_probe_lock);
+			pr_warn("nvidia_rs_modeset: no display channels, so displays 0x%x are not offered\n",
+				supported_mask);
+			*out_count = 0;
+			return 0;
 		}
 		if (supported_mask != 0) {
 			u32 retries;
@@ -3096,10 +3782,20 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 						if (disconnected != 0U) {
 							dev->dsc_teardown_sink_mask &= ~disconnected;
 							dev->dsc_teardown_fec_ready_mask &= ~disconnected;
-							dev->dsc_pending_power_off_mask &= ~disconnected;
 						}
 					}
 					mutex_unlock(&nv_rs_kms_lock);
+					/* Generation follows sample order so a later refresh
+					 * cannot publish an older connected_mask. The lock is
+					 * already held, so this cannot call begin_obs. */
+					for (bit = 0; bit < 32U; bit++) {
+						u32 id = 1U << bit;
+
+						if ((supported_mask & id) == 0U)
+							continue;
+						sink_obs_gen[bit] =
+							kms_dp_sink_bump_obs_locked(dev, bit);
+					}
 					mutex_unlock(&dev->conn_probe_lock);
 					break;
 				}
@@ -3130,6 +3826,8 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		c->dpy_id = dpy_id;
 		c->physical_index = U32_MAX; /* GET_CONNECTOR may not supply an index. */
 		c->sor_index = count % (dev->caps.max_sors ? dev->caps.max_sors : 4);
+		/* The encoder mask is immutable after registration. Atomic
+		 * validation applies the current firmware-route restrictions. */
 		c->possible_heads = head_mask;
 		c->connected = (connected_mask & dpy_id) ? 1 : 0;
 
@@ -3150,12 +3848,15 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		c->type = kms_map_nv0073_connector_type(nv_conn_type,
 							tp.display_type,
 							&c->internal);
+		if (c->type == NV_RS_KMS_CONN_DP || c->type == NV_RS_KMS_CONN_EDP)
+			dp_mask |= dpy_id;
 		count++;
 	}
 
 	if (!dev->rm_disp_ready || probe_ok) {
 		mutex_lock(&dev->conn_probe_lock);
 		dev->has_physical_connectors = (count > 0);
+		dev->dp_dpy_mask = dp_mask;
 		dev->connector_probe_ok = true;
 		mutex_unlock(&dev->conn_probe_lock);
 	}
@@ -3163,6 +3864,43 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 	if (dev->rm_disp_ready && !probe_ok) {
 		*out_count = 0;
 		return -EIO;
+	}
+
+	/* Physical DP/eDP only. Virtual fallback connectors are not sinks.
+	 * stock divergence SD-19: SET_MANUAL_DISPLAYPORT stays off unless
+	 * dp_manual_at_init=1. Stock sends it from the EvoMainLink ctor. */
+	if (probe_ok && dev->rm_disp_ready && dp_mask != 0U) {
+		u32 id;
+
+		if (dp_manual_at_init) {
+			u32 h;
+			bool heads_busy = false;
+
+			/* Latch under commit_lock so an SST commit cannot skip
+			 * DP_CONFIG_STREAM and then lose RM auto-watermarks.
+			 * Heads already attached in automatic mode keep that mode. */
+			mutex_lock(&dev->commit_lock);
+			for (h = 0; h < dev->num_heads && h < NV_RS_KMS_MAX_HEADS; h++) {
+				if (dev->heads[h].hw_active ||
+				    dev->heads[h].hw_detach_pending ||
+				    dev->heads[h].hw_disable_cleanup_pending) {
+					heads_busy = true;
+					break;
+				}
+			}
+			if (!heads_busy)
+				(void)kms_enable_dp_manual_mode_gsp(dev);
+			else
+				pr_warn("nvidia_rs_modeset: skip SET_MANUAL_DISPLAYPORT at probe; a head is already attached in automatic DP\n");
+			mutex_unlock(&dev->commit_lock);
+		}
+		for (bit = 0; bit < 32U; bit++) {
+			id = 1U << bit;
+			if (dp_mask & id)
+				kms_dp_refresh_sink_caps_gsp(dev, id,
+							     (connected_mask & id) != 0U,
+							     sink_obs_gen[bit]);
+		}
 	}
 
 	/* Headless/VM virtual display fallback when no physical display connectors exist. */
@@ -3407,8 +4145,9 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			u32 h_ctx = NV_KMS_H_FB_CTX_BASE + slot;
 			u8 mp[128];
 			u32 owner_tag = 0x4b4d5300U; /* "KMS\0" */
-			u32 alloc_flags = 0x00008000U; /* NVOS32_ALLOC_FLAGS_MAP_NOT_REQUIRED */
-			u32 alloc_attr = (2U << 27) | (2U << 23); /* CONTIGUOUS | VIDMEM | PAGE_64K */
+			u32 alloc_flags = 0U;
+			u32 alloc_attr = 2U << 27; /* CONTIGUOUS | VIDMEM */
+			u32 alloc_attr2 = 2U << 2; /* GPU_CACHEABLE_NO */
 			u32 req_pte_kind = block_linear ? dev->caps.generic_page_kind : 0U;
 			u64 req_align = 65536ULL;
 			u32 st;
@@ -3417,6 +4156,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			memcpy(mp + 0x00, &owner_tag, 4);
 			memcpy(mp + 0x08, &alloc_flags, 4);
 			memcpy(mp + 0x18, &alloc_attr, 4);
+			memcpy(mp + 0x1c, &alloc_attr2, 4);
 			memcpy(mp + 0x20, &req_pte_kind, 4);
 			memcpy(mp + 0x40, &aligned_size, 8);
 			memcpy(mp + 0x48, &req_align, 8);
@@ -3449,9 +4189,14 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 					   bar1_phys != 0) {
 					bar1_ok = true;
 				} else if (nv_rs_modeset_bar1_map(dev->gpu_id, vram_off, vram_size,
-								  &bar1_phys, &bar1_cookie) == 0 &&
-					   bar1_phys != 0 && bar1_cookie != 0) {
-					bar1_ok = true;
+								  &bar1_phys, &bar1_cookie) == 0) {
+					if (bar1_phys != 0 && bar1_cookie != 0) {
+						bar1_ok = true;
+					} else if (bar1_cookie != 0) {
+						nv_rs_modeset_bar1_unmap(dev->gpu_id, bar1_cookie);
+						bar1_cookie = 0;
+						bar1_phys = 0;
+					}
 				}
 
 				if (!bar1_ok) {
@@ -3519,10 +4264,18 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 						if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU) {
 							bool mem_freed;
 
-							if (bar1_cookie)
+							/* Drop the dynamic BAR1 window BEFORE freeing the RM
+							 * memory handle so BAR1 PTEs never outlive VRAM (#1272). */
+							if (bar1_cookie) {
 								nv_rs_modeset_bar1_unmap(dev->gpu_id, bar1_cookie);
-							mem_freed = kms_rm_free_confirmed(
-								dev->h_client, NV_KMS_H_DEVICE, h_mem);
+								entry->mem.bar1_cookie = 0;
+								entry->mem.bar1_phys = 0;
+							}
+							mem_freed = (ctx_freed &&
+								     kms_rm_free_confirmed(
+									     dev->h_client,
+									     NV_KMS_H_DEVICE,
+									     h_mem));
 							if (ctx_freed && mem_freed)
 								ida_free(&dev->fb_slot_ida, slot);
 							entry->fb_slot = 0;
@@ -3827,10 +4580,11 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 			struct page **sys_pages = NULL;
 			u32 sys_page_count = 0;
 			u64 sys_size = 0;
+			u32 sys_cache = 0;
 			u64 sys_pin_token = 0;
-			int sys_rc = nv_rs_modeset_acquire_rm_sysmem_pages(
+			int sys_rc = nv_rs_modeset_acquire_rm_sysmem_pages_v2(
 				dev->h_client, h_mem, &sys_pages, &sys_page_count,
-				&sys_size, &sys_pin_token);
+				&sys_size, &sys_cache, &sys_pin_token);
 
 			if (sys_rc == 0) {
 				if (sys_size == 0 || aligned_size > sys_size) {
@@ -3852,6 +4606,7 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 				entry->mem.pages = sys_pages;
 				entry->mem.page_count = sys_page_count;
 				entry->mem.size = sys_size;
+				entry->mem.cpu_cache = sys_cache;
 				entry->mem.sysmem_pin_token = sys_pin_token;
 			} else if (sys_rc == -ENOMEM || sys_rc == -EBUSY) {
 				kms_destroy_mem_entry_sync(entry);
@@ -4088,20 +4843,81 @@ static void kms_free_memory(struct nv_rs_kms_device *dev,
 			    struct nv_rs_kms_memory *mem)
 {
 	struct nv_rs_kms_mem_entry *entry;
+	bool disowned;
 
-	if (!dev || !mem)
+	if (!mem)
 		return;
 
 	entry = container_of(mem, struct nv_rs_kms_mem_entry, mem);
 	mutex_lock(&nv_rs_kms_lock);
+	disowned = entry->disowned;
+	/* only a disowned entry is freed without its device */
+	if (!dev && !disowned) {
+		mutex_unlock(&nv_rs_kms_lock);
+		return;
+	}
 	if (entry->mem.refcount > 1) {
 		entry->mem.refcount--;
 		mutex_unlock(&nv_rs_kms_lock);
 		return;
 	}
-	list_del(&entry->link);
+	/* a disowned entry with an unconfirmed DMA mapping is linked on the RM side's list, which it leaves there */
+	if (!entry->dma_unconfirmed)
+		list_del_init(&entry->link);
 	mutex_unlock(&nv_rs_kms_lock);
-	kms_free_memory_entry(dev, entry);
+	kms_free_memory_entry(disowned ? NULL : dev, entry);
+}
+
+/*
+ * The GPU goes while the DRM side still holds `mem`: a PRIME importer or a kernel vmap may still use a system-memory
+ * object's pages and kernel mapping, which have to stay valid until that consumer lets go (stock nvidia-drm keeps a
+ * GEM object's pages until the object's final release, nvidia-drm-gem-nvkms-memory.c:39-76). The entry leaves the
+ * device's list, so the device's final close does not free it, and its RM handles are freed now, while the device's
+ * client is still there (the display is shut down, so nothing scans out of them). The page retention stays with the
+ * entry and keeps the RM allocation's pages until kms_free_memory(NULL, mem) frees the host backing (pages, kernel
+ * mapping, page retention, and a scanout DMA mapping, which holds its own device reference). A handle whose free is
+ * not confirmed is left to the client's free, and its framebuffer slot to the device's slot table. A scanout DMA
+ * mapping behind such a handle goes on the device's retained-memory list as well (dma_unconfirmed): it is unmapped
+ * once both the client's free is confirmed and the consumer has let go, whichever comes last. Video memory has no
+ * host backing and is freed at once. Called under no nv_rs lock.
+ */
+static void kms_disown_memory(struct nv_rs_kms_device *dev,
+			      struct nv_rs_kms_memory *mem)
+{
+	struct nv_rs_kms_mem_entry *entry;
+
+	if (!dev || !mem)
+		return;
+	if (mem->is_vidmem) {
+		kms_free_memory(dev, mem);
+		return;
+	}
+	entry = container_of(mem, struct nv_rs_kms_mem_entry, mem);
+	mutex_lock(&nv_rs_kms_lock);
+	if (!entry->disowned) {
+		list_del_init(&entry->link);
+		entry->disowned = true;
+		if (!kms_release_entry_rm_handles(dev, entry, false)) {
+			/* left to the device's RM client free at its final close */
+			if (entry->sysmem_dma_sgt) {
+				unsigned long flags;
+
+				spin_lock_irqsave(&nv_rs_kms_disowned_lock, flags);
+				entry->dma_unconfirmed = true;
+				entry->rm_pending = true;
+				entry->consumer_held = true;
+				spin_unlock_irqrestore(&nv_rs_kms_disowned_lock, flags);
+				spin_lock_irqsave(&dev->retained_mem_lock, flags);
+				list_add_tail(&entry->link, &dev->retained_mem_list);
+				spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
+			}
+			entry->mem.rm_ctxdma_handle = 0;
+			entry->unconfirmed_ctxdma_handle = 0;
+			entry->mem.rm_mem_handle = 0;
+			entry->fb_slot = 0;
+		}
+	}
+	mutex_unlock(&nv_rs_kms_lock);
 }
 
 /* ---- NvDisplay Core / Window / CursorImm hardware pushbuffer commit (REA 580.178.04) ---- */
@@ -4194,25 +5010,90 @@ static inline void nvdisp_pb_kickoff(void __iomem *ch_ctrl, u32 put_byte_off)
 	writel(put_byte_off, ch_ctrl);
 }
 
-static bool nvdisp_pb_wait_idle(void __iomem *ch_ctrl, u32 target_put)
+static bool nvdisp_poll_eq(void __iomem *reg, u32 want, u32 tries)
 {
-	u32 tries;
-
-	if (!ch_ctrl)
-		return true;
-	for (tries = 0; tries < 200U; tries++) {
-		u32 get = readl(ch_ctrl + 4U);
-
-		if (get == target_put)
+	while (tries--) {
+		if (readl(reg) == want)
 			return true;
-		/* GET can be ahead of target only by wrapping to a new lap, which
-		 * happens exactly when a disable batch starts at a low PUT while
-		 * the engine is still finishing the previous lap.  Treating that
-		 * as "already consumed" let the disable return before the batch
-		 * ran, so wait for the counters to meet. */
 		usleep_range(200, 500);
 	}
 	return false;
+}
+
+static bool nvdisp_pb_wait_idle(void __iomem *ch_ctrl, u32 target_put)
+{
+	if (!ch_ctrl)
+		return true;
+	/* GET can be ahead of target only by wrapping to a new lap, which
+	 * happens exactly when a disable batch starts at a low PUT while
+	 * the engine is still finishing the previous lap.  Treating that
+	 * as "already consumed" let the disable return before the batch
+	 * ran, so wait for the counters to meet. */
+	return nvdisp_poll_eq(ch_ctrl + 4U, target_put, 200U);
+}
+
+/* GET == PUT only says that the channel has read its methods; a non-tearing UPDATE takes effect at the next
+ * frame. The window has let go of its surface when the armed surface is zero. At least 100 ms: two frames at 24 Hz.
+ * stock divergence SD-53: stock asks RM, and forces a stuck channel idle. */
+static bool nvdisp_win_wait_off(struct nv_rs_kms_device *dev, void __iomem *win_ctrl)
+{
+	u32 iso0 = dev->caps.window_channel_class >= 0xc97eU ? NVDISP_WIN_SET_SURF_LO_ISO0 :
+							       NVDISP_WIN_SET_CTX_DMA_ISO0;
+
+	return nvdisp_poll_eq(win_ctrl + NVDISP_WIN_ARMED + iso0, 0U, 500U);
+}
+
+static bool kms_hw_window_usable(const struct nv_rs_kms_device *dev, u32 head)
+{
+	return dev->win_ready[head] && dev->win_pb[head].cpu_va;
+}
+
+static void kms_hw_push_window_off(struct nv_rs_kms_device *dev, u32 head)
+{
+	bool addr = dev->caps.window_channel_class >= 0xc97eU;
+
+	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+			addr ? NVDISP_WIN_SET_SURF_HI_ISO0 : NVDISP_WIN_SET_CTX_DMA_ISO0, 0U);
+	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+			addr ? NVDISP_WIN_SET_SURF_LO_ISO0 : NVDISP_WIN_SET_OFFSET_ISO0, 0U);
+}
+
+static void kms_hw_kick_window_update(struct nv_rs_kms_device *dev, u32 head, void __iomem *win_ctrl, bool win_off)
+{
+	struct nv_rs_kms_head_state *hs = &dev->heads[head];
+
+	/* stock divergence SD-51: no SW_SET_MCLK_SWITCH around the UPDATE when a surface comes or goes. */
+	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head], NVDISP_WIN_UPDATE, 0x1U);
+	nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
+	/* Set when sent, not when latched: after a timed out wait the methods are still in the ring. */
+	hs->hw_win_off = win_off;
+	hs->hw_win_off_unconfirmed = win_off;
+}
+
+/* Turns the window of a head off before the core detaches the head, as stock does (580.178.04 nvkms-evo.c
+ * nvEvoDetachConnector -> BlankHeadEvo). DRM frees the framebuffer after a disable, and the window would keep it armed.
+ * The window keeps its owner: stock writes it only in EvoInitWindowMapping3 (nvkms-evo3.c:1268), because a window must
+ * not change heads while its head is active (nvkms-modeset.c:3471).
+ * stock divergence SD-89: two updates where stock interlocks them. The head is detached even when the window does not
+ * go off in time, because that is what ends its scanout. */
+static void kms_hw_detach_window(struct nv_rs_kms_device *dev, u32 head)
+{
+	void __iomem *win_ctrl = dev->disp_bar0 + 0x10000U + head * NV_UDISP_CHANNEL_STRIDE;
+	struct nv_rs_kms_head_state *hs = &dev->heads[head];
+
+	if (!kms_hw_window_usable(dev, head))
+		return;
+	if (!hs->hw_win_off &&
+	    nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], NVDISP_WIN_COMMIT_BYTES)) {
+		kms_hw_push_window_off(dev, head);
+		kms_hw_kick_window_update(dev, head, win_ctrl, true);
+	}
+	if (hs->hw_win_off && hs->hw_win_off_unconfirmed)
+		hs->hw_win_off_unconfirmed = !nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]) ||
+					     !nvdisp_win_wait_off(dev, win_ctrl);
+	if (!hs->hw_win_off || hs->hw_win_off_unconfirmed)
+		pr_warn_ratelimited("nvidia_rs_modeset: head %u: window not off before the detach (put=%u get=0x%08x)\n",
+				    head, dev->win_put[head], readl(win_ctrl + 0x004U));
 }
 
 static u32 kms_sor_protocol_for_conn(u32 conn_type)
@@ -4271,6 +5152,55 @@ static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool e
 	params[8] = enable ? 1U : 0U;
 	(void)kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 			     NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE, params, sizeof(params));
+}
+
+/* Waits for RM to report the Core channel idle, as stock nvEvoIsChannelIdleC3. Until then the
+ * new SOR route is not live and RM refuses packet and audio controls for it. */
+static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *dev)
+{
+	u32 tries;
+
+	for (tries = 0; tries < 250U; tries++) {
+		/* subDevice, channelClass, channelInstance, bIsChannelInDebugMode, channelState */
+		u32 params[5] = { 0, dev->caps.core_channel_class };
+
+		if (kms_rm_control(dev->h_client, NV_KMS_H_NVDISPLAY,
+				   NVC370_CMD_GET_CHANNEL_INFO, params, sizeof(params)) != 0)
+			return false;
+		if (params[4] == 1U) /* STATE_IDLE */
+			return true;
+		usleep_range(1000, 2000);
+	}
+	return false;
+}
+
+/* SET_OD_PACKET (60 bytes): the packet starts at +0x15, after the bUsePsrHead byte. */
+static u32 kms_set_od_packet_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 head,
+				 const u8 *pkt, u32 len)
+{
+	u8 params[60] = { 0 };
+	/* subDevice, displayId, transmitControl = ENABLE (every frame), packetSize, targetHead */
+	u32 hdr[5] = { 0, dpy_id, 1U, len, head };
+
+	memcpy(params, hdr, sizeof(hdr));
+	memcpy(params + 0x15, pkt, len);
+	return kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+			      NV0073_CMD_SPECIFIC_SET_OD_PACKET, params, sizeof(params));
+}
+
+/* Without an AVI InfoFrame a sink may decode the link as DVI and show the guard band. */
+static void kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 head)
+{
+	/* AVI v2, 13 bytes, checksum 0x6f: RGB, no VIC, default range. */
+	static const u8 avi[17] = { 0x82, 0x02, 0x0d, 0x6f };
+	/* General Control Packet: clear AVMUTE. */
+	static const u8 gcp[10] = { 0x03, 0x00, 0x00, 0x10 };
+	u32 st_avi = kms_set_od_packet_gsp(dev, dpy_id, head, avi, sizeof(avi));
+	u32 st_gcp = kms_set_od_packet_gsp(dev, dpy_id, head, gcp, sizeof(gcp));
+
+	if (st_avi || st_gcp)
+		pr_warn_ratelimited("nvidia_rs_modeset: head %u HDMI packets failed (avi=0x%x gcp=0x%x)\n",
+				    head, st_avi, st_gcp);
 }
 
 /* Locate the GPU's sibling function-1 HDA audio PCI device (if present) so
@@ -4844,6 +5774,158 @@ static bool kms_query_dp_caps_gsp(struct nv_rs_kms_device *dev, u32 sor,
 	return false;
 }
 
+/* After a non-zero AUXCH or DP_CTRL, ask whether that display is still up.
+ * Burst of 8 per display, then one line a second, so a retry loop cannot flood
+ * dmesg and the ~40 ms 0x25 window stays visible. Not called for this query. */
+static void kms_dp_log_connect_state(struct nv_rs_kms_device *dev, u32 dpy_id,
+				     u32 ctrl_cmd, u32 ctrl_st)
+{
+	static u32 gate_dpy;
+	static u32 gate_n;
+	static u64 gate_ns;
+	u64 now = ktime_get_boottime_ns();
+	u32 st;
+
+	u8 params[16];
+	u32 mask = 0U, retry_ms = 0U;
+
+	if (!dev || !dev->h_client || dpy_id == 0U)
+		return;
+	if (gate_dpy != dpy_id || gate_ns == 0ULL ||
+	    now - gate_ns >= 1000000000ULL) {
+		gate_dpy = dpy_id;
+		gate_n = 0U;
+		gate_ns = now ? now : 1ULL;
+	}
+	if (gate_n >= 8U)
+		return;
+	gate_n++;
+	/* NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE_PARAMS, 16 bytes: displayMask
+	 * at +8, retryTimeMs at +12. One display bit in, the connected subset out. */
+	memset(params, 0, sizeof(params));
+	memcpy(params + 8, &dpy_id, sizeof(dpy_id));
+	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+			    NV0073_CMD_SYSTEM_GET_CONNECT_STATE,
+			    params, sizeof(params));
+	memcpy(&mask, params + 8, sizeof(mask));
+	memcpy(&retry_ms, params + 12, sizeof(retry_ms));
+	pr_info("nvidia_rs_modeset: DP ctrl 0x%x dpy=0x%x st=0x%x connect_state st=0x%x mask=0x%x dpy_up=%u retry_ms=%u\n",
+		ctrl_cmd, dpy_id, ctrl_st, st, mask,
+		(mask & dpy_id) ? 1U : 0U, retry_ms);
+}
+
+/* Same display and same bytes inside one second: keep the first line. */
+static void kms_dp_log_caps(u32 dpy_id, u8 aux_rd, bool ext_block,
+			    u8 base_bw, u8 base_lanes, bool base_ok,
+			    u8 ext_bw, u8 ext_lanes, bool ext_ok,
+			    u32 bw, u32 lanes, bool live)
+{
+	static u32 last_dpy, last_sig;
+	static u64 last_ns;
+	u32 sig;
+	u64 now = ktime_get_boottime_ns();
+
+	sig = (u32)aux_rd |
+	      ((u32)base_bw << 8) | ((u32)base_lanes << 16) |
+	      ((u32)ext_bw << 20) | ((u32)ext_lanes << 28) |
+	      (base_ok ? 0x2U : 0U) | (ext_ok ? 0x4U : 0U) |
+	      (ext_block ? 0x8U : 0U) | (live ? 0x10U : 0U) |
+	      (bw << 1);
+	if (last_dpy == dpy_id && last_sig == sig && last_ns != 0ULL &&
+	    now - last_ns < 1000000000ULL)
+		return;
+	last_dpy = dpy_id;
+	last_sig = sig;
+	last_ns = now ? now : 1ULL;
+	pr_info("nvidia_rs_modeset: dpy 0x%x DPCD caps: 0x000e=0x%02x ext_block=%s base 0x%02x/0x%02x%s ext 0x%02x/0x%02x%s -> bw 0x%02x lanes %u %s\n",
+		dpy_id, aux_rd, ext_block ? "read" : "skipped",
+		base_bw, base_lanes, base_ok ? "" : (ext_block ? " (skipped)" : " (read failed)"),
+		ext_bw, ext_lanes, ext_ok ? "" : (ext_block ? " (read failed)" : " (skipped)"),
+		bw, lanes, live ? "live" : "fake");
+}
+
+static int kms_dp_sink_index(u32 dpy_id)
+{
+	u32 bit;
+
+	if (dpy_id == 0U || (dpy_id & (dpy_id - 1U)) != 0U)
+		return -1;
+	for (bit = 0; bit < 32U; bit++) {
+		if (dpy_id & (1U << bit))
+			return (int)bit;
+	}
+	return -1;
+}
+
+static void kms_dp_sink_make_fake(struct nv_rs_kms_dp_sink *slot)
+{
+	memset(slot, 0, sizeof(*slot));
+	slot->state = KMS_DP_SINK_FAKE;
+	slot->bw = KMS_DP_FAKE_LINK_BW;
+	slot->lanes = KMS_DP_FAKE_LANES;
+}
+
+/* Caller holds conn_probe_lock. Generation 0 is reserved so a store can reject
+ * an unset observation. */
+static u32 kms_dp_sink_bump_obs_locked(struct nv_rs_kms_device *dev, u32 bit)
+{
+	dev->dp_sink_gen[bit]++;
+	if (dev->dp_sink_gen[bit] == 0U)
+		dev->dp_sink_gen[bit] = 1U;
+	return dev->dp_sink_gen[bit];
+}
+
+/* Bump the observation generation under conn_probe_lock. Callers that already
+ * sampled connection state under that lock copy the generation out instead. */
+static u32 kms_dp_sink_begin_obs(struct nv_rs_kms_device *dev, u32 dpy_id)
+{
+	int idx = kms_dp_sink_index(dpy_id);
+	u32 gen = 0U;
+
+	if (!dev || idx < 0)
+		return 0U;
+	mutex_lock(&dev->conn_probe_lock);
+	gen = kms_dp_sink_bump_obs_locked(dev, (u32)idx);
+	mutex_unlock(&dev->conn_probe_lock);
+	return gen;
+}
+
+static void kms_dp_sink_store(struct nv_rs_kms_device *dev, u32 dpy_id,
+			      const struct nv_rs_kms_dp_sink *slot, u32 gen)
+{
+	int idx = kms_dp_sink_index(dpy_id);
+
+	if (!dev || !slot || idx < 0 || gen == 0U)
+		return;
+	mutex_lock(&dev->conn_probe_lock);
+	if (dev->dp_sink_gen[idx] != gen) {
+		mutex_unlock(&dev->conn_probe_lock);
+		return;
+	}
+	mutex_lock(&nv_rs_dp_sink_lock);
+	dev->dp_sink[idx] = *slot;
+	mutex_unlock(&nv_rs_dp_sink_lock);
+	mutex_unlock(&dev->conn_probe_lock);
+}
+
+static void kms_dp_sink_load(struct nv_rs_kms_device *dev, u32 dpy_id,
+			     struct nv_rs_kms_dp_sink *out)
+{
+	int idx = kms_dp_sink_index(dpy_id);
+
+	if (!out)
+		return;
+	if (!dev || idx < 0) {
+		kms_dp_sink_make_fake(out);
+		return;
+	}
+	mutex_lock(&nv_rs_dp_sink_lock);
+	*out = dev->dp_sink[idx];
+	mutex_unlock(&nv_rs_dp_sink_lock);
+	if (out->state != KMS_DP_SINK_LIVE && out->state != KMS_DP_SINK_FAKE)
+		kms_dp_sink_make_fake(out);
+}
+
 /* Native DP AUX read/write via NV0073_CTRL_CMD_DP_AUXCH_CTRL (0x00731341, 48 bytes).
  * Stock dp_evoadapter.cpp:1100 passes 0-based `size = len - 1` on input and receives
  * 1-based bytes completed on output (`replyType == 0` = ACK). */
@@ -4901,6 +5983,8 @@ static bool kms_dp_aux_transfer_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 				pr_warn("nvidia_rs_modeset: DP AUX %s addr=0x%x len=%u dpy=0x%x failed st=0x%x reply=0x%x sz=%u\n",
 					is_write ? "wr" : "rd", cur_addr, chunk, dpy_id,
 					st, reply_type, sz_out);
+				kms_dp_log_connect_state(dev, dpy_id,
+							 NV0073_CMD_DP_AUXCH_CTRL, st);
 				return false;
 			}
 			if (retry_ms > 0U && attempt + 1U < 5U) {
@@ -4912,6 +5996,9 @@ static bool kms_dp_aux_transfer_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 		if (got == 0U) {
 			pr_warn("nvidia_rs_modeset: DP AUX %s addr=0x%x len=%u dpy=0x%x exhausted retries\n",
 				is_write ? "wr" : "rd", addr + done, chunk, dpy_id);
+			kms_dp_log_connect_state(dev, dpy_id,
+						 NV0073_CMD_DP_AUXCH_CTRL,
+						 NV_ERR_TIMEOUT_RETRY);
 			return false;
 		}
 		done += got;
@@ -4953,41 +6040,6 @@ static bool kms_dp_clear_sink_fec_ready_gsp(struct nv_rs_kms_device *dev, u32 dp
 
 	return kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD14_FEC_CONFIGURATION,
 				       &val, 1U, true);
-}
-
-/* Return codes for kms_dp_read_rx_link_caps_gsp():
- *   KMS_DP_RX_CAPS_OK          ( 1): verified base or extended DPCD caps in rx_caps[2].
- *   KMS_DP_RX_CAPS_UNAVAILABLE ( 0): host AUX cap read unavailable (0x0000E unreadable or
- *                                    base 0x00001..0x00002 unreadable); preserve merge-base
- *                                    RM uncompressed DP_CTRL path, never trust base caps when
- *                                    0x0000E failed, and disallow DSC.
- *   KMS_DP_RX_CAPS_EXT_FAILED  (-1): sink advertised 0x0000E[7] and 0x02201..0x02202 failed;
- *                                    abort training rather than falling back or assuming 4 lanes. */
-#define KMS_DP_RX_CAPS_EXT_FAILED  (-1)
-#define KMS_DP_RX_CAPS_UNAVAILABLE 0
-#define KMS_DP_RX_CAPS_OK          1
-
-/* Reads Sink MAX_LINK_RATE and MAX_LANE_COUNT from the Extended Receiver Capability block
- * (DPCD 0x02201..0x02202) when DPCD 0x0000E[7] (TRAINING_AUX_RD_INTERVAL
- * EXTENDED_RECEIVER_CAPABILITY_FIELD_PRESENT; dpcd14.h:40, dp_configcaps.cpp:194-216) is set,
- * and from the base DPCD block (0x00001..0x00002) ONLY after 0x0000E succeeds with bit 7 clear. */
-static int kms_dp_read_rx_link_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
-					u8 rx_caps[2])
-{
-	u8 aux_rd_int = 0U;
-
-	if (!kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD14_TRAINING_AUX_RD_INTERVAL,
-				     &aux_rd_int, 1U, false))
-		return KMS_DP_RX_CAPS_UNAVAILABLE;
-	if ((aux_rd_int & NV_DPCD14_EXTENDED_RX_CAP_BIT) != 0U) {
-		return kms_dp_aux_transfer_gsp(dev, dpy_id,
-					       NV_DPCD14_EXTENDED_MAX_LINK_RATE,
-					       rx_caps, 2U, false) ?
-		       KMS_DP_RX_CAPS_OK : KMS_DP_RX_CAPS_EXT_FAILED;
-	}
-	return kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD_MAX_LINK_RATE,
-				       rx_caps, 2U, false) ?
-	       KMS_DP_RX_CAPS_OK : KMS_DP_RX_CAPS_UNAVAILABLE;
 }
 
 /* Issues NV0073_CTRL_CMD_DP_SET_MANUAL_DISPLAYPORT (0x00731365, 4 bytes; stock
@@ -5068,17 +6120,6 @@ static u32 kms_dp14_norm_link_bw(u8 raw)
 	return 0U;
 }
 
-static u32 kms_dp14_norm_lanes(u8 raw)
-{
-	u32 lanes = raw & 0x1fU;
-
-	if (lanes == 1U || lanes == 2U)
-		return lanes;
-	if (lanes == 4U || lanes == 8U)
-		return 4U;
-	return 0U;
-}
-
 static u64 kms_dp14_uncomp_cap_mbps(u32 link_bw, u32 lanes)
 {
 	if ((link_bw != 0x06U && link_bw != 0x0aU &&
@@ -5119,6 +6160,14 @@ static u32 kms_dp_pending_dsc_mask_locked(const struct nv_rs_kms_device *dev)
 	       dev->dsc_teardown_fec_ready_mask;
 }
 
+/* Commit-side update of the retry mask: a closing device sets bits in it under the same lock. */
+static void kms_dp_update_head_cleanup(struct nv_rs_kms_head_state *hs, u32 set, u32 clear)
+{
+	mutex_lock(&nv_rs_kms_lock);
+	hs->hw_pending_cleanup_dpy_mask = (hs->hw_pending_cleanup_dpy_mask | set) & ~clear;
+	mutex_unlock(&nv_rs_kms_lock);
+}
+
 static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)
 {
 	u32 mask;
@@ -5144,35 +6193,6 @@ static void kms_dp_clear_disconnected(struct nv_rs_kms_device *dev, u32 dpy_id)
 	mutex_lock(&nv_rs_kms_lock);
 	dev->dsc_disconnected_mask &= ~dpy_id;
 	dev->dsc_teardown_gen++;
-	mutex_unlock(&nv_rs_kms_lock);
-}
-
-static bool kms_dp_has_pending_power_off(const struct nv_rs_kms_device *dev, u32 dpy_id)
-{
-	bool pending;
-
-	mutex_lock(&nv_rs_kms_lock);
-	pending = (dev->dsc_pending_power_off_mask & dpy_id) != 0U;
-	mutex_unlock(&nv_rs_kms_lock);
-	return pending;
-}
-
-static void kms_dp_set_pending_power_off(struct nv_rs_kms_device *dev, u32 dpy_id,
-					 bool bump_gen)
-{
-	mutex_lock(&nv_rs_kms_lock);
-	if ((dev->dsc_disconnected_mask & dpy_id) == 0U) {
-		dev->dsc_pending_power_off_mask |= dpy_id;
-		if (bump_gen)
-			dev->dsc_teardown_gen++;
-	}
-	mutex_unlock(&nv_rs_kms_lock);
-}
-
-static void kms_dp_clear_pending_power_off(struct nv_rs_kms_device *dev, u32 dpy_id)
-{
-	mutex_lock(&nv_rs_kms_lock);
-	dev->dsc_pending_power_off_mask &= ~dpy_id;
 	mutex_unlock(&nv_rs_kms_lock);
 }
 
@@ -5220,7 +6240,10 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id)
 			mutex_unlock(&nv_rs_kms_lock);
 		}
 	}
-	return sink_ok && fec_ok && fec_ready_ok;
+	if (!(sink_ok && fec_ok && fec_ready_ok))
+		return kms_fail(false, "dpy 0x%x: sink DSC off %d, FEC off %d, sink FEC-ready clear %d",
+				dpy_id, sink_ok, fec_ok, fec_ready_ok);
+	return true;
 }
 
 /* Issues NV0073_CTRL_CMD_DP_CTRL (0x00731343, 28 bytes, REA _nv000100kms / DPSerializerLinkTrain)
@@ -5293,6 +6316,137 @@ static bool kms_dp_select_sst_rate(const u8 *caps, u32 caps_len,
 	return false;
 }
 
+/* NV0073_CTRL_CMD_DP_CTRL (NV0073_CTRL_DP_CTRL_PARAMS, 28 bytes): cmd at +0x08, data at +0x0c,
+ * which RM rewrites with the trained lane count / link bw, err at +0x10, retryTimeMs at +0x14. */
+static u32 kms_dp_ctrl_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 cmd, u32 data,
+			   u32 *out_data, u32 *err, u32 *out_retry_ms)
+{
+	u8 params[28];
+	u32 st, retry_ms = 0U;
+
+	memset(params, 0, sizeof(params));
+	memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
+	memcpy(params + 0x08, &cmd, sizeof(cmd));
+	memcpy(params + 0x0c, &data, sizeof(data));
+	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+			    NV0073_CMD_DP_CTRL, params, sizeof(params));
+	memcpy(out_data, params + 0x0c, sizeof(*out_data));
+	memcpy(err, params + 0x10, sizeof(*err));
+	memcpy(&retry_ms, params + 0x14, sizeof(retry_ms));
+	if (out_retry_ms)
+		*out_retry_ms = retry_ms;
+	if (st == 0U) {
+		pr_info("nvidia_rs_modeset: DP_CTRL ok dpy=0x%x cmd=0x%x trained bw=0x%02x lanes=%u data=0x%x err=0x%x\n",
+			dpy_id, cmd, (*out_data >> 8) & 0xffU, *out_data & 0x1fU,
+			*out_data, *err);
+	} else {
+		kms_dp_log_connect_state(dev, dpy_id, NV0073_CMD_DP_CTRL, st);
+	}
+	return st;
+}
+
+/* NV0073_CTRL_CMD_DP_NOTIFY_LT (0x73138f, 12 bytes): subdevice, displayId, bLTInProgress. */
+static bool kms_dp_notify_lt_send(struct nv_rs_kms_device *dev, u32 dpy_id,
+				  bool in_progress)
+{
+	u8 params[12];
+	u32 st;
+
+	if (!dev || !dev->h_client || dpy_id == 0U)
+		return false;
+	memset(params, 0, sizeof(params));
+	memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
+	params[0x08] = in_progress ? 1U : 0U;
+	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+			    NV0073_CMD_DP_NOTIFY_LT, params, sizeof(params));
+	if (st != 0U)
+		pr_warn("nvidia_rs_modeset: DP_NOTIFY_LT dpy=0x%x in_progress=%u st=0x%x\n",
+			dpy_id, in_progress ? 1U : 0U, st);
+	return st == 0U;
+}
+
+/* Downspread bits when a successful GET_CAPS says the GPU has no downspread.
+ * PHY-repeater bit when that flag is set and the DPCD count equals the DFP count
+ * (0 == 0 included). A failed LTTPR read leaves the DPCD count at 0, which is
+ * stock's value before the read (dp_configcaps.cpp parseAndReadCaps). */
+static u32 kms_dp_ornament_cmd(u32 cmd, const u8 *caps, u32 caps_len,
+			       const struct nv_rs_kms_dp_sink *sink)
+{
+	if (caps && caps_len > 0x1dU && caps[0x1d] == 0U)
+		cmd |= NV0073_DP_CMD_DISABLE_DOWNSPREAD |
+		       NV0073_DP_CMD_USE_DOWNSPREAD_FORCE;
+	if (caps && caps_len > 0x1aU && caps[0x1a] != 0U && sink &&
+	    sink->phy_dpcd_ok && sink->phy_rm_ok &&
+	    sink->phy_dpcd == sink->phy_rm)
+		cmd |= NV0073_DP_CMD_TRAIN_PHY_REPEATER;
+	return cmd;
+}
+
+/* Stock EvoMainLink::train inner loop: up to 3 DP_CTRL calls while RM returns
+ * retryTimeMs, then one FALLBACK_CONFIG retry at the same bw/lanes.
+ * stock divergence SD-21: stock then walks lowerConfig / CR_DONE_LANE. */
+static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
+			     u32 cmd, u32 bw, u32 lanes,
+			     const struct nv_rs_kms_dp_sink *sink,
+			     const u8 *caps, u32 caps_len,
+			     u32 *out_data, u32 *err)
+{
+	u32 target = 0U;
+	u32 st = 0xffffffffU;
+	bool phy;
+	bool notified;
+
+	cmd = kms_dp_ornament_cmd(cmd, caps, caps_len, sink);
+	phy = (cmd & NV0073_DP_CMD_TRAIN_PHY_REPEATER) != 0U;
+	if (phy && sink)
+		target = sink->phy_dpcd;
+	/* stock divergence SD-20: NOTIFY_LT only when dp_notify_lt=1 and the
+	 * GMC ABI is selected. Stock 620 always brackets training. */
+	notified = false;
+	if (dp_notify_lt && dev->caps.rm_abi_flags & NV_RS_KMS_ABI_FLAG_GMC)
+		notified = kms_dp_notify_lt_send(dev, dpy_id, true);
+
+	for (;;) {
+		u32 attempt;
+		u32 data = (bw << 8) | (lanes & 0x1fU) | ((target & 0xfU) << 19);
+		u32 try_cmd = cmd & ~NV0073_DP_CMD_FALLBACK_CONFIG;
+		bool fec_bad = false;
+
+		for (attempt = 0U; attempt < 3U; attempt++) {
+			u32 retry_ms = 0U;
+
+			st = kms_dp_ctrl_gsp(dev, dpy_id, try_cmd, data,
+					     out_data, err, &retry_ms);
+			fec_bad = (try_cmd & NV0073_DP_CMD_ENABLE_FEC_TRUE) != 0U &&
+				  err && (*err & NV0073_DP_ERR_ENABLE_FEC) != 0U;
+			if (st == 0U && !fec_bad)
+				break;
+			/* A completed call that only failed FEC is not an RM retry. */
+			if (st == 0U || retry_ms == 0U || attempt + 1U >= 3U)
+				break;
+			msleep(retry_ms);
+		}
+		if (st != 0U || fec_bad) {
+			kms_fail(0, "dpy 0x%x: DP_CTRL bw=0x%x lanes=%u refused st=0x%x err=0x%x; retrying with fallback",
+				 dpy_id, bw, lanes, st, err ? *err : 0U);
+			try_cmd |= NV0073_DP_CMD_FALLBACK_CONFIG;
+			st = kms_dp_ctrl_gsp(dev, dpy_id, try_cmd, data, out_data, err, NULL);
+			fec_bad = (try_cmd & NV0073_DP_CMD_ENABLE_FEC_TRUE) != 0U &&
+				  err && (*err & NV0073_DP_ERR_ENABLE_FEC) != 0U;
+			if (st == 0U && fec_bad)
+				st = 0xffffffffU;
+		}
+		if (st != 0U || fec_bad)
+			break;
+		if (!phy || target == 0U)
+			break;
+		target--;
+	}
+	if (notified && !kms_dp_notify_lt_send(dev, dpy_id, false))
+		notified = false;
+	return st;
+}
+
 static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 				  u32 sor, u32 head, u32 sor_proto,
 				  const struct nv_rs_kms_mode_timings *mode,
@@ -5301,11 +6455,10 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 				  struct nv_rs_dp_dsc_plan *out_plan)
 {
 	u8 caps[NV0073_DP_GET_CAPS_SIZE_620];
-	u8 rx_caps[2];
+	struct nv_rs_kms_dp_sink sink;
+	struct kms_dp_ceiling ceil;
 	u32 caps_len = 0U;
 	bool caps_ok;
-	int rx_st;
-	u8 params[28];
 	/* SET_LANE_COUNT_ENABLE | SET_LINK_BW_ENABLE | SET_ENHANCED_FRAMING (0x83). */
 	u32 cmd = 0x00000083U;
 	u32 max_bw = 0x1eU; /* Allow HBR3 (8.1G) on DP 1.4a GPUs (Ada/Ampere/Turing/Blackwell). */
@@ -5314,10 +6467,9 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 	u32 dp_vers = 0U, uhbr_mask = 0U;
 	u64 req_bps, req_mbps, max_uncomp_bps;
 	u32 link_bw;
-	u32 data;
 	u32 st;
-	bool flush_entered, flush_ok = true;
-	bool have_sink_caps, legacy_fallback, uncomp_exceeded;
+	bool flush_entered, flush_ok = true, attached = true;
+	bool legacy_fallback, uncomp_exceeded;
 
 	if (out_plan)
 		memset(out_plan, 0, sizeof(*out_plan));
@@ -5354,64 +6506,51 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 		}
 	}
 
-	eff_max_bw = max_bw;
-	rx_caps[0] = 0U;
-	rx_caps[1] = 0U;
-	rx_st = kms_dp_read_rx_link_caps_gsp(dev, dpy_id, rx_caps);
-	if (rx_st == KMS_DP_RX_CAPS_EXT_FAILED)
-		return false;
-	if (rx_st == KMS_DP_RX_CAPS_OK) {
-		u32 parsed_bw = kms_dp14_norm_link_bw(rx_caps[0]);
-		u32 parsed_lanes = kms_dp14_norm_lanes(rx_caps[1]);
+	/* Cache only. An empty or unreadable slot is the stock fake DPCD
+	 * (HBR3 x4), then min'd with this SOR. Never the raw GPU maximum. */
+	kms_dp_sink_load(dev, dpy_id, &sink);
+	ceil = kms_dp_ceiling(sink.state, sink.bw, sink.lanes, max_bw, 4U);
+	sink_max_bw = ceil.bw;
+	sink_max_lanes = ceil.lanes;
+	eff_max_bw = sink_max_bw;
+	eff_max_lanes = sink_max_lanes;
+	legacy_fallback = false;
 
-		if (parsed_bw != 0U && parsed_lanes != 0U) {
-			sink_max_bw = parsed_bw;
-			sink_max_lanes = parsed_lanes;
-			if (sink_max_bw < eff_max_bw)
-				eff_max_bw = sink_max_bw;
-			eff_max_lanes = sink_max_lanes;
-		}
-	}
-
-	/* Required stream bitrate (bps) = pclk_hz * (3 * bpc). Compare against the
-	 * 0.6%-margin DP 1.4a capacity with strict `<` (matching dp_dsc.rs::calc_sst_watermark
-	 * `stream_rate_scaled >= link_cap_scaled`) when sink DPCD caps are verified or manual
-	 * mode is active; when sink caps are unavailable and manual mode is off, preserve the
-	 * legacy RM-managed fallback thresholds (5184/8640/17280/25920 Mbps). */
-	have_sink_caps = (rx_st == KMS_DP_RX_CAPS_OK &&
-			  sink_max_bw != 0U && sink_max_lanes != 0U);
-	legacy_fallback = !have_sink_caps && !dev->dp_manual_enabled;
+	/* Required stream bitrate (bps) = pclk_hz * (3 * bpc). The 0.6% margin
+	 * applies to the sink-or-fake ceiling. allow_rm_nominal_sst below still
+	 * accepts a mode that fits the unmargined ceiling when manual mode is off. */
 	req_bps = pclk_hz * (is_10bpc ? 30ULL : 24ULL);
 	req_mbps = div_u64(req_bps + 999999ULL, 1000000ULL);
-	max_uncomp_bps = legacy_fallback
-		? (kms_dp14_uncomp_cap_mbps(eff_max_bw, eff_max_lanes) * 1000000ULL)
-		: kms_dp14_uncomp_cap_bps_margin(eff_max_bw, eff_max_lanes);
-	uncomp_exceeded = legacy_fallback ? (req_bps > max_uncomp_bps)
-					  : (req_bps >= max_uncomp_bps);
+	max_uncomp_bps = kms_dp14_uncomp_cap_bps_margin(eff_max_bw, eff_max_lanes);
+	uncomp_exceeded = req_bps >= max_uncomp_bps;
 
 	if ((dp_vers & 0x4U) && uhbr_mask != 0U)
 		dev->dp_uhbr_capable = true;
 
-	/* DP 2.1 UHBR uses 128b/132b MST MTP timeslots (dp_connectorimpl2x.cpp:614,1355;
-	 * dp_watermark.cpp:172) rather than DP 1.4a SST watermarks; once manual DP mode
-	 * is latched on this device, skip UHBR so the mode never runs without stream
-	 * programming. */
-	if (!dev->dp_manual_enabled && uncomp_exceeded &&
-	    (dp_vers & 0x4U) && uhbr_mask != 0U) {
-		if (prev_dsc_enabled)
-			kms_dp_mark_dsc_cleanup(dev, dpy_id, dpy_id, dpy_id);
-		if (((kms_dp_pending_dsc_mask(dev) & dpy_id) == 0U ||
-		     kms_dp_teardown_dsc_gsp(dev, dpy_id)) &&
-		    kms_train_dp2x_uhbr_gsp(dev, dpy_id, sor, head, eff_max_lanes,
-					    req_mbps, uhbr_mask))
-			return true;
+	/* UHBR only when the cached sink advertised it. An unreadable sink UHBR
+	 * byte is not the GPU mask. */
+	{
+		u32 sink_uhbr = (sink.state == KMS_DP_SINK_LIVE && sink.uhbr_known) ?
+			sink.uhbr_mask : 0U;
+		u32 eff_uhbr = uhbr_mask & sink_uhbr;
+
+		if (!dev->dp_manual_enabled && uncomp_exceeded &&
+		    (dp_vers & 0x4U) && eff_uhbr != 0U) {
+			if (prev_dsc_enabled)
+				kms_dp_mark_dsc_cleanup(dev, dpy_id, dpy_id, dpy_id);
+			if (((kms_dp_pending_dsc_mask(dev) & dpy_id) == 0U ||
+			     kms_dp_teardown_dsc_gsp(dev, dpy_id)) &&
+			    kms_train_dp2x_uhbr_gsp(dev, dpy_id, sor, head, eff_max_lanes,
+						    req_mbps, eff_uhbr))
+				return true;
+		}
 	}
 
 	if (uncomp_exceeded) {
 		u8 dpcd_60[NV_DPCD14_DSC_CAPS_LEN];
 		u8 fec_cap = 0U;
 		struct nv_rs_dp_dsc_mode dsc_mode;
-		u32 err = 0U, stream_st = 0U;
+		u32 err = 0U, stream_st = 0U, trained_data = 0U;
 		bool manual_ok = false, lt_ok = false, fec_ok = false;
 		bool sink_dsc_ok = false, stream_ok = false;
 		u64 nominal_uncomp_bps =
@@ -5443,24 +6582,23 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 				legacy_fallback = true;
 				goto try_uncomp_sst;
 			}
-			pr_warn("nvidia_rs_modeset: DSC precheck fail dpy=0x%x class=0x%x caps_ok=%u rx_st=%d sink_bw=0x%x sink_lanes=%u\n",
+			pr_warn("nvidia_rs_modeset: DSC precheck fail dpy=0x%x class=0x%x caps_ok=%u sink_state=%u sink_bw=0x%x sink_lanes=%u\n",
 				dpy_id, dev->caps.core_channel_class, caps_ok ? 1U : 0U,
-				rx_st, sink_max_bw, sink_max_lanes);
+				sink.state, sink_max_bw, sink_max_lanes);
 			return false;
 		}
 
-		if (!kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD14_DSC_CAPS_BASE,
-					     dpcd_60, sizeof(dpcd_60), false) ||
-		    !kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD14_FEC_CAPABILITY,
-					     &fec_cap, 1U, false)) {
+		if (sink.state != KMS_DP_SINK_LIVE || !sink.dsc_ok) {
 			if (allow_rm_nominal_sst) {
 				legacy_fallback = true;
 				goto try_uncomp_sst;
 			}
-			pr_warn("nvidia_rs_modeset: DSC DPCD read fail dpy=0x%x fec_cap=0x%x\n",
-				dpy_id, fec_cap);
+			pr_warn("nvidia_rs_modeset: DSC DPCD not cached dpy=0x%x state=%u\n",
+				dpy_id, sink.state);
 			return false;
 		}
+		memcpy(dpcd_60, sink.dsc, sizeof(dpcd_60));
+		fec_cap = sink.fec_cap;
 
 		memset(&dsc_mode, 0, sizeof(dsc_mode));
 		dsc_mode.pclk_hz = pclk_hz;
@@ -5500,46 +6638,29 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 		manual_ok = kms_enable_dp_manual_mode_gsp(dev);
 		if (!manual_ok) {
 			memset(out_plan, 0, sizeof(*out_plan));
-			return false;
+			return kms_fail(false, "dpy 0x%x: RM refused manual DP mode (0x00731365)", dpy_id);
 		}
 
 		cmd = 0x00000083U | NV0073_DP_CMD_ENABLE_FEC_TRUE;
-		data = (out_plan->link_bw << 8) | (out_plan->lane_count & 0x1fU);
 
 		if (!kms_set_sor_flush_mode_gsp(dev, sor, head, true)) {
 			memset(out_plan, 0, sizeof(*out_plan));
-			return false;
+			return kms_fail(false, "dpy 0x%x: SOR %u flush mode not entered (DSC path)", dpy_id, sor);
 		}
 
 		/* NV0073_DP_CMD_ENABLE_FEC_TRUE causes RM to write Sink DPCD 0x00120 FEC_READY
 		 * before link training; track it immediately so any abort/rejection clears it. */
 		kms_dp_mark_dsc_cleanup(dev, 0U, 0U, dpy_id);
-		memset(params, 0, sizeof(params));
-		memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
-		memcpy(params + 0x08, &cmd, sizeof(cmd));
-		memcpy(params + 0x0c, &data, sizeof(data));
-		st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-				    NV0073_CMD_DP_CTRL, params, sizeof(params));
-		memcpy(&err, params + 0x10, sizeof(err));
+		st = kms_dp_ctrl_train(dev, dpy_id, cmd, out_plan->link_bw,
+				       out_plan->lane_count, &sink, caps_ok ? caps : NULL,
+				       caps_len, &trained_data, &err);
 		lt_ok = (st == 0) && ((err & NV0073_DP_ERR_ENABLE_FEC) == 0U);
-		if (!lt_ok) {
-			cmd |= 0x00004000U; /* FALLBACK_CONFIG_TRUE */
-			memset(params, 0, sizeof(params));
-			memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
-			memcpy(params + 0x08, &cmd, sizeof(cmd));
-			memcpy(params + 0x0c, &data, sizeof(data));
-			st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-					    NV0073_CMD_DP_CTRL, params, sizeof(params));
-			memcpy(&err, params + 0x10, sizeof(err));
-			lt_ok = (st == 0) && ((err & NV0073_DP_ERR_ENABLE_FEC) == 0U);
-		}
 
 		/* Verify actual trained link rate & lane count returned in DP_CTRL params.data
 		 * (ctrl0073dp.h:383-394); recompute PPS/watermarks if RM fell back. */
 		if (lt_ok) {
-			u32 trained_data = 0U, trained_bw, trained_lanes;
+			u32 trained_bw, trained_lanes;
 
-			memcpy(&trained_data, params + 0x0c, sizeof(trained_data));
 			trained_lanes = trained_data & 0x1fU;
 			trained_bw = (trained_data >> 8) & 0xffU;
 			if ((trained_lanes != 1U && trained_lanes != 2U && trained_lanes != 4U) ||
@@ -5606,20 +6727,55 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 	}
 
 try_uncomp_sst:
+	/* Only the firmware display can request a global SST transition. */
+#ifdef __KERNEL__
+	if (dev->ca_boot_dpy && dev->ca_boot_dpy == dpy_id &&
+	    head == dev->ca_boot_head && !dev->dp_manual_enabled &&
+	    !prev_dsc_enabled && mode && sink.state == KMS_DP_SINK_LIVE && caps_ok &&
+	    !uncomp_exceeded &&
+	    (((sink.ext_block ? sink.ext_lanes : sink.base_lanes) & 0x80U) != 0U) &&
+	    ca_can_switch_sst(dev)) {
+		u32 bw = 0, tu = 0, wm = 0, hb = 0, vb = 0;
+		int rc = 0;
+		u8 power = 0;
+
+		if (!kms_dp_select_sst_rate(caps, caps_len, true, false,
+					    eff_max_bw, eff_max_lanes, mode,
+					    pclk_hz, req_bps, is_10bpc,
+					    &bw, &tu, &wm, &hb, &vb, &rc)) {
+			pr_warn_once("ca-sst: keeping RM link control after preflight rc=%d\n", rc);
+			goto rm_sst;
+		}
+		if (kms_dp_aux_transfer_gsp(dev, dpy_id, 0x600, &power, 1, false)) {
+			if ((power & 7) == 2 || (power & 7) == 5) {
+				power = (power & ~7U) | 1U;
+				if (!kms_dp_aux_transfer_gsp(dev, dpy_id, 0x600, &power, 1, true))
+					return false;
+				usleep_range(1000, 2000);
+			}
+		}
+		/* Success latches device-wide manual mode until device reset, even
+		 * if later training fails and Core bindings are restored. On rejection
+		 * DP_CTRL below still has RM-managed stream programming. */
+		(void)kms_enable_dp_manual_mode_gsp(dev);
+	}
+rm_sst:
+#endif
 	if (prev_dsc_enabled)
 		kms_dp_mark_dsc_cleanup(dev, dpy_id, dpy_id, dpy_id);
 	if ((kms_dp_pending_dsc_mask(dev) & dpy_id) != 0U &&
 	    !kms_dp_teardown_dsc_gsp(dev, dpy_id))
-		return false;
+		return kms_fail(false, "dpy 0x%x: pending DSC teardown failed", dpy_id);
 
 	/* Once manual DP mode has been latched (e.g. by a prior DSC commit), RM disables
 	 * automatic DP watermark programming for the device, so every subsequent SST stream
 	 * must validate and submit NV0073_CTRL_CMD_DP_CONFIG_STREAM (0x00731362). When the
 	 * lowest bitrate-fitting rate fails watermark/blanking checks (e.g. tight HBlank at
-	 * RBR), step up through higher supported rates before rejecting the mode. Pure
-	 * uncompressed sessions leave dp_manual_enabled=false and keep RM auto-watermarks. */
+	 * RBR), step up through higher supported rates before rejecting the mode. Uncompressed
+	 * sessions without boot takeover keep RM auto-watermarks. */
 	{
 		u32 tu = 0U, wm = 0U, hb = 0U, vb = 0U;
+		u32 trained_data = 0U, dp_err = 0U;
 		bool have_wm;
 		int last_wm_rc = 0;
 
@@ -5644,38 +6800,31 @@ try_uncomp_sst:
 		}
 		have_wm = dev->dp_manual_enabled;
 
-		data = (link_bw << 8) | (eff_max_lanes & 0x1fU);
+		/* NVIDIA DP SST only flushes an attached head. After the
+		 * separate firmware detach, there is no active SOR to flush. */
+#ifdef __KERNEL__
+		if (dev->ca_boot_dpy && (ca_multi || dev->ca_boot_dpy == dpy_id) &&
+		    sor < 4U && !dev->heads[head].hw_active &&
+		    !dev->heads[head].hw_detach_pending &&
+		    !(readl(dev->disp_bar0 + NVDISP_CORE_SOR_SET_CTRL_BASE + sor * 0x20U) & 0xffU))
+			attached = false;
+#endif
+		flush_entered = attached && kms_set_sor_flush_mode_gsp(dev, sor, head, true);
+		if (dev->dp_manual_enabled && attached && !flush_entered)
+			return kms_fail(false, "dpy 0x%x: SOR %u flush mode not entered", dpy_id, sor);
 
-		flush_entered = kms_set_sor_flush_mode_gsp(dev, sor, head, true);
-		if (dev->dp_manual_enabled && !flush_entered)
-			return false;
-
-		memset(params, 0, sizeof(params));
-		memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
-		memcpy(params + 0x08, &cmd, sizeof(cmd));
-		memcpy(params + 0x0c, &data, sizeof(data));
-		st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-				    NV0073_CMD_DP_CTRL, params, sizeof(params));
-		if (st != 0) {
-			/* Stock ctrl0073dp.h: NV0073_CTRL_DP_CMD_FALLBACK_CONFIG_TRUE is bit 14 (0x4000). */
-			cmd |= 0x00004000U;
-			memset(params, 0, sizeof(params));
-			memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
-			memcpy(params + 0x08, &cmd, sizeof(cmd));
-			memcpy(params + 0x0c, &data, sizeof(data));
-			st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-					    NV0073_CMD_DP_CTRL, params, sizeof(params));
-		}
+		st = kms_dp_ctrl_train(dev, dpy_id, cmd, link_bw, eff_max_lanes, &sink,
+				       caps_ok ? caps : NULL, caps_len,
+				       &trained_data, &dp_err);
 
 		if (flush_entered)
 			flush_ok = kms_set_sor_flush_mode_gsp(dev, sor, head, false);
 
 		if (st == 0U && flush_ok && dev->dp_manual_enabled) {
-			u32 trained_data = 0U, trained_bw, trained_lanes;
+			u32 trained_bw, trained_lanes;
 			u32 stream_st = 0U;
 			int wm_rc = 0;
 
-			memcpy(&trained_data, params + 0x0c, sizeof(trained_data));
 			trained_lanes = trained_data & 0x1fU;
 			trained_bw = (trained_data >> 8) & 0xffU;
 			if ((trained_lanes != 1U && trained_lanes != 2U && trained_lanes != 4U) ||
@@ -5701,12 +6850,20 @@ try_uncomp_sst:
 				return false;
 			}
 		}
+		if (st != 0U || !flush_ok) {
+			/* NV0073_CTRL_DP_CTRL_PARAMS.err: bit 4 CLOCK_RECOVERY, 5
+			 * CHANNEL_EQUALIZATION, 11:8 CR_DONE_LANE, 15:12 EQ_DONE_LANE, 29
+			 * LINK_STATUS_DISCONNECTED, 30 INVALID_PARAMETER, 31 LINK_TRAINING. */
+			return kms_fail(false, "dpy 0x%x: DP_CTRL train bw=0x%x lanes=%u st=0x%x err=0x%x flush=%d",
+					dpy_id, link_bw, eff_max_lanes, st, dp_err, flush_ok);
+		}
 	}
-	return (st == 0) && flush_ok;
+	return true;
 }
 
 /* Issues NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER (0x00730295, 20 bytes, REA
- * nvRmSetDpmsEvo) to turn monitor power on/off cleanly on modeset/DPMS transitions. */
+ * nvRmSetDpmsEvo) for the DPMS attribute of a non-DP display. A modeset never sends it: RM
+ * refuses ON before the Core update, so an OFF at detach would leave the SOR dark. */
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool on)
 {
 	u8 params[20];
@@ -5720,6 +6877,9 @@ static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, b
 	memcpy(params + 8, &pwr, sizeof(pwr));
 	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 			    NV0073_CMD_SPECIFIC_SET_MONITOR_POWER, params, sizeof(params));
+	if (st != 0)
+		pr_warn("nvidia_rs_modeset: SET_MONITOR_POWER dpy 0x%x %s: st=0x%x\n",
+			dpy_id, on ? "on" : "off", st);
 	return st == 0 ? 0 : -EIO;
 }
 
@@ -5887,6 +7047,32 @@ static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)
 	return hs->hw_dsc_enabled || hs->hw_detach_pending;
 }
 
+/* The GOP can leave a core-to-window interlock set. Our independent
+ * updates have no matching interlocked window update (NVCA7D 0x218/21c).
+ * Clear both fields before the first detach and the following modeset. */
+static void ca_independent_core_update(struct nv_rs_kms_device *dev, u32 head)
+{
+#ifdef __KERNEL__
+	if (dev->ca_boot_dpy && (head == dev->ca_boot_head || ca_multi)) {
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x218U, 0U);
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x21cU, 0U);
+	}
+#else
+	(void)dev;
+	(void)head;
+#endif
+}
+
+/* The boot head of the opt-in takeover (ca_sst) before the takeover: its window shows the firmware's surface. Not a head
+ * this driver has set a mode on (hw_mode stays after a failed link training) or turned off (hw_win_off). */
+static bool ca_firmware_head(const struct nv_rs_kms_device *dev, u32 head)
+{
+	const struct nv_rs_kms_head_state *hs = &dev->heads[head];
+
+	return dev->ca_boot_dpy && head == dev->ca_boot_head && !dev->dp_manual_enabled &&
+	       !hs->hw_active && !hs->hw_mode.hdisplay && !hs->hw_win_off;
+}
+
 /* Submits Core channel head detach (window detach, cursor off, CRC off, DISPLAY_ID0=0,
  * CORE_UPDATE) and waits for Core idle so scanout is confirmed quiesced before touching
  * DP sink DSC / GPU FEC link controls. */
@@ -5895,6 +7081,7 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	u32 head_stride, hbase, win = head;
 	void __iomem *core_ctrl;
 	struct nv_rs_kms_head_state *hs;
+	bool firmware_head;
 
 	if (!dev || head >= NV_RS_KMS_MAX_HEADS || !dev->hw_channels_ready ||
 	    !dev->disp_bar0 || !dev->core_pb.cpu_va)
@@ -5905,7 +7092,13 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	core_ctrl = dev->disp_bar0;
 	hs = &dev->heads[head];
 
-	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 64U))
+	/* ca_restore_boot() can give the firmware's window its owner back, but not its surface. The window goes off before
+	 * the core is asked for room: DRM frees the old framebuffer after a refused commit too. */
+	firmware_head = ca_firmware_head(dev, head);
+	if (!firmware_head)
+		kms_hw_detach_window(dev, head);
+
+	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 80U))
 		return false;
 	/* Tear down head audio only after confirming Core ring space for detach. */
 	kms_audio_disable_head(dev, hs, false);
@@ -5918,13 +7111,14 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	 * display owns an SOR: an unassigned one still has hw_sor == 0 from its
 	 * initial state, and writing SOR[0] there would detach whatever head
 	 * currently drives it.  hw_dpy_id survives a timed-out disable, so a
-	 * retry still detaches the SOR it was left owning. */
-	if (hs->hw_dpy_id != 0)
+	 * retry still detaches the SOR it was left owning, unless RM has given
+	 * that SOR to another head since (580.178.04 nvkms-evo.c:5614). */
+	if (hs->hw_dpy_id != 0 && hs->hw_sor != NVDISP_SOR_NONE)
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_SOR_SET_CTRL_BASE + hs->hw_sor * 0x20U, 0U);
-	/* Detach window from head and issue Core UPDATE. */
-	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-			NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U, 0x0fU);
+	if (firmware_head)
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U, 0x0fU);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 			hbase + NVDISP_HEAD_SET_CTRL_CURSOR,
 			nvdisp_cursor_ctrl_disabled(dev));
@@ -5936,6 +7130,7 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	}
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 			hbase + NVDISP_HEAD_SET_DISPLAY_ID0, 0U);
+	ca_independent_core_update(dev, head);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 			NVDISP_CORE_UPDATE, 0U);
 	nvdisp_pb_kickoff(core_ctrl, dev->core_put);
@@ -5970,19 +7165,10 @@ static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *dev,
 			}
 		}
 		if (owned_elsewhere) {
-			hs->hw_pending_cleanup_dpy_mask &= ~dpy;
+			kms_dp_update_head_cleanup(hs, 0U, dpy);
 		} else if ((kms_dp_pending_dsc_mask(dev) & dpy) == 0U ||
 			   kms_dp_teardown_dsc_gsp(dev, dpy)) {
-			if (kms_dp_has_pending_power_off(dev, dpy)) {
-				if (kms_set_monitor_power_gsp(dev, dpy, false) == 0) {
-					kms_dp_clear_pending_power_off(dev, dpy);
-					hs->hw_pending_cleanup_dpy_mask &= ~dpy;
-				} else {
-					all_ok = false;
-				}
-			} else {
-				hs->hw_pending_cleanup_dpy_mask &= ~dpy;
-			}
+			kms_dp_update_head_cleanup(hs, 0U, dpy);
 		} else {
 			all_ok = false;
 		}
@@ -5996,11 +7182,11 @@ static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *dev,
 {
 	if ((kms_dp_pending_dsc_mask(dev) & dpy_id) != 0U) {
 		if (!kms_dp_teardown_dsc_gsp(dev, dpy_id))
-			hs->hw_pending_cleanup_dpy_mask |= dpy_id;
+			kms_dp_update_head_cleanup(hs, dpy_id, 0U);
 		else
-			hs->hw_pending_cleanup_dpy_mask &= ~dpy_id;
+			kms_dp_update_head_cleanup(hs, 0U, dpy_id);
 	} else {
-		hs->hw_pending_cleanup_dpy_mask &= ~dpy_id;
+		kms_dp_update_head_cleanup(hs, 0U, dpy_id);
 	}
 }
 
@@ -6032,10 +7218,8 @@ static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 				kms_dp_mark_dsc_cleanup(dev, oh->hw_dpy_id,
 							oh->hw_dpy_id,
 							oh->hw_dpy_id);
-				if (h != head) {
+				if (h != head)
 					oh->hw_disable_cleanup_pending = true;
-					kms_dp_set_pending_power_off(dev, oh->hw_dpy_id, false);
-				}
 			}
 			oh->hw_dsc_enabled = false;
 			memset(&oh->hw_dsc_plan, 0, sizeof(oh->hw_dsc_plan));
@@ -6089,6 +7273,224 @@ static int kms_dp_read_rx_uhbr_mask_gsp(struct nv_rs_kms_device *dev, u32 dpy_id
 	return 0;
 }
 
+/* An explicit wire format policy must agree at validation and submission.
+ * The framebuffer format and the link depth are independent. */
+static bool ca_use_rgb8(const struct nv_rs_kms_device *dev, u32 dpy, u32 type)
+{
+	if (!dev->ca_boot_dpy || !ca_rgb8)
+		return false;
+	if (dpy == dev->ca_boot_dpy)
+		return type == NV_RS_KMS_CONN_DP;
+	return ca_multi && (type == NV_RS_KMS_CONN_DP || type == NV_RS_KMS_CONN_HDMI);
+}
+
+/* CA7D has four tiles. Keep the firmware pair reserved and select a free
+ * tile from the other two, taking both head and window ownership into account.
+ * Never base this choice on connector order or a display ID. */
+static int ca_secondary_tile(void __iomem *bar, u32 head, u32 win)
+{
+	u32 j, used = 0;
+
+	for (j = 0; j < 4U; j++)
+		if (j != head)
+			used |= readl(bar + NVDISP_CORE_HEAD_BASE + j * 0x800U + 0x60U);
+	for (j = 0; j < 8U; j++)
+		if (j != win)
+			used |= readl(bar + NVDISP_CORE_WIN_SET_CTRL_BASE + j * 0x80U + 0x14U);
+	if (!(used & BIT(2)))
+		return 2;
+	if (!(used & BIT(3)))
+		return 3;
+	return -EBUSY;
+}
+
+/* Only the hardware commit requires a running boot head. Atomic
+ * validation checks the proposed state, including simultaneous enables.
+ * After boot-DP reconnect, existing side scanout may continue, but the next
+ * modeset must enable the boot output too or disable all heads. */
+static int ca_check_route(const struct nv_rs_kms_device *dev, u32 dpy, u32 head)
+{
+	u32 primary = dev->ca_boot_head;
+	u32 mask;
+
+	if (!ca_multi || !dev->ca_boot_dpy || kms_dp_is_disconnected(dev, dev->ca_boot_dpy))
+		return 0;
+	mask = ca_possible_heads(dev, dpy, dev->ca_boot_dpy, BIT(dev->num_heads) - 1U);
+	if (head >= NV_RS_KMS_MAX_HEADS || !(mask & BIT(head)))
+		return -EINVAL;
+	if (dpy == dev->ca_boot_dpy)
+		return 0;
+	if (!dev->heads[primary].hw_active || dev->heads[primary].hw_detach_pending ||
+	    dev->heads[primary].hw_dpy_id != dev->ca_boot_dpy)
+		return -EINVAL;
+	return 0;
+}
+
+/* The boot binding is immutable. Sample disconnect state once per
+ * transaction so the allowed heads and dependency cannot disagree. */
+void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
+			  u32 *dpy, u32 *side_mask)
+{
+	*head = 0;
+	*dpy = 0;
+	*side_mask = 0;
+	if (!dev || !ca_multi || !dev->ca_boot_dpy)
+		return;
+	*head = dev->ca_boot_head;
+	if (kms_dp_is_disconnected(dev, dev->ca_boot_dpy))
+		return;
+	*dpy = dev->ca_boot_dpy;
+	*side_mask = ca_possible_heads(dev, 0, *dpy, BIT(dev->num_heads) - 1U) &
+		     ~BIT(*head);
+}
+EXPORT_SYMBOL(nv_rs_kms_boot_route);
+
+struct ca_boot_state {
+	u32 sor, window, display, cursor;
+};
+
+/* Best effort only. Restoring the old Core bindings cannot undo a lost
+ * physical link. Keep the binding pending for detach on the next attempt.
+ */
+static void ca_restore_boot(struct nv_rs_kms_device *dev, u32 head,
+			    const struct ca_boot_state *boot)
+{
+	u32 hbase = NVDISP_CORE_HEAD_BASE + head * 0x800U;
+	u32 sor = NVDISP_CORE_SOR_SET_CTRL_BASE + dev->ca_boot_sor * 0x20U;
+
+	dev->heads[head].hw_detach_pending = true;
+	if (!nvdisp_pb_make_room(dev->disp_bar0, &dev->core_pb, &dev->core_put, 64U))
+		return;
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, sor, boot->sor);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+			NVDISP_CORE_WIN_SET_CTRL_BASE + head * 0x80U, boot->window);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+			hbase + NVDISP_HEAD_SET_CTRL_CURSOR, boot->cursor);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+			hbase + NVDISP_HEAD_SET_DISPLAY_ID0, boot->display);
+	ca_independent_core_update(dev, head);
+	nvdisp_pb_push1(&dev->core_pb, &dev->core_put, NVDISP_CORE_UPDATE, 0U);
+	nvdisp_pb_kickoff(dev->disp_bar0, dev->core_put);
+	if (!nvdisp_pb_wait_idle(dev->disp_bar0, dev->core_put))
+		pr_warn_ratelimited("nvidia_rs_modeset: firmware head %u restore timed out\n", head);
+}
+
+/* Probe and hotplug. Reads 0x000e, then the 16-byte block at 0x2200 when bit 7
+ * is set and at 0x0000 otherwise (parseAndReadCaps). Diagnostic rate/lane bytes
+ * come from that same block; the unused side is not read on this path.
+ * A failure of either read installs populateFakeDpcd's HBR3 x4 and does not keep a
+ * previous sink. DSC, FEC, UHBR and LTTPR land in the same slot, so atomic_check
+ * and training do not read capabilities again; a failed read of one of those keeps
+ * the slot live. A failed LTTPR read leaves the DPCD count at 0. A
+ * failed DFP_GET_INFO leaves the RM count unknown, so training will not set
+ * TRAIN_PHY_REPEATER. A store whose generation is older than the latest
+ * connection observation is dropped.
+ * stock divergence SD-22: one attempt. Stock notifyHPD(true) retries while
+ * dpcdOffline, and notifyHPD(false) reads REV before faking. */
+static void kms_dp_refresh_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
+					 bool connected, u32 gen)
+{
+	struct nv_rs_kms_dp_sink slot;
+	u8 aux_rd = 0U, block[16];
+	u8 lttpr[3];
+	bool base_ok = false, ext_ok = false, block_ok = false, ext_block = false;
+	u32 bw, lanes;
+
+	kms_dp_sink_make_fake(&slot);
+	if (!dev || !dev->h_client || dpy_id == 0U || !connected) {
+		kms_dp_log_caps(dpy_id, 0U, false, 0U, 0U, false, 0U, 0U, false,
+				KMS_DP_FAKE_LINK_BW, KMS_DP_FAKE_LANES, false);
+		kms_dp_sink_store(dev, dpy_id, &slot, gen);
+		return;
+	}
+
+	if (!kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD14_TRAINING_AUX_RD_INTERVAL,
+				     &aux_rd, 1U, false)) {
+		kms_dp_log_caps(dpy_id, 0U, false, 0U, 0U, false, 0U, 0U, false,
+				KMS_DP_FAKE_LINK_BW, KMS_DP_FAKE_LANES, false);
+		kms_dp_sink_store(dev, dpy_id, &slot, gen);
+		return;
+	}
+	slot.aux_rd = aux_rd;
+	ext_block = kms_dp_ext_block_present(aux_rd);
+	memset(block, 0, sizeof(block));
+	block_ok = kms_dp_aux_transfer_gsp(dev, dpy_id,
+					   ext_block ? NV_DPCD14_EXTENDED_REV : NV_DPCD_REV,
+					   block, sizeof(block), false);
+	if (block_ok && ext_block) {
+		slot.ext_bw = block[1];
+		slot.ext_lanes = block[2];
+		slot.ext_ok = 1U;
+		ext_ok = true;
+	} else if (block_ok) {
+		slot.base_bw = block[1];
+		slot.base_lanes = block[2];
+		slot.base_ok = 1U;
+		base_ok = true;
+	}
+	slot.ext_block = ext_block ? 1U : 0U;
+	if (!block_ok) {
+		kms_dp_log_caps(dpy_id, aux_rd, ext_block, slot.base_bw, slot.base_lanes,
+				base_ok, slot.ext_bw, slot.ext_lanes, ext_ok,
+				KMS_DP_FAKE_LINK_BW, KMS_DP_FAKE_LANES, false);
+		kms_dp_sink_make_fake(&slot);
+		slot.aux_rd = aux_rd;
+		slot.ext_block = ext_block ? 1U : 0U;
+		kms_dp_sink_store(dev, dpy_id, &slot, gen);
+		return;
+	}
+
+	bw = kms_dp_exact_link_bw(block[1]);
+	lanes = kms_dp_exact_lanes(block[2]);
+	slot.state = KMS_DP_SINK_LIVE;
+	slot.bw = (u8)bw;
+	slot.lanes = (u8)lanes;
+	{
+		u8 fec = 0U;
+
+		if (kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD14_DSC_CAPS_BASE,
+					    slot.dsc, sizeof(slot.dsc), false) &&
+		    kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD14_FEC_CAPABILITY,
+					    &fec, 1U, false)) {
+			slot.dsc_ok = 1U;
+			slot.fec_cap = fec;
+		}
+	}
+	{
+		u32 uhbr = 0U;
+
+		if (kms_dp_read_rx_uhbr_mask_gsp(dev, dpy_id, &uhbr) == 0) {
+			slot.uhbr_known = 1U;
+			slot.uhbr_mask = (u8)uhbr;
+		}
+	}
+	/* Stock resets phyRepeaterCount to 0 and only overwrites it after a
+	 * successful LTTPR read. A NACK therefore compares as count 0. */
+	slot.phy_dpcd = 0U;
+	slot.phy_dpcd_ok = 1U;
+	memset(lttpr, 0, sizeof(lttpr));
+	if (kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD14_LTTPR_REV,
+				    lttpr, sizeof(lttpr), false))
+		slot.phy_dpcd = (u8)kms_dp_map_phy_repeater(lttpr[2]);
+	{
+		u8 params[16];
+		u32 flags = 0U;
+
+		memset(params, 0, sizeof(params));
+		memcpy(params + 0x04, &dpy_id, sizeof(dpy_id));
+		if (kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+				   NV0073_CMD_DFP_GET_INFO, params,
+				   sizeof(params)) == 0) {
+			memcpy(&flags, params + 0x08, sizeof(flags));
+			slot.phy_rm = (u8)((flags >> 26) & 0xfU);
+			slot.phy_rm_ok = 1U;
+		}
+	}
+	kms_dp_log_caps(dpy_id, aux_rd, ext_block, slot.base_bw, slot.base_lanes,
+			base_ok, slot.ext_bw, slot.ext_lanes, ext_ok, bw, lanes, true);
+	kms_dp_sink_store(dev, dpy_id, &slot, gen);
+}
+
 /* Side-effect-free mode validation shared between DRM mode_valid / atomic_check
  * and kms_hw_commit_head() (before quiescing any active head). Evaluates across
  * all eligible GPU SORs so a fallback connector sor_index with lower capability
@@ -6099,9 +7501,9 @@ static int kms_dp_read_rx_uhbr_mask_gsp(struct nv_rs_kms_device *dev, u32 dpy_id
 static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 				    u32 connector_type, u32 sor_index,
 				    const struct nv_rs_kms_mode_timings *mode,
-				    u32 fb_format)
+				    const struct nv_rs_kms_dp_sink *sink,
+				    bool is_10bpc)
 {
-	bool is_10bpc;
 	u64 pclk_hz, tmds_hz, req_bps, req_mbps;
 	u32 max_sors, n_sors, pref_sor, sor_proto, s, idx;
 	u8 sor_caps[4][NV0073_DP_GET_CAPS_SIZE_620];
@@ -6109,12 +7511,7 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	bool sor_caps_ok[4];
 	u32 sor_max_bw[4], sor_dp_vers[4], sor_uhbr_mask[4];
 	u32 sink_max_bw = 0U, sink_max_lanes = 0U, eff_max_lanes = 4U;
-	u8 rx_caps[2];
-	int rx_st;
-	bool have_sink_caps, legacy_fallback;
-	bool uhbr_read_done = false, dsc_aux_done = false, dsc_aux_ok = false;
-	u32 sink_uhbr = 0U;
-	int uhbr_rc = -EIO;
+	bool legacy_fallback;
 	u8 dpcd_60[NV_DPCD14_DSC_CAPS_LEN];
 	u8 fec_cap = 0U;
 	struct nv_rs_dp_dsc_plan *plan = NULL;
@@ -6136,31 +7533,19 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	    connector_type != NV_RS_KMS_CONN_EDP)
 		return 0;
 
-	is_10bpc = nvdisp_fourcc_is_10bpc(fb_format);
 	tmds_hz = is_10bpc ? div_u64(pclk_hz * 5ULL, 4U) : pclk_hz;
 	sor_proto = kms_query_or_protocol_gsp(dev, dpy_id, connector_type, tmds_hz);
 	if (sor_proto != NVDISP_SOR_PROTO_DP_A && sor_proto != NVDISP_SOR_PROTO_DP_B)
 		return 0;
 
-	rx_caps[0] = 0U;
-	rx_caps[1] = 0U;
-	rx_st = kms_dp_read_rx_link_caps_gsp(dev, dpy_id, rx_caps);
-	if (rx_st == KMS_DP_RX_CAPS_EXT_FAILED)
+	/* No AUX. Probe and hotplug filled the slot; empty is the fake ceiling.
+	 * The caller supplies one snapshot so a 10-to-8 bpc retry cannot mix slots. */
+	if (!sink)
 		return -EINVAL;
-	if (rx_st == KMS_DP_RX_CAPS_OK) {
-		u32 parsed_bw = kms_dp14_norm_link_bw(rx_caps[0]);
-		u32 parsed_lanes = kms_dp14_norm_lanes(rx_caps[1]);
-
-		if (parsed_bw != 0U && parsed_lanes != 0U) {
-			sink_max_bw = parsed_bw;
-			sink_max_lanes = parsed_lanes;
-			eff_max_lanes = sink_max_lanes;
-		}
-	}
-
-	have_sink_caps = (rx_st == KMS_DP_RX_CAPS_OK &&
-			  sink_max_bw != 0U && sink_max_lanes != 0U);
-	legacy_fallback = !have_sink_caps && !dev->dp_manual_enabled;
+	sink_max_bw = sink->bw;
+	sink_max_lanes = sink->lanes;
+	eff_max_lanes = sink_max_lanes;
+	legacy_fallback = false;
 	req_bps = pclk_hz * (is_10bpc ? 30ULL : 24ULL);
 	req_mbps = div_u64(req_bps + 999999ULL, 1000000ULL);
 
@@ -6207,11 +7592,8 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 		if (sink_max_bw != 0U && sink_max_bw < eff_max_bw)
 			eff_max_bw = sink_max_bw;
 
-		max_uncomp_bps = legacy_fallback
-			? (kms_dp14_uncomp_cap_mbps(eff_max_bw, eff_max_lanes) * 1000000ULL)
-			: kms_dp14_uncomp_cap_bps_margin(eff_max_bw, eff_max_lanes);
-		uncomp_exceeded = legacy_fallback ? (req_bps > max_uncomp_bps)
-						  : (req_bps >= max_uncomp_bps);
+		max_uncomp_bps = kms_dp14_uncomp_cap_bps_margin(eff_max_bw, eff_max_lanes);
+		uncomp_exceeded = req_bps >= max_uncomp_bps;
 		if (!uncomp_exceeded) {
 			if (!dev->dp_manual_enabled) {
 				rc = 0;
@@ -6233,15 +7615,10 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 			kms_dp14_uncomp_cap_mbps(eff_max_bw, eff_max_lanes) * 1000000ULL;
 
 		if (!dev->dp_manual_enabled && dev->dp_uhbr_capable) {
-			u32 eff_uhbr_mask;
+			u32 sink_uhbr = (sink->state == KMS_DP_SINK_LIVE && sink->uhbr_known) ?
+				sink->uhbr_mask : 0U;
+			u32 eff_uhbr_mask = sor_uhbr_mask[sor] & sink_uhbr;
 
-			if (!uhbr_read_done) {
-				uhbr_rc = kms_dp_read_rx_uhbr_mask_gsp(dev, dpy_id, &sink_uhbr);
-				uhbr_read_done = true;
-			}
-			eff_uhbr_mask = (uhbr_rc == 0)
-				? (sor_uhbr_mask[sor] & sink_uhbr)
-				: sor_uhbr_mask[sor];
 			if (((sor_dp_vers[sor] & 0x4U) &&
 			     kms_dp2x_uhbr_has_rate(eff_uhbr_mask, eff_max_lanes, req_mbps)) ||
 			    req_bps <= nominal_uncomp_bps) {
@@ -6261,15 +7638,13 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 			continue;
 		}
 
-		if (!dsc_aux_done) {
-			dsc_aux_ok =
-				kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD14_DSC_CAPS_BASE,
-							dpcd_60, sizeof(dpcd_60), false) &&
-				kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD14_FEC_CAPABILITY,
-							&fec_cap, 1U, false);
-			dsc_aux_done = true;
+		if (sink->state == KMS_DP_SINK_LIVE && sink->dsc_ok) {
+			memcpy(dpcd_60, sink->dsc, sizeof(dpcd_60));
+			fec_cap = sink->fec_cap;
+		} else {
+			fec_cap = 0U;
 		}
-		if (!dsc_aux_ok) {
+		if (sink->state != KMS_DP_SINK_LIVE || !sink->dsc_ok) {
 			if (!dev->dp_manual_enabled && req_bps <= nominal_uncomp_bps) {
 				rc = 0;
 				break;
@@ -6311,6 +7686,39 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 	}
 
 	kfree(plan);
+	/* A 10 bpc refusal is routine: the caller retries at 8 bpc, and only that failing is an error. */
+	if (rc == -EINVAL && !is_10bpc)
+		kms_fail(0, "dpy 0x%x: no SOR carries %ux%u pclk %llu at 8 bpc (%llu Mbps, sink bw 0x%x lanes %u, state %u, manual %d)",
+			 dpy_id, mode->hdisplay, mode->vdisplay, pclk_hz,
+			 req_mbps, sink_max_bw, sink_max_lanes, sink ? sink->state : 0U,
+			 dev->dp_manual_enabled);
+	return rc;
+}
+
+/* The output starts at the framebuffer's depth and, as stock nvDowngradeColorBpc after a failed
+ * DP IsModePossible, drops from 10 to 8 bpc when the link cannot carry 10.
+ * shortcut: stock goes on to 6 bpc for RGB; nothing here programs a 6 bpc PIXEL_DEPTH yet. */
+static int kms_validate_output_bpc_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
+					  u32 connector_type, u32 sor_index,
+					  const struct nv_rs_kms_mode_timings *mode,
+					  u32 fb_format, bool *out_10bpc)
+{
+	bool is_10bpc = nvdisp_fourcc_is_10bpc(fb_format) &&
+			!ca_use_rgb8(dev, dpy_id, connector_type);
+	struct nv_rs_kms_dp_sink sink;
+	int rc;
+
+	kms_dp_sink_load(dev, dpy_id, &sink);
+	rc = kms_validate_mode_locked(dev, dpy_id, connector_type, sor_index, mode,
+				      &sink, is_10bpc);
+
+	if (rc == -EINVAL && is_10bpc) {
+		is_10bpc = false;
+		rc = kms_validate_mode_locked(dev, dpy_id, connector_type, sor_index, mode,
+					      &sink, false);
+	}
+	if (rc == 0 && out_10bpc)
+		*out_10bpc = is_10bpc;
 	return rc;
 }
 
@@ -6324,8 +7732,8 @@ static int kms_validate_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
 	if (!dev)
 		return -EINVAL;
 	mutex_lock(&nv_rs_kms_lock);
-	rc = kms_validate_mode_locked(dev, dpy_id, connector_type, sor_index,
-				      mode, fb_format);
+	rc = kms_validate_output_bpc_locked(dev, dpy_id, connector_type, sor_index,
+					    mode, fb_format, NULL);
 	mutex_unlock(&nv_rs_kms_lock);
 	return rc;
 }
@@ -6346,6 +7754,26 @@ static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *dev, u32 head, s32 x
 	}
 }
 
+static int nvdisp_win_resolve_src_rect(const struct nv_rs_kms_head_commit *commit,
+				       u32 *out_point_in, u32 *out_crop_wh)
+{
+	u32 src_x = commit->src_x;
+	u32 src_y = commit->src_y;
+	u32 src_w = commit->src_w ? commit->src_w : commit->fb_width;
+	u32 src_h = commit->src_h ? commit->src_h : commit->fb_height;
+
+	if (src_w == 0U || src_h == 0U ||
+	    src_x >= commit->fb_width || src_y >= commit->fb_height ||
+	    src_w > commit->fb_width - src_x || src_h > commit->fb_height - src_y ||
+	    src_x > 0xffffU || src_y > 0xffffU ||
+	    src_w > 0x7fffU || src_h > 0x7fffU)
+		return -EINVAL;
+
+	*out_point_in = ((src_y & 0xffffU) << 16) | (src_x & 0xffffU);
+	*out_crop_wh = ((src_h & 0x7fffU) << 16) | (src_w & 0x7fffU);
+	return 0;
+}
+
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			      const struct nv_rs_kms_head_commit *commit,
 			      void __iomem **out_wait_win_ctrl,
@@ -6359,7 +7787,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	void __iomem *win_ctrl = dev->disp_bar0 + 0x10000U + win * NV_UDISP_CHANNEL_STRIDE;
 	struct nv_rs_kms_head_state *hs;
 	u64 cur_handle_id;
-	bool needs_modeset, cursor_changed, will_flip, have_surface;
+	u32 crop_xy = 0U, crop_wh = 0U;
+	bool needs_modeset, cursor_changed, win_usable, will_flip, win_off, have_surface;
 
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
 		return -EIO;
@@ -6379,7 +7808,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	if (!commit->enable) {
 		u32 prev_dpy = hs->hw_dpy_id;
 		bool prev_dsc = hs->hw_dsc_enabled;
-		bool was_cleanup_only = hs->hw_disable_cleanup_pending;
 
 		if (!hs->hw_active && !hs->hw_detach_pending && prev_dpy == 0U &&
 		    hs->hw_pending_cleanup_dpy_mask != 0U) {
@@ -6397,16 +7825,12 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				 * re-enabled. Keep compressed link controls armed while Core may
 				 * still be scanning out compressed pixels (`prev_dsc`), but when
 				 * Core never started compressed scanout finish any leftover
-				 * uncommitted DSC cleanup and preserve monitor power-off fallback. */
+				 * uncommitted DSC cleanup. */
 				hs->hw_detach_pending = true;
 				if (prev_dsc && prev_dpy != 0) {
 					kms_dp_mark_dsc_cleanup(dev, prev_dpy, prev_dpy, prev_dpy);
-				} else if (prev_dpy != 0) {
-					if ((kms_dp_pending_dsc_mask(dev) & prev_dpy) != 0U)
-						kms_dp_teardown_dsc_gsp(dev, prev_dpy);
-					if (!kms_dp_is_disconnected(dev, prev_dpy) &&
-					    kms_set_monitor_power_gsp(dev, prev_dpy, false) == 0)
-						kms_dp_clear_pending_power_off(dev, prev_dpy);
+				} else if ((kms_dp_pending_dsc_mask(dev) & prev_dpy) != 0U) {
+					kms_dp_teardown_dsc_gsp(dev, prev_dpy);
 				}
 				return -EBUSY;
 			}
@@ -6426,60 +7850,45 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			if (prev_dsc)
 				kms_dp_mark_dsc_cleanup(dev, prev_dpy, prev_dpy, prev_dpy);
 			if (!kms_dp_teardown_dsc_gsp(dev, prev_dpy)) {
-				hs->hw_pending_cleanup_dpy_mask |= prev_dpy;
-				if (!was_cleanup_only)
-					kms_dp_set_pending_power_off(dev, prev_dpy, true);
+				kms_dp_update_head_cleanup(hs, prev_dpy, 0U);
 				hs->hw_dsc_enabled = false;
 				memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
 				return -EBUSY;
 			}
-			hs->hw_pending_cleanup_dpy_mask &= ~prev_dpy;
+			kms_dp_update_head_cleanup(hs, 0U, prev_dpy);
 		}
-		{
-			bool power_off_ok = true;
-			bool drain_ok;
-
-			if (prev_dpy != 0 &&
-			    !kms_dp_is_disconnected(dev, prev_dpy) &&
-			    (!was_cleanup_only || kms_dp_has_pending_power_off(dev, prev_dpy))) {
-				if (kms_set_monitor_power_gsp(dev, prev_dpy, false) == 0) {
-					kms_dp_clear_pending_power_off(dev, prev_dpy);
-				} else {
-					kms_dp_set_pending_power_off(dev, prev_dpy, true);
-					hs->hw_pending_cleanup_dpy_mask |= prev_dpy;
-					power_off_ok = false;
-				}
-			}
-			hs->hw_active = false;
-			hs->hw_detach_pending = false;
-			hs->hw_disable_cleanup_pending = false;
-			hs->hw_dpy_id = 0;
-			hs->hw_dsc_enabled = false;
-			memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
-			hs->hw_cursor_handle_id = 0;
-			hs->hw_cursor_w = 0;
-			hs->hw_fb_format = 0;
-			memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
-			drain_ok = kms_dp_drain_head_pending_mask(dev, hs, prev_dpy);
-			if (!power_off_ok || !drain_ok)
-				return -EBUSY;
-			return 0;
-		}
+		hs->hw_active = false;
+		hs->hw_detach_pending = false;
+		hs->hw_disable_cleanup_pending = false;
+		hs->hw_dpy_id = 0;
+		hs->hw_dsc_enabled = false;
+		memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
+		hs->hw_cursor_handle_id = 0;
+		hs->hw_cursor_w = 0;
+		hs->hw_fb_format = 0;
+		memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
+		return kms_dp_drain_head_pending_mask(dev, hs, prev_dpy) ? 0 : -EBUSY;
 	}
 
 	cur_handle_id = commit->cursor_mem ? commit->cursor_mem->handle_id : 0ULL;
+	have_surface = (commit->primary_mem || commit->primary_dma_addr != 0) &&
+		       commit->fb_width > 0 && commit->fb_height > 0;
+	/* Without a surface there is no format, so the OR keeps its depth. */
 	needs_modeset = !hs->hw_active ||
 			hs->hw_detach_pending ||
 			hs->hw_dpy_id != commit->dpy_id ||
 			memcmp(&hs->hw_mode, &commit->mode, sizeof(hs->hw_mode)) != 0 ||
-			(nvdisp_fourcc_is_10bpc(commit->fb_format) !=
+			(have_surface &&
+			 nvdisp_fourcc_is_10bpc(commit->fb_format) !=
 			 nvdisp_fourcc_is_10bpc(hs->hw_fb_format));
 	cursor_changed = (hs->hw_cursor_handle_id != cur_handle_id) ||
 			 (hs->hw_cursor_w != commit->cursor_w);
-	have_surface = (commit->primary_mem || commit->primary_dma_addr != 0) &&
-		       commit->fb_width > 0 && commit->fb_height > 0;
-	will_flip = dev->win_ready[head] && dev->win_pb[head].cpu_va &&
-		    have_surface;
+	if (have_surface && nvdisp_win_resolve_src_rect(commit, &crop_xy, &crop_wh))
+		return -EINVAL;
+	win_usable = kms_hw_window_usable(dev, head);
+	will_flip = win_usable && have_surface;
+	/* Only once: a later commit without a surface, such as a cursor change, does not need the window. */
+	win_off = win_usable && !have_surface && !hs->hw_win_off;
 	/* A commit that carries a scanout surface has to go through the head's
 	 * Window channel.  When that channel is not there nothing below submits
 	 * the surface, and a zero return would have kms_commit_head() report the
@@ -6494,9 +7903,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	}
 
 	/* Reserve Window pushbuffer space up front so Core modeset/cursor submission is never
-	 * split from a Window flip that times out with -EBUSY. */
-	if (will_flip &&
-	    !nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], 128U))
+	 * split from a Window update that times out with -EBUSY. */
+	if ((will_flip || win_off) &&
+	    !nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], NVDISP_WIN_COMMIT_BYTES))
 		return -EBUSY;
 
 	/* 1. Full Core modeset (ONLY on off->on, mode change, connector change, or bpc change).
@@ -6510,11 +7919,15 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		 * display command error on TU106, so the new ones must not be gated on
 		 * C67D. */
 		bool is_c57d_plus = dev->caps.core_channel_class >= 0xc57dU;
-		bool is_10bpc = nvdisp_fourcc_is_10bpc(commit->fb_format);
+		struct ca_boot_state boot = {0};
+		int secondary_tile = 0;
+		bool adopted = false;
+		bool rgb8 = ca_use_rgb8(dev, commit->dpy_id, commit->connector_type);
+		bool is_10bpc = false;
 		u64 pclk_hz = (u64)m->pixel_clock_khz * 1000ULL;
 		u32 pclk_lo = (u32)(pclk_hz & 0x7fffffffULL);
 		u32 pclk_hi = (u32)((pclk_hz >> 31) & 0xfULL);
-		u64 tmds_hz = is_10bpc ? div_u64(pclk_hz * 5ULL, 4U) : pclk_hz;
+		u64 tmds_hz;
 		u32 sync_w = (m->hsync_end > m->hsync_start) ?
 			     (m->hsync_end - m->hsync_start) : 1U;
 		u32 sync_h = (m->vsync_end > m->vsync_start) ?
@@ -6538,17 +7951,13 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		 * bits [1:0]=COMPLETE_RASTER (1), bit 2=NHSYNC, bit 3=NVSYNC,
 		 * bits [7:4]=PIXEL_DEPTH (4=BPP_24_444 8bpc, 5=BPP_30_444 10bpc),
 		 * bits [31:26]=EXT_PACKET_WIN_NONE (0x3f on C57D+; 0 selects WIN0 and faults). */
-		u32 ctrl_or = 0x00000001U |
-			      (is_10bpc ? 0x50U : 0x40U) |
-			      ((m->flags & (1U << 1)) ? (1U << 2) : 0U) |
-			      ((m->flags & (1U << 3)) ? (1U << 3) : 0U) |
-			      ((dev->caps.core_channel_class >= 0xc57dU) ? (0x3fU << 26) : 0U);
+		u32 ctrl_or;
 
 		{
-			int vrc = kms_validate_mode_locked(dev, commit->dpy_id,
-							   commit->connector_type,
-							   commit->sor_index, m,
-							   commit->fb_format);
+			int vrc = kms_validate_output_bpc_locked(dev, commit->dpy_id,
+								 commit->connector_type,
+								 commit->sor_index, m,
+								 commit->fb_format, &is_10bpc);
 
 			if (vrc != 0) {
 				pr_warn("nvidia_rs_modeset: head %u mode validation failed dpy=0x%x pclk=%lluHz core=0x%x rc=%d\n",
@@ -6557,9 +7966,51 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				return vrc;
 			}
 		}
+		tmds_hz = is_10bpc ? div_u64(pclk_hz * 5ULL, 4U) : pclk_hz;
+		ctrl_or = 0x00000001U |
+			  (is_10bpc ? 0x50U : 0x40U) |
+			  ((m->flags & (1U << 1)) ? (1U << 2) : 0U) |
+			  ((m->flags & (1U << 3)) ? (1U << 3) : 0U) |
+			  ((dev->caps.core_channel_class >= 0xc57dU) ? (0x3fU << 26) : 0U);
+		if (ca_check_route(dev, commit->dpy_id, head))
+			return -EINVAL;
+		if (ca_firmware_head(dev, head) && commit->connector_type == NV_RS_KMS_CONN_DP &&
+		    commit->dpy_id == dev->ca_boot_dpy && !hs->hw_dpy_id &&
+		    !hs->hw_detach_pending && dev->ca_boot_sor < max_sors) {
+			u32 boot_id = readl(core_ctrl + hbase + NVDISP_HEAD_SET_DISPLAY_ID0);
+			u32 ctrl = readl(core_ctrl + NVDISP_CORE_SOR_SET_CTRL_BASE +
+					 dev->ca_boot_sor * 0x20U);
+			u32 owner = readl(core_ctrl + NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U);
+
+			/* Recheck ownership immediately before the first detach. */
+			if ((!boot_id || boot_id == commit->dpy_id) &&
+			    ca_dp_route_matches(ctrl, head) && (owner & 0xfU) == head) {
+				/* Reserve detach plus the largest follow-up before blanking. */
+				if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 800U))
+					return -EBUSY;
+				boot.sor = ctrl;
+				boot.window = owner;
+				boot.display = boot_id;
+				boot.cursor = readl(core_ctrl + hbase + NVDISP_HEAD_SET_CTRL_CURSOR);
+				hs->hw_sor = dev->ca_boot_sor;
+				hs->hw_dpy_id = commit->dpy_id;
+				hs->hw_detach_pending = true;
+				adopted = true;
+			}
+		}
+		if (ca_multi && dev->ca_boot_dpy && head != dev->ca_boot_head) {
+			secondary_tile = ca_secondary_tile(core_ctrl, head, win);
+			if (secondary_tile < 0)
+				return secondary_tile;
+		}
 		if (!kms_hw_quiesce_heads_for_enable(dev, head, commit->dpy_id))
 			return -EBUSY;
-		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 352U))
+		/* GET catching PUT only confirms consumption of the boot detach. */
+		if (adopted)
+			msleep(40);
+		/* A detach may have turned the window off already. */
+		win_off = win_off && !hs->hw_win_off;
+		if (!adopted && !nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 352U))
 			return -EBUSY;
 		/* Tear down prior audio only after mode validation, Core quiesce, and
 		 * Core ring space checks succeed so a rejected/busy modeset never mutes
@@ -6583,16 +8034,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 
 			if ((kms_dp_pending_dsc_mask(dev) & old_dpy) != 0U &&
 			    !kms_dp_teardown_dsc_gsp(dev, old_dpy)) {
-				hs->hw_pending_cleanup_dpy_mask |= old_dpy;
-			} else if (kms_dp_has_pending_power_off(dev, old_dpy)) {
-				if (kms_set_monitor_power_gsp(dev, old_dpy, false) == 0) {
-					kms_dp_clear_pending_power_off(dev, old_dpy);
-					hs->hw_pending_cleanup_dpy_mask &= ~old_dpy;
-				} else {
-					hs->hw_pending_cleanup_dpy_mask |= old_dpy;
-				}
+				kms_dp_update_head_cleanup(hs, old_dpy, 0U);
 			} else {
-				hs->hw_pending_cleanup_dpy_mask &= ~old_dpy;
+				kms_dp_update_head_cleanup(hs, 0U, old_dpy);
 			}
 			hs->hw_dpy_id = 0;
 			hs->hw_disable_cleanup_pending = false;
@@ -6619,6 +8063,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 							hs->hw_dsc_enabled, &hs->pending_dsc_plan);
 		}
 		if (!link_ok) {
+			if (adopted)
+				ca_restore_boot(dev, head, &boot);
 			/* Any prior active/pending-detach compressed head was already quiesced
 			 * above; tear down any remaining pending sink/FEC cleanup for this display,
 			 * and keep its bit armed in hw_pending_cleanup_dpy_mask if rollback fails
@@ -6633,23 +8079,30 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		    !(sor_proto == NVDISP_SOR_PROTO_DP_A || sor_proto == NVDISP_SOR_PROTO_DP_B) &&
 		    (kms_dp_pending_dsc_mask(dev) & commit->dpy_id) != 0U) {
 			if (!kms_dp_teardown_dsc_gsp(dev, commit->dpy_id)) {
-				hs->hw_pending_cleanup_dpy_mask |= commit->dpy_id;
+				kms_dp_update_head_cleanup(hs, commit->dpy_id, 0U);
 				hs->hw_active = false;
 				hs->hw_dsc_enabled = false;
 				memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
 				return -EIO;
 			}
-			hs->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
+			kms_dp_update_head_cleanup(hs, 0U, commit->dpy_id);
 		}
-		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put,
-					 hs->pending_dsc_plan.dsc_enabled ? 672U : 352U)) {
+		if (!adopted && !nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put,
+						   hs->pending_dsc_plan.dsc_enabled ? 720U : 400U)) {
 			kms_dp_record_rollback_cleanup(dev, hs, commit->dpy_id);
 			hs->hw_active = false;
 			hs->hw_dsc_enabled = false;
 			memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
 			return -EBUSY;
 		}
-		kms_set_monitor_power_gsp(dev, commit->dpy_id, true);
+		if (secondary_tile > 0) {
+			u32 tile = (u32)secondary_tile;
+
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x60U, BIT(tile));
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x1014U + win * 0x80U, BIT(tile));
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x6000U + tile * 0x200U,
+							(u32)m->hdisplay << 16);
+		}
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U, head & 0xfU);
 		/* The primary plane advertises packed RGB at 2, 4 and 8 bytes per pixel. */
@@ -6672,6 +8125,13 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				((sor_proto & 0xfU) << 8) | (1U << head));
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_CONTROL_OR, ctrl_or);
+#ifdef __KERNEL__
+		if (dev->ca_boot_dpy && ca_rgb8 && (head == dev->ca_boot_head || ca_multi)) {
+			/* NVCA7D_HEAD_SET_DITHER_CONTROL: 8-bit dynamic error accumulation. */
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, hbase + 0x18U,
+							rgb8 && nvdisp_fourcc_is_10bpc(commit->fb_format) ? 0x11U : 0U);
+		}
+#endif
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_CONTROL, 0U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
@@ -6754,6 +8214,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		kms_hw_push_dsc_core(dev, hbase, &hs->pending_dsc_plan);
 		kms_hw_push_cursor_core(dev, hbase, commit);
 
+		ca_independent_core_update(dev, head);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_UPDATE, 0x1U);
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
@@ -6762,8 +8223,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_detach_pending = false;
 		hs->hw_disable_cleanup_pending = false;
 		hs->hw_dpy_id = commit->dpy_id;
-		hs->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
-		kms_dp_clear_pending_power_off(dev, commit->dpy_id);
+		kms_dp_update_head_cleanup(hs, 0U, commit->dpy_id);
 		{
 			u32 oh_idx;
 
@@ -6771,7 +8231,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				struct nv_rs_kms_head_state *oh = &dev->heads[oh_idx];
 
 				if (oh_idx != head) {
-					oh->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
+					kms_dp_update_head_cleanup(oh, 0U, commit->dpy_id);
+					/* SOR_SET_CTRL now names this head alone (stock or.ownerHeadMask). */
+					if (oh->hw_sor == sor)
+						oh->hw_sor = NVDISP_SOR_NONE;
 					if (!oh->hw_active && oh->hw_dpy_id == commit->dpy_id) {
 						oh->hw_disable_cleanup_pending = false;
 						oh->hw_dpy_id = 0;
@@ -6787,6 +8250,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_fb_format = commit->fb_format;
 		hs->hw_cursor_handle_id = cur_handle_id;
 		hs->hw_cursor_w = commit->cursor_w;
+		if (commit->connector_type == NV_RS_KMS_CONN_HDMI && dev->caps.is_gsp_rm) {
+			(void)kms_wait_core_idle_gsp(dev);
+			kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head);
+		}
 		kms_audio_enable_head(dev, head, hs, commit);
 	} else {
 		if (cursor_changed) {
@@ -6876,9 +8343,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					(u32)(commit->fb_offset >> 8));
 		}
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-				NVDISP_WIN_SET_CROPPED_SIZE_IN, wh);
+				NVDISP_WIN_SET_POINT_IN0, crop_xy);
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-				NVDISP_WIN_SET_SIZE_OUT, wh);
+				NVDISP_WIN_SET_CROPPED_SIZE_IN, crop_wh);
+		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+				NVDISP_WIN_SET_SIZE_OUT, crop_wh);
 		/* Program NVC37E..NVC97E_SET_PRESENT_CONTROL (0x0308, EvoFlipC3Common):
 		 * - async/tearing flip: BEGIN_MODE=IMMEDIATE (1<<4), MIN_PRESENT_INTERVAL=0
 		 * - vsync flip:         BEGIN_MODE=NON_TEARING (0),  MIN_PRESENT_INTERVAL=1
@@ -6887,16 +8356,25 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				NVDISP_WIN_SET_CONTROL,
 				commit->tearing ? NVDISP_WIN_PRESENT_CTRL_IMMEDIATE
 						: NVDISP_WIN_PRESENT_CTRL_NON_TEARING);
-		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-				NVDISP_WIN_UPDATE, 0x1U);
-		nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
+	} else if (win_off) {
+		/* No primary framebuffer: turn the window off (stock EvoFlipC3Common, nvkms-evo3.c).
+		 * DRM frees the previous framebuffer after this commit, so the window must let go of it. */
+		kms_hw_push_window_off(dev, head);
+	}
+	if (will_flip || win_off) {
+		kms_hw_kick_window_update(dev, head, win_ctrl, win_off);
 		/* For immediate tearing flips, defer the window-channel idle wait until
 		 * after dev->commit_lock is released so a slow flip on one head does not
-		 * block commits on other heads (#1650). */
-		if (commit->tearing && out_wait_win_ctrl && out_wait_win_put) {
+		 * block commits on other heads (#1650). A window-off waits there too. */
+		if ((commit->tearing || win_off) && out_wait_win_ctrl && out_wait_win_put) {
 			*out_wait_win_ctrl = win_ctrl;
 			*out_wait_win_put = dev->win_put[head];
 		}
+	} else if (win_usable && hs->hw_win_off_unconfirmed && out_wait_win_ctrl && out_wait_win_put) {
+		/* An earlier wait for the window-off timed out: wait again, or this commit would report success while the
+		 * window may still show the old surface. */
+		*out_wait_win_ctrl = win_ctrl;
+		*out_wait_win_put = dev->win_put[head];
 	}
 
 	/* 3. Update CursorImm PIO hotspot position if a hardware cursor is attached. */
@@ -6933,6 +8411,7 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 	struct nv_rs_kms_head_state *hs;
 	void __iomem *wait_win_ctrl = NULL;
 	u32 wait_win_put = 0;
+	bool win_off;
 	int ret;
 
 	if (!dev || !commit || commit->head >= dev->num_heads)
@@ -6946,20 +8425,31 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 		mutex_unlock(&nv_rs_kms_lock);
 	}
 	ret = kms_hw_commit_head(dev, commit, &wait_win_ctrl, &wait_win_put);
+	win_off = hs->hw_win_off;
 	if (ret == 0) {
 		mutex_lock(&nv_rs_kms_lock);
 		hs->active = commit->enable;
 		hs->dpy_id = commit->dpy_id;
 		if (commit->enable) {
 			hs->mode = commit->mode;
+			kms_virtual_set_period(hs);
 			hs->flip_seq++;
 		}
 		mutex_unlock(&nv_rs_kms_lock);
 	}
 	mutex_unlock(&dev->commit_lock);
-	if (ret == 0 && wait_win_ctrl && !nvdisp_pb_wait_idle(wait_win_ctrl, wait_win_put))
+	if (ret != 0 || !wait_win_ctrl)
+		return ret;
+	if (!nvdisp_pb_wait_idle(wait_win_ctrl, wait_win_put) ||
+	    (win_off && !nvdisp_win_wait_off(dev, wait_win_ctrl)))
 		return -ETIMEDOUT;
-	return ret;
+	if (win_off) {
+		mutex_lock(&dev->commit_lock);
+		if (dev->win_put[commit->head] == wait_win_put) /* nothing newer was sent while we waited unlocked */
+			hs->hw_win_off_unconfirmed = false;
+		mutex_unlock(&dev->commit_lock);
+	}
+	return 0;
 }
 
 static int kms_enable_vblank(struct nv_rs_kms_device *dev, u32 head)
@@ -6974,8 +8464,7 @@ static int kms_enable_vblank(struct nv_rs_kms_device *dev, u32 head)
 	spin_lock_irqsave(&hs->vblank_work_lock, flags);
 	atomic_set(&hs->hw_vblank_seen, 0);
 	if (atomic_xchg(&hs->vblank_enabled, 1) == 0 && nv_rs_kms_wq)
-		queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work,
-				   kms_vblank_delay_jiffies(hs));
+		kms_start_vblank_locked(hs);
 	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 	return 0;
 }
@@ -6993,8 +8482,13 @@ static void kms_disable_vblank(struct nv_rs_kms_device *dev, u32 head)
 	 * disable_vblank from its softirq vblank-disable timer with IRQs disabled. */
 	spin_lock_irqsave(&hs->vblank_work_lock, flags);
 	atomic_set(&hs->vblank_enabled, 0);
-	if (atomic_read(&hs->vblank_waiters_count) == 0)
+	if (atomic_read(&hs->vblank_waiters_count) == 0) {
+		if (!dev->gpu_id) {
+			hs->virtual_deadline_ns = 0;
+			hrtimer_try_to_cancel(&hs->virtual_timer);
+		}
 		cancel_delayed_work(&hs->vblank_work);
+	}
 	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 }
 
@@ -7015,8 +8509,11 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 	if (out_crc)
 		*out_crc = 0;
 	hs = &dev->heads[head];
-	if (!dev->disp_bar0 || !dev->hw_channels_ready ||
-	    !hs->crc_notifier_ready || !hs->crc_notifier_buf.cpu_va)
+	if (!dev->disp_bar0 || !dev->hw_channels_ready)
+		return -ENODEV;
+	if (nvdisp_core_is_c9_plus(dev))
+		return READ_ONCE(hs->hw_active) ? -EOPNOTSUPP : -ENODEV;
+	if (!hs->crc_notifier_ready || !hs->crc_notifier_buf.cpu_va)
 		return -ENODEV;
 	words = kmalloc_array(336u, sizeof(u32), GFP_KERNEL);
 	if (!words)
@@ -7197,10 +8694,76 @@ static u64 kms_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 index)
 	return val;
 }
 
-static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value)
+/* Sort software advances by threshold ahead of the FIFO of ordinary
+ * callbacks. The subsequence for any index is then monotonic, so even
+ * reverse-armed chains need only one pass with interrupts disabled.
+ */
+static void kms_semsurf_link_local(struct nv_rs_kms_semsurf *ss,
+				   struct nv_rs_kms_semsurf_waiter *w)
+{
+	struct nv_rs_kms_semsurf_waiter *pos, *tmp;
+	struct list_head *before = &ss->waiters;
+
+	if (w->post) {
+		struct nv_rs_kms_semsurf_waiter *last = ss->last_advance;
+
+		/* Monotonic submissions append directly, before callbacks. */
+		if (!last || last->wait_value <= w->wait_value) {
+			before = last ? last->link.next : ss->waiters.next;
+			ss->last_advance = w;
+		} else {
+			list_for_each_entry_safe(pos, tmp, &ss->waiters, link) {
+				if (pos->wait_value > w->wait_value) {
+					before = &pos->link;
+					break;
+				}
+			}
+		}
+	}
+	list_add_tail(&w->link, before);
+}
+
+static void kms_semsurf_unlink_local(struct nv_rs_kms_semsurf *ss,
+				     struct nv_rs_kms_semsurf_waiter *w)
+{
+	if (ss->last_advance == w)
+		ss->last_advance = w->link.prev == &ss->waiters ? NULL :
+			container_of(w->link.prev, struct nv_rs_kms_semsurf_waiter, link);
+	w->armed = false;
+	list_del_init(&w->link);
+}
+
+/* Enter with ss->lock held and release it before notifying callbacks. */
+static void kms_semsurf_publish_unlock(struct nv_rs_kms_semsurf *ss, u64 index,
+				       u64 value, unsigned long flags)
 {
 	struct nv_rs_kms_semsurf_waiter *w, *tmp;
 	LIST_HEAD(ready);
+
+	list_for_each_entry_safe(w, tmp, &ss->waiters, link) {
+		if (w->index != index || value < w->wait_value)
+			continue;
+		if (w->post > value)
+			value = w->post;
+		kms_semsurf_unlink_local(ss, w);
+		list_add_tail(&w->link, &ready);
+	}
+	ss->values[index] = value;
+	spin_unlock_irqrestore(&ss->lock, flags);
+
+	list_for_each_entry_safe(w, tmp, &ready, link) {
+		nv_rs_kms_semsurf_cb_t cb = w->cb;
+		void *ctx = w->ctx;
+
+		list_del_init(&w->link);
+		kms_semsurf_waiter_put(w);
+		if (cb)
+			cb(ctx);
+	}
+}
+
+static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value)
+{
 	unsigned long flags;
 
 	if (!ss)
@@ -7222,29 +8785,12 @@ static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value
 		return -EINVAL;
 
 	spin_lock_irqsave(&ss->lock, flags);
-	ss->values[index] = value;
-	list_for_each_entry_safe(w, tmp, &ss->waiters, link) {
-		if (w->index == index && value >= w->wait_value) {
-			w->armed = false;
-			list_move_tail(&w->link, &ready);
-		}
-	}
-	spin_unlock_irqrestore(&ss->lock, flags);
-
-	list_for_each_entry_safe(w, tmp, &ready, link) {
-		nv_rs_kms_semsurf_cb_t cb = w->cb;
-		void *ctx = w->ctx;
-
-		list_del_init(&w->link);
-		kms_semsurf_waiter_put(w);
-		if (cb)
-			cb(ctx);
-	}
+	kms_semsurf_publish_unlock(ss, index, value, flags);
 	return 0;
 }
 
-static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss,
-				       u64 index, u64 wait_value,
+static int kms_semsurf_arm(struct nv_rs_kms_semsurf *ss,
+				       u64 index, u64 wait_value, u64 post,
 				       nv_rs_kms_semsurf_cb_t cb, void *ctx,
 				       struct nv_rs_kms_semsurf_waiter **out_waiter)
 {
@@ -7273,6 +8819,7 @@ static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss,
 	w->id = id;
 	w->index = index;
 	w->wait_value = wait_value;
+	w->post = post;
 	w->cb = cb;
 	w->ctx = ctx;
 	w->armed = true;
@@ -7296,7 +8843,7 @@ static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss,
 		*out_waiter = (struct nv_rs_kms_semsurf_waiter *)(uintptr_t)id;
 		params[0] = index;
 		params[1] = wait_value;
-		params[2] = 0ULL; /* newValue = 0 (notify only, no auto-update) */
+		params[2] = post;
 		params[3] = (u64)(uintptr_t)&w->kcb;
 		st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
 				    NV_SEMSURF_CMD_REGISTER_WAITER,
@@ -7319,6 +8866,8 @@ static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss,
 
 		if (st == NV_RM_STATUS_ALREADY_SIGNALLED)
 			return 1;
+		if (post && st == NV_ERR_NO_MEMORY)
+			return -ENOMEM;
 		if (st == NV_ERR_BUSY_RETRY)
 			return -EAGAIN;
 		return -EIO;
@@ -7327,16 +8876,45 @@ static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss,
 	refcount_set(&w->refs, 1);
 	spin_lock_irqsave(&ss->lock, flags);
 	if (ss->values[index] >= wait_value) {
+		if (post > ss->values[index]) {
+			kfree(w);
+			kms_semsurf_publish_unlock(ss, index, post, flags);
+			return 1;
+		}
 		spin_unlock_irqrestore(&ss->lock, flags);
 		kfree(w);
 		return 1; /* Already signaled. */
 	}
 	*out_waiter = (struct nv_rs_kms_semsurf_waiter *)(uintptr_t)id;
-	list_add_tail(&w->link, &ss->waiters);
+	kms_semsurf_link_local(ss, w);
 	spin_unlock_irqrestore(&ss->lock, flags);
 
 	return 0;
 }
+
+static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss,
+				       u64 index, u64 wait_value,
+				       nv_rs_kms_semsurf_cb_t cb, void *ctx,
+				       struct nv_rs_kms_semsurf_waiter **out_waiter)
+{
+	return kms_semsurf_arm(ss, index, wait_value, 0, cb, ctx, out_waiter);
+}
+
+/* Use a distinct callback identity even for automatic advances. Other
+ * imports can keep the same RM surface alive after our last handle closes.
+ */
+int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 index,
+			      u64 pre, u64 post)
+{
+	struct nv_rs_kms_semsurf_waiter *cookie;
+	int ret;
+
+	if (pre >= post)
+		return -EINVAL;
+	ret = kms_semsurf_arm(ss, index, pre, post, NULL, NULL, &cookie);
+	return ret == 1 ? 0 : ret;
+}
+EXPORT_SYMBOL(nv_rs_kms_semsurf_advance);
 
 static bool kms_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *ss,
 				      struct nv_rs_kms_semsurf_waiter *waiter)
@@ -7361,8 +8939,7 @@ static bool kms_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *ss,
 				wait_value = w->wait_value;
 				notify_handle = (u64)(uintptr_t)&w->kcb;
 			} else {
-				w->armed = false;
-				list_del_init(&w->link);
+				kms_semsurf_unlink_local(ss, w);
 			}
 			break;
 		}
@@ -7379,10 +8956,19 @@ static bool kms_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *ss,
 
 	{
 		u64 params[3] = { index, wait_value, notify_handle };
-		u32 st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
-					NV_SEMSURF_CMD_UNREGISTER_WAITER,
-					params, sizeof(params));
+		u32 st;
 		bool canceled = false;
+
+		/* Keep the lookup ref across a claimed write. A rolled-back write
+		 * can then be removed, without waiting for a future KCB. */
+		for (;;) {
+			st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
+					    NV_SEMSURF_CMD_UNREGISTER_WAITER,
+					    params, sizeof(params));
+			if (!matched->post || st != NV_ERR_BUSY_RETRY)
+				break;
+			usleep_range(50, 100);
+		}
 
 		if (st == 0U) {
 			spin_lock_irqsave(&ss->lock, flags);
@@ -7394,11 +8980,44 @@ static bool kms_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *ss,
 			spin_unlock_irqrestore(&ss->lock, flags);
 			if (canceled)
 				kms_semsurf_waiter_put(matched); /* Drop RM/list ref. */
+		} else if (matched->post && st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */) {
+			/* The write is retired. RM still owns the callback reference. */
+			spin_lock_irqsave(&ss->lock, flags);
+			matched->post = 0;
+			spin_unlock_irqrestore(&ss->lock, flags);
 		}
 		kms_semsurf_waiter_put(matched); /* Drop temporary lookup ref. */
 		return canceled;
 	}
 }
+
+/* The caller has drained all producers for this handle generation. */
+bool nv_rs_kms_semsurf_cancel_advances(struct nv_rs_kms_semsurf *ss)
+{
+	struct nv_rs_kms_semsurf_waiter *w, *tmp;
+	unsigned long flags, id, failed = 0;
+
+	while (ss) {
+		id = 0;
+		spin_lock_irqsave(&ss->lock, flags);
+		list_for_each_entry_safe(w, tmp, &ss->waiters, link) {
+			if (w->armed && w->post) {
+				id = w->id;
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&ss->lock, flags);
+		if (!id)
+			break;
+		if (id == failed)
+			return false;
+		if (!kms_semsurf_cancel_waiter(ss,
+				(struct nv_rs_kms_semsurf_waiter *)(uintptr_t)id))
+			failed = id;
+	}
+	return true;
+}
+EXPORT_SYMBOL(nv_rs_kms_semsurf_cancel_advances);
 
 static int kms_open_for_rm_device(u32 rm_device_id,
 				  struct nv_rs_kms_device **out_dev)
@@ -7506,6 +9125,7 @@ int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 	out_ops->export_memory_fd        = kms_export_memory_fd;
 	out_ops->export_dmabuf_sgt_fd    = kms_export_dmabuf_sgt_fd;
 	out_ops->free_memory             = kms_free_memory;
+	out_ops->disown_memory           = kms_disown_memory;
 	out_ops->commit_head             = kms_commit_head;
 	out_ops->move_cursor             = kms_move_cursor;
 	out_ops->validate_mode           = kms_validate_mode;
@@ -7714,6 +9334,10 @@ struct nv_rs_modeset_file {
 };
 
 static DEFINE_SPINLOCK(nv_rs_modeset_files_lock);
+/* Held, outside nv_rs_modeset_files_lock, wherever a file joins or leaves nv_rs_modeset_open_files, so a GPU's removal
+ * can walk the files and take each one's lock (nv_rs_modeset_revoke_gpu_devices).
+ * Lock order: nv_rs_modeset_files_mutex -> nv_rs_modeset_owner_lock -> f->lock -> nv_rs_kms_lock. */
+static DEFINE_MUTEX(nv_rs_modeset_files_mutex);
 static LIST_HEAD(nv_rs_modeset_open_files);
 
 static void nv_rs_modeset_broadcast_hotplug_event(u32 gpu_id, u32 dpy_mask)
@@ -7817,9 +9441,11 @@ static int nv_rs_modeset_open(struct inode *inode, struct file *file)
 	{
 		unsigned long flags;
 
+		mutex_lock(&nv_rs_modeset_files_mutex);
 		spin_lock_irqsave(&nv_rs_modeset_files_lock, flags);
 		list_add_tail(&f->open_link, &nv_rs_modeset_open_files);
 		spin_unlock_irqrestore(&nv_rs_modeset_files_lock, flags);
+		mutex_unlock(&nv_rs_modeset_files_mutex);
 	}
 	file->private_data = f;
 	return 0;
@@ -7837,9 +9463,11 @@ static int nv_rs_modeset_release(struct inode *inode, struct file *file)
 		{
 			unsigned long flags;
 
+			mutex_lock(&nv_rs_modeset_files_mutex);
 			spin_lock_irqsave(&nv_rs_modeset_files_lock, flags);
 			list_del_init(&f->open_link);
 			spin_unlock_irqrestore(&nv_rs_modeset_files_lock, flags);
+			mutex_unlock(&nv_rs_modeset_files_mutex);
 		}
 		mutex_lock(&nv_rs_modeset_owner_lock);
 		mutex_lock(&f->lock);
@@ -7863,6 +9491,76 @@ static int nv_rs_modeset_release(struct inode *inode, struct file *file)
 	file->private_data = NULL;
 	kfree(f);
 	return 0;
+}
+
+/*
+ * Frees, as FREE_DEVICE would, the next device of any modeset file that holds a KMS device of `gpu_id`, and returns
+ * the reference it held (the caller closes it with no lock held), or NULL when none is left. The slot's handle is
+ * gone afterwards, so the file's later requests on it fail as on any unknown handle.
+ */
+static struct nv_rs_kms_device *nv_rs_modeset_revoke_one_locked(u32 gpu_id, struct nv_rs_modeset_file **out_f,
+								  u32 *out_handle)
+{
+	struct nv_rs_modeset_file *f;
+	u32 i;
+
+	lockdep_assert_held(&nv_rs_modeset_files_mutex);
+	list_for_each_entry(f, &nv_rs_modeset_open_files, open_link) {
+		mutex_lock(&nv_rs_modeset_owner_lock);
+		mutex_lock(&f->lock);
+		for (i = 0; i < NV_RS_KMS_MAX_DEVICES_PER_FILE; i++) {
+			struct nv_rs_kms_device_slot *slot = &f->devices[i];
+			struct nv_rs_kms_device *dev = slot->kms_dev;
+			u32 handle = slot->handle;
+			unsigned long flags;
+
+			if (!slot->in_use || !dev || dev->gpu_id != gpu_id)
+				continue;
+			spin_lock_irqsave(&nv_rs_modeset_files_lock, flags);
+			slot->kms_dev = NULL;
+			slot->in_use = false;
+			slot->gpu_id = 0;
+			slot->has_ownership = false;
+			slot->conns_valid = false;
+			slot->handle = 0;
+			slot->rm_device_id = 0;
+			slot->mig_device = 0;
+			slot->num_disps = 0;
+			slot->num_heads = 0;
+			slot->num_conns = 0;
+			slot->dynamic_dpy_interest_mask = 0;
+			spin_unlock_irqrestore(&nv_rs_modeset_files_lock, flags);
+			nv_rs_modeset_release_owner_locked(f, handle, false);
+			mutex_unlock(&f->lock);
+			mutex_unlock(&nv_rs_modeset_owner_lock);
+			*out_f = f;
+			*out_handle = handle;
+			return dev;
+		}
+		mutex_unlock(&f->lock);
+		mutex_unlock(&nv_rs_modeset_owner_lock);
+	}
+	return NULL;
+}
+
+static void nv_rs_modeset_revoke_gpu_devices(u32 gpu_id)
+{
+	struct nv_rs_kms_device *dev;
+	struct nv_rs_modeset_file *f;
+	u32 handle;
+
+	for (;;) {
+		mutex_lock(&nv_rs_modeset_files_mutex);
+		dev = nv_rs_modeset_revoke_one_locked(gpu_id, &f, &handle);
+		mutex_unlock(&nv_rs_modeset_files_mutex);
+		if (!dev)
+			break;
+		pr_info("nvidia_rs_modeset: gpu_id=0x%x removed: freeing device handle %u of an open modeset file\n",
+			gpu_id, handle);
+		/* `f` only names the waiters to drop; it is not dereferenced, and may be released by now */
+		kms_cancel_vblank_waiters(dev, f, handle, false);
+		kms_close_device(dev);
+	}
 }
 
 static void nv_rs_modeset_signal_unicast_file(struct file *ev_filp)
@@ -7978,6 +9676,21 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		if (kms_dev)
 			kms_close_device(kms_dev);
 		return -ENOSPC;
+	}
+	/* The GPU's removal may have begun since the open: it marks the GPU before it walks the files under their
+	 * locks, so either it finds this slot below or this sees the mark and does not publish the device. */
+	if (kms_dev && kms_dev->gpu_id != 0) {
+		bool removing;
+
+		mutex_lock(&nv_rs_kms_lock);
+		removing = kms_dev_removing_locked(kms_dev);
+		mutex_unlock(&nv_rs_kms_lock);
+		if (removing) {
+			mutex_unlock(&f->lock);
+			kfree(conns);
+			kms_close_device(kms_dev);
+			return -ENODEV;
+		}
 	}
 
 	handle = f->next_handle++;
@@ -8840,9 +10553,15 @@ static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f,
 			*out_num_disps = dev->num_disps;
 		if (out_num_heads)
 			*out_num_heads = dev->num_heads;
-		if (out_kms_dev)
-			*out_kms_dev = kms_dev_get(dev->kms_dev);
 		found = true;
+		if (out_kms_dev) {
+			*out_kms_dev = kms_dev_get(dev->kms_dev);
+			/* kms_dev_get refuses a device whose GPU's removal has begun, before the removal revokes this
+			 * slot: the handle then reads as already revoked, not as a device without display hardware
+			 * (a NULL kms_dev), which IDLE_BASE_CHANNEL would answer with an empty success reply. */
+			if (dev->kms_dev && !*out_kms_dev)
+				found = false;
+		}
 	}
 	mutex_unlock(&f->lock);
 	return found;
@@ -8944,6 +10663,7 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 		if (req[3] == 0) {
 			struct nv_rs_kms_head_commit c;
 			void __iomem *core_ctrl = kms_dev->disp_bar0 + 0x000U;
+			u32 head_stride = nvdisp_core_is_c9_plus(kms_dev) ? 0x800U : 0x400U;
 
 			if (!kms_dev->core_pb.cpu_va ||
 			    !nvdisp_pb_make_room(core_ctrl, &kms_dev->core_pb,
@@ -8954,12 +10674,15 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 			}
 			memset(&c, 0, sizeof(c));
 			c.head = req[2];
-			kms_hw_push_cursor_core(kms_dev, 0x2000U + req[2] * 0x400U, &c);
+			kms_hw_push_cursor_core(kms_dev,
+						NVDISP_CORE_HEAD_BASE + req[2] * head_stride, &c);
 			nvdisp_pb_push1(&kms_dev->core_pb, &kms_dev->core_put,
 					NVDISP_CORE_UPDATE, 0x1U);
 			nvdisp_pb_kickoff(core_ctrl, kms_dev->core_put);
 			mutex_lock(&nv_rs_kms_lock);
 			kms_dev->heads[req[2]].cursor_surface_handle = 0;
+			kms_dev->heads[req[2]].hw_cursor_handle_id = 0;
+			kms_dev->heads[req[2]].hw_cursor_w = 0;
 			mutex_unlock(&nv_rs_kms_lock);
 			mutex_unlock(&kms_dev->commit_lock);
 			kms_close_device(kms_dev);
@@ -9816,6 +11539,16 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 		return -EINVAL;
 	}
 
+	/* Write the zero reply before mutating ev_f->fd_role or linking the waiter so a
+	 * fault here leaves zero side effects and cannot clobber concurrent registrations.
+	 * It also goes before the KMS reference: the GPU's removal waits for every one of
+	 * them, and a user page that faults or never resolves must not hold it. The device
+	 * is taken afterwards and revalidated under f->lock below. */
+	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 16u, &zero, sizeof(zero))) {
+		fput(filp);
+		return -EFAULT;
+	}
+
 	if (!nv_rs_modeset_get_device_info(f, req[0], NULL, NULL, NULL, &kms_dev) || !kms_dev) {
 		fput(filp);
 		return -EINVAL;
@@ -9830,15 +11563,6 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 	waiter->owner_file = f;
 	waiter->owner_device_handle = req[0];
 	waiter->ev_filp = filp;
-
-	/* Write the zero reply before mutating ev_f->fd_role or linking the waiter so a
-	 * fault here leaves zero side effects and cannot clobber concurrent registrations. */
-	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 16u, &zero, sizeof(zero))) {
-		kfree(waiter);
-		kms_close_device(kms_dev);
-		fput(filp);
-		return -EFAULT;
-	}
 
 	/* Follow lock order (f->lock -> nv_rs_kms_lock) and revalidate the device slot so
 	 * concurrent FREE_DEVICE either removes our linked waiter or causes us to reject. */
@@ -9890,8 +11614,7 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 			    nv_rs_kms_wq)
 				queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work, 0);
 		} else if (nv_rs_kms_wq) {
-			queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work,
-					   kms_vblank_delay_jiffies(hs));
+			kms_start_vblank_locked(hs);
 		}
 		spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 	}
@@ -10184,6 +11907,14 @@ static long nv_rs_modeset_query_dpy_dynamic_data(struct nv_rs_modeset_file *f,
 	if (force_disconn)
 		connected = 0u;
 
+	/* Only the sink's own EDID is read from the device. An override comes from the caller's memory, so the KMS
+	 * reference goes before that copy: a user page that faults or never resolves must not hold the GPU's removal,
+	 * which waits for every reference of the device. */
+	if (kms_dev && (!connected || ignore_edid || override_edid)) {
+		kms_close_device(kms_dev);
+		kms_dev = NULL;
+	}
+
 	if (connected) {
 		if (ignore_edid) {
 			edid_len = 0;
@@ -10193,8 +11924,6 @@ static long nv_rs_modeset_query_dpy_dynamic_data(struct nv_rs_modeset_file *f,
 					   ov_edid_len)) {
 				kvfree(reply);
 				kfree(edid_buf);
-				if (kms_dev)
-					kms_close_device(kms_dev);
 				return -EFAULT;
 			}
 			edid_len = ov_edid_len;
@@ -10637,15 +12366,15 @@ static long nv_rs_modeset_flip(struct nv_rs_modeset_file *f,
 		u32 num_heads = 0;
 		u32 fh_hdr[2] = { 0, 0 }; /* NvKmsFlipRequestOneHead: sd, head */
 
+		/* Read before the KMS reference: the GPU's removal waits for every one of them, and
+		 * a user page that faults or never resolves must not hold it. */
+		if (copy_from_user(fh_hdr, (const void __user *)(uintptr_t)req.p_flip_head,
+				   sizeof(fh_hdr)))
+			return -EFAULT;
 		if (!nv_rs_modeset_get_device_info(f, req.device_handle, NULL, NULL, &num_heads,
 						   &kms_dev) ||
 		    !kms_dev)
 			return -ENODEV;
-		if (copy_from_user(fh_hdr, (const void __user *)(uintptr_t)req.p_flip_head,
-				   sizeof(fh_hdr))) {
-			kms_close_device(kms_dev);
-			return -EFAULT;
-		}
 		if (fh_hdr[0] != 0 || fh_hdr[1] >= num_heads) {
 			kms_close_device(kms_dev);
 			return -EINVAL;
@@ -10735,15 +12464,14 @@ static long nv_rs_modeset_set_dpy_attribute(struct nv_rs_modeset_file *f,
 			mutex_unlock(&nv_rs_modeset_owner_lock);
 			return -ENODEV;
 		}
-		/* Serialize DPMS ON/OFF + cancellation with kms_hw_commit_head()
-		 * pending power-off cleanups (lock order: owner -> f->lock -> commit_lock -> kms_lock). */
+		/* Serialize DPMS with kms_hw_commit_head() (lock order: owner -> f->lock -> commit_lock). */
 		mutex_lock(&kms_dev->commit_lock);
-		rc = kms_set_monitor_power_gsp(kms_dev, req.dpy_id, req.value == 0);
-		if (rc == 0 && req.value == 0) {
-			mutex_lock(&nv_rs_kms_lock);
-			kms_dp_cancel_pending_power_off_locked(kms_dev, req.dpy_id);
-			mutex_unlock(&nv_rs_kms_lock);
-		}
+		/* Explicit DPMS on a DP sink is not SET_MONITOR_POWER and this
+		 * driver does not yet apply DPLib D0/D3. Leave the attribute unchanged. */
+		if (kms_dev->dp_dpy_mask & req.dpy_id)
+			rc = -EOPNOTSUPP;
+		else
+			rc = kms_set_monitor_power_gsp(kms_dev, req.dpy_id, req.value == 0);
 		mutex_unlock(&kms_dev->commit_lock);
 		mutex_unlock(&f->lock);
 		if (rc) {
@@ -11833,14 +13561,12 @@ static struct miscdevice nv_rs_modeset_misc = {
 	.minor = MISC_DYNAMIC_MINOR,
 	.name  = "nvidia-rs-modeset",
 	.fops  = &nv_rs_modeset_fops,
-	.mode  = 0666,
 };
 
 static struct miscdevice nv_rs_modeset_compat_misc = {
 	.minor = MISC_DYNAMIC_MINOR,
 	.name  = "nvidia-modeset",
 	.fops  = &nv_rs_modeset_fops,
-	.mode  = 0666,
 };
 
 static bool nv_rs_modeset_compat_registered;
@@ -11911,6 +13637,7 @@ static int __init nv_rs_modeset_init(void)
 {
 	int ret;
 	u32 ops_st;
+	umode_t devnode_mode;
 
 	if (virtual_heads < 1 || virtual_heads > NV_RS_KMS_MAX_HEADS) {
 		pr_err("nvidia_rs_modeset: virtual_heads must be between 1 and %u\n",
@@ -11930,6 +13657,9 @@ static int __init nv_rs_modeset_init(void)
 	nv_rs_modeset_set_callbacks(&nv_rs_ms_rm_callbacks);
 	nv_rs_modeset_register_bar1_revoke(kms_revoke_dyn_bar1);
 
+	devnode_mode = nv_rs_device_file_initial_mode();
+	nv_rs_modeset_misc.mode = devnode_mode;
+	nv_rs_modeset_compat_misc.mode = devnode_mode;
 	ret = misc_register(&nv_rs_modeset_misc);
 	if (ret) {
 		nv_rs_modeset_register_bar1_revoke(NULL);
@@ -11957,8 +13687,8 @@ static void __exit nv_rs_modeset_exit(void)
 {
 	nv_rs_modeset_register_bar1_revoke(NULL);
 	nv_rs_modeset_set_callbacks(NULL);
-	/* Buffers whose client free never confirmed stay parked in the core module: it owns them
-	 * after this unload and releases them once the GPU itself is gone. */
+	/* Buffers and scanout backings whose client free never confirmed stay parked in the core
+	 * module: it owns them after this unload and releases them once the GPU itself is gone. */
 	if (nv_rs_sysfs_nvidia_modeset_linked) {
 		sysfs_remove_link(THIS_MODULE->mkobj.kobj.parent, "nvidia_modeset");
 		nv_rs_sysfs_nvidia_modeset_linked = false;
@@ -11994,6 +13724,9 @@ static void __exit nv_rs_modeset_exit(void)
 				nv_rs_modeset_dma_park(&s->win_pb[i], s->gpu_id,
 						       s->h_client);
 		}
+		/* The scanout backings the session retained go the same way: freeing the session
+		 * without them would leave their DMA mappings and pages unreachable. */
+		kms_park_retained_mem_list(&s->retained_mem_list, s->gpu_id, s->h_client);
 		kfree(s);
 	}
 	if (nv_rs_modeset_compat_registered) {

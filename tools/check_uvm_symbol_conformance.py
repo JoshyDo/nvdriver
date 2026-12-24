@@ -359,13 +359,7 @@ def evaluate_conformance(
 
 
 def stock_module(explicit: str | None, env: str, module: str) -> Path:
-    """Locate a stock module: explicit path, environment override, or modinfo."""
-    if explicit:
-        return Path(explicit)
-    from_env = os.environ.get(env)
-    if from_env:
-        return Path(from_env)
-    return Path(run(find_tool("modinfo"), "-n", module).strip())
+    return stock_abi.stock_module(explicit, env, module, run=run, find_tool=find_tool)
 
 
 def main() -> int:

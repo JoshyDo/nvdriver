@@ -64,6 +64,7 @@
 //! one was removed while the space is still in use, more than four mappings,
 //! system memory at or above 2^47.
 use crate::mmu::bar2_setup::{self, entry_offset, status, Plan};
+use core::sync::atomic::{AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 
 const PAGE: u64 = 0x1000;
@@ -147,6 +148,28 @@ struct Pending {
     va: u64,
 }
 
+/// Identity of one CPU surface mapping for guarded host access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurfaceClaim(u64);
+
+// Claims can outlive reconstruction of a Space at the same address.
+static NEXT_SURFACE_CLAIM: AtomicU64 = AtomicU64::new(1);
+
+impl SurfaceClaim {
+    fn allocate(next: &AtomicU64) -> Option<Self> {
+        next.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .ok()
+            .map(Self)
+    }
+}
+
+#[derive(Debug)]
+enum SurfaceAccess {
+    Unclaimed,
+    Claimed(SurfaceClaim),
+    Revoked,
+}
+
 /// The PMU address space and what is mapped through BAR2 for it. About 300
 /// bytes; no part of it is larger than a few words.
 #[derive(Debug)]
@@ -163,6 +186,7 @@ pub struct Space {
     /// The surface: framebuffer address, bytes, and its CPU mapping.
     surface: Option<(u64, u64)>,
     surface_cpu: Option<u32>,
+    surface_access: SurfaceAccess,
     pending: Option<Pending>,
     /// A piece of the surface while it is filled.
     piece: Option<(u32, u32)>,
@@ -208,6 +232,7 @@ impl Space {
             ranges: [None; MAPPINGS],
             surface: None,
             surface_cpu: None,
+            surface_access: SurfaceAccess::Unclaimed,
             pending: None,
             piece: None,
             removed: false,
@@ -218,6 +243,36 @@ impl Space {
     /// BAR2 offset of the surface's CPU mapping.
     pub fn surface_offset(&self) -> Option<u32> {
         self.surface_cpu
+    }
+
+    /// Acquire a claim for the current CPU mapping. Repeated acquisition
+    /// returns the same claim. Revocation lasts until descriptor release.
+    pub fn claim_surface(&mut self) -> Option<SurfaceClaim> {
+        self.surface_offset()?;
+        match self.surface_access {
+            SurfaceAccess::Claimed(claim) => Some(claim),
+            SurfaceAccess::Revoked => None,
+            SurfaceAccess::Unclaimed => {
+                let claim = SurfaceClaim::allocate(&NEXT_SURFACE_CLAIM)?;
+                self.surface_access = SurfaceAccess::Claimed(claim);
+                Some(claim)
+            }
+        }
+    }
+
+    /// Resolve a claim while holding the same lock as teardown, through
+    /// the bounded BAR2 access. The claim only identifies the mapping.
+    pub fn claimed_surface_offset(&self, claim: SurfaceClaim) -> Option<u32> {
+        match self.surface_access {
+            SurfaceAccess::Claimed(current) if claim == current => self.surface_offset(),
+            _ => None,
+        }
+    }
+
+    /// Revoke guarded host access before detach. Leave the mapping usable
+    /// through the existing offset lookup for the management command.
+    pub fn revoke_surface_claims(&mut self) {
+        self.surface_access = SurfaceAccess::Revoked;
     }
 
     /// Framebuffer address of the root directory while the space has one.
@@ -664,6 +719,7 @@ impl Space {
         if self.surface_cpu.is_none() {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
+        self.revoke_surface_claims();
         io.write_combine_flush();
         Ok(())
     }
@@ -700,6 +756,11 @@ impl Space {
             .position(|range| range.is_some_and(|range| range.va == va))
             .ok_or(NvStatus::INVALID_ARGUMENT)?;
         let range = self.ranges[slot].ok_or(NvStatus::INVALID_ARGUMENT)?;
+        // The surface is the first VA range. Revoke before any removal I/O
+        // so a partially failed unmap cannot leave a usable host claim.
+        if va == VA_START {
+            self.revoke_surface_claims();
+        }
         let (first, last) = (
             Self::table_of(va),
             Self::table_of(va + range.pages * PAGE - 1),
@@ -779,6 +840,7 @@ impl Space {
         }
         self.surface = None;
         self.surface_cpu = None;
+        self.surface_access = SurfaceAccess::Unclaimed;
         self.instance = None;
         Ok(())
     }

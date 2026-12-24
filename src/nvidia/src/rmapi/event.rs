@@ -85,6 +85,9 @@ pub struct Event {
     pub nonstall: bool,
     /// GPU id of `source`, cached at event construction so IRQ dispatch never scans `GpuClasses`.
     pub gpu_id: u32,
+    /// A HOST engine trigger could not queue this event's kernel callback (`SEMSURF_KCB` full):
+    /// the deferred event pass queues it later. One mark per listener, so repeated triggers coalesce.
+    pub host_trigger_pending: bool,
 }
 
 pub struct Table<A: RmAlloc = DefaultAlloc> {
@@ -107,6 +110,11 @@ fn put(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
+/// `NV2080_NOTIFIERS_FIFO_EVENT_MTHD` (`cl2080_notification.h`): the FIFO method event.
+/// `eventGetEngineTypeFromSubNotifyIndex` maps it to `RM_ENGINE_TYPE_HOST`, so its
+/// listeners are on the HOST engine's non-stall list.
+pub const FIFO_EVENT_MTHD: u32 = 35;
+
 /// `eventGetEngineTypeFromSubNotifyIndex`: whether a subdevice notifier index names an
 /// engine (the non-stall list of that engine receives the event). The indexes are those
 /// of `cl2080_notification.h`: FIFO method event, the copy engines, the graphics engines,
@@ -117,7 +125,7 @@ pub fn nonstall_engine_exists(index: u32) -> bool {
         // GR0, PPP, NVDEC0..7, PDEC, CE0..9
         12..=32
         // FIFO_EVENT_MTHD
-        | 35
+        | FIFO_EVENT_MTHD
         // NVENC0..2
         | 38..=40
         // SEC2
@@ -133,6 +141,20 @@ pub fn nonstall_engine_exists(index: u32) -> bool {
         // NVENC3
         | 183
     )
+}
+
+/// Whether `e` is a listener of `gpu`'s HOST engine non-stall list, as
+/// `_gpuEngineEventNotificationListNotify` (`event_notification.c:279-443`) selects it for
+/// `engineNonStallIntrNotifyEvent(pGpu, RM_ENGINE_TYPE_HOST, hEvent)` (what
+/// `subdeviceCtrlCmdEventSetTriggerFifo_IMPL`, `subdevice_ctrl_event_kernel.c:65-75`,
+/// calls): registered with the non-stall flag for index [`FIFO_EVENT_MTHD`] on `gpu`, and
+/// `h_event` is zero or the event's own handle. Stock compares the handle alone; the
+/// client that owns it is not part of the match.
+pub fn host_engine_listener(e: &Event, gpu: u32, h_event: u32) -> bool {
+    e.nonstall
+        && e.gpu_id == gpu
+        && (e.notify_index & NOTIFY_INDEX_MASK) == FIFO_EVENT_MTHD
+        && (h_event == 0 || e.handle == h_event)
 }
 
 /// The parameter fixup every Event-class allocation gets before the resource server
@@ -395,6 +417,7 @@ impl<A: RmAlloc> Table<A> {
             callback_arg,
             nonstall,
             gpu_id,
+            host_trigger_pending: false,
         });
         self.generation = self.generation.wrapping_add(1);
         status::OK
@@ -413,6 +436,16 @@ impl<A: RmAlloc> Table<A> {
         let removed = self.events.clear_slot(idx)?;
         self.generation = self.generation.wrapping_add(1);
         Some((idx, removed))
+    }
+
+    /// Clears the HOST engine trigger marks of `gpu_id`'s events: the GPU is gone
+    /// (`GpuClasses::remove_gpu_except`), so no deferred pass may call their callbacks.
+    pub fn clear_host_trigger_marks(&mut self, gpu_id: u32) {
+        for e in self.events.iter_mut().flatten() {
+            if e.gpu_id == gpu_id {
+                e.host_trigger_pending = false;
+            }
+        }
     }
 }
 
@@ -482,6 +515,7 @@ mod tests {
                 callback_arg: 0,
                 nonstall: false,
                 gpu_id: 0,
+                host_trigger_pending: false,
             });
         }
         let mut release = |from| {
@@ -531,5 +565,94 @@ mod tests {
         for esc in [0x27, 0x34, 0x35, 0x4a, 0x4e, 0x4f, 0x54, 0x57, 0x58, 0x59] {
             assert!(!fast_nonstall_may_mutate(esc, &[0u8; 32]), "{esc:#x}");
         }
+    }
+
+    /// `_gpuEngineEventNotificationListNotify` (`event_notification.c:305-307`): the HOST
+    /// list holds non-stall index-35 events of this GPU; `hEvent` 0 matches all of them,
+    /// any other value only the event whose handle it is - the client is not compared.
+    #[test]
+    fn host_engine_listener_selects_by_gpu_index_and_handle_only() {
+        let listener = |client: u32,
+                        handle: u32,
+                        source: u32,
+                        notify_index: u32,
+                        nonstall: bool,
+                        gpu_id: u32| Event {
+            client,
+            handle,
+            class: CLASS_OS_EVENT,
+            source,
+            notify_index,
+            record: 1,
+            callback_fn: 0,
+            callback_arg: 0,
+            nonstall,
+            gpu_id,
+            host_trigger_pending: false,
+        };
+        let nonstall_fifo = FLAG_NONSTALL_INTR | FIFO_EVENT_MTHD;
+        let a = listener(
+            0xc1d0_0001,
+            0x6000_0001,
+            0xceef_0000,
+            nonstall_fifo,
+            true,
+            1,
+        );
+        let b = listener(
+            0xc1d0_0002,
+            0x6000_0002,
+            0xceef_0001,
+            nonstall_fifo,
+            true,
+            1,
+        );
+        // another GPU, another index, or index 35 without the non-stall flag: not on the list
+        assert!(!host_engine_listener(
+            &listener(
+                0xc1d0_0001,
+                0x6000_0003,
+                0xceef_0002,
+                nonstall_fifo,
+                true,
+                2
+            ),
+            1,
+            0
+        ));
+        assert!(!host_engine_listener(
+            &listener(
+                0xc1d0_0001,
+                0x6000_0004,
+                0xceef_0000,
+                FLAG_NONSTALL_INTR | 34,
+                true,
+                1
+            ),
+            1,
+            0
+        ));
+        assert!(!host_engine_listener(
+            &listener(
+                0xc1d0_0001,
+                0x6000_0005,
+                0xceef_0000,
+                FIFO_EVENT_MTHD,
+                false,
+                1
+            ),
+            1,
+            0
+        ));
+
+        // hEvent 0: every listener of the GPU's list
+        assert!(host_engine_listener(&a, 1, 0));
+        assert!(host_engine_listener(&b, 1, 0));
+        // a specific handle: that event, whichever client holds it
+        assert!(host_engine_listener(&a, 1, 0x6000_0001));
+        assert!(!host_engine_listener(&b, 1, 0x6000_0001));
+        assert!(!host_engine_listener(&a, 1, 0x6000_ffff));
+        // the flags above the index do not matter to the match
+        assert!(host_engine_listener(&a, 1, 0x6000_0001));
     }
 }

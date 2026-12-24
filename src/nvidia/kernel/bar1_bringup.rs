@@ -1200,7 +1200,7 @@ pub(crate) fn run_runtime_hold(
             computed.usable,
             crate::adapter_start::effective_vram_limit_mb(pci),
         );
-        let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window(clamped_vram);
+        let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window_live(clamped_vram);
         let use_dynamic =
             nv_rs_core::mmu::bar1_dynamic::should_use_dynamic_bar1(aperture, video_last);
         // When PCI BAR1 is smaller than usable VRAM (Quadro GV100 256 MiB / 32 GiB, TITAN V
@@ -1233,6 +1233,8 @@ pub(crate) fn run_runtime_hold(
         if !use_dynamic {
             io.note(NOTE_MAP, mapped.map_or(u32::MAX, |va| (va >> 12) as u32));
         }
+        // SAFETY: The runtime lease keeps `pci` live. The caller holds the RM API lock
+        // and activation acquires the node lock in that order.
         let startup = unsafe {
             crate::rmapi_node::activate_runtime(
                 pci,

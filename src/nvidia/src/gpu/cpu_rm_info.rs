@@ -41,8 +41,11 @@ pub struct LinkCaps {
     pub gpu_ctrl_status: u32,
     /// The root port's PCIe Link Control/Status (0 without one).
     pub root_ctrl_status: u32,
+    /// The GPU's Linux interrupt number (`pci_dev.irq`), not a register.
+    pub irq: u32,
 }
 
+pub const BUS_INFO_INDEX_INTLINE: u32 = 0x01;
 pub const BUS_INFO_INDEX_PCIE_GPU_LINK_CAPS: u32 = 0x03;
 pub const BUS_INFO_INDEX_PCIE_ROOT_LINK_CAPS: u32 = 0x04;
 pub const BUS_INFO_INDEX_PCIE_UPSTREAM_LINK_CAPS: u32 = 0x05;
@@ -63,11 +66,12 @@ pub const GPU_INFO_INDEX_GPU_CXL_DEVICE: u32 = 0x48;
 /// CTXDMA (0:0) | GPUGART (2:2)
 const DMA_FLAGS_CTXDMA_GPUGART: u32 = 0x5;
 
-/// Whether a bus-info index needs the config-space registers.
+/// Whether a bus-info index needs [`LinkCaps`].
 pub const fn bus_info_needs_link_caps(index: u32) -> bool {
     matches!(
         index,
-        BUS_INFO_INDEX_PCIE_GPU_LINK_CAPS
+        BUS_INFO_INDEX_INTLINE
+            | BUS_INFO_INDEX_PCIE_GPU_LINK_CAPS
             | BUS_INFO_INDEX_PCIE_ROOT_LINK_CAPS
             | BUS_INFO_INDEX_PCIE_UPSTREAM_LINK_CAPS
             | BUS_INFO_INDEX_PCIE_DOWNSTREAM_LINK_CAPS
@@ -84,6 +88,8 @@ pub const fn bus_info_needs_link_caps(index: u32) -> bool {
 /// (non-Tegra) host; `None` for an index whose answer is GSP-RM's.
 pub const fn bus_info(index: u32, caps: LinkCaps) -> Option<u32> {
     match index {
+        // `pGpu->busInfo.IntLine` (kern_bus_ctrl.c `getBusInfos`); GSP-RM does not know the host's number.
+        BUS_INFO_INDEX_INTLINE => Some(caps.irq),
         BUS_INFO_INDEX_PCIE_GPU_LINK_CAPS
         | BUS_INFO_INDEX_PCIE_UPSTREAM_LINK_CAPS
         | BUS_INFO_INDEX_PCIE_BOARD_LINK_CAPS => Some(caps.gpu),

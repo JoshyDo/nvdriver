@@ -94,7 +94,7 @@ impl PromSelection {
             GV100_MAX_BYTES
         } else if let (Ok(arch), Ok(imp)) =
             (u8::try_from(architecture), u8::try_from(implementation))
-            && chip::profile_for_arch_impl(arch, imp).is_some()
+            && chip::profile_for_arch_impl(arch, imp).is_some_and(|p| !p.id.is_kepler())
         {
             MAXWELL_PASCAL_MAX_BYTES
         } else {

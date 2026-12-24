@@ -110,36 +110,55 @@ pub enum DieSensor {
     /// `_nv059301rm`: one sensor at `0x200f8` (chip indices `0x18..=0x1c`, GM107 to GM206).
     Single,
     /// `_nv059302rm` / `_nv059303rm`: sensor 0 at `0x20460` (chip indices `0x1d..=0x22`, GP100
-    /// to GP108, then `0x23` (GV100) and the other indices of their masks).
+    /// to GP108, then `0x23` (GV100), `0x25..=0x29` (Turing TU102–TU117) and `0x2a` (GA100)).
     Indexed,
+    /// `_nv059300rm`: sensor 0 at `0x20460` with the bit-30 validity rule (chip indices
+    /// `0x2b..=0x2f` Ampere GA102–GA107, `0x33` GA10x, `0x34..=0x38` Ada AD102–AD107,
+    /// `0x3b`, `0x3c` GH100).
+    Gsp,
 }
 
 impl DieSensor {
-    /// `None` where stock stores `_nv059299rm` (no sensor, `NOT_SUPPORTED`) or `_nv059300rm`
-    /// (`0x20460` with a different validity rule; GSP-RM chips, not modelled here).
+    /// `None` where stock stores `_nv059299rm` (no sensor, `NOT_SUPPORTED`).
     pub const fn for_chip_index(index: u32) -> Option<Self> {
         let bit = 1u32 << (index & 0x1f);
         match index >> 5 {
             0 if 0x1f00_0000 & bit != 0 => Some(Self::Single),
             0 if 0xe000_0000 & bit != 0 => Some(Self::Indexed),
             1 if 0x0000_07ef & bit != 0 => Some(Self::Indexed),
+            1 if 0x19f8_f800 & bit != 0 => Some(Self::Gsp),
             _ => None,
         }
     }
 
-    /// The sensor of a Maxwell or Pascal chip, by its chip index in the legacy chip profiles.
-    /// `None` for every other chip: those keep [`I2CS_SENSOR`] (GV100 is not in the profiles;
-    /// its own control tick already reads `0x20460`).
+    /// The sensor of a chip, by its stock chip index: the legacy Maxwell/Pascal profile
+    /// index where one exists, otherwise the index of the matching 580 chip tuple (`CHIPS`,
+    /// whose entry `n` is the `_nv006048rm` input; Turing through Hopper). `None` for every
+    /// other chip: those keep [`I2CS_SENSOR`] (GV100 is not in the profiles; its own control
+    /// tick already reads `0x20460`).
     pub fn for_pmc_boot0(boot0: u32) -> Option<Self> {
-        crate::gpu::legacy_hal::chip::profile_for_pmc_boot(boot0, 0)
-            .and_then(|profile| Self::for_chip_index(profile.hal_index))
+        if let Some(profile) = crate::gpu::legacy_hal::chip::profile_for_pmc_boot(boot0, 0) {
+            return Self::for_chip_index(profile.hal_index);
+        }
+        let arch = (boot0 >> 24) & 0x1f;
+        if arch < 0x16 {
+            // Pre-Turing (GV100): its own control tick reads 0x20460 and the temperature
+            // path keeps the 0x20400 sensor.
+            return None;
+        }
+        let impl_id = (boot0 >> 20) & 0x0f;
+        let (index, _) = crate::hardware::CHIPS
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.soc == 0 && t.architecture == arch && t.implementation == impl_id)?;
+        Self::for_chip_index(index as u32)
     }
 
     /// The register stock reads for sensor 0.
     pub const fn register(self) -> u32 {
         match self {
             Self::Single => NV_THERM_TEMP1_SENSOR_TSENSE_0,
-            Self::Indexed => NV_THERM_TEMP1_SENSOR_TSENSE_BASE,
+            Self::Indexed | Self::Gsp => NV_THERM_TEMP1_SENSOR_TSENSE_BASE,
         }
     }
 
@@ -156,6 +175,7 @@ impl DieSensor {
                 Err(_) => None,
             },
             Self::Indexed => NvTemp::decode_tsense_ada(raw),
+            Self::Gsp => NvTemp::decode_tsense_turing(raw),
         }
     }
 }
@@ -797,6 +817,7 @@ mod tests {
         match reader {
             "_nv059301rm" => Some(DieSensor::Single),
             "_nv059302rm" | "_nv059303rm" => Some(DieSensor::Indexed),
+            "_nv059300rm" => Some(DieSensor::Gsp),
             _ => None,
         }
     }
@@ -812,11 +833,18 @@ mod tests {
                 "chip index {index:#x} ({reader})"
             );
         }
-        // GM107 (0x18) to GM206 (0x1c) read 0x200f8; GP100 (0x1d) to GP108 (0x22) and GV100
-        // (0x23) read 0x20460.
+        // GM107 (0x18) to GM206 (0x1c) read 0x200f8; GP100 (0x1d) to GP108 (0x22), GV100
+        // (0x23), Turing (0x25..=0x29) and GA100 (0x2a) read 0x20460 with the bits 30:29 rule;
+        // GA102+ Ampere, Ada and GH100 (0x2b..=0x2f, 0x33..=0x38, 0x3b, 0x3c) use the bit-30 rule.
         assert_eq!(DieSensor::for_chip_index(0x18), Some(DieSensor::Single));
         assert_eq!(DieSensor::for_chip_index(0x22), Some(DieSensor::Indexed));
         assert_eq!(DieSensor::for_chip_index(0x23), Some(DieSensor::Indexed));
+        assert_eq!(DieSensor::for_chip_index(0x25), Some(DieSensor::Indexed));
+        assert_eq!(DieSensor::for_chip_index(0x29), Some(DieSensor::Indexed));
+        assert_eq!(DieSensor::for_chip_index(0x2a), Some(DieSensor::Indexed));
+        assert_eq!(DieSensor::for_chip_index(0x2b), Some(DieSensor::Gsp));
+        assert_eq!(DieSensor::for_chip_index(0x38), Some(DieSensor::Gsp));
+        assert_eq!(DieSensor::for_chip_index(0x3c), Some(DieSensor::Gsp));
     }
 
     #[test]
@@ -843,6 +871,8 @@ mod tests {
         const GM107: u32 = 0x1170_00a2;
         const GP104: u32 = 0x1340_00a1;
         const GV100: u32 = 0x1400_00a1;
+        const TU102: u32 = 0x1620_00a1;
+        const GA102: u32 = 0x1720_00a1;
         let read = |boot0: u32, word: u32| {
             let mut seen = 0;
             let celsius = die_temperature_celsius(DieSensor::for_pmc_boot0(boot0), |reg| {
@@ -856,7 +886,12 @@ mod tests {
         assert_eq!(read(GM107, 0x2000_1bf0), (0x2_00f8, Some(27)));
         assert_eq!(read(GM107, 0x2000_1f08), (0x2_00f8, Some(31)));
         assert_eq!(read(GP104, 0x2000_1f08), (0x2_0460, Some(31)));
-        // Chips outside the Maxwell/Pascal profiles keep the integer 0x20400 sensor.
+        // Turing (chip index 0x25, `_nv059303rm`) and GA100 (0x2a) read 0x20460 with the
+        // bits 30:29 validity rule; GA102+ Ampere (0x2b, `_nv059300rm`) requires bit 30.
+        assert_eq!(read(TU102, 0x2000_1f08), (0x2_0460, Some(31)));
+        assert_eq!(read(GA102, 0x4000_1f08), (0x2_0460, Some(31)));
+        assert_eq!(read(GA102, 0x2000_1f08).1, None);
+        // Chips outside the profiles and the GSP sensor table keep the integer 0x20400 sensor.
         assert_eq!(read(GV100, 0x1f), (I2CS_SENSOR, Some(31)));
         // No reading: bits 30:29 clear, a PRI error, all ones, or outside 1..=125 degrees.
         assert_eq!(read(GM107, 0x0000_1f08).1, None);

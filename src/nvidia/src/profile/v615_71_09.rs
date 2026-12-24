@@ -3,6 +3,7 @@
 
 mod class_db;
 mod keys;
+mod rpc;
 mod tables;
 
 use crate::profile::*;
@@ -145,6 +146,7 @@ pub static PROFILE: DriverProfile = DriverProfile {
         resources: &tables::RESOURCES,
     },
     class_db: &class_db::CHIPS,
+    rpc: &rpc::RPC,
     uvm: Uvm {
         routes: &UVM_ROUTES,
         removed: &[0x9, 0xb, 0x12, 0x13, 0x17, 0x18, 0x1f, 0x28, 0x29, 0x35, 0x36, 0x37],
@@ -158,12 +160,34 @@ pub static PROFILE: DriverProfile = DriverProfile {
         poll_interval_min_ms: 0x64,
         poll_interval_tesla_ms: 0x64,
         shared_data_bytes: 0xc70,
+        telemetry: RusdTelemetry {
+            clk: 0x48,
+            clk_bytes: 0x28,
+            clk_graphics_khz: 0x54,
+            clk_memory_khz: 0x5c,
+            inst_power: 0x9c0,
+            inst_power_bytes: 0x18,
+            inst_power_gpu_mw: 0x9c8,
+            poll_mask: 0x1b,
+            power_limit: 0x8f8,
+            power_limit_bytes: 0x10,
+            power_limit_enforced_mw: 0x904,
+            pstate: 0x8e8,
+            pstate_bytes: 0x10,
+            pstate_current: 0x8f0,
+            temp_gpu: 0x908,
+            temp_gpu_bytes: 0x10,
+            temp_gpu_value: 0x910,
+        },
     },
     defaults: Defaults {
         imex_channel_count: 0x800,
         timeout_us_compute_mode: 0x0,
         timeout_us_graphics_mode: 0x0,
         timeout_us_vgpu: 0x0,
+    },
+    uvm_faults: UvmFaults {
+        prefetch_fatal: true,
     },
     open_items: 0,
 };

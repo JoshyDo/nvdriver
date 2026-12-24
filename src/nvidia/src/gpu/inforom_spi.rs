@@ -11,7 +11,7 @@ use crate::gpu::vbios_devinit::{
     parse_inforom_ecc, parse_inforom_header, parse_inforom_img, parse_inforom_obd,
     parse_inforom_oem, parse_inforom_pbl, parse_inforom_pbl_entries, parse_inforom_pwr,
     parse_inforom_rrl, InfoRomEcc, InfoRomImg, InfoRomObd, InfoRomOem, InfoRomPbl, InfoRomPwr,
-    InfoRomRrl, INFOROM_PBL_MAX_ENTRIES,
+    InfoRomRrl,
 };
 
 /// Base of the BAR0 PROM window (`NV_PROM_DATA`).
@@ -292,10 +292,9 @@ pub struct InfoRomScanScratch {
     pub info: LiveInfoRom,
     pub dir_buf: [u8; 256],
     pub obj_buf: [u8; 1536],
-    pub pbl_ecc_on_pages: [u32; INFOROM_PBL_MAX_ENTRIES],
-    pub pbl_ecc_off_pages: [u32; INFOROM_PBL_MAX_ENTRIES],
-    pub pbl_sources: [u8; INFOROM_PBL_MAX_ENTRIES],
-    pub pbl_entry_count: usize,
+    /// Decoded `PBL` retired-page entries (both ECC page arrays, sources, RBC words and
+    /// v3.00 timestamps) in stock `_nv057676rm` order.
+    pub pbl: crate::gpu::vbios_devinit::PblEntries,
 }
 
 impl InfoRomScanScratch {
@@ -304,10 +303,7 @@ impl InfoRomScanScratch {
             info: LiveInfoRom::empty(),
             dir_buf: [0u8; 256],
             obj_buf: [0u8; 1536],
-            pbl_ecc_on_pages: [0u32; INFOROM_PBL_MAX_ENTRIES],
-            pbl_ecc_off_pages: [0u32; INFOROM_PBL_MAX_ENTRIES],
-            pbl_sources: [0u8; INFOROM_PBL_MAX_ENTRIES],
-            pbl_entry_count: 0,
+            pbl: crate::gpu::vbios_devinit::PblEntries::new(),
         }
     }
 }
@@ -352,12 +348,7 @@ fn parse_prom_object_with_buf<R: RegisterIo>(
     tag: &[u8; 3],
     obj_buf: &mut [u8],
     info: &mut LiveInfoRom,
-    mut pbl_out: Option<(
-        &mut [u32; INFOROM_PBL_MAX_ENTRIES],
-        &mut [u32; INFOROM_PBL_MAX_ENTRIES],
-        &mut [u8; INFOROM_PBL_MAX_ENTRIES],
-        &mut usize,
-    )>,
+    mut pbl_out: Option<&mut crate::gpu::vbios_devinit::PblEntries>,
 ) {
     let mut hdr = [0u8; 8];
     if !read_prom_bytes(regs, obj_off, &mut hdr) || &hdr[0..3] != tag {
@@ -417,10 +408,8 @@ fn parse_prom_object_with_buf<R: RegisterIo>(
             if let Ok(v) = parse_inforom_pbl(slice) {
                 info.pbl = Some(v);
             }
-            if let Some((ecc_on, ecc_off, sources, count_out)) = pbl_out.take() {
-                if let Ok((_, n)) = parse_inforom_pbl_entries(slice, ecc_on, ecc_off, sources) {
-                    *count_out = n;
-                }
+            if let Some(out) = pbl_out.take() {
+                let _ = parse_inforom_pbl_entries(slice, out);
             }
         }
         b"RRL" => {
@@ -450,7 +439,7 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
     scratch: &mut InfoRomScanScratch,
 ) {
     scratch.info.clear();
-    scratch.pbl_entry_count = 0;
+    scratch.pbl.count = 0;
     let (base, dir_sz) = match find_prom_dir_base_with_buf(regs, &mut scratch.dir_buf) {
         Some(v) => v,
         None => return,
@@ -485,12 +474,7 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
             &tag,
             &mut scratch.obj_buf,
             &mut scratch.info,
-            Some((
-                &mut scratch.pbl_ecc_on_pages,
-                &mut scratch.pbl_ecc_off_pages,
-                &mut scratch.pbl_sources,
-                &mut scratch.pbl_entry_count,
-            )),
+            Some(&mut scratch.pbl),
         );
         count += 1;
         pos += 5;
@@ -705,12 +689,12 @@ mod tests {
         let mut scratch = InfoRomScanScratch::new();
         scan_inforom_from_prom_with_scratch(&mut io, &mut scratch);
         assert!(scratch.info.valid);
-        assert_eq!(scratch.pbl_entry_count, 2);
-        assert_eq!(scratch.pbl_ecc_on_pages[0], 0x0012_3456);
-        assert_eq!(scratch.pbl_ecc_on_pages[1], 0x0023_4567);
-        assert_eq!(scratch.pbl_ecc_off_pages[0], 0x0011_0001);
-        assert_eq!(scratch.pbl_ecc_off_pages[1], 0x0022_0002);
-        assert_eq!(scratch.pbl_sources[0], 1);
-        assert_eq!(scratch.pbl_sources[1], 2);
+        assert_eq!(scratch.pbl.count, 2);
+        assert_eq!(scratch.pbl.ecc_on[0], 0x0012_3456);
+        assert_eq!(scratch.pbl.ecc_on[1], 0x0023_4567);
+        assert_eq!(scratch.pbl.ecc_off[0], 0x0011_0001);
+        assert_eq!(scratch.pbl.ecc_off[1], 0x0022_0002);
+        assert_eq!(scratch.pbl.sources[0], 1);
+        assert_eq!(scratch.pbl.sources[1], 2);
     }
 }

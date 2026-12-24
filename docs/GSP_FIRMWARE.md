@@ -49,6 +49,23 @@ release-specific loading rules. Private lookup applies to the two versioned
 GSP-RM image names. A private 580.178.04 Booter therefore cannot shadow a
 580.196.07 companion request.
 
+### Selecting a release on the GA10x path
+
+On `ga10x_gsp=1`, the [firmware selector](../kernel-open/nvidia/ga10x_adapter.c)
+defaults to `ga10x_gsp_rm=580`. Installing newer firmware leaves that default
+unchanged. With `ga10x_gsp_rm=auto`, the next module load selects the newest
+compiled-in [profile](DRIVER_PROFILES.md#selecting-a-profile) with both
+`gsp_ga10x.bin` and `ucodes_ga10x.bin` installed. GMCAPI profiles (including
+R620) boot only on AD10x. Keep `580` on GA106. The `gsp_abi` parameter applies
+to the separate `gsp_bringup` path.
+
+The [RTX A2000 12GB (GA106GL) field report, #1344](https://github.com/nvdriver/nvdriver/issues/1344)
+observed a successful R580.178.04 boot, NVML telemetry and CUDA smoke test on
+commit `5ce53c3f`, even though R620 firmware was staged and `gsp_abi=620` was
+requested. The [boot path](../src/nvidia/kernel/ga10x_gsp.rs) explains that
+selection. A Cargo test aborted and guest validation was unavailable. The
+report does not establish full validation, R620 or graphics support.
+
 ## Install published archives
 
 The [nvdriver-firmware releases](https://github.com/nvdriver/nvdriver-firmware/releases)

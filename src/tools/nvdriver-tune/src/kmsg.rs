@@ -23,48 +23,104 @@ pub enum FaultKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaultEvent {
-    /// PCI BDF when present in the log line (always present on `NVRM: Xid (PCI:...)`).
+    /// PCI BDF when present in the log line (e.g. `NVRM: Xid (PCI:...)`).
     pub bdf: Option<String>,
+    /// Driver `nv_rs_pci_gpu_id` (`(domain << 16) | (bus << 8) | dev`) when logged as `GPU:0x...`.
+    pub gpu_id: Option<u32>,
+    /// `/dev/kmsg` monotonic timestamp in microseconds when parsed from a `/dev/kmsg` record
+    /// (`<prio>,<seq>,<ts_us>,<flags>;<msg>`), used to reject pre-reset unread records.
+    pub kmsg_ts_us: Option<u64>,
     pub kind: FaultKind,
+}
+
+fn classify_xid(after: &str) -> Option<FaultKind> {
+    let xid_str = after
+        .trim()
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap_or("");
+    let xid: u32 = xid_str.parse().ok()?;
+    match xid {
+        13 => Some(FaultKind::SmFault { xid }),
+        48 => {
+            // `rmapi_node.c` logs SM ECC Xid 48 with `ExDetail` or `PGRAPH`;
+            // framebuffer DBE Xid 48 logs without those tokens.
+            if after.contains("ExDetail") || after.contains("PGRAPH") {
+                Some(FaultKind::SmFault { xid })
+            } else {
+                Some(FaultKind::HbmEccXid { xid })
+            }
+        }
+        63 | 64 | 94 | 95 => Some(FaultKind::HbmEccXid { xid }),
+        _ => None,
+    }
+}
+
+fn extract_optional_pci_bdf(msg: &str) -> Option<String> {
+    if let Some(rest) = msg.split("PCI:").nth(1) {
+        let token = rest
+            .split(|c: char| !(c.is_ascii_hexdigit() || c == ':' || c == '.'))
+            .next()
+            .unwrap_or("");
+        if let Some(bdf) = normalize_bdf(token) {
+            return Some(bdf);
+        }
+    }
+    for token in msg.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ':'));
+        if trimmed.matches(':').count() == 2 && trimmed.contains('.') {
+            if let Some(bdf) = normalize_bdf(trimmed) {
+                return Some(bdf);
+            }
+        }
+    }
+    None
 }
 
 /// Parses a single `/dev/kmsg` record (or plain dmesg line) into a [`FaultEvent`] if relevant.
 pub fn parse_kmsg_line(raw: &str) -> Option<FaultEvent> {
     // `/dev/kmsg` format: `<prio>,<seq>,<ts_us>,<flags>;<message>\n`
-    let msg = match raw.split_once(';') {
-        Some((hdr, body)) if hdr.contains(',') => body.trim(),
-        _ => raw.trim(),
+    let (kmsg_ts_us, msg) = match raw.split_once(';') {
+        Some((hdr, body)) if hdr.contains(',') => {
+            let ts_us = hdr
+                .split(',')
+                .nth(2)
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            (ts_us, body.trim())
+        }
+        _ => (None, raw.trim()),
     };
 
     if let Some(rest) = msg.split("NVRM: Xid (PCI:").nth(1) {
         let (bdf_raw, after) = rest.split_once("):")?;
         let bdf = normalize_bdf(bdf_raw)?;
-        let xid_str = after
-            .trim()
-            .split(|c: char| !c.is_ascii_digit())
-            .next()
-            .unwrap_or("");
-        let xid: u32 = xid_str.parse().ok()?;
-        let kind = match xid {
-            13 => FaultKind::SmFault { xid },
-            48 => {
-                // `rmapi_node.c` logs SM ECC Xid 48 with `ExDetail` or `PGRAPH`.
-                if after.contains("ExDetail") || after.contains("PGRAPH") {
-                    FaultKind::SmFault { xid }
-                } else {
-                    FaultKind::HbmEccXid { xid }
-                }
-            }
-            63 | 64 | 94 | 95 => FaultKind::HbmEccXid { xid },
-            _ => return None,
-        };
+        let kind = classify_xid(after)?;
         return Some(FaultEvent {
             bdf: Some(bdf),
+            gpu_id: None,
+            kmsg_ts_us,
             kind,
         });
     }
 
-    if msg.contains("nvidia_rs: GV100 HBM2 adaptive backoff:") {
+    if let Some(rest) = msg.split("NVRM: Xid (GPU:").nth(1) {
+        let (id_raw, after) = rest.split_once("):")?;
+        let hex = id_raw
+            .trim()
+            .strip_prefix("0x")
+            .or_else(|| id_raw.trim().strip_prefix("0X"))
+            .unwrap_or(id_raw.trim());
+        let gpu_id = u32::from_str_radix(hex, 16).ok()?;
+        let kind = classify_xid(after)?;
+        return Some(FaultEvent {
+            bdf: None,
+            gpu_id: Some(gpu_id),
+            kmsg_ts_us,
+            kind,
+        });
+    }
+
+    if msg.contains("nvidia_rs:") && msg.contains("GV100 HBM2 adaptive backoff:") {
         // Format from `gpu_owner.c`: `... (NDIV 82 -> 78, locked in ...)`
         if let Some(ndiv_part) = msg.split("NDIV ").nth(1) {
             let mut nums = ndiv_part.split("->");
@@ -77,13 +133,16 @@ pub fn parse_kmsg_line(raw: &str) -> Option<FaultEvent> {
             let from_ndiv: u16 = from_s.parse().ok()?;
             let to_ndiv: u16 = to_s.parse().ok()?;
             return Some(FaultEvent {
-                bdf: None,
+                bdf: extract_optional_pci_bdf(msg),
+                gpu_id: None,
+                kmsg_ts_us,
                 kind: FaultKind::HbmAdaptiveBackoff { from_ndiv, to_ndiv },
             });
         }
     }
 
-    if msg.contains("nvidia_rs: GV100 HBM2 clock: v100_hbm_ndiv=")
+    if msg.contains("nvidia_rs:")
+        && msg.contains("GV100 HBM2 clock: v100_hbm_ndiv=")
         && msg.contains("did not lock or read back")
     {
         if let Some(after) = msg.split("v100_hbm_ndiv=").nth(1) {
@@ -93,7 +152,9 @@ pub fn parse_kmsg_line(raw: &str) -> Option<FaultEvent> {
                 .unwrap_or("");
             if let Ok(ndiv) = num.parse::<u16>() {
                 return Some(FaultEvent {
-                    bdf: None,
+                    bdf: extract_optional_pci_bdf(msg),
+                    gpu_id: None,
+                    kmsg_ts_us,
                     kind: FaultKind::HbmLockFailed { ndiv },
                 });
             }
@@ -155,6 +216,8 @@ mod tests {
             parse_kmsg_line(line48),
             Some(FaultEvent {
                 bdf: Some("0000:81:00.0".into()),
+                gpu_id: None,
+                kmsg_ts_us: Some(144_052_000),
                 kind: FaultKind::SmFault { xid: 48 },
             })
         );
@@ -164,6 +227,8 @@ mod tests {
             parse_kmsg_line(line13),
             Some(FaultEvent {
                 bdf: Some("0000:b3:00.0".into()),
+                gpu_id: None,
+                kmsg_ts_us: Some(144_052_001),
                 kind: FaultKind::SmFault { xid: 13 },
             })
         );
@@ -176,7 +241,20 @@ mod tests {
             parse_kmsg_line(line63),
             Some(FaultEvent {
                 bdf: Some("0000:01:00.0".into()),
+                gpu_id: None,
+                kmsg_ts_us: Some(5000),
                 kind: FaultKind::HbmEccXid { xid: 63 },
+            })
+        );
+
+        let line48_gpu = "3,99,5000,-;NVRM: Xid (GPU:0x00008100): 48, An uncorrectable double bit error (DBE) has been detected on GPU in the framebuffer (delta=1 total_dbe=1 total_sbe=0 hbm_ndiv=82)";
+        assert_eq!(
+            parse_kmsg_line(line48_gpu),
+            Some(FaultEvent {
+                bdf: None,
+                gpu_id: Some(0x0000_8100),
+                kmsg_ts_us: Some(5000),
+                kind: FaultKind::HbmEccXid { xid: 48 },
             })
         );
 
@@ -185,6 +263,22 @@ mod tests {
             parse_kmsg_line(backoff),
             Some(FaultEvent {
                 bdf: None,
+                gpu_id: None,
+                kmsg_ts_us: Some(5001),
+                kind: FaultKind::HbmAdaptiveBackoff {
+                    from_ndiv: 82,
+                    to_ndiv: 78,
+                },
+            })
+        );
+
+        let backoff_with_bdf = "4,100,5001,-;nvidia_rs: 0000:81:00.0 GV100 HBM2 adaptive backoff: 1107.0 MHz -> 1053.0 MHz (NDIV 82 -> 78, locked in 42 us, reason: ecc-sbe)";
+        assert_eq!(
+            parse_kmsg_line(backoff_with_bdf),
+            Some(FaultEvent {
+                bdf: Some("0000:81:00.0".into()),
+                gpu_id: None,
+                kmsg_ts_us: Some(5001),
                 kind: FaultKind::HbmAdaptiveBackoff {
                     from_ndiv: 82,
                     to_ndiv: 78,
@@ -197,6 +291,8 @@ mod tests {
             parse_kmsg_line(lock_fail),
             Some(FaultEvent {
                 bdf: None,
+                gpu_id: None,
+                kmsg_ts_us: Some(5002),
                 kind: FaultKind::HbmLockFailed { ndiv: 82 },
             })
         );

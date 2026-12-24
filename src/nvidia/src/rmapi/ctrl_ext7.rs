@@ -318,6 +318,7 @@ pub const CMD_SUBDEV_0309: u32 = 0x2080_0309;
 /// `_nv057620rm` (24 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_SUBDEV_030A: u32 = 0x2080_030a;
 /// `_nv058662rm` (16 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
+/// TIMER_SCHEDULE is refused: stock divergence SD-72.
 pub const CMD_SUBDEV_0401: u32 = 0x2080_0401;
 /// `_nv058661rm` (8 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_SUBDEV_0403: u32 = 0x2080_0403;
@@ -1477,7 +1478,6 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_SUBDEV_01E6 => subdev_01e6(params),
         CMD_SUBDEV_01E8 => subdev_01e8(params),
         CMD_SUBDEV_0303 => subdev_0303(params),
-        CMD_SUBDEV_0403 => zero_and_return(params, 8, status::OK),
         CMD_SUBDEV_0404 => subdev_0404(params),
         CMD_SUBDEV_0407 => subdev_0407(params),
         CMD_SUBDEV_0803 | CMD_SUBDEV_080E => subdev_0803_080e(params),

@@ -1,0 +1,7 @@
+nvdriver (0.4.0-1) unstable; urgency=medium
+
+  * Initial Debian/Ubuntu DKMS packaging synced with dkms.conf (0.4.0).
+  * Defaults to options-only modprobe policy (AUTOLOAD=0) so stock nvidia
+    remains loadable at boot unless explicitly opted out.
+
+ -- nvdriver maintainers <eric@quixi.ai>  Wed, 23 Dec 2026 12:00:00 +0000

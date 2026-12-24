@@ -42,6 +42,7 @@ fi
 
 depmod -a "${KVER}"
 udevadm control --reload-rules
+rm -f /usr/local/sbin/nvidia-rs-devnode-policy
 if [ "${INIT_SYSTEM}" = systemd ]; then
     systemctl daemon-reload
 fi

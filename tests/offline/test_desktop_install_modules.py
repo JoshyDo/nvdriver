@@ -13,8 +13,9 @@ ROOT = Path(__file__).resolve().parents[2]
 
 @unittest.skipUnless(sandbox_works(), "requires bubblewrap and a usable namespace")
 class DesktopInstallModules(unittest.TestCase):
-    def exercise(self, missing=None, initramfs=True):
-        """No /etc/os-release: the generic GRUB path, whose entries name the kernel's initramfs in /boot."""
+    def exercise(self, missing=None, initramfs=True, bridge_release="580.178.04"):
+        """No /etc/os-release: the generic GRUB path, whose entries name the kernel's initramfs in /boot. The bridge
+        carries `bridge_release` as its version; every other modinfo answer is a fixture."""
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             (work / "boot").mkdir()
@@ -34,7 +35,10 @@ class DesktopInstallModules(unittest.TestCase):
             (work / "fixture.der").touch()
             (work / "hooks.sh").write_text(
                 "uname() { echo test-kernel; }\ndepmod() { return 85; }\n"
-                "mokutil() { :; }\nmodinfo() { echo fixture; }\nupdate-grub() { :; }\n"
+                "mokutil() { :; }\nupdate-grub() { :; }\n"
+                "modinfo() { case \"$*\" in\n"
+                f"    *'-F version '*nvidia_rs_modeset_bridge.ko) echo '{bridge_release}' ;;\n"
+                "    *) echo fixture ;;\nesac; }\n"
             )
             for relative in DESKTOP_MODULES:
                 source = work / "kernel-open" / relative
@@ -47,7 +51,7 @@ class DesktopInstallModules(unittest.TestCase):
                 [shutil.which("bwrap"), "--unshare-all", "--uid", "0", "--gid", "0",
                  "--die-with-parent", "--cap-drop", "ALL", "--ro-bind", "/usr", "/usr",
                  "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
-                 "--symlink", "usr/lib64", "/lib64", "--dev", "/dev",
+                 "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc",
                  "--bind", tmp, "/work", "--bind", str(work / "modules"), "/usr/lib/modules",
                  "--bind", str(work / "boot"), "/boot",
                  # systemd (tools/desktop_release.sh, nv_rs_init_system); /run also holds the install lock
@@ -78,6 +82,15 @@ class DesktopInstallModules(unittest.TestCase):
         result, contents, signed = self.exercise(initramfs=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("no initramfs for test-kernel", result.stderr)
+        self.assertEqual(contents, {r: "previous " + r for r in DESKTOP_MODULES})
+        self.assertIsNone(signed)
+
+    def test_bridge_of_another_form_stops_before_anything_is_signed_or_replaced(self):
+        # A bridge built for a driver profile (615.71.09) shares the output path; the 580 Stage 1 entry would refuse
+        # it at boot, so the 580 install refuses it first, with the earlier modules and entries left as they were.
+        result, contents, signed = self.exercise(bridge_release="615.71.09")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("built for 615.71.09, not a 580 release", result.stderr)
         self.assertEqual(contents, {r: "previous " + r for r in DESKTOP_MODULES})
         self.assertIsNone(signed)
 

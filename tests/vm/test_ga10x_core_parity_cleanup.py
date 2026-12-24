@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host test: ga10x_core_parity checks release CUDA resources on every error path (fake libcuda)."""
+"""Offline checks for GA10x parity verdicts and cleanup with fake CUDA, NVML and guest files."""
 import ctypes, importlib.util, os
 
 spec = importlib.util.spec_from_file_location(
@@ -102,6 +102,7 @@ def nvml_cases():
     must(not m.memory_v2_consistent(0, 0, 0, 0), "zero total accepted")
     # the other reading (used contains reserved): 274 reserved inside 274 used, free 32494
     must(m.memory_v2_consistent(32768 * MiB, 274 * MiB, 274 * MiB, 32494 * MiB), "used-includes-reserved reading rejected")
+    must(not m.memory_v2_consistent(32768 * MiB, 274 * MiB, 274 * MiB, 32494 * MiB + 1), "used + free above total accepted")
     must(not m.memory_v2_consistent(32768 * MiB, 274 * MiB, 4096 * MiB, 32494 * MiB), "over-reported used (reading 2) accepted")
     must(not m.memory_v2_consistent(32768 * MiB, 40000 * MiB, 0, 32768 * MiB), "reserved above total accepted")
     # neither reading: free too small, or free not reduced by reserved (round-11 bug of the first either-sum form)
@@ -127,6 +128,36 @@ def nvml_cases():
         must(len(made) == 1 and not os.path.exists(made[0]), made)
     finally:
         m.os.path.isfile, m.subprocess.run, m.tempfile.mkdtemp = o_isfile, o_run, o_mk
+    # An unlaunchable umount must not hide a body error or remove a live mount.
+    import contextlib
+    import io
+    from unittest.mock import patch
+    for body_fails in (False, True):
+        pv = m.ProcView()
+        pv.mnt = "/fake/procview"
+        original = ValueError("body failed")
+        stderr = io.StringIO()
+        with patch.object(m.subprocess, "run", side_effect=FileNotFoundError("umount")), \
+             patch.object(m.os, "rmdir") as remove, contextlib.redirect_stderr(stderr):
+            if body_fails:
+                try:
+                    try:
+                        raise original
+                    finally:
+                        pv.__exit__(*__import__("sys").exc_info())
+                except ValueError as e:
+                    must(e is original, "body exception was replaced")
+                else:
+                    raise AssertionError("body exception was suppressed")
+                must("WARNING: umount /fake/procview failed" in stderr.getvalue(), stderr.getvalue())
+            else:
+                try:
+                    pv.__exit__(None, None, None)
+                except RuntimeError as e:
+                    must("umount /fake/procview failed" in str(e), str(e))
+                else:
+                    raise AssertionError("failed umount was ignored")
+            must(not remove.called, "rmdir attempted under a potentially live mount")
     # a requested lane that only skipped is not a pass
     import argparse
     ns = lambda pw: argparse.Namespace(allow_power_limit_test=pw)
@@ -230,17 +261,68 @@ def nvml_cases():
         must(not m.nvdriver_loaded(os.path.join(t, "sys_module")), "stub /sys/module taken for a driver list")
         os.makedirs(os.path.join(t, "stock/nvidia"))
         must(not m.nvdriver_loaded(os.path.join(t, "stock")), "stock arm detected as nvdriver")
-    orig = m.nvdriver_loaded
-    m.nvdriver_loaded = lambda root="/sys/module": False
-    try:
+
+
+def pci_binding_cases():
+    import tempfile
+    from pathlib import Path
+    from unittest.mock import patch
+
+    with patch.object(m, "nvdriver_loaded", return_value=False):
         try:
             m.check_hwmon_if_nvdriver(None, {})
         except m.Skip:
             pass
         else:
             raise AssertionError("stock driver did not skip the nvdriver hwmon check")
-    finally:
-        m.nvdriver_loaded = orig
+    # Both PCI drivers can be registered. Only the tested GPU's binding matters.
+    st = {"busid": "00000000:B3:00.0"}
+    with patch.object(m, "nvdriver_loaded", return_value=True), patch.object(m, "check_hwmon") as check, \
+         patch.object(m.os, "readlink", return_value="../../../bus/pci/drivers/nvidia") as link:
+        try:
+            m.check_hwmon_if_nvdriver(None, st)
+        except m.Skip:
+            pass
+        else:
+            raise AssertionError("stock GPU treated as nvidia_rs")
+        link.assert_called_once_with("/sys/bus/pci/devices/0000:b3:00.0/driver")
+        check.assert_not_called()
+        link.return_value = "../../../bus/pci/drivers/nvidia_rs"
+        m.check_hwmon_if_nvdriver(None, st)
+        check.assert_called_once_with(None, st)
+        link.return_value = "../../../bus/pci/drivers/vfio-pci"
+        try:
+            m.check_hwmon_if_nvdriver(None, st)
+        except RuntimeError as e:
+            must("vfio-pci" in str(e), e)
+        else:
+            raise AssertionError("unexpected PCI driver ignored")
+        link.side_effect = OSError("cannot read binding")
+        try:
+            m.check_hwmon_if_nvdriver(None, st)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("unreadable binding ignored")
+
+    # procfs must check the same function as hwmon even when function zero also exists.
+    with tempfile.TemporaryDirectory() as root, patch.object(m, "ProcView") as view:
+        view.return_value.__enter__.return_value.root = root
+        base = Path(root) / "driver/nvidia"
+        for function in (0, 1):
+            gpu = base / "gpus" / f"0000:b3:00.{function}"
+            gpu.mkdir(parents=True)
+            (gpu / "power").write_text(f"Runtime D3 status: function-{function}\n")
+        (base / "version").write_text("NVRM version: fake\n")
+        st = dict(busid="00000000:B3:00.1", domain=0, bus=0xb3, device=0)
+        must("status=function-1" in m.check_proc(None, st), "procfs checked the wrong GPU function")
+        (base / "gpus/0000:b3:00.1").rename(base / "gpus/0000:b4:00.1")
+        try:
+            m.check_proc(None, st)
+        except RuntimeError as e:
+            must("0000:b3:00.1" in str(e), e)
+        else:
+            raise AssertionError("absent PCI function passed")
 
 
 def vm_guard_cases():
@@ -297,6 +379,8 @@ def unsupported_rows_cases():
                 if required:
                     raise AssertionError(name)
                 return None
+            if name == "nvmlDeviceGetFanSpeed":
+                return getattr(self, "fan", 50)
             return 50
         def opt(self, name, *a):
             if name in self.off:
@@ -305,20 +389,24 @@ def unsupported_rows_cases():
             if name == "nvmlDeviceGetMemoryInfo_v2":
                 o.total, o.free = 100 << 20, 100 << 20
             elif name == "nvmlDeviceGetBAR1MemoryInfo":
-                o.total, o.free = 100 << 20, getattr(self, "bar1_free", 1 << 20)
+                o.total, o.free, o.used = 100 << 20, self.bar1_free, self.bar1_used
             return True
-        def call(self, name, *a): pass
+        bar1_free, bar1_used = 90 << 20, 10 << 20
+        free, used = 100 << 20, 0
+        def call(self, name, *a):
+            if name == "nvmlDeviceGetMemoryInfo":
+                o = a[1]._obj
+                o.total, o.free, o.used = 100 << 20, self.free, self.used
     # all answered: pcie/thermal rows pass; any NOT_SUPPORTED sub-query turns the row into a SKIP naming it
     must("gen=50" in m.check_nvml_pcie(Nv(), {}), "pcie")
     for fn, off, want in ((m.check_nvml_pcie, ("nvmlDeviceGetMaxPcieLinkWidth",), "max_width"),
                           (m.check_nvml_thermal, ("nvmlDeviceGetTemperatureThreshold",), "shutdown_threshold"),
                           (m.check_nvml_memory, ("nvmlDeviceGetBAR1MemoryInfo",), "bar1"),
                           (m.check_nvml_memory, ("nvmlDeviceGetMemoryInfo_v2",), "memory_v2"),
+                          (m.check_nvml_clocks_pstate_util, ("nvmlDeviceGetMaxClockInfo",), "max_graphics_clock"),
                           (m.check_nvml_clocks_pstate_util, ("nvmlDeviceGetPerformanceState",), "pstate")):
         nv = Nv(off)
         try:
-            if fn is m.check_nvml_memory:
-                nv.call = lambda name, h, p: (setattr(p._obj, "total", 100 << 20), setattr(p._obj, "free", 50 << 20)) if name == "nvmlDeviceGetMemoryInfo" else None
             fn(nv, {})
         except m.Skip as e:
             must(want in str(e) and "NOT_SUPPORTED" in str(e), (fn.__name__, e))
@@ -326,15 +414,21 @@ def unsupported_rows_cases():
             raise AssertionError(f"{fn.__name__}: {type(e).__name__}: {e}") from None
         else:
             raise AssertionError(f"{fn.__name__} passed with {off} NOT_SUPPORTED")
-    # BAR1 free above total FAILs
-    nv = Nv(); nv.bar1_free = 200 << 20
-    nv.call = lambda name, h, p: (setattr(p._obj, "total", 100 << 20), setattr(p._obj, "free", 50 << 20)) if name == "nvmlDeviceGetMemoryInfo" else None
-    try:
-        m.check_nvml_memory(nv, {})
-    except RuntimeError as e:
-        must("BAR1" in str(e), e)
-    else:
-        raise AssertionError("BAR1 free above total accepted")
+    # Empty FB usage is legitimate, missing bytes are not. BAR1 fields can each fit but overlap.
+    must("bar1_total=100MiB" in m.check_nvml_memory(Nv(), {}), "valid memory rejected")
+    for field, value, reason in (("free", 0, "inconsistent memory"), ("used", 1, "inconsistent memory"),
+                                 ("bar1_free", 200 << 20, "BAR1"), ("bar1_used", 11 << 20, "BAR1")):
+        nv = Nv()
+        setattr(nv, field, value)
+        try:
+            m.check_nvml_memory(nv, {})
+        except RuntimeError as e:
+            must(reason in str(e), e)
+        else:
+            raise AssertionError(f"inconsistent {field}={value} accepted")
+    nv = Nv()
+    nv.fan = 110
+    must("fan=110%" in m.check_nvml_clocks_pstate_util(nv, {}), "fan above noise target rejected")
     # a valid-looking but wrong value in a neighbouring query still FAILs
     class Bad(Nv):
         def uint(self, name, *pre, required=True):
@@ -358,6 +452,21 @@ def unsupported_rows_cases():
         must("P0..P15" in str(e), e)
     else:
         raise AssertionError("NVML_PSTATE_UNKNOWN accepted")
+    class Idle(Nv):
+        maximum = 50
+        def uint(self, name, *pre, required=True):
+            if name == "nvmlDeviceGetMaxClockInfo":
+                return self.maximum
+            return 0
+    idle = Idle()
+    must("graphics=0/50MHz" in m.check_nvml_clocks_pstate_util(idle, {}))
+    idle.maximum = 0
+    try:
+        m.check_nvml_clocks_pstate_util(idle, {})
+    except RuntimeError as e:
+        must("graphics max clock" in str(e), e)
+    else:
+        raise AssertionError("zero maximum clock passed")
     # clocks: the video clock NOT_SUPPORTED skips (names it); a missing graphics clock FAILs
     for off, want in (("video", m.Skip), ("graphics", RuntimeError)):
         class Ck(Nv):
@@ -379,21 +488,33 @@ def unsupported_rows_cases():
             raise AssertionError(f"{off} clock unsupported passed")
     # identity: vbios/gsp version NOT_SUPPORTED is a Skip, and the identity is still recorded for later rows
     class Id(Nv):
+        busid = b"0000:01:00.0"
         def string(self, name, size=96, required=True):
             return None if name == "nvmlDeviceGetVbiosVersion" else ("GPU-x" if "UUID" in name else "name")
         def call(self, name, *a):
             if name == "nvmlDeviceGetPciInfo_v3":
-                a[1]._obj.busId, a[1]._obj.pciDeviceId = b"0000:01:00.0", 0x10DE
+                a[1]._obj.busId, a[1]._obj.bus, a[1]._obj.pciDeviceId = self.busid, 1, 0x10DE
             elif name == "nvmlSystemGetDriverVersion":
                 a[0].value = b"580"
         def opt(self, name, *a): return False
-    st = {}
-    try:
-        m.check_nvml_identity(Id(), st)
-    except m.Skip as e:
-        must("vbios_version" in str(e) and st.get("busid") == "0000:01:00.0", (e, st))
-    else:
-        raise AssertionError("identity passed with vbios/gsp NOT_SUPPORTED")
+    for busid in (b"0000:01:00.0", b"00000000:01:00.1"):
+        nv, st = Id(), {}
+        nv.busid = busid
+        try:
+            m.check_nvml_identity(nv, st)
+        except m.Skip as e:
+            must("vbios_version" in str(e) and st.get("busid") == busid.decode(), (e, st))
+        else:
+            raise AssertionError("identity passed with vbios/gsp NOT_SUPPORTED")
+    for busid in (b"00000000:02:00.0", b"0000:01:00.8"):
+        nv = Id()
+        nv.busid = busid
+        try:
+            m.check_nvml_identity(nv, {})
+        except RuntimeError as e:
+            must("bad PCI info" in str(e), e)
+        else:
+            raise AssertionError(f"inconsistent PCI address {busid} accepted")
     # power: unsupported usage/constraints is a Skip, not a FAIL
     for off in ("nvmlDeviceGetPowerUsage", "nvmlDeviceGetPowerManagementLimitConstraints"):
         try:
@@ -402,6 +523,17 @@ def unsupported_rows_cases():
             must("NOT_SUPPORTED" in str(e), e)
         else:
             raise AssertionError("power row passed without usage/constraints")
+    # Unsupported usage must not hide a real failure of the independent constraints query.
+    class BadConstraints(Nv):
+        def opt(self, name, *a):
+            must(name == "nvmlDeviceGetPowerManagementLimitConstraints", name)
+            raise m.NvmlError(name, 999, "unexpected")
+    try:
+        m.check_nvml_power(BadConstraints(("nvmlDeviceGetPowerUsage",)), {})
+    except m.NvmlError as e:
+        must(e.rc == 999, e)
+    else:
+        raise AssertionError("constraints error ignored")
     # power set sits inside the try/finally: a setter that raises still restores; NOT_SUPPORTED does not try to restore
     class PNv(Nv):
         def __init__(self, set_rc, raises=False):
@@ -424,6 +556,9 @@ def unsupported_rows_cases():
             super().__init__(0); self.mode = mode
         def raw(self, name, h, v):
             self.sets.append(v.value)
+            if self.mode == "below_min" and len(self.sets) == 1:
+                self.cur = v.value - 1
+                return 0
             if self.mode == "noop":
                 return 0
             if self.mode == "refuse_restore" and len(self.sets) == 2:
@@ -457,6 +592,14 @@ def unsupported_rows_cases():
                 must(text in str(e), (mode, e))
             else:
                 raise AssertionError(f"power {mode} passed")
+        # Readback within 1 W of the target but below the minimum must fail and restore.
+        nv = RNv("below_min"); nv.cur = 102000
+        try:
+            m.check_nvml_power(nv, {})
+        except RuntimeError as e:
+            must("99999" in str(e) and nv.sets == [100000, 102000] and nv.cur == 102000, (e, nv.sets))
+        else:
+            raise AssertionError("out-of-bounds power readback accepted")
         # limit 100500 with minimum 100000: the downward step is too small, the upward one is used
         nv = RNv("ok"); nv.cur = 100500
         m.check_nvml_power(nv, {})
@@ -549,8 +692,14 @@ def hwmon_value_cases():
                     open(os.path.join(t, k), "w").write(f"{v}\n")
                 return m.check_hwmon(None, {})
             must("pstate=P8" in run(), "valid node rejected")
-            for over, text in (({"pstate": "P32"}, "pstate"), ({"pstate": ""}, "pstate"), ({"gpc_clock_mhz": -1}, "negative"),
-                               ({"in0_input": -5}, "negative"), ({"gpu_util_pct": 101}, "out of range")):
+            # Idle GPUs legitimately report 0% utilization while clocks, voltage and power stay positive.
+            must("gpu_util_pct=0 mem_util_pct=0" in run(gpu_util_pct=0, mem_util_pct=0), "idle zero util rejected")
+            for over, text in (({"pstate": "P32"}, "pstate"), ({"pstate": ""}, "pstate"),
+                               ({"gpc_clock_mhz": -1}, "not positive"), ({"gpc_clock_mhz": 0}, "not positive"),
+                               ({"mem_clock_mhz": 0}, "not positive"), ({"power1_average": 0}, "not positive"),
+                               ({"power1_average": 2_000_000_001}, "implausible"),
+                               ({"in0_input": -5}, "not positive"), ({"in0_input": 0}, "not positive"),
+                               ({"gpu_util_pct": 101}, "out of range")):
                 try:
                     run(**over)
                 except RuntimeError as e:
@@ -579,11 +728,12 @@ def hwmon_value_cases():
                 m.os.path.isdir = orig_isdir
         finally:
             m.find_hwmon = orig_find
-    # NVML telemetry range checks
+    # NVML telemetry range checks (overflow sentinel and unfilled-zero power usage)
     class T:
         h = 0
+        power_usage = 4294967295
         def uint(self, name, *pre, required=True):
-            return {"nvmlDeviceGetFanSpeed": 4294967295, "nvmlDeviceGetPowerUsage": 4294967295}.get(name, 1)
+            return {"nvmlDeviceGetFanSpeed": 4294967295, "nvmlDeviceGetPowerUsage": self.power_usage}.get(name, 1)
         def opt(self, name, *a):
             if name == "nvmlDeviceGetPerformanceState":
                 a[1]._obj.value = 0
@@ -598,6 +748,14 @@ def hwmon_value_cases():
             must("out of range" in str(e) or "implausible" in str(e), (fn.__name__, e))
         else:
             raise AssertionError(f"{fn.__name__} accepted an impossible value")
+    zero_pwr = T()
+    zero_pwr.power_usage = 0
+    try:
+        m.check_nvml_power(zero_pwr, {})
+    except RuntimeError as e:
+        must("implausible" in str(e), e)
+    else:
+        raise AssertionError("check_nvml_power accepted 0 mW power usage")
 
 
 def verdict_cases():
@@ -728,6 +886,7 @@ def main():
     binding_cases()
     hwmon_cases()
     nvml_cases()
+    pci_binding_cases()
     vm_guard_cases()
     unsupported_rows_cases()
     child_result_cases()

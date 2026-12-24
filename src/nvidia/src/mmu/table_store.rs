@@ -963,6 +963,7 @@ mod tests {
 
         tree.nodes[leaf].as_mut().unwrap().handle = original;
         tree.drain().unwrap();
+        other.drain().unwrap();
     }
 
     #[test]
@@ -1001,6 +1002,36 @@ mod tests {
         other_pins.pins[foreign_idx] = Some(foreign);
         failure.pins.pins[last] = Some(original);
         assert!(other.thaw(other_pins).is_ok());
+        assert!(table.thaw(failure.pins).is_ok());
+        assert_eq!(table.state(), State::Editable);
+        table.drain().unwrap();
+        other.drain().unwrap();
+    }
+
+    #[test]
+    fn freeze_partial_pin_failure_retains_the_taken_pins_for_thaw() {
+        let (mut table, _) = new::<5>();
+        table.initialize().unwrap();
+        table.map_4k(0, pte()).unwrap();
+        let leaf = table.nodes.iter().rposition(|n| n.is_some()).unwrap();
+        let original = table.nodes[leaf].as_ref().unwrap().handle;
+
+        let (mut other, _) = new::<5>();
+        other.initialize().unwrap();
+        let foreign = other.nodes.iter().find_map(|n| n.as_ref()).unwrap().handle;
+        table.nodes[leaf].as_mut().unwrap().handle = foreign;
+
+        // Pin the leaf foreign so freeze fails after the upper pins were taken.
+        let failure = match table.freeze() {
+            Ok(_) => panic!("freeze must fail"),
+            Err(failure) => failure,
+        };
+        assert!(matches!(failure.error, Error::Dma(_)));
+        assert_eq!(table.state(), State::Frozen);
+
+        // Restore the leaf handle and thaw the partial set: the taken pins are
+        // released and the table is editable again.
+        table.nodes[leaf].as_mut().unwrap().handle = original;
         assert!(table.thaw(failure.pins).is_ok());
         assert_eq!(table.state(), State::Editable);
         table.drain().unwrap();

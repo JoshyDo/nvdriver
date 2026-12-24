@@ -89,9 +89,11 @@ kernel-side pool was ~11 MiB (llama.cpp-class workload).
 applies to Maxwell and Pascal boards and reserves, for boards
 >= 512 MiB:
 
-- `min(total / 8, 512 MiB)` at the top, **including** a 48 MiB top
-  guard inside that window, hosting the downward internal allocator
-  (page tables, dummy page, runlists);
+- `min(total / 8, 512 MiB)` at the top (the observed stock `0x04bf_0000`
+  reserve on a 6 GiB GP106 P106-090), hosting the downward internal
+  allocator (page tables, dummy page, runlists, GR group contexts) below a
+  top guard that is capped at 48 MiB and shrinks inside the reserve when
+  needed so the internal window stays at least 48 MiB wide;
 - the RM user video heap ends at `video_last` (below the reserved
   region); NVML reports the reserved window size correspondingly.
 
@@ -109,12 +111,21 @@ the same purpose.
 Small `vram_limit_mb` / `vram_limit_mb_map` clamps scale the reserved
 region proportionally inside the clamped limit; they never enlarge it.
 
-Volta (GV100) uses a separate window, `gv100_vram_window`: a fixed
-512 MiB reservation (with a 48 MiB top guard inside it) regardless of
-board size, so the Maxwell/Pascal formula above must not be applied
-to GV100 boards. Below a 1 GiB effective `vram_limit_mb` clamp the
-GV100 window scales proportionally (a 512 MiB effective limit
-reserves 160 MiB) instead of the fixed 512 MiB.
+Volta (GV100) uses a separate window, `gv100_vram_window` / `gv100_vram_window_with_reserve`:
+a configurable top-of-VRAM reservation controlled by the read-only module parameter
+`v100_internal_vram_mb` (default `0` = automatic stock-aligned FB-scaled reserve
+`212 MiB + FB / 512`, i.e. `276` MiB on 32 GiB matching stock 580.178.04's `273.875` MiB within
+`2.125` MiB and `244` MiB on 16 GiB — see `docs/STOCK_DIVERGENCES.md` `SD-31`; explicit non-zero values are clamped to `192..1024` MiB and
+rounded up to an even MiB for 2 MiB BAR1 huge-page alignment, with a 48 MiB top guard inside it),
+so the Maxwell/Pascal formula above must not be applied to GV100 boards. Setting
+`v100_internal_vram_mb=512` restores the historical 512 MiB layout, while
+`v100_internal_vram_mb=192` trims `memory.reserved` to the 192 MiB floor; bring-up notes
+`0x4957_0001` / `0x4957_0002` report the internal allocator window size excluding the 48 MiB top
+guard (`effective_reserve - 48 MiB`, e.g. `233472 KiB` = `228 MiB` at `276`, `200704 KiB` =
+`196 MiB` at `244`, `147456 KiB` = `144 MiB` at `192`) and bump-cursor KiB consumed at
+activate/deactivate. Below a 1 GiB effective `vram_limit_mb` clamp the GV100 window ignores
+`v100_internal_vram_mb` and scales proportionally (a 512 MiB effective limit reserves 160 MiB)
+instead of the fixed reserve.
 
 ## Practical implications
 

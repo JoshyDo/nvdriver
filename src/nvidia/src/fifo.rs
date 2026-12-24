@@ -4,6 +4,7 @@ pub mod context;
 pub mod deadline;
 pub mod ids;
 pub mod init;
+pub mod kepler_ramfc;
 pub mod load;
 pub mod lpwr;
 pub mod preempt;

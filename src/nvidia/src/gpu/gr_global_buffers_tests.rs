@@ -51,6 +51,24 @@ fn gm10x_sizes_from_the_original_chip_hal() {
 }
 
 #[test]
+fn gp106_sizes_reproduce_the_allocation_constants() {
+    let family = GP106_FAMILY;
+    assert_eq!(bundle_cb(&family), Some(size(0x3000, 0x100)));
+    assert_eq!(pagepool(&family, false), Some(size(0x2_0000, 0x100)));
+    let before_init = tpcs_before_init(&family.chip).unwrap();
+    assert_eq!(before_init, 10);
+    let attribute = attribute_cb(&family, before_init, 2).unwrap();
+    assert_eq!(attribute, size(0x20_7c00, 0x1000));
+    assert_eq!(0x8000_0000 | (attribute.bytes >> 7), 0x8000_40f8);
+    assert_eq!(
+        bundle_cb(&family).unwrap().bytes
+            + pagepool(&family, false).unwrap().bytes
+            + attribute.bytes,
+        0x22_ac00
+    );
+}
+
+#[test]
 fn gv100_sizes_reproduce_the_allocation_constants() {
     let family = GV100_FAMILY;
     // Transcript: 0x408008 = 0x80000030, GRinfo+40 << 8 = 0x20000, 0x419e04 = 0x80013058

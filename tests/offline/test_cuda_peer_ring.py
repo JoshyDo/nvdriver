@@ -46,6 +46,26 @@ class PeerRingTests(unittest.TestCase):
                     else:
                         self.assertNotIn("unsupported_peer_access", report)
 
+    def test_advertised_access_separates_context_selection_from_enable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            probe = build_probe(directory, "cuda_multigpu_parity")
+            for env in ({"FAIL_PEER_CONTEXT": "1"}, {"FAIL_PEER_CONTEXT": "2"}, {"PEER_UNSUPPORTED": "1"}):
+                with self.subTest(env=env):
+                    result = subprocess.run([str(probe)], capture_output=True, text=True, env=env, timeout=10)
+                    self.assertNotIn("enable after failed context selection", result.stderr)
+                    self.assertEqual(result.returncode, 1)
+                    report = json.loads(result.stdout)
+                    self.assertFalse(report["passed"])
+                    self.assertFalse(report["p2p"]["all_peer_enabled"])
+                    self.assertTrue(report["p2p"]["all_ring_memcpy_ok"])
+                    for link in report["p2p"]["ring_links"]:
+                        for direction, src in (("fwd", link["src"]), ("bwd", link["dst"])):
+                            failed = env.get("FAIL_PEER_CONTEXT") == str(src + 1)
+                            self.assertEqual(link[f"can_{direction}"], 1)
+                            self.assertEqual(link[f"rc_en_ctx_{direction}"], 201 if failed else 0)
+                            expected = 217 if "PEER_UNSUPPORTED" in env else (-1 if failed else 0)
+                            self.assertEqual(link[f"rc_en_{direction}"], expected)
+
     def test_multigpu_ring_reports_the_failing_call_in_each_direction(self):
         errors = {"ctx": 201, "alloc": 2, "memcpy": 217, "sync": 719, "dtoh": 1, "free": 1}
         with tempfile.TemporaryDirectory() as directory:

@@ -58,6 +58,79 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                         mock.patch.object(live, "_gsp_firmware_installed", return_value=True):
                     self.assertEqual(live.expected_default_versions(), (expected,))
 
+    def test_live_control_firmware_lookup_uses_the_loaders_view(self):
+        """GSP-RM images are looked up where request_firmware() reads them: inside init's root, absolute symlinks
+        included, and a relative firmware_class.path from init's working directory on 7.3 and later (from its root
+        before)."""
+        live = _load("live_control_test", "tools/live_control_test.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "root")
+            image = "nvidia/580.196.07/gsp_ga10x.bin"
+            (root / "cwd/fw" / image).parent.mkdir(parents=True)
+            (root / "cwd/fw" / image).write_bytes(b"x")
+            (root / "usr/lib/firmware").mkdir(parents=True)
+            # init's /lib is an absolute symlink: it must resolve inside init's root, not this process's
+            os.symlink("/usr/lib", root / "lib")
+
+            def installed(release, custom, init_root=root, cwd="/cwd"):
+                with mock.patch.object(live, "_INIT_ROOT", str(init_root)), \
+                        mock.patch.object(live, "_init_cwd_in_root", return_value=cwd), \
+                        mock.patch.object(live.os, "uname", return_value=mock.Mock(release=release)), \
+                        mock.patch.object(live, "_firmware_suffixes", return_value=([""], [])), \
+                        mock.patch.object(live, "_in_initial_pid_namespace", return_value=True), \
+                        mock.patch.object(live, "_firmware_class_path", return_value=custom):
+                    return live._gsp_firmware_installed("580.196.07")
+
+            self.assertIs(installed("7.3.1", "fw"), True)
+            self.assertIs(installed("7.2.0", "fw"), False)
+            self.assertIs(installed("7.3.1", ""), False)
+            # init's working directory cannot be placed inside its root: unknown, not absent
+            self.assertIsNone(installed("7.3.1", "fw", cwd=None))
+            (root / "usr/lib/firmware" / image).parent.mkdir(parents=True)
+            (root / "usr/lib/firmware" / image).write_bytes(b"x")
+            self.assertIs(installed("7.2.0", ""), True)
+            # an image in a standard directory decides even when the relative custom directory cannot be placed
+            self.assertIs(installed("7.3.1", "fw", cwd=None), True)
+            # init's root cannot be opened: the caller's own view does not decide
+            self.assertIsNone(installed("7.3.1", "", init_root=Path(tmp, "missing")))
+            # firmware_class.path whose source cannot be told: only the custom directory is unknown
+            self.assertIs(installed("7.3.1", None), True)
+            # in a nested PID namespace /proc/1 is not the loader's init: unknown
+            with mock.patch.object(live, "_in_initial_pid_namespace", return_value=False):
+                self.assertIsNone(live._gsp_firmware_installed("580.196.07"))
+            # the check itself: /proc/1 and this process are the loader's view only in the initial PID namespace, as
+            # its nsfs inode (PROC_PID_INIT_INO) says, whatever NSpid the procfs instance reports; a procfs mounted in
+            # a nested namespace shows that namespace's init, whose /proc/1/ns/pid is another inode
+            real_stat = os.stat
+
+            def ns_stat(inos):
+                def fake(path, *args, **kwargs):
+                    for pid, ino in inos.items():
+                        if path == f"/proc/{pid}/ns/pid":
+                            return mock.Mock(st_ino=ino)
+                    return real_stat(path, *args, **kwargs)
+                return fake
+
+            initial, nested = live._PROC_PID_INIT_INO, 0xF0000123
+            for inos, expected in (
+                ({"1": initial, "self": initial}, True),
+                ({"1": nested, "self": nested}, False),  # namespace-local procfs, this process inside it
+                ({"1": nested, "self": initial}, False),  # namespace-local procfs seen from the initial namespace
+                ({"1": initial, "self": nested}, False),
+            ):
+                with mock.patch.object(live.os, "stat", side_effect=ns_stat(inos)):
+                    self.assertIs(live._in_initial_pid_namespace(), expected, inos)
+            # a regular file at the parameter's path in init's root is not sysfs: the adapter takes the path as unset
+            param = root / "sys/module/firmware_class/parameters/path"
+            param.parent.mkdir(parents=True)
+            param.write_text("fw\n")
+            fd = os.open(root, os.O_PATH | os.O_DIRECTORY)
+            try:
+                with mock.patch.object(live, "_INIT_ROOT", str(root)):
+                    self.assertEqual(live._firmware_class_path(fd), "")
+            finally:
+                os.close(fd)
+
     def test_live_control_expected_version_follows_installed_gsp_firmware(self):
         live = _load("live_control_test", "tools/live_control_test.py")
         # (580.178.04 installed, 580.196.07 installed) -> versions driver_version=auto may answer

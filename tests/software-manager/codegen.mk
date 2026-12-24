@@ -9,7 +9,7 @@ endif
 TASK_OUT := $(ROOT)/target/software-manager/codegen
 TASK_FLAGS := $(filter-out --crate-type=lib --emit=obj,$(RUST_KERNEL_FLAGS)) -C embed-bitcode=yes
 .PHONY: all
-all:
+all: $(NV_RS_ARM_SYSROOT_READY)
 	mkdir -p $(TASK_OUT)
 	rm -f $(TASK_OUT)/libnv_rs_abi.rlib $(TASK_OUT)/libnv_rs_core.rlib $(TASK_OUT)/audit.a $(TASK_OUT)/audit.o
 	cd $(ROOT) && "$(RUSTC)" $(TASK_FLAGS) --crate-name nv_rs_abi --crate-type=rlib src/common/abi/src/lib.rs -o $(TASK_OUT)/libnv_rs_abi.rlib

@@ -276,6 +276,14 @@ pub const CMD_CLS_A083_0105: u32 = 0xa083_0105;
 pub const CMD_CLS_A083_0106: u32 = 0xa083_0106;
 /// `_nv047022rm` (32 B): GV100 REA-verified [T5_GV100_REA].
 pub const CMD_CLS_A0BC_0101: u32 = 0xa0bc_0101;
+
+/// NVENC UPDATE_INFO's timestampBuffer (+24) of 16 B entries: its entry count (+16) when the pointer is
+/// null exactly when the count is 0 and the entries fit 580's 1 MiB embedded-copy cap.
+pub fn nvenc_update_info_entries(params: &[u8]) -> Option<u32> {
+    let count = le::u32(params, 16);
+    ((count == 0) == (le::u64(params, 24) == 0) && count <= 0x1_0000).then_some(count)
+}
+
 /// `_nv047021rm` (984 B): GV100 REA-verified [T5_GV100_REA].
 pub const CMD_CLS_A0BC_0102: u32 = 0xa0bc_0102;
 /// `_nv047027rm` (992 B): GV100 REA-verified [T5_GV100_REA].

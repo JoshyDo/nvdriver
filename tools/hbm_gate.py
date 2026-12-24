@@ -806,6 +806,32 @@ def write_sysfs_ndiv(param_path: Path, ndiv: int) -> None:
     param_path.write_text(f"{ndiv}\n")
 
 
+def _verify_torch_buffer_chunks(
+    torch,
+    device,
+    dev_buf,
+    pattern: str,
+    total_bytes: int,
+    sweep_idx: int,
+) -> int:
+    def _write_chunk(byte_off: int, data: bytes) -> None:
+        host_t = torch.frombuffer(bytearray(data), dtype=torch.uint8)
+        dev_buf[byte_off : byte_off + len(data)].copy_(host_t, non_blocking=False)
+
+    def _read_chunk(byte_off: int, byte_len: int) -> bytes:
+        return dev_buf[byte_off : byte_off + byte_len].to("cpu").numpy().tobytes()
+
+    return verify_full_buffer_chunks(
+        pattern,
+        total_bytes,
+        sweep_idx,
+        _write_chunk,
+        _read_chunk,
+        chunk_bytes=DEFAULT_VERIFY_CHUNK_BYTES,
+        sync_fn=lambda: torch.cuda.synchronize(device),
+    )
+
+
 def run_cuda_vram_and_gemm_sweep(
     gpu_index: int,
     chunk_mb: int,
@@ -850,21 +876,13 @@ def run_cuda_vram_and_gemm_sweep(
         for pat in PATTERN_NAMES:
             dev_buf = torch.empty(total_bytes, dtype=torch.uint8, device=device)
             try:
-                def _write_chunk(byte_off: int, data: bytes) -> None:
-                    host_t = torch.frombuffer(bytearray(data), dtype=torch.uint8)
-                    dev_buf[byte_off : byte_off + len(data)].copy_(host_t, non_blocking=False)
-
-                def _read_chunk(byte_off: int, byte_len: int) -> bytes:
-                    return dev_buf[byte_off : byte_off + byte_len].to("cpu").numpy().tobytes()
-
-                mm = verify_full_buffer_chunks(
+                mm = _verify_torch_buffer_chunks(
+                    torch,
+                    device,
+                    dev_buf,
                     pat,
                     total_bytes,
                     sweep_idx,
-                    _write_chunk,
-                    _read_chunk,
-                    chunk_bytes=DEFAULT_VERIFY_CHUNK_BYTES,
-                    sync_fn=lambda: torch.cuda.synchronize(device),
                 )
             finally:
                 del dev_buf

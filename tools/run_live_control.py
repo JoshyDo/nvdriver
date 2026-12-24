@@ -69,6 +69,12 @@ def main():
                 env={**os.environ, 'NV_RS_NODE': '/dev/nvidia-rsctl'},
             )
             runs.append({'command': command, 'exit_code': r.returncode, 'stdout': r.stdout, 'stderr': r.stderr})
+            if command[-1].endswith('live_control_test.py') and r.returncode == 0:
+                indeterminate = json.loads(r.stdout).get('indeterminate', [])
+                if indeterminate:
+                    # a pass that did not certify everything: reported apart from a verified pass
+                    report['indeterminate'] = indeterminate
+                    print(f'warning: live control passed with indeterminate checks: {indeterminate}', file=sys.stderr)
             if command[-1].endswith('probe_original_software_controls_replay.py') and r.returncode == 0:
                 payload = json.loads(r.stdout)
                 out_path = R / 'reports/software-controls-rust-live.json'

@@ -10,10 +10,20 @@ mod stock {
     include!("uvm_push_vectors.rs");
 }
 
-/// A push over a buffer of the stock push size filled with the oracle's fill word, with `flags` set.
+/// [`run_on`] an Ada channel, the one most of the oracle's vectors are for.
 fn run(flags: u8, f: impl FnOnce(&mut Push<&mut [u32]>) -> Result<()>) -> (Vec<u32>, u8) {
+    run_on(stock::CE_CLASS, flags, f)
+}
+
+/// A push of a GPU with CE class `class` over a buffer of the stock push size filled with the oracle's fill word, with
+/// `flags` set.
+fn run_on(
+    class: u32,
+    flags: u8,
+    f: impl FnOnce(&mut Push<&mut [u32]>) -> Result<()>,
+) -> (Vec<u32>, u8) {
     let mut buf = vec![stock::FILL; stock::MAX_PUSH_DWORDS];
-    let mut push = Push::new(buf.as_mut_slice(), MAX_PUSH_DWORDS);
+    let mut push = Push::new(buf.as_mut_slice(), MAX_PUSH_DWORDS, class);
     push.set_flag(flags);
     f(&mut push).unwrap();
     let (n, after) = (push.dwords() as usize, push.flags());
@@ -53,8 +63,24 @@ fn membar(m: u8) -> Membar {
 fn constants_match_the_stock_build() {
     assert_eq!(stock::MAX_PUSH_DWORDS, MAX_PUSH_DWORDS as usize);
     assert_eq!(stock::CE_CLASS, 0xc7b5);
+    assert_eq!(stock::TURING_CE_CLASS, ce::TURING_DMA_COPY_A);
     assert_eq!(stock::SEMAPHORE_MAX_JUMP, SEMAPHORE_MAX_JUMP);
     assert_eq!(stock::GPFIFO_NOOP, GPFIFO_NOOP);
+}
+
+/// The rows of `ce_table` (uvm_hal.c), from MAXWELL_DMA_COPY_A to BLACKWELL_DMA_COPY_B; a GPU without a class gets no bit.
+#[test]
+fn plc_mode_is_disabled_from_ampere_b_on() {
+    for class in [0, 0xb0b5, 0xc0b5, 0xc1b5, 0xc3b5, 0xc5b5, 0xc6b5] {
+        assert_eq!(ce::plc_mode(class), 0, "{class:#x}");
+    }
+    for class in [0xc7b5, 0xc8b5, 0xc9b5, 0xcab5] {
+        assert_eq!(
+            ce::plc_mode(class),
+            ce::LAUNCH_DMA_DISABLE_PLC,
+            "{class:#x}"
+        );
+    }
 }
 
 /// SET_OBJECT of the CE class on subchannel 0, and GP100_UVM_SW's on the SW subchannel 5.
@@ -64,20 +90,30 @@ fn init_methods_match_stock() {
         run(0, |p| p.ce_init(stock::CE_CLASS)),
         (stock::CE_INIT.to_vec(), 0)
     );
+    let turing = stock::TURING_CE_CLASS;
+    assert_eq!(
+        run_on(turing, 0, |p| p.ce_init(turing)),
+        (stock::TURING_CE_INIT.to_vec(), 0)
+    );
     assert_eq!(run(0, |p| p.host_init()), (stock::HOST_INIT.to_vec(), 0));
 }
 
-/// The CE semaphore release, its flush from the push membar (NONE before GPU before SYS), DISABLE_PLC; the flags it
-/// leaves.
+/// The CE semaphore release, its flush from the push membar (NONE before GPU before SYS), DISABLE_PLC on Ada and
+/// not on Turing; the flags it leaves.
 #[test]
 fn ce_semaphore_release_matches_stock() {
-    for &(va, payload, flags, after, words) in stock::CE_SEMAPHORE_RELEASE {
-        let got = run(flags, |p| p.ce_semaphore_release(va, payload));
-        assert_eq!(
-            got,
-            (words.to_vec(), after),
-            "{va:#x} {payload:#x} {flags:#x}"
-        );
+    for (class, cases) in [
+        (stock::CE_CLASS, stock::CE_SEMAPHORE_RELEASE),
+        (stock::TURING_CE_CLASS, stock::TURING_CE_SEMAPHORE_RELEASE),
+    ] {
+        for &(va, payload, flags, after, words) in cases {
+            let got = run_on(class, flags, |p| p.ce_semaphore_release(va, payload));
+            assert_eq!(
+                got,
+                (words.to_vec(), after),
+                "{class:#x} {va:#x} {payload:#x} {flags:#x}"
+            );
+        }
     }
 }
 
@@ -96,38 +132,51 @@ fn ce_offsets_match_stock() {
 }
 
 /// Every source and destination kind (virtual, VID, SYS), sizes from 0 to past 8 GiB (several LAUNCH_DMAs), every
-/// flag combination.
+/// flag combination, on Ada and Turing.
 #[test]
 fn memcopy_matches_stock() {
     assert!(stock::MEMCOPY.len() > 300);
-    for &((dk, d), (sk, s), size, flags, after, words) in stock::MEMCOPY {
-        let got = run(flags, |p| p.memcopy(address(dk, d), address(sk, s), size));
-        assert_eq!(
-            got,
-            (words.to_vec(), after),
-            "{dk} {d:#x} {sk} {s:#x} {size:#x} {flags:#x}"
-        );
+    for (class, cases) in [
+        (stock::CE_CLASS, stock::MEMCOPY),
+        (stock::TURING_CE_CLASS, stock::TURING_MEMCOPY),
+    ] {
+        for &((dk, d), (sk, s), size, flags, after, words) in cases {
+            let got = run_on(class, flags, |p| {
+                p.memcopy(address(dk, d), address(sk, s), size)
+            });
+            assert_eq!(
+                got,
+                (words.to_vec(), after),
+                "{class:#x} {dk} {d:#x} {sk} {s:#x} {size:#x} {flags:#x}"
+            );
+        }
     }
 }
 
-/// memset_1 / memset_4 / memset_8 on every destination kind, sizes past 2^32 elements, the flag combinations.
+/// memset_1 / memset_4 / memset_8 on every destination kind, sizes past 2^32 elements, the flag combinations, on Ada
+/// and Turing.
 #[test]
 fn memset_matches_stock() {
     for width in [1u8, 4, 8] {
         assert!(stock::MEMSET.iter().any(|c| c.0 == width));
     }
-    for &(width, (dk, d), value, size, flags, after, words) in stock::MEMSET {
-        let dst = address(dk, d);
-        let got = run(flags, |p| match width {
-            1 => p.memset_1(dst, value as u8, size),
-            4 => p.memset_4(dst, value as u32, size),
-            _ => p.memset_8(dst, value, size),
-        });
-        assert_eq!(
-            got,
-            (words.to_vec(), after),
-            "memset_{width} {dk} {d:#x} {value:#x} {size:#x} {flags:#x}"
-        );
+    for (class, cases) in [
+        (stock::CE_CLASS, stock::MEMSET),
+        (stock::TURING_CE_CLASS, stock::TURING_MEMSET),
+    ] {
+        for &(width, (dk, d), value, size, flags, after, words) in cases {
+            let dst = address(dk, d);
+            let got = run_on(class, flags, |p| match width {
+                1 => p.memset_1(dst, value as u8, size),
+                4 => p.memset_4(dst, value as u32, size),
+                _ => p.memset_8(dst, value, size),
+            });
+            assert_eq!(
+                got,
+                (words.to_vec(), after),
+                "{class:#x} memset_{width} {dk} {d:#x} {value:#x} {size:#x} {flags:#x}"
+            );
+        }
     }
 }
 
@@ -290,7 +339,7 @@ fn ring_and_payload_math_wraps_without_trapping() {
 #[test]
 fn refusals_leave_the_push_unchanged() {
     let mut buf = [0u32; 64];
-    let mut p = Push::new(&mut buf[..], 64);
+    let mut p = Push::new(&mut buf[..], 64, stock::CE_CLASS);
     p.set_flag(flag::CE_NEXT_PIPELINED | flag::NEXT_MEMBAR_GPU);
     let vid = |a| Phys {
         address: a,
@@ -324,7 +373,7 @@ fn refusals_leave_the_push_unchanged() {
     assert_eq!(p.flags(), flag::CE_NEXT_PIPELINED | flag::NEXT_MEMBAR_GPU);
     // a memcopy that does not fit: nothing pushed, the flags it would have taken still set
     let mut small = [0u32; 8];
-    let mut p = Push::new(&mut small[..], 8);
+    let mut p = Push::new(&mut small[..], 8, stock::CE_CLASS);
     p.set_flag(flag::CE_NEXT_PIPELINED | flag::NEXT_MEMBAR_GPU);
     assert_eq!(
         p.memcopy(
@@ -337,12 +386,12 @@ fn refusals_leave_the_push_unchanged() {
     assert_eq!(p.dwords(), 0);
     assert_eq!(p.flags(), flag::CE_NEXT_PIPELINED | flag::NEXT_MEMBAR_GPU);
     // a NOP run past the push's end
-    let mut p = Push::new(&mut small[..], 8);
+    let mut p = Push::new(&mut small[..], 8, stock::CE_CLASS);
     assert_eq!(p.noop(36), Err(PushError::Full));
     assert_eq!(p.dwords(), 0);
     // a sink shorter than the push's limit fails the write, and the push stays empty
     let mut tiny = [0u32; 1];
-    let mut p = Push::new(&mut tiny[..], 64);
+    let mut p = Push::new(&mut tiny[..], 64, stock::CE_CLASS);
     assert_eq!(p.wait_for_idle(), Err(PushError::Full));
     assert_eq!(p.dwords(), 0);
 }

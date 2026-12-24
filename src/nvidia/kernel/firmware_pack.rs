@@ -129,6 +129,9 @@ impl LoadedPack {
     ) -> Result<Self, Error> {
         use nv_rs_core::gpu::legacy_hal::chip::ChipId;
         let path = match chip_id {
+            // Kepler uses the 470 line; the 580.178.04 extractor ships no Kepler
+            // pre-GSP pack. The boot path refuses Kepler before requesting any pack.
+            ChipId::Gk104 | ChipId::Gk106 | ChipId::Gk107 => return Err(Error::Request(-95)),
             ChipId::Gm107 | ChipId::Gm108 | ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206 => GM20X,
             ChipId::Gp100 => GP100,
             ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107 | ChipId::Gp108 => GP10X,

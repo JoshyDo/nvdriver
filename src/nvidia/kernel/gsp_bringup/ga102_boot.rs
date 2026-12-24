@@ -275,7 +275,10 @@ impl LoadedFirmware {
     ) -> Result<(Self, Option<Self>, GspAbiVersion, GspFwRelease), i32> {
         let abi = gsp_abi();
         let mut ver_buf = [0u8; 64];
-        let ver_len = nv_rs_core::rmapi::client::copy_configured_driver_version(&mut ver_buf);
+        let ver_len = {
+            let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
+            nv_rs_core::rmapi::client::copy_configured_driver_version(&mut ver_buf)
+        };
         Self::request_gsp_with(abi, family, &ver_buf[..ver_len], |name| unsafe {
             Self::request_name(pci, name)
         })
@@ -3077,8 +3080,8 @@ fn send_gsp_rm_control_in_ws<H: GspCallHost>(
     )
 }
 
-/// Queries live FB topology (`FBP_COUNT`, `BUS_WIDTH`, `RAM_TYPE`, `FBP_MASK`, `L2CACHE_SIZE`,
-/// `LTC_COUNT`, `LTC_MASK`, and optional `BANK_SWIZZLE_ALIGNMENT`) from GSP-RM via
+/// Queries live FB topology (`FBP_COUNT`, `BUS_WIDTH`, `RAM_TYPE`, `PARTITION_MASK`, `FBP_MASK`,
+/// `L2CACHE_SIZE`, `LTC_COUNT`, `LTC_MASK`, and optional `BANK_SWIZZLE_ALIGNMENT`) from GSP-RM via
 /// `NV2080_CTRL_CMD_FB_GET_INFO_V2` (`0x2080_1303`).
 #[inline(never)]
 pub(crate) fn probe_gsp_fb_topology(
@@ -3125,10 +3128,11 @@ fn probe_gsp_fb_topology_with_host<H: GspCallHost>(
     max_polls: u32,
 ) -> Option<FbTopology> {
     const V2_BYTES: usize = 1028;
-    const INDICES: [u32; 7] = [
-        0x04, // FBP_COUNT
+    const INDICES: [u32; 8] = [
+        0x19, // FBP_COUNT
         0x0b, // BUS_WIDTH
         0x0d, // RAM_TYPE
+        0x14, // PARTITION_MASK (FBPAs)
         0x1a, // FBP_MASK
         0x1b, // L2CACHE_SIZE
         0x22, // LTC_COUNT
@@ -3163,10 +3167,11 @@ fn probe_gsp_fb_topology_with_host<H: GspCallHost>(
     let fbp_count = idx::u32(&ws.rx_payload, base + 8);
     let bus_width = idx::u32(&ws.rx_payload, base + 16);
     let ram_type = idx::u32(&ws.rx_payload, base + 24);
-    let fbp_mask = idx::u32(&ws.rx_payload, base + 32);
-    let l2_size = idx::u32(&ws.rx_payload, base + 40);
-    let ltc_count = idx::u32(&ws.rx_payload, base + 48);
-    let ltc_mask = idx::u32(&ws.rx_payload, base + 56);
+    let partition_mask = idx::u32(&ws.rx_payload, base + 32);
+    let fbp_mask = idx::u32(&ws.rx_payload, base + 40);
+    let l2_size = idx::u32(&ws.rx_payload, base + 48);
+    let ltc_count = idx::u32(&ws.rx_payload, base + 56);
+    let ltc_mask = idx::u32(&ws.rx_payload, base + 64);
     if bus_width == 0 {
         return None;
     }
@@ -3197,6 +3202,7 @@ fn probe_gsp_fb_topology_with_host<H: GspCallHost>(
         ram_type,
         fbp_count,
         fbp_mask,
+        partition_mask,
         ltc_count,
         ltc_mask,
         lts_count: 0,
@@ -3721,20 +3727,22 @@ mod tests {
         assert_eq!(static_info_620.internal_subdevice, 0x50b0_0001);
 
         // Now queue two synthetic 0x2080_1303 RM_CONTROL replies for `probe_gsp_fb_topology_with_host`:
-        // 1) main 7-entry FB info reply (seq = queue.tx_seq)
+        // 1) main 8-entry FB info reply (seq = queue.tx_seq)
         // 2) bank swizzle alignment reply (seq = queue.tx_seq + 1)
+        // The FBP and FBPA numbers differ (3 against 0xf), so reading one for the other fails.
         host.set_reg(NV_PGSP_CMDQ_TAIL_0, queue.tx_write_ptr);
         let base = RM_CONTROL_HEADER_BYTES;
         let v2_bytes = 1028usize;
         let mut reply1 = std::vec![0u8; base + v2_bytes];
-        idx::put_u32(&mut reply1, base, 7);
-        idx::put_u32(&mut reply1, base + 8, 3); // fbp_count
-        idx::put_u32(&mut reply1, base + 16, 192); // bus_width
-        idx::put_u32(&mut reply1, base + 24, 17); // ram_type (GDDR6)
-        idx::put_u32(&mut reply1, base + 32, 0x7); // fbp_mask
-        idx::put_u32(&mut reply1, base + 40, 3072); // l2_size (KiB)
-        idx::put_u32(&mut reply1, base + 48, 6); // ltc_count
-        idx::put_u32(&mut reply1, base + 56, 0x3f); // ltc_mask
+        idx::put_u32(&mut reply1, base, 8);
+        idx::put_u32(&mut reply1, base + 8, 3); // fbp_count (0x19)
+        idx::put_u32(&mut reply1, base + 16, 192); // bus_width (0x0b)
+        idx::put_u32(&mut reply1, base + 24, 17); // ram_type (0x0d, GDDR6)
+        idx::put_u32(&mut reply1, base + 32, 0xf); // partition_mask (0x14)
+        idx::put_u32(&mut reply1, base + 40, 0x7); // fbp_mask (0x1a)
+        idx::put_u32(&mut reply1, base + 48, 3072); // l2_size (0x1b, KiB)
+        idx::put_u32(&mut reply1, base + 56, 6); // ltc_count (0x22)
+        idx::put_u32(&mut reply1, base + 64, 0x3f); // ltc_mask (0x2b)
         let mut hdr1 = RpcHeader::request(func::GSP_RM_CONTROL, reply1.len() as u32, queue.tx_seq, 0);
         hdr1.rpc_result = 0;
 
@@ -3764,11 +3772,20 @@ mod tests {
         assert_eq!(topo.fbp_count, 3);
         assert_eq!(topo.bus_width, 192);
         assert_eq!(topo.ram_type, 17);
+        assert_eq!(topo.partition_mask, 0xf);
         assert_eq!(topo.fbp_mask, 0x7);
         assert_eq!(topo.l2_size, 3072);
         assert_eq!(topo.ltc_count, 6);
         assert_eq!(topo.ltc_mask, 0x3f);
         assert_eq!(topo.bank_swizzle_alignment, Some(0x1000));
+        // The queued request asks for these indices, in the order that the reply is read. The numbers are
+        // NV2080_CTRL_FB_INFO_INDEX_* of ctrl2080fb.h.
+        let mut request = std::vec![0u8; 4 + 8 * 8];
+        idx::put_u32(&mut request, 0, 8);
+        for (i, index) in [0x19u32, 0x0b, 0x0d, 0x14, 0x1a, 0x1b, 0x22, 0x2b].into_iter().enumerate() {
+            idx::put_u32(&mut request, 4 + i * 8, index);
+        }
+        assert!(shared_buf.windows(request.len()).any(|w| w == &request[..]));
     }
 
     #[test]

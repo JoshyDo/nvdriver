@@ -3501,7 +3501,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
 
     /// Collects all non-retiring hardware-bound channels on `(gpu_id, lifetime, runlist)` except `exclude_channel`
     /// (`0` excludes none), allowing hardware runlist removal before the channel's registry
-    /// entry is dropped.
+    /// entry is dropped: the runlist image that comes next.
     pub fn collect_runlist_channels_excluding(
         &self,
         gpu_id: u32,
@@ -3510,21 +3510,49 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         exclude_channel: u64,
         out: &mut [(u16, u16, u64, u64)],
     ) -> usize {
-        let mut n = 0usize;
-        for c in self.channels.iter().flatten() {
-            if c.handle != exclude_channel
-                && !c.hw_retiring
+        self.collect_runlist_stop_channels(gpu_id, lifetime, runlist, exclude_channel, out)
+            .1
+    }
+
+    /// Collects every hardware-bound channel on `(gpu_id, lifetime, runlist)` except
+    /// `exclude_channel` into `out` for a group preempt: the channels that stay on the runlist
+    /// first, then the retiring ones. Returns `(total, staying)`. `out[..total]` is every channel
+    /// the hardware can still run, and all of them are disabled before the wait for the group to
+    /// leave: a retiring channel is still loaded until its own teardown unbinds it.
+    /// `out[..staying]` are enabled again afterwards; a retiring channel is not, its teardown
+    /// owns it.
+    pub fn collect_runlist_stop_channels(
+        &self,
+        gpu_id: u32,
+        lifetime: u64,
+        runlist: u32,
+        exclude_channel: u64,
+        out: &mut [(u16, u16, u64, u64)],
+    ) -> (usize, usize) {
+        let bound = |c: &ChannelSlot| {
+            c.handle != exclude_channel
                 && c.hw_inst_phys != 0
                 && c.hw_gpu_id == gpu_id
                 && c.hw_lifetime == lifetime
                 && c.hw_runlist == runlist
-                && n < out.len()
-            {
-                out[n] = (c.hw_tsg_id, c.hw_chid, c.hw_inst_phys, c.hw_userd_phys);
-                n += 1;
+        };
+        let mut n = 0usize;
+        let mut staying = 0usize;
+        for retiring in [false, true] {
+            for c in self.channels.iter().flatten() {
+                if bound(c) && c.hw_retiring == retiring {
+                    if n == out.len() {
+                        break;
+                    }
+                    out[n] = (c.hw_tsg_id, c.hw_chid, c.hw_inst_phys, c.hw_userd_phys);
+                    n += 1;
+                }
+            }
+            if !retiring {
+                staying = n;
             }
         }
-        n
+        (n, staying)
     }
 
     /// Collects all hardware instance-block VRAM physical addresses belonging to `va_space`.

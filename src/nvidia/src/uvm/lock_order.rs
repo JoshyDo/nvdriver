@@ -53,7 +53,7 @@ pub enum Lock {
     /// `nv_rs_uvm_cpu_dma_lock`, the CPU DMA table's spinlock.
     CpuDma,
     /// `nv_rs_uvm_vram_pool_lock` (normal `spinlock_t`, process/WQ only, NEVER hardirq): strict leaf spinlock
-    /// protecting `UvmPmmPool`'s free ring, refill flag, and quarantine state (managed plan S5). Never taken under
+    /// protecting `UvmPmmPool`'s free chunks, refill flag, and quarantine state (managed plan S5). Never taken under
     /// `Pt` (`Pt -> CpuDma`-only preserved); may be taken under `RmapiNode` (refill work), `Block` (servicer pop),
     /// `ManagedWrite` (teardown / session stop), or `Producer` (`UvmCh::Invalid` quarantine).
     VramPool,

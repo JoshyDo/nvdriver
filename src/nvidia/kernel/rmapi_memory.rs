@@ -184,12 +184,14 @@ unsafe extern "C" {
         prev_out: *mut u32,
     ) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_page_structs(token: u64, out: *mut *mut c_void, count: *mut u32) -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
     fn nv_rs_rmapi_os_ns_pid(pid: u32) -> u32;
     fn nv_rs_rmapi_os_acquire_cap(expected_minor: u32, fd: i32, token_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_release_cap(token: u64);
     fn nv_rs_rmapi_os_pages_uc(pages: *mut c_void, count: u64) -> bool;
+    fn nv_rs_rmapi_os_pages_wc(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_os_pages_wb(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_file_post(owner: u64);
     fn nv_rs_rmapi_os_sleep_us(microseconds: u32);
@@ -470,6 +472,78 @@ fn map_video_dynamic_user(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn map_video_user_hybrid(
+    gpu: u32,
+    pairs: &[(u64, u64)],
+    read_only: bool,
+    descriptor: i32,
+) -> Result<(u64, u64, u64), NvStatus> {
+    let static_end = if read_only {
+        0
+    } else {
+        super::bar1_static_prefix_end(gpu)
+    };
+    if static_end == 0 {
+        return map_video_dynamic_user(gpu, pairs, read_only, descriptor)
+            .map(|(address, cookie)| (address, cookie, 0));
+    }
+    let mut pieces = AutoKernelVec::new();
+    let mut dyn_pairs = AutoKernelVec::new();
+    let has_static =
+        super::split_hybrid_bar1_pairs(pairs, static_end, &mut pieces.0, &mut dyn_pairs.0)?;
+    if !has_static {
+        return map_video_dynamic_user(gpu, pairs, false, descriptor)
+            .map(|(address, cookie)| (address, cookie, 0));
+    }
+    if dyn_pairs.0.is_empty() {
+        if pairs.len() == 1 {
+            return map_video_owned(gpu, pairs[0].0, pairs[0].1, descriptor)
+                .map(|(address, owner)| (address, 0, owner));
+        }
+        let mut static_extents = AutoKernelVec::new();
+        for &(phys, len) in pairs {
+            let last = len
+                .checked_sub(1)
+                .and_then(|d| phys.checked_add(d))
+                .ok_or(status::INVALID_ARGUMENT)?;
+            if static_extents.0.push(Extent { base: phys, last }).is_none() {
+                return Err(status::NO_MEMORY);
+            }
+        }
+        return map_video_scatter_owned(gpu, static_extents.0.as_slice(), descriptor)
+            .map(|(address, owner)| (address, 0, owner));
+    }
+    let mut bar1_extents = AutoKernelVec::new();
+    let cookie = super::map_hybrid_bar1_pieces(
+        &mut super::GpuHybridBar1Ops(gpu),
+        pieces.0.as_slice(),
+        dyn_pairs.0.as_slice(),
+        false,
+        &mut bar1_extents.0,
+    )?;
+    let mut address = 0u64;
+    // SAFETY: `bar1_extents` is live for the call duration; caller holds the RM API node mutex.
+    let rc = unsafe {
+        nv_rs_rmapi_os_map_video_dyn(
+            gpu,
+            bar1_extents.0.as_slice().as_ptr(),
+            bar1_extents.0.len(),
+            false,
+            cookie,
+            descriptor,
+            &mut address,
+        )
+    };
+    if rc == 0 {
+        Ok((address, cookie, 0))
+    } else {
+        super::bar1_dynamic_unmap(gpu, cookie);
+        Err(NvStatus(rc))
+    }
+}
+
 impl OsMemory for KernelOs {
     fn gp104_ce_config(&mut self, gpu: u32) -> Option<u32> {
         let mut value = 0;
@@ -487,9 +561,11 @@ impl OsMemory for KernelOs {
 
     /// One zeroed kernel page per 4 KiB page. Big and huge granules and contiguous runs of
     /// more than one page are NOT_SUPPORTED; past the node's page budget NO_MEMORY (0x51).
-    /// On x86 an allocation of cache type 1 (uncached) or 2 (write-combined) gets an uncached
-    /// kernel mapping (`nv_rs_sysmem_make_uncached`) and user mappings of its type; elsewhere,
-    /// or when that change fails and is undone, it stays cached.
+    /// On x86, cache type 1 (uncached) gets an uncached (`UC-`) kernel mapping
+    /// (`nv_rs_sysmem_make_uncached`) and cache type 2 (write-combined) gets a write-combining
+    /// (`WC`) kernel mapping (`nv_rs_sysmem_make_wc`) when PAT is active (falling back to `UC-`
+    /// when PAT is unavailable), with user mappings of its type; elsewhere, or when that change
+    /// fails and is undone, it stays cached.
     fn alloc_pages(
         &mut self,
         _gpu: u32,
@@ -621,9 +697,17 @@ impl OsMemory for KernelOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    /// Counts the request and touches nothing. The original writes 1 to BAR0 0x70000,
-    /// 0x70010 and 0x70004 and polls each; that needs the GPU's register mapping.
+    /// The node mutex keeps the published GPU alive until eviction completes.
     fn flush_gpu_cache(&mut self, _gpu: u32) {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(g) = crate::ga10x::get(_gpu).filter(|g| g.is_gb20x()) {
+            use crate::ga10x_gsp::{GPU_TIMEOUT_US, now_ns};
+            let deadline = now_ns() + GPU_TIMEOUT_US * 1000;
+            nv_rs_core::gpu::ga10x_gsp::gb20x_evict_sysmem(
+                |reg| g.mem.regs.try_rd(reg).ok(),
+                || now_ns() >= deadline,
+            );
+        }
         // SAFETY: no arguments; node mutex held.
         unsafe { nv_rs_rmapi_os_flush_gpu_cache() }
     }
@@ -671,8 +755,7 @@ impl OsMemory for KernelOs {
     ) -> Result<(u64, u64, u64), NvStatus> {
         #[cfg(not(nv_rs_edu_guest))]
         if super::bar1_dynamic_active(gpu) {
-            return map_video_dynamic_user(gpu, &[(offset, length)], read_only, descriptor)
-                .map(|(address, cookie)| (address, cookie, 0));
+            return map_video_user_hybrid(gpu, &[(offset, length)], read_only, descriptor);
         }
         let _ = read_only;
         // A static-window map: the file keeps the record, so the caller pins the memory.
@@ -696,15 +779,25 @@ impl OsMemory for KernelOs {
         offset: u64,
         length: u64,
         read_only: bool,
-    ) -> Result<(u64, u64), NvStatus> {
+    ) -> Result<(u64, u64, bool), NvStatus> {
         #[cfg(not(nv_rs_edu_guest))]
         if super::bar1_dynamic_active(gpu) {
+            if !read_only
+                && offset
+                    .checked_add(length)
+                    .is_some_and(|end| end <= super::bar1_static_prefix_end(gpu))
+            {
+                return self
+                    .kernel_map_video(gpu, offset, length)
+                    .map(|addr| (addr, 0, true));
+            }
             let (bar1_offset, cookie) =
                 super::bar1_dynamic_map_contiguous(gpu, offset, length, read_only)?;
             let mut address = 0u64;
+            // SAFETY: out pointer is a live local; node mutex is held.
             match unsafe { nv_rs_rmapi_os_kernel_map_video(gpu, bar1_offset, length, &mut address) }
             {
-                0 => return Ok((address, cookie)),
+                0 => return Ok((address, cookie, true)),
                 error => {
                     super::bar1_dynamic_unmap(gpu, cookie);
                     return Err(NvStatus(error));
@@ -713,7 +806,7 @@ impl OsMemory for KernelOs {
         }
         let _ = read_only;
         self.kernel_map_video(gpu, offset, length)
-            .map(|addr| (addr, 0))
+            .map(|addr| (addr, 0, false))
     }
     /// BAR1 scatter-gather video-memory mapping (`scatter_id != 0`).
     fn map_video_scatter(
@@ -733,24 +826,19 @@ impl OsMemory for KernelOs {
     ) -> Result<(u64, u64, u64), NvStatus> {
         #[cfg(not(nv_rs_edu_guest))]
         if super::bar1_dynamic_active(gpu) {
-            let mut pairs = KernelVec::new();
+            let mut pairs = AutoKernelVec::new();
             for ext in extents {
                 if ext.last < ext.base {
-                    pairs.clear_and_free();
                     return Err(status::INVALID_ARGUMENT);
                 }
                 let Some(seg_len) = (ext.last - ext.base).checked_add(1) else {
-                    pairs.clear_and_free();
                     return Err(status::INVALID_ARGUMENT);
                 };
-                if pairs.push((ext.base, seg_len)).is_none() {
-                    pairs.clear_and_free();
+                if pairs.0.push((ext.base, seg_len)).is_none() {
                     return Err(status::NO_MEMORY);
                 }
             }
-            let res = map_video_dynamic_user(gpu, pairs.as_slice(), read_only, descriptor);
-            pairs.clear_and_free();
-            return res.map(|(address, cookie)| (address, cookie, 0));
+            return map_video_user_hybrid(gpu, pairs.0.as_slice(), read_only, descriptor);
         }
         let _ = read_only;
         // A static-window map: the file keeps the record, so the caller pins the memory.
@@ -960,16 +1048,26 @@ impl OsMemory for KernelOs {
         offset: u64,
         length: u64,
         read_only: bool,
-    ) -> Result<(u64, u64), NvStatus> {
+    ) -> Result<(u64, u64, bool), NvStatus> {
         #[cfg(not(nv_rs_edu_guest))]
         if super::bar1_dynamic_active(gpu) {
+            if !read_only
+                && offset
+                    .checked_add(length)
+                    .is_some_and(|end| end <= super::bar1_static_prefix_end(gpu))
+            {
+                return self
+                    .kernel_video_phys(gpu, offset, length)
+                    .map(|phys| (phys, 0, true));
+            }
             let (bar1_offset, cookie) =
                 super::bar1_dynamic_map_contiguous(gpu, offset, length, read_only)?;
             let mut phys = 0u64;
+            // SAFETY: out pointer is a live local; node mutex is held.
             match unsafe {
                 nv_rs_rmapi_os_kernel_video_phys(gpu, bar1_offset, length, &mut phys)
             } {
-                0 => return Ok((phys, cookie)),
+                0 => return Ok((phys, cookie, true)),
                 error => {
                     super::bar1_dynamic_unmap(gpu, cookie);
                     return Err(NvStatus(error));
@@ -978,7 +1076,7 @@ impl OsMemory for KernelOs {
         }
         let _ = read_only;
         self.kernel_video_phys(gpu, offset, length)
-            .map(|phys| (phys, 0))
+            .map(|phys| (phys, 0, false))
     }
     fn kernel_read_u64(&self, pages: OsToken, offset: u64) -> Option<u64> {
         let mut val = 0u64;
@@ -1037,6 +1135,14 @@ impl OsMemory for KernelOs {
         // SAFETY: the out pointer is a live local; the caller holds the node mutex.
         match unsafe { nv_rs_rmapi_os_page_dma(gpu, pages, page_index, &mut dma) } {
             0 => Ok(dma),
+            error => Err(NvStatus(error)),
+        }
+    }
+    fn page_structs(&mut self, pages: OsToken, out: u64, max: u32) -> Result<u32, NvStatus> {
+        let mut count = max;
+        // SAFETY: only a kernel client reaches this, and its `out` holds `max` pointers or is null.
+        match unsafe { nv_rs_rmapi_os_page_structs(pages, out as *mut *mut c_void, &mut count) } {
+            0 => Ok(count),
             error => Err(NvStatus(error)),
         }
     }
@@ -2043,16 +2149,21 @@ pub unsafe extern "C" fn nv_rs_sysmem_pool_release_storage() {
 }
 
 /// The `struct page *` array of one allocation in `rmapi_node.c`, whose kernel mapping
-/// `nv_rs_rmapi_os_pages_uc` / `nv_rs_rmapi_os_pages_wb` change.
+/// `nv_rs_rmapi_os_pages_uc` / `nv_rs_rmapi_os_pages_wc` / `nv_rs_rmapi_os_pages_wb` change.
 struct OsPages {
     pages: *mut c_void,
     count: u64,
+    wc: bool,
 }
 
 impl SysmemPageAttrs for OsPages {
     fn set_uncached(&mut self) -> bool {
         // SAFETY: `pages` is the caller's array of `count` pages, which it owns for the call.
-        unsafe { nv_rs_rmapi_os_pages_uc(self.pages, self.count) }
+        if self.wc {
+            unsafe { nv_rs_rmapi_os_pages_wc(self.pages, self.count) }
+        } else {
+            unsafe { nv_rs_rmapi_os_pages_uc(self.pages, self.count) }
+        }
     }
     fn set_write_back(&mut self) -> bool {
         // SAFETY: as in `set_uncached`.
@@ -2060,16 +2171,28 @@ impl SysmemPageAttrs for OsPages {
     }
 }
 
-/// Makes the kernel mapping of a new allocation that is not cached uncached
-/// (`sysmem_make_uncached`): 0 uncached, 1 cached everywhere (a failed change was undone),
-/// -1 the pages could not be restored and the caller leaks them.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_sysmem_make_uncached(pages: *mut c_void, count: u64) -> i32 {
-    match sysmem_make_uncached(&mut OsPages { pages, count }) {
+fn sysmem_make_noncached(pages: *mut c_void, count: u64, wc: bool) -> i32 {
+    match sysmem_make_uncached(&mut OsPages { pages, count, wc }) {
         SysmemUncached::Uncached => 0,
         SysmemUncached::Cached => 1,
         SysmemUncached::Leak => -1,
     }
+}
+
+/// Makes the kernel mapping of a new allocation that is not cached uncached (`UC-`)
+/// (`sysmem_make_uncached`): 0 uncached, 1 cached everywhere (a failed change was undone),
+/// -1 the pages could not be restored and the caller leaks them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_sysmem_make_uncached(pages: *mut c_void, count: u64) -> i32 {
+    sysmem_make_noncached(pages, count, false)
+}
+
+/// Makes the kernel mapping of a new write-combined allocation write-combined (`WC`)
+/// (`sysmem_make_uncached`): 0 write-combined, 1 cached everywhere (a failed change was undone),
+/// -1 the pages could not be restored and the caller leaks them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_sysmem_make_wc(pages: *mut c_void, count: u64) -> i32 {
+    sysmem_make_noncached(pages, count, true)
 }
 
 /// Before an allocation's pages go back to the pool or the page allocator
@@ -2080,7 +2203,14 @@ pub unsafe extern "C" fn nv_rs_sysmem_may_release(
     count: u64,
     kernel_uc: bool,
 ) -> bool {
-    sysmem_may_release(kernel_uc, &mut OsPages { pages, count })
+    sysmem_may_release(
+        kernel_uc,
+        &mut OsPages {
+            pages,
+            count,
+            wc: false,
+        },
+    )
 }
 
 /// The bytes of the range `[start, end)` being pinned for class 0x71 inside the user area `[vm_start, vm_end)`
@@ -2165,6 +2295,29 @@ pub unsafe extern "C" fn nv_rs_pinned_sources_add(
 
 static mut UVM_CPU_DMA_LEDGER: UvmCpuDmaLedger = UvmCpuDmaLedger::new();
 static mut UVM_CPU_DMA_SLOTS: KernelVec<UvmCpuDmaSlot> = KernelVec::new();
+
+#[inline]
+fn maybe_shrink_uvm_dma_storage(
+    ledger: &mut UvmCpuDmaLedger,
+    slots: &mut KernelVec<UvmCpuDmaSlot>,
+) {
+    let Some(target_cap) = ledger.shrink_target(slots.cap()) else {
+        return;
+    };
+    if target_cap == 0 {
+        ledger.reset();
+        slots.clear_and_free();
+    } else {
+        // SAFETY: `UvmCpuDmaSlot` is a POD struct where all-zero bytes represent an empty slot
+        // (`occupied == false`, `next == 0`, zero record) and requires no `Drop`.
+        let shrunk = unsafe {
+            slots.reallocate_zeroed_with(target_cap, |old, new| ledger.compact_into(old, new))
+        };
+        if !shrunk {
+            ledger.note_shrink_failed();
+        }
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_dma_find(
@@ -2254,9 +2407,13 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_insert(
             if slots.len() >= (u32::MAX as usize) {
                 return -12;
             }
+            let old_cap = slots.cap();
             let Some(idx) = slots.push(UvmCpuDmaSlot::new_pending(rec)) else {
                 return -12;
             };
+            if slots.cap() > old_cap {
+                ledger.clear_shrink_backoff();
+            }
             if ledger.link_appended(slots.as_mut_slice(), idx) {
                 0
             } else {
@@ -2278,6 +2435,7 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_pop_cpu(
             if !out.is_null() {
                 unsafe { *out = rec };
             }
+            maybe_shrink_uvm_dma_storage(ledger, slots);
             true
         }
         None => false,
@@ -2308,11 +2466,20 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_pop_detached_batch(
     let out = unsafe { core::slice::from_raw_parts_mut(out, capacity as usize) };
     let count = ledger.pop_detached_batch(slots.as_mut_slice(), &mut cur, out);
     unsafe { *head = cur };
+    if cur == 0 {
+        maybe_shrink_uvm_dma_storage(ledger, slots);
+    }
     count as u32
 }
 
 /// Drain a bounded batch of initialized output records under the existing
 /// UVM DMA mutex. No allocation or DMA unmapping occurs in this function.
+///
+/// Exclusively invoked from `nv_rs_uvm_drain_cpu_dma_ht()`'s unconditional
+/// full-drain loop during module teardown, so mid-drain compactions are
+/// deliberately skipped (avoiding allocations during teardown) and
+/// `maybe_shrink_uvm_dma_storage()` is only called once `live_count == 0`,
+/// where `shrink_target()` returns either `None` or `Some(0)` (pure free).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_dma_pop_batch(
     out: *mut UvmCpuDmaRecord,
@@ -2325,7 +2492,11 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_pop_batch(
     let slots = unsafe { &mut *ptr::addr_of_mut!(UVM_CPU_DMA_SLOTS) };
     // SAFETY: the C caller supplies capacity initialized, exclusive records.
     let out = unsafe { core::slice::from_raw_parts_mut(out, capacity as usize) };
-    ledger.pop_batch(slots.as_mut_slice(), out) as u32
+    let count = ledger.pop_batch(slots.as_mut_slice(), out);
+    if count > 0 && ledger.live_count() == 0 {
+        maybe_shrink_uvm_dma_storage(ledger, slots);
+    }
+    count as u32
 }
 
 #[unsafe(no_mangle)]
@@ -2439,6 +2610,336 @@ mod tests {
             nv_rs_alloc_reg_release_storage();
             assert_eq!(nv_rs_alloc_reg_total_pages(), 0);
             assert_eq!(nv_rs_alloc_reg_reserved_pages(), 0);
+        }
+    }
+
+    #[test]
+    fn ffi_sysmem_make_wc_and_uc_dispatch_and_rollback() {
+        unsafe extern "C" {
+            fn nv_rs_test_os_pages_reset(uc_ok: bool, wc_ok: bool, wb_ok: bool);
+            fn nv_rs_test_os_pages_counts(uc: *mut u32, wc: *mut u32, wb: *mut u32);
+        }
+        let dummy = 0x1000usize as *mut c_void;
+        let counts = || {
+            let (mut uc, mut wc, mut wb) = (0u32, 0u32, 0u32);
+            unsafe { nv_rs_test_os_pages_counts(&mut uc, &mut wc, &mut wb) };
+            (uc, wc, wb)
+        };
+
+        unsafe {
+            // WC success dispatches exclusively to os_pages_wc, never os_pages_uc.
+            nv_rs_test_os_pages_reset(true, true, true);
+            assert_eq!(nv_rs_sysmem_make_wc(dummy, 32), 0);
+            assert_eq!(counts(), (0, 1, 0));
+            assert!(nv_rs_sysmem_may_release(dummy, 32, true));
+            assert_eq!(counts(), (0, 1, 1));
+
+            // UC success dispatches exclusively to os_pages_uc, never os_pages_wc.
+            nv_rs_test_os_pages_reset(true, true, true);
+            assert_eq!(nv_rs_sysmem_make_uncached(dummy, 32), 0);
+            assert_eq!(counts(), (1, 0, 0));
+            assert!(nv_rs_sysmem_may_release(dummy, 32, true));
+            assert_eq!(counts(), (1, 0, 1));
+
+            // Failed WC conversion rolls back via os_pages_wb and falls back to WB (1).
+            nv_rs_test_os_pages_reset(true, false, true);
+            assert_eq!(nv_rs_sysmem_make_wc(dummy, 32), 1);
+            assert_eq!(counts(), (0, 1, 1));
+            assert!(nv_rs_sysmem_may_release(dummy, 32, false));
+            assert_eq!(counts(), (0, 1, 1));
+
+            // Failed WC conversion + failed WB rollback signals leak (-1).
+            nv_rs_test_os_pages_reset(true, false, false);
+            assert_eq!(nv_rs_sysmem_make_wc(dummy, 32), -1);
+            assert_eq!(counts(), (0, 1, 1));
+
+            // Failed WB restoration on release signals leak (false).
+            nv_rs_test_os_pages_reset(true, true, false);
+            assert_eq!(nv_rs_sysmem_make_wc(dummy, 32), 0);
+            assert!(!nv_rs_sysmem_may_release(dummy, 32, true));
+            assert_eq!(counts(), (0, 1, 1));
+        }
+    }
+
+    #[test]
+    fn ffi_uvm_cpu_dma_shrinks_after_peak_and_frees_when_idle() {
+        use nv_rs_core::rmapi::alloc_registry::{
+            UVM_DMA_EMPTY_KEEP_CAP, UVM_DMA_SHRINK_FLOOR_CAP, UVM_DMA_SHRINK_RETRY_BASE_INSERTS,
+        };
+        static UVM_DMA_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct UvmDmaTestCleanup(std::sync::MutexGuard<'static, ()>);
+        impl Drop for UvmDmaTestCleanup {
+            fn drop(&mut self) {
+                // SAFETY: `UVM_DMA_TEST_SERIAL` exclusively serializes test access to the
+                // global `UVM_CPU_DMA_LEDGER` and `UVM_CPU_DMA_SLOTS` statics.
+                unsafe { nv_rs_uvm_dma_release_storage() };
+            }
+        }
+        let _cleanup = UvmDmaTestCleanup(
+            UVM_DMA_TEST_SERIAL
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        // SAFETY: `_cleanup` holds `UVM_DMA_TEST_SERIAL`, providing exclusive access to
+        // `UVM_CPU_DMA_LEDGER` and `UVM_CPU_DMA_SLOTS` (the only test touching them), and
+        // every output pointer passed to the `nv_rs_uvm_dma_*` FFI functions points to
+        // initialized stack storage while opaque `cpu`/`page`/`dev` pointers are never
+        // dereferenced by the ledger.
+        unsafe {
+            nv_rs_uvm_dma_release_storage();
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 0);
+
+            // 1. Grow slab to 4,096 slots (well into vmalloc territory).
+            let dev_a = 0xdead_0001usize as *mut c_void;
+            let dev_b = 0xdead_0002usize as *mut c_void;
+            for i in 1..=4096usize {
+                let cpu = (i * 0x1000) as *mut c_void;
+                let page = (0x8000_0000 + i * 0x40) as *mut c_void;
+                let dev = if i <= 2 { dev_b } else { dev_a };
+                let mut existing = 0u64;
+                assert_eq!(
+                    nv_rs_uvm_dma_insert(cpu, page, 1, dev, (i as u64) * 0x1000, &mut existing),
+                    0
+                );
+            }
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 4096);
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).live_count(), 4096);
+
+            // 2. Pop all transient dev_a entries leaving 2 persistent dev_b entries (e.g. uvmch staging).
+            //    Slab must compact down to UVM_DMA_SHRINK_FLOOR_CAP (256) with both entries intact!
+            let mut rec = UvmCpuDmaRecord::default();
+            for i in 3..=4096usize {
+                let cpu = (i * 0x1000) as *mut c_void;
+                assert!(nv_rs_uvm_dma_pop_cpu(cpu, &mut rec));
+                assert_eq!(rec.dma, (i as u64) * 0x1000);
+            }
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).live_count(), 2);
+            assert_eq!(
+                (*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(),
+                UVM_DMA_SHRINK_FLOOR_CAP
+            );
+            for i in 1..=2usize {
+                let mut dma = 0u64;
+                assert!(nv_rs_uvm_dma_find((i * 0x1000) as *mut c_void, 1, &mut dma));
+                assert_eq!(dma, (i as u64) * 0x1000);
+            }
+
+            // 3. Detach remaining dev_b entries: slab MUST NOT free while dead_head is in flight,
+            //    and MUST free completely to 0 once the final detached batch completes.
+            let mut dead_head = nv_rs_uvm_dma_detach_dev(dev_b);
+            assert_ne!(dead_head, 0);
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).live_count(), 0);
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).detached_count(), 2);
+            assert_eq!(
+                (*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(),
+                UVM_DMA_SHRINK_FLOOR_CAP
+            );
+            let mut batch = [UvmCpuDmaRecord::default(); 1];
+            assert_eq!(
+                nv_rs_uvm_dma_pop_detached_batch(&mut dead_head, batch.as_mut_ptr(), 1),
+                1
+            );
+            assert_ne!(dead_head, 0);
+            assert_eq!(
+                (*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(),
+                UVM_DMA_SHRINK_FLOOR_CAP
+            );
+            assert_eq!(
+                nv_rs_uvm_dma_pop_detached_batch(&mut dead_head, batch.as_mut_ptr(), 1),
+                1
+            );
+            assert_eq!(dead_head, 0);
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).detached_count(), 0);
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 0);
+
+            // 4. Tiny burst (<= UVM_DMA_EMPTY_KEEP_CAP) stays warm without churning allocator.
+            for i in 1..=8usize {
+                let cpu = (i * 0x1000) as *mut c_void;
+                let page = (0x9000_0000 + i * 0x40) as *mut c_void;
+                let mut existing = 0u64;
+                assert_eq!(
+                    nv_rs_uvm_dma_insert(cpu, page, 1, dev_a, (i as u64) * 0x1000, &mut existing),
+                    0
+                );
+            }
+            let small_cap = (*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap();
+            assert!(small_cap > 0 && small_cap <= UVM_DMA_EMPTY_KEEP_CAP);
+            for i in 1..=8usize {
+                assert!(nv_rs_uvm_dma_pop_cpu((i * 0x1000) as *mut c_void, &mut rec));
+            }
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), small_cap);
+
+            // 5. Sustained OOM during shrink bounds retries logarithmically via occupancy
+            //    watermark instead of retrying on every subsequent pop, while still allowing
+            //    allocation-free full release (`target_cap == 0`) once `live_count` hits 0.
+            for i in 1..=4096usize {
+                let cpu = (i * 0x1000) as *mut c_void;
+                let page = (0xa000_0000 + i * 0x40) as *mut c_void;
+                let mut existing = 0u64;
+                assert_eq!(
+                    nv_rs_uvm_dma_insert(cpu, page, 1, dev_a, (i as u64) * 0x1000, &mut existing),
+                    0
+                );
+            }
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 4096);
+            {
+                let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                crate::kernel_vec::test_oom::reset_attempts();
+                // Drain 4096 -> 1 under persistent OOM: first eligible at 512, then 256, 128,
+                // 64, 32, 16, 8, 4, 2, 1 => exactly 10 allocation attempts instead of 512.
+                for i in 2..=4096usize {
+                    assert!(nv_rs_uvm_dma_pop_cpu((i * 0x1000) as *mut c_void, &mut rec));
+                }
+                assert_eq!(crate::kernel_vec::test_oom::attempts(), 10);
+                assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).live_count(), 1);
+                assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 4096);
+                let mut dma = 0u64;
+                assert!(nv_rs_uvm_dma_find(0x1000usize as *mut c_void, 1, &mut dma));
+                assert_eq!(dma, 0x1000);
+                // Popping the final entry reaches live_count == 0 and releases the slab with
+                // zero allocations even while OOM remains active.
+                assert!(nv_rs_uvm_dma_pop_cpu(0x1000usize as *mut c_void, &mut rec));
+                assert_eq!(crate::kernel_vec::test_oom::attempts(), 10);
+                assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 0);
+            }
+
+            // 5b. Transient OOM on the final detached batch leaving one persistent mapping
+            //     recovers after a subsequent bounded insert/pop burst within existing
+            //     capacity (no slab growth, no full drainage to 0) while preserving the
+            //     persistent mapping.
+            for i in 1..=4096usize {
+                let cpu = (i * 0x1000) as *mut c_void;
+                let page = (0xc000_0000 + i * 0x40) as *mut c_void;
+                let dev = if i == 1 { dev_b } else { dev_a };
+                let mut existing = 0u64;
+                assert_eq!(
+                    nv_rs_uvm_dma_insert(cpu, page, 1, dev, (i as u64) * 0x1000, &mut existing),
+                    0
+                );
+            }
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 4096);
+            let mut dead_transient = nv_rs_uvm_dma_detach_dev(dev_a);
+            assert_ne!(dead_transient, 0);
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).live_count(), 1);
+            let mut batch_buf = [UvmCpuDmaRecord::default(); 16];
+            // Drain all but the final batch with allocation healthy (detached_count > 0 blocks
+            // shrink anyway), then fail ONLY the shrink triggered when the last detached batch
+            // completes at `live_count == 1`.
+            while (*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).detached_count() > 16 {
+                let n = nv_rs_uvm_dma_pop_detached_batch(
+                    &mut dead_transient,
+                    batch_buf.as_mut_ptr(),
+                    16,
+                );
+                assert_eq!(n, 16);
+                assert_ne!(dead_transient, 0);
+            }
+            {
+                let _transient_oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                crate::kernel_vec::test_oom::reset_attempts();
+                let n = nv_rs_uvm_dma_pop_detached_batch(
+                    &mut dead_transient,
+                    batch_buf.as_mut_ptr(),
+                    16,
+                );
+                assert!(n > 0);
+                assert_eq!(dead_transient, 0);
+                assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).detached_count(), 0);
+                assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).live_count(), 1);
+                assert_eq!(crate::kernel_vec::test_oom::attempts(), 1);
+                assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 4096);
+            }
+            // Allocation is now healthy again; run a bounded insert/pop burst strictly within
+            // the existing 4096-slot slab (never growing capacity) while keeping persistent
+            // entry #1 live the entire time.
+            let burst_len = UVM_DMA_SHRINK_RETRY_BASE_INSERTS;
+            for i in 2..(2 + burst_len) {
+                let cpu = (i * 0x1000) as *mut c_void;
+                let page = (0xd000_0000 + i * 0x40) as *mut c_void;
+                let mut existing = 0u64;
+                assert_eq!(
+                    nv_rs_uvm_dma_insert(cpu, page, 1, dev_a, (i as u64) * 0x1000, &mut existing),
+                    0
+                );
+                assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 4096);
+            }
+            for i in 2..(2 + burst_len) {
+                assert!(nv_rs_uvm_dma_pop_cpu((i * 0x1000) as *mut c_void, &mut rec));
+            }
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).live_count(), 1);
+            assert_eq!(
+                (*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(),
+                UVM_DMA_SHRINK_FLOOR_CAP,
+                "compaction must recover after transient OOM once bounded workload cycle completes"
+            );
+            let mut persistent_dma = 0u64;
+            assert!(nv_rs_uvm_dma_find(
+                0x1000usize as *mut c_void,
+                1,
+                &mut persistent_dma
+            ));
+            assert_eq!(persistent_dma, 0x1000);
+            assert!(nv_rs_uvm_dma_pop_cpu(0x1000usize as *mut c_void, &mut rec));
+            assert_eq!((*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(), 0);
+
+            // 6. Bounded multi-batch `nv_rs_uvm_dma_pop_batch()` teardown retains slab capacity
+            //    without allocating on intermediate batches, frees to 0 on the final batch, and
+            //    returns every record exactly once.
+            const BATCH_TOTAL: usize = 600;
+            for i in 1..=BATCH_TOTAL {
+                let cpu = (i * 0x1000) as *mut c_void;
+                let page = (0xb000_0000 + i * 0x40) as *mut c_void;
+                let mut existing = 0u64;
+                assert_eq!(
+                    nv_rs_uvm_dma_insert(cpu, page, 1, dev_a, (i as u64) * 0x1000, &mut existing),
+                    0
+                );
+            }
+            let peak_cap = (*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap();
+            assert!(peak_cap > UVM_DMA_EMPTY_KEEP_CAP);
+            crate::kernel_vec::test_oom::reset_attempts();
+            let mut seen = [false; BATCH_TOTAL + 1];
+            let mut total_drained = 0usize;
+            let mut batches = 0usize;
+            let mut drain_buf = [UvmCpuDmaRecord::default(); 16];
+            loop {
+                let n = nv_rs_uvm_dma_pop_batch(drain_buf.as_mut_ptr(), 16) as usize;
+                if n == 0 {
+                    break;
+                }
+                batches += 1;
+                for item in &drain_buf[..n] {
+                    let idx = item.cpu_ptr / 0x1000;
+                    assert!((1..=BATCH_TOTAL).contains(&idx));
+                    assert!(!seen[idx], "duplicate record drained for idx {idx}");
+                    assert_eq!(item.dma, (idx as u64) * 0x1000);
+                    seen[idx] = true;
+                }
+                total_drained += n;
+                assert_eq!(
+                    crate::kernel_vec::test_oom::attempts(),
+                    0,
+                    "nv_rs_uvm_dma_pop_batch must never allocate during teardown"
+                );
+                if (*ptr::addr_of!(UVM_CPU_DMA_LEDGER)).live_count() > 0 {
+                    assert_eq!(
+                        (*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(),
+                        peak_cap,
+                        "intermediate pop_batch calls must retain slab without shrinking"
+                    );
+                } else {
+                    assert_eq!(
+                        (*ptr::addr_of!(UVM_CPU_DMA_SLOTS)).cap(),
+                        0,
+                        "final pop_batch call must release slab once live_count reaches 0"
+                    );
+                }
+            }
+            assert!(batches > 1);
+            assert_eq!(total_drained, BATCH_TOTAL);
+            assert!(seen[1..=BATCH_TOTAL].iter().all(|&v| v));
+
+            nv_rs_uvm_dma_release_storage();
         }
     }
 }

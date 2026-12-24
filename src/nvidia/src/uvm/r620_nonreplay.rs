@@ -510,7 +510,7 @@ fn schedule_kill(
 // ---- the kill queue (schedule_kill_channel / kill_channel_delayed, uvm_gpu_non_replayable_faults.c:549-603) ----
 
 /// The fatal non-replayable faults queued for the kill work at most: matches [`INSTANCE_TABLE_ENTRIES`]
-/// (512, matching `ga10x_objects::MAX_CHAN`), as stock embeds one `kill_channel_q_item` per live
+/// (every channel `ga10x_objects` can hold), as stock embeds one `kill_channel_q_item` per live
 /// `uvm_user_channel_t` (`uvm_user_channel.h:206-215`, `uvm_gpu_non_replayable_faults.c:572-603`) so
 /// every live channel can have a pending kill without overflowing; the instance table's `killed` flag
 /// keeps it to at most one per channel life.

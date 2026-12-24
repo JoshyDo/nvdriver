@@ -260,17 +260,18 @@ impl<R: FaultRegisters> Backing for LinuxFaultRing<R> {
         }
         Ok(h)
     }
-    fn acquire_payload(&mut self) -> Result<(), NvStatus> {
-        if self.readable.is_none() {
+    fn acquire_payload(&mut self, index: u32) -> Result<(), NvStatus> {
+        if self.readable != Some(index) {
             return Err(INVALID_STATE);
         }
+        let offset = self.offset(index, 0)?;
         let (b, m) = self
             .backing
             .as_ref()
             .zip(self.mapping.as_ref())
             .ok_or(INVALID_STATE)?;
         self.dma
-            .sync_for_cpu(b, m, 0, b.bytes)
+            .sync_for_cpu(b, m, offset, 32)
             .map_err(|_| INVALID_STATE)?;
         self.acquired = true;
         Ok(())
@@ -291,7 +292,7 @@ impl<R: FaultRegisters> Backing for LinuxFaultRing<R> {
         if self.header(index)? & 0x8000_0000 == 0 {
             return Err(INVALID_STATE);
         }
-        self.acquire_payload()?;
+        self.acquire_payload(index)?;
         for word in 0..8 {
             let offset = self.offset(index, word)?;
             let (b, m) = self

@@ -48,14 +48,20 @@ impl PcieSpeed {
         Self::from_raw(raw as u8)
     }
 
-    pub const fn gts(self) -> u8 {
+    /// Raw transfer rate per lane in MT/s.
+    pub const fn mega_transfers_per_second(self) -> u32 {
         match self {
-            Self::Gen1 => 2, // 2.5 GT/s
-            Self::Gen2 => 5,
-            Self::Gen3 => 8,
-            Self::Gen4 => 16,
-            Self::Gen5 => 32,
+            Self::Gen1 => 2_500,
+            Self::Gen2 => 5_000,
+            Self::Gen3 => 8_000,
+            Self::Gen4 => 16_000,
+            Self::Gen5 => 32_000,
         }
+    }
+
+    /// Whole GT/s per lane, rounded down. Use `mega_transfers_per_second` for Gen1's 2.5 GT/s.
+    pub const fn gts(self) -> u8 {
+        (self.mega_transfers_per_second() / 1_000) as u8
     }
 }
 
@@ -355,6 +361,20 @@ impl PcieBifState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_rates_preserve_gen1_precision_and_whole_gts() {
+        for (speed, mt_s, gt_s) in [
+            (PcieSpeed::Gen1, 2_500, 2),
+            (PcieSpeed::Gen2, 5_000, 5),
+            (PcieSpeed::Gen3, 8_000, 8),
+            (PcieSpeed::Gen4, 16_000, 16),
+            (PcieSpeed::Gen5, 32_000, 32),
+        ] {
+            assert_eq!(speed.mega_transfers_per_second(), mt_s);
+            assert_eq!(speed.gts(), gt_s);
+        }
+    }
 
     struct MockBifRegs {
         lcs: u32,

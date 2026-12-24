@@ -81,6 +81,10 @@ struct Ga10xGsp {
     shm_cpu: *mut u8,
     shm_bytes: usize,
     queues: fw::Queues,
+    #[cfg(zero_fb_heap)]
+    fw_family: nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily,
+    #[cfg(zero_fb_heap)]
+    zero_fb_heap: DmaBuf,
     gmc: bool,
     turing: bool,
 }
@@ -91,7 +95,7 @@ impl Ga10xGsp {
 }
 include!("libos_oom_production.inc");
 
-fn run(profile: Option<usize>, turing: bool, fail: usize) -> usize {
+fn run(profile: Option<usize>, turing: bool, zero_fb: bool, fail: usize) -> usize {
     nv_rs_core::profile::select(profile);
     let state = Rc::new(RefCell::new(State { fail, ..Default::default() }));
     let mut scratch = vec![0x5a; fw::MAX_ELEMENT_BYTES];
@@ -99,8 +103,18 @@ fn run(profile: Option<usize>, turing: bool, fail: usize) -> usize {
         dma: LinuxDma(state.clone()), libos: DmaBuf::default(), logs: [DmaBuf::default(); 8],
         shm: DmaBuf::default(), rmargs: DmaBuf::default(), oom_report: DmaBuf::default(),
         elem: scratch.as_mut_ptr(), shm_cpu: ptr::null_mut(), shm_bytes: 0,
-        queues: fw::Queues::new(QUEUE_BYTES), gmc: profile.is_some(), turing,
+        queues: fw::Queues::new(QUEUE_BYTES),
+        #[cfg(zero_fb_heap)]
+        fw_family: if zero_fb {
+            nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Gb20y
+        } else {
+            nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Null
+        },
+        #[cfg(zero_fb_heap)]
+        zero_fb_heap: DmaBuf::default(),
+        gmc: profile.is_some(), turing,
     };
+    assert!(!zero_fb || cfg!(zero_fb_heap));
     let result = g.libos_init();
     let s = state.borrow();
     if fail != 0 {
@@ -108,6 +122,15 @@ fn run(profile: Option<usize>, turing: bool, fail: usize) -> usize {
         assert_eq!(s.calls, fail, "continued after failure");
     } else {
         assert_eq!(result, Ok(()));
+        #[cfg(zero_fb_heap)]
+        if zero_fb {
+            let heap = g.zero_fb_heap.addr();
+            assert_ne!(heap, 0);
+            let rm = &s.pages[&g.rmargs.addr()];
+            assert_eq!(fw::rd64(rm, 0x48).unwrap(), heap);
+            assert_eq!(fw::rd64(rm, 0x50).unwrap(), ZERO_FB_GSP_HEAP_BYTES);
+            assert_eq!(s.pages[&heap].len() as u64, ZERO_FB_GSP_HEAP_BYTES);
+        }
         let args = &s.pages[&g.libos.addr()];
         let logs = if profile.is_some() { LOGS_GMC.len() } else if turing { 2 } else { 3 };
         let rmarg = &args[logs * 32..(logs + 1) * 32];
@@ -133,12 +156,14 @@ fn run(profile: Option<usize>, turing: bool, fail: usize) -> usize {
 }
 fn main() {
     let mut runs = 0;
-    for profile in [None, Some(0), Some(1), Some(2)] {
-        for turing in [false, true] {
-            let calls = run(profile, turing, 0);
-            runs += 1;
-            for fail in 1..=calls { run(profile, turing, fail); runs += 1; }
-        }
+    let cases = [None, Some(0), Some(1), Some(2)].into_iter()
+        .flat_map(|profile| [false, true].map(|turing| (profile, turing, false)));
+    #[cfg(zero_fb_heap)]
+    let cases = cases.chain([(None, false, true)]);
+    for (profile, turing, zero_fb) in cases {
+        let calls = run(profile, turing, zero_fb, 0);
+        runs += 1;
+        for fail in 1..=calls { run(profile, turing, zero_fb, fail); runs += 1; }
     }
     nv_rs_core::profile::select(None);
     println!("actual LibOS/OOM builder: {runs} success/failure cases passed; CPU backing only");

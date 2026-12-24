@@ -33,7 +33,9 @@ def main():
         # a render node cannot be honored by Vulkan or the EGL device path
         for bad in (("/dev/dri/renderD129", "--only-vk"), ("/dev/dri/renderD129", "--with-vk"),
                     ("/dev/dri/renderD129", "--egl-device"), ("--bogus",), ("a", "b"),
-                    ("--with-vk", "--only-gles"), ("--only-gles", "--only-vk"), ("--only-vk", "--egl-device")):
+                    ("--with-vk", "--only-gles"), ("--only-gles", "--only-vk"), ("--only-vk", "--egl-device"),
+                    ("--expect-renderer", "NVIDIA", "--expect-renderer", "llvmpipe"),
+                    ("--expect-renderer=NVIDIA", "--expect-renderer=llvmpipe")):
             must(run(*bad)[0] == 2, f"accepted {bad}")
     print("gl_vk_probe args: ok")
 

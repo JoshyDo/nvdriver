@@ -252,6 +252,16 @@ class ProbeTests(unittest.TestCase):
             s, p = tree(d, with_fn1=False)
             self.assertEqual(hp.main(["--bdf", "0000:01:00.0", "--summary", "--sys-root", s, "--proc-root", p]), 2)
 
+    def test_pcm_test_with_alternate_roots_is_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            s, p = tree(d)
+            for roots in (["--sys-root", s], ["--proc-root", p]):
+                with self.subTest(roots=roots), mock.patch.object(hp, "probe") as probe:
+                    with self.assertRaises(SystemExit) as cm, mock.patch.object(sys, "stderr"):
+                        hp.main(["--bdf", "0000:01:00.0", "--pcm-test", *roots])
+                    self.assertEqual(cm.exception.code, 2)
+                    probe.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

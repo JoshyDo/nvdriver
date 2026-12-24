@@ -166,6 +166,31 @@ impl msix::Io for MsixIo<'_> {
     }
 }
 
+/// Borrows the read-only module load parameters `NVreg_EnableMSI`, `NVreg_RegistryDwords`,
+/// and `NVreg_RegistryDwordsPerDevice` for the lifetime of the loaded module.
+pub(crate) fn module_registry_options() -> (u32, &'static [u8], &'static [u8]) {
+    let mut global = ptr::null();
+    let mut per_device = ptr::null();
+    // SAFETY: `nv_rs_registry_msi_options` reads read-only module parameters and writes
+    // pointers to static NUL-terminated strings (or NULL) valid while the module is loaded.
+    let parameter = unsafe { nv_rs_registry_msi_options(&mut global, &mut per_device) };
+    let global = if global.is_null() {
+        &[]
+    } else {
+        // SAFETY: non-null pointer from `nv_rs_registry_msi_options` is a valid NUL-terminated
+        // module parameter string for the lifetime of the loaded module.
+        unsafe { CStr::from_ptr(global).to_bytes() }
+    };
+    let per_device = if per_device.is_null() {
+        &[]
+    } else {
+        // SAFETY: non-null pointer from `nv_rs_registry_msi_options` is a valid NUL-terminated
+        // module parameter string for the lifetime of the loaded module.
+        unsafe { CStr::from_ptr(per_device).to_bytes() }
+    };
+    (parameter, global, per_device)
+}
+
 impl ColdPciPolicy {
     /// Read Linux PCI capabilities, then apply the original cold MSI-X gate.
     /// Probe facts and the load-time EnableMSI policy come from this adapter.
@@ -175,20 +200,7 @@ impl ColdPciPolicy {
     pub unsafe fn resolve(guard: &mut LockedGpuRegisters) -> Result<Self, i32> {
         let pci = guard.pci_token();
         let (identity, boot) = guard.probe_inputs()?;
-        let mut global = ptr::null();
-        let mut per_device = ptr::null();
-        // Read-only module parameters remain valid for the guarded call.
-        let parameter = unsafe { nv_rs_registry_msi_options(&mut global, &mut per_device) };
-        let global = if global.is_null() {
-            &[]
-        } else {
-            unsafe { CStr::from_ptr(global).to_bytes() }
-        };
-        let per_device = if per_device.is_null() {
-            &[]
-        } else {
-            unsafe { CStr::from_ptr(per_device).to_bytes() }
-        };
+        let (parameter, global, per_device) = module_registry_options();
         let msi_config = msix::startup_msi(
             parameter,
             global,

@@ -413,8 +413,13 @@ pub struct GspFamilyWprParams {
     pub has_tu102_debug_fuse: bool,
 }
 
-/// `kpmuReservedMemorySizeGet` on GB202..GB207 (`PDB_PROP_KPMU_SELF_INIT`): 9 MiB + 16 MiB + 4 KiB, 128 KiB-aligned.
+/// `kpmuReservedMemorySizeGet` on GB202..GB207 in 580 (`PDB_PROP_KPMU_SELF_INIT`): 9 MiB + 16 MiB + 4 KiB, 128 KiB-aligned.
 pub const GB20X_PMU_RESERVED: u64 = 0x192_0000;
+/// `kpmuReservedMemorySizeGet_IMPL` on GB202..GB207 in 615/620 GMCAPI (`0x36b0b0` [D]): 9 MiB backing store (`0x90_0000`),
+/// while the 16.25 MiB + 4 KiB PMU surfaces/misc moved into `kgspGetNonWprHeapSize_IMPL` (`0x135_0000`).
+pub const GB20X_GMC_PMU_RESERVED: u64 = 0x90_0000;
+/// `kgspGetNonWprHeapSize_IMPL` on GB202..GB207 in 615/620 GMCAPI (`0x2b3a50` [D]): `ALIGN_UP(0x30_0000 + 0x104_0000 + 0x1000, 0x1_0000)`.
+pub const GB20X_GMC_NON_WPR_HEAP_BYTES: u64 = 0x135_0000;
 
 /// Returns the exact stock 580.178.04 `_nv005920rm` WPR2 & boot parameters for `profile`.
 pub const fn wpr_params_for_profile(
@@ -536,6 +541,23 @@ pub const fn wpr_params_for_profile(
             has_tu102_debug_fuse: false,
         },
     }
+}
+
+/// Returns the 615/620 GMCAPI WPR2 & boot parameters for `profile` (`kgspGetNonWprHeapSize_IMPL` +
+/// `kpmuReservedMemorySizeGet_IMPL` in 620.85.02 [D]).
+pub const fn wpr_params_for_profile_gmc(
+    profile: &super::chip_arch::ChipProfile,
+    vgpu_host: bool,
+) -> GspFamilyWprParams {
+    use super::chip_arch::ArchFamily;
+    let mut wp = wpr_params_for_profile(profile, vgpu_host);
+    let is_gb20x_discrete = matches!(profile.family, ArchFamily::Blackwell2)
+        && !matches!(profile.boot42_impl, 0xb | 0xc);
+    if is_gb20x_discrete {
+        wp.non_wpr_heap_size = GB20X_GMC_NON_WPR_HEAP_BYTES;
+        wp.pmu_reserved_size = GB20X_GMC_PMU_RESERVED;
+    }
+    wp
 }
 
 /// Architectural RM class IDs for GSP-RM GPUs (`GPFIFO`, `Compute`, `CopyEngine`).
@@ -1571,6 +1593,9 @@ mod tests {
         let p_gb202 = wpr_params_for_profile(&gb202, false);
         assert_eq!(p_gb202.frts_size, 0x10_0000);
         assert_eq!(p_gb202.pmu_reserved_size, 0x192_0000);
+        let p_gb202_gmc = wpr_params_for_profile_gmc(&gb202, false);
+        assert_eq!(p_gb202_gmc.non_wpr_heap_size, 0x135_0000);
+        assert_eq!(p_gb202_gmc.pmu_reserved_size, 0x90_0000);
         // RTX 5070 (12 GiB): 22 + 14 + align(12 * 96 KiB, 1 MiB) + 96 MiB
         assert_eq!(
             calculate_wpr_heap_size(

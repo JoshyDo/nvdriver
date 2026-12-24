@@ -2721,6 +2721,37 @@ impl Ga10xGpu {
         self.mem.fb_flush()
     }
 
+    /// The cache operations of a GPU-cacheable system-memory free on Turing, Ampere and Ada
+    /// (`memdescFlushGpuCaches` -> `kmemsysCacheOp_GM200`): sysmembar, L2 writeback, L2 sysmem invalidate.
+    /// Hopper and later use `kmemsysCacheOp_GH100`, not done here. Failures are logged; stock goes on too.
+    pub fn evict_sysmem_from_l2(&mut self) {
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        if !matches!(
+            self.boot_id().arch_family(),
+            Some(ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada)
+        ) {
+            return;
+        }
+        let flush = self.fb_flush();
+        let deadline = ga10x_gsp::now_ns() + ga10x_gsp::GPU_TIMEOUT_US * 1000;
+        let regs = &self.mem.regs;
+        let stuck = fw::pre_hopper_evict_sysmem(
+            |reg| regs.rd(reg),
+            |reg, v| regs.wr(reg, v),
+            || ga10x_gsp::now_ns() >= deadline,
+        );
+        if flush.is_err() || stuck.is_some() {
+            ga10x_gsp::error(
+                self.pci,
+                b"sysmem free: GPU cache evict failed (sysmembar rc, stuck register)\0",
+                flush.err().unwrap_or(0) as u64,
+                u64::from(stuck.unwrap_or(0)),
+                0,
+                0,
+            );
+        }
+    }
+
     // An unconfirmed registration keeps the range reserved until the pool is
     // destroyed. Only confirmed success permits host display operations.
     pub(crate) fn settle_display_instmem(&mut self, pa: u64, reply: Result<u32, (i32, bool)>) {
@@ -3996,8 +4027,19 @@ impl Ga10xGpu {
     }
 
     // ---- facts from GSP-RM at boot ----
-    #[inline(never)]
+    /// GSP-RM's static info. Tells the control cache as well when MIG does not exist on this GPU, as stock decides it:
+    /// `PDB_PROP_GPU_MIG_SUPPORTED` is true only on the chips of `g_gpu_nvoc.c` (`BootId::may_have_mig`), and there
+    /// `gpuStatePreInit` clears it when `gpuValidateMIGSupport_KERNEL` returns a false `bIsMigSupported`. Where MIG
+    /// exists its mode can change, and the cache waits until a client's `GPU_SMC_MODE` query shows it.
     fn static_info(&mut self) -> Result<fw::StaticInfo, i32> {
+        let info = self.read_static_info()?;
+        if !(self.boot_id().may_have_mig() && info.mig_supported) {
+            self.rm_ctrl_cache.note_mig_disabled();
+        }
+        Ok(info)
+    }
+    #[inline(never)]
+    fn read_static_info(&mut self) -> Result<fw::StaticInfo, i32> {
         if self.gmc() {
             // 615: decoded from the GSP_INIT answer at boot (GET_GSP_STATIC_INFO is gone)
             let s = unsafe { (*self.gsp).static_gmc };
@@ -4452,6 +4494,12 @@ impl Ga10xGpu {
                 nv_rs_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE;
         } else if has_pma {
             self.mem.access_map = self.user_register_access_map(&info)?;
+            self.mem.pma_extra_context =
+                if arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2) {
+                    nv_rs_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE
+                } else {
+                    0
+                };
         }
         // GA100 too: after the PCE-LCE update GSP-RM's stubbed mask decides its copy engines, as on stock
         self.mem.ce_class_db = ga100
@@ -7135,6 +7183,46 @@ mod tests {
         nv_rs_gpu_pm_suspend_cleanup, reset_native_quarantine_for_test, test_quarantine_lock,
         PM_QUARANTINE_BOOT_IN_PROGRESS, PM_QUARANTINE_NONE, PM_QUARANTINE_PERMANENT,
     };
+
+    /// The boot step that reads the static info decides whether GR information may be shared between clients: on a
+    /// chip without MIG and on one where GSP-RM says MIG is not supported, not on one that has it.
+    #[test]
+    fn static_info_confirms_a_gpu_without_mig_for_the_control_cache() {
+        use nv_rs_core::gpu::chip_arch::BootId;
+        const GR_INFO: u32 = 0x2080_1228;
+        for (boot42, mig_supported, confirmed) in [
+            (0x1660_00a1u32, 0u8, true), // TU106
+            (0x1720_00a1, 0, true),      // GA102
+            (0x1920_00a1, 0, true),      // AD102
+            (0x1920_00a1, 1, true),      // the chip list wins, as in stock
+            (0x1b20_00a1, 0, true),      // GB202, not supported on this board
+            (0x1b20_00a1, 1, false),     // GB202
+            (0x1700_00a1, 1, false),     // GA100
+        ] {
+            let mut reply = std::vec![0u8; fw::static_info::BYTES];
+            fw::wr32(&mut reply, fw::static_info::FB_REGIONS, 1).unwrap();
+            fw::wr64(&mut reply, fw::static_info::FB_REGIONS + 8 + 8, 0x3_ffff_ffff).unwrap();
+            fw::wr64(&mut reply, fw::static_info::FB_LENGTH, 0x4_0000_0000).unwrap();
+            reply[fw::static_info::MIG_SUPPORTED] = mig_supported;
+            crate::ga10x_gsp::with_test_rm_replies(&[(function::GET_GSP_STATIC_INFO, &reply)], |gsp| {
+                gsp.boot_id = BootId::from_pmc_boot(0, boot42);
+                with_test_control_gpu(0x0007_0a01, gsp, || {
+                    let g = get(0x0007_0a01).unwrap();
+                    let info = g.static_info().unwrap();
+                    assert_eq!(info.mig_supported, mig_supported != 0);
+                    let mut gr = [0u8; 488];
+                    fw::wr32(&mut gr, 0, 1).unwrap();
+                    let key = g.rm_ctrl_cache.pre_key(0x2080, GR_INFO, &gr);
+                    g.rm_ctrl_cache.note_answer(0x2080, GR_INFO, key, 0, Some(&mut gr));
+                    assert_eq!(
+                        g.rm_ctrl_cache.try_get_info(0x2080, GR_INFO, &mut gr, |_| None),
+                        confirmed,
+                        "boot42 {boot42:#x}, bIsMigSupported {mig_supported}"
+                    );
+                });
+            });
+        }
+    }
 
     #[test]
     fn gr_header_probe_keeps_default_for_a_short_success_reply() {

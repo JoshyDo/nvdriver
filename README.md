@@ -229,6 +229,7 @@ The same GPU in five distro guests on bare `master` `db694c11`: the module build
 ## Documentation
 
 - [docs/INSTALL.md](docs/INSTALL.md): install guide per distribution, Secure Boot, troubleshooting, rollback
+- [docs/TURING_GUIDE.md](docs/TURING_GUIDE.md): Turing (TU10x/TU11x) firmware, matching userspace, module options, verification
 - [docs/GPU_SUPPORT_MATRIX.md](docs/GPU_SUPPORT_MATRIX.md): support per GPU and feature, results from open PRs, subsystem coverage
 - [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md): verification status per architecture, workload digests, unlocked restrictions
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md): benchmarks against the proprietary driver, benchmark tools

@@ -6209,6 +6209,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
+    /// Imports export slot 0 of `fd_owner` into `(client, h_parent, h_object)`, the body of
+    /// `0x00003d06` after the export fd has been resolved. Kernel callers that already hold
+    /// the export `struct file *` use this instead of installing a temporary userspace fd.
+    pub fn import_object_from_export_owner(
+        &mut self,
+        caller: &Caller,
+        fd_owner: u64,
+        client: u32,
+        h_parent: u32,
+        h_object: &mut u32,
+    ) -> NvStatus {
+        if self.server.client_owner(client) != Some(caller.owner) {
+            return status::INVALID_CLIENT;
+        }
+        let Some(fd_idx) = self.exports.find_fd(fd_owner) else {
+            return status::INVALID_PARAMETER;
+        };
+        if self.exports.fds[fd_idx].is_none_or(|f| f.max_objects == 0) {
+            return status::INVALID_PARAMETER;
+        }
+        match self.import_slot(caller, fd_owner, 0, client, h_parent, h_object) {
+            Ok(_) => status::OK,
+            Err(st) => st,
+        }
+    }
+
     /// Imports exported slot `(fd_owner, index)` into `(client, h_parent, h_object)` (`_nv000783rm`).
     #[inline(never)]
     fn import_slot(
@@ -6391,20 +6417,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let Some(fd_owner) = os.ctl_fd_owner(fd) else {
                     return status::INVALID_PARAMETER;
                 };
-                let Some(fd_idx) = self.exports.find_fd(fd_owner) else {
-                    return status::INVALID_PARAMETER;
-                };
-                if self.exports.fds[fd_idx].is_none_or(|f| f.max_objects == 0) {
-                    return status::INVALID_PARAMETER;
+                let st = self.import_object_from_export_owner(
+                    caller,
+                    fd_owner,
+                    request.client,
+                    h_parent,
+                    &mut h_object,
+                );
+                if st == status::OK {
+                    set_word(params, 16, h_object);
                 }
-                match self.import_slot(caller, fd_owner, 0, request.client, h_parent, &mut h_object)
-                {
-                    Ok(_) => {
-                        set_word(params, 16, h_object);
-                        status::OK
-                    }
-                    Err(st) => st,
-                }
+                st
             }
             CMD_OS_UNIX_GET_EXPORT_OBJECT_INFO => {
                 if params.len() != 80 {

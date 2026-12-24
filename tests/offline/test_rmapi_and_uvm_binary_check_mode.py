@@ -96,6 +96,7 @@ class TestRmapiAndUvmBinaryCheckMode(unittest.TestCase):
             if rel == "tools/check_rmapi_binary.py":
                 extra = {
                     **common,
+                    "initialize_emulator": lambda: None,
                     "dispatcher_table": lambda: [f"D {variant}"],
                     "client_sequences": lambda: [case_v],
                     "gpu_sequences": lambda: [case_v],

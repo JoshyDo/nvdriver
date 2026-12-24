@@ -20,6 +20,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/pci-p2pdma.h>
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
 #include <linux/scatterlist.h>
@@ -64,7 +65,7 @@ struct nv_rs_dmabuf_priv {
     u32 num_extents;
     u32 cap_extents;
     /* one pin per filled object (NULL for the raw BAR1 export); dropped on release, or by
-     * the GPU-removal revoke (pins_dropped) */
+     * a revoke (pins_dropped) */
     struct nv_rs_dmabuf_pin *pins;
     u32 cap_pins;
     bool pins_dropped;
@@ -77,7 +78,7 @@ struct nv_rs_dmabuf_priv {
     u32 num_placed;
     u32 bar1_holds;
     u64 bar1_cookie;
-    /* the GPU-removal revoke has invalidated the importers (used by the revoker only) */
+    /* the revoke has invalidated the importers (used by the revoker only) */
     bool revoke_invalidated;
 };
 
@@ -171,6 +172,38 @@ static bool nv_rs_dmabuf_attach_allowed(struct dma_buf_attachment *attachment)
     return nv_rs_dmabuf_importer_drains_on_notify(attachment);
 }
 
+/* Stock's option of the same name (580.178.04 nv-reg.h:930-946); 0 differs (stock divergence SD-45). */
+static unsigned int grdma_pci_topo_check_override;
+module_param_named(NVreg_GrdmaPciTopoCheckOverride, grdma_pci_topo_check_override, uint, 0444);
+MODULE_PARM_DESC(NVreg_GrdmaPciTopoCheckOverride,
+                 "PCI topology check for dma-buf importers (0 = warn, default; 1 = allow silently; 2 = refuse all)");
+
+unsigned int nv_rs_dmabuf_topo_check_override(void)
+{
+    return grdma_pci_topo_check_override;
+}
+
+/* Whether `dev` may import. Where the platform does not route peer-to-peer traffic, its DMA can be dropped or go
+ * astray without an error. The kernel's list of platforms that do misses many that work, so this only warns. */
+static bool nv_rs_dmabuf_topology_allowed(struct pci_dev *gpu, struct device *dev)
+{
+    if (grdma_pci_topo_check_override == 1)
+        return true;
+    if (grdma_pci_topo_check_override == 2)
+        return false;
+#if defined(CONFIG_X86)
+    /* A virtual machine does not show the real topology. */
+    if (boot_cpu_has(X86_FEATURE_HYPERVISOR))
+        return true;
+#endif
+    /* Without CONFIG_PCI_P2PDMA the kernel has no list, and its stub always says no. */
+    if (IS_ENABLED(CONFIG_PCI_P2PDMA) && dev_is_pci(dev) && pci_p2pdma_distance(gpu, dev, false) < 0)
+        dev_warn_ratelimited(&gpu->dev,
+                             "dma-buf: the kernel does not list the PCIe path to %s as safe for peer-to-peer DMA: if data is wrong or missing, this is the likely cause (NVreg_GrdmaPciTopoCheckOverride=1 silences this)\n",
+                             dev_name(dev));
+    return true;
+}
+
 static int nv_rs_dmabuf_attach(struct dma_buf *dmabuf,
                                struct dma_buf_attachment *attachment)
 {
@@ -188,6 +221,8 @@ static int nv_rs_dmabuf_attach(struct dma_buf *dmabuf,
      * drain-on-notify dynamic importers (amdgpu, mlx5_core ODP RDMA, nvme) may also attach
      * for cross-vendor PCIe P2P and are drained via nv_rs_dmabuf_invalidate() on GPU removal. */
     if (!nv_rs_dmabuf_attach_allowed(attachment))
+        return -EOPNOTSUPP;
+    if (!nv_rs_dmabuf_topology_allowed(priv->pdev, attachment->dev))
         return -EOPNOTSUPP;
 
     mutex_lock(&priv->lock);
@@ -872,49 +907,67 @@ static bool nv_rs_dmabuf_removing_locked(struct pci_dev *pdev)
 enum nv_rs_dmabuf_revoke_scope {
     NV_RS_DMABUF_REVOKE_ALL = 0,
     NV_RS_DMABUF_REVOKE_DYN_BAR1,
-    NV_RS_DMABUF_REVOKE_RAW_BAR1_ABOVE,
+    NV_RS_DMABUF_REVOKE_BAR1_ABOVE,
 };
 
-static bool nv_rs_dmabuf_raw_bar1_above(const struct nv_rs_dmabuf_priv *priv,
-                                        resource_size_t bar1_start,
-                                        u64 static_end)
+/* Whether a BAR1 address of the export lies outside the static window [0, static_end). A deferred
+ * export without a hold has none: its next map places it by the border of that time. A hold with a
+ * cookie reaches into the dynamic window by design; the runtime stop revokes it. With priv->lock
+ * held. */
+static bool nv_rs_dmabuf_bar1_above_locked(const struct nv_rs_dmabuf_priv *priv,
+                                           resource_size_t bar1_start,
+                                           u64 static_end)
 {
-    u32 i;
+    const struct nv_rs_dmabuf_extent *extents;
+    u32 num = 0, i;
 
-    if (priv->pins)
+    if (priv->has_dyn_bar1 || priv->bar1_cookie)
+        return false;
+    extents = nv_rs_dmabuf_map_extents(priv, &num);
+    if (!extents)
         return false;
     if (!bar1_start)
         return true;
-    for (i = 0; i < priv->num_extents; i++) {
-        u64 phys = (u64)priv->extents[i].bar1_phys;
+    for (i = 0; i < num; i++) {
+        u64 phys = (u64)extents[i].bar1_phys;
         u64 off;
 
         if (phys < (u64)bar1_start)
             return true;
         off = phys - (u64)bar1_start;
-        if (off >= static_end || priv->extents[i].size > static_end - off)
+        if (off >= static_end || extents[i].size > static_end - off)
             return true;
     }
     return false;
 }
 
-static bool nv_rs_dmabuf_matches_revoke(const struct nv_rs_dmabuf_priv *priv,
+static bool nv_rs_dmabuf_matches_revoke(struct nv_rs_dmabuf_priv *priv,
                                         struct pci_dev *pdev,
                                         enum nv_rs_dmabuf_revoke_scope scope,
                                         resource_size_t bar1_start,
                                         u64 static_end)
 {
+    bool match = false;
+
     if (priv->pdev != pdev)
         return false;
+    /* A map or its release changes the placement under priv->lock. */
+    mutex_lock(&priv->lock);
     switch (scope) {
     case NV_RS_DMABUF_REVOKE_ALL:
-        return true;
+        match = true;
+        break;
     case NV_RS_DMABUF_REVOKE_DYN_BAR1:
-        return priv->has_dyn_bar1;
-    case NV_RS_DMABUF_REVOKE_RAW_BAR1_ABOVE:
-        return nv_rs_dmabuf_raw_bar1_above(priv, bar1_start, static_end);
+        /* An export that was all static when it was created is placed in the dynamic window if the
+         * border has moved below it since: then only the cookie tells. */
+        match = priv->has_dyn_bar1 || priv->bar1_cookie;
+        break;
+    case NV_RS_DMABUF_REVOKE_BAR1_ABOVE:
+        match = nv_rs_dmabuf_bar1_above_locked(priv, bar1_start, static_end);
+        break;
     }
-    return false;
+    mutex_unlock(&priv->lock);
+    return match;
 }
 
 static struct dma_buf *nv_rs_dmabuf_create_internal(
@@ -1003,7 +1056,12 @@ static struct dma_buf *nv_rs_dmabuf_create_internal(
         if (nv_rs_rmapi_pdev_bar1_static_limit(pdev, &static_limit)) {
             resource_size_t bar1_start =
                 pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1));
-            if (nv_rs_dmabuf_raw_bar1_above(priv, bar1_start, static_limit)) {
+            bool above;
+
+            mutex_lock(&priv->lock);
+            above = nv_rs_dmabuf_bar1_above_locked(priv, bar1_start, static_limit);
+            mutex_unlock(&priv->lock);
+            if (above) {
                 mutex_unlock(&nv_rs_dmabuf_list_lock);
                 nv_rs_dmabuf_free_priv(priv);
                 return ERR_PTR(-ERANGE);
@@ -1187,7 +1245,7 @@ static void nv_rs_dmabuf_wait_idle(struct dma_buf *dmabuf, struct nv_rs_dmabuf_p
                 READ_ONCE(priv->mapped));
 }
 
-/* Dma-bufs revoked by nv_rs_dmabuf_revoke_pdev() that still hold pins, each with a reference,
+/* Dma-bufs revoked by nv_rs_dmabuf_revoke_all() that still hold pins, each with a reference,
  * until nv_rs_dmabuf_drop_pdev_pins() drops the pins under nv_rs_rmapi_lock. */
 static LIST_HEAD(nv_rs_dmabuf_revoked_list);
 
@@ -1220,8 +1278,9 @@ static bool nv_rs_dmabuf_pdev_listed(struct pci_dev *pdev,
  * and zap their CPU mappings, then invalidate their importers (those whose reservation object is
  * free first), and only then wait for each to go idle. One that still holds pins goes on the
  * revoked list with its reference. Admission is already closed before entering (device removal,
- * dyn_bar1_runtime_live=false, or dyn_bar1_static_end published), so a single scan finds them
- * all; one already being released is waited for until its release has queued its pins, which the
+ * dyn_bar1_runtime_live=false, or dyn_bar1_static_end published; an export of video memory also
+ * needs a started GPU to resolve it, whose window ends where it was published), so a single scan
+ * finds them all; one already being released is waited for until its release has queued its pins, which the
  * caller flushes. */
 static void nv_rs_dmabuf_revoke_all(struct pci_dev *pdev,
                                     enum nv_rs_dmabuf_revoke_scope scope,
@@ -1232,7 +1291,7 @@ static void nv_rs_dmabuf_revoke_all(struct pci_dev *pdev,
     LIST_HEAD(revoking);
     int seq;
 
-    if (scope == NV_RS_DMABUF_REVOKE_RAW_BAR1_ABOVE)
+    if (scope == NV_RS_DMABUF_REVOKE_BAR1_ABOVE)
         bar1_start = pci_resource_start(pdev, nv_rs_pci_bar_index(pdev, 1));
 
     mutex_lock(&nv_rs_dmabuf_revoke_lock);
@@ -1328,11 +1387,11 @@ void nv_rs_dmabuf_revoke_dyn_bar1(struct pci_dev *pdev)
     nv_rs_dmabuf_revoke_all(pdev, NV_RS_DMABUF_REVOKE_DYN_BAR1, 0);
 }
 
-void nv_rs_dmabuf_revoke_raw_bar1_above(struct pci_dev *pdev, u64 static_end)
+void nv_rs_dmabuf_revoke_bar1_above(struct pci_dev *pdev, u64 static_end)
 {
     if (!pdev)
         return;
-    nv_rs_dmabuf_revoke_all(pdev, NV_RS_DMABUF_REVOKE_RAW_BAR1_ABOVE, static_end);
+    nv_rs_dmabuf_revoke_all(pdev, NV_RS_DMABUF_REVOKE_BAR1_ABOVE, static_end);
 }
 
 void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *pdev)

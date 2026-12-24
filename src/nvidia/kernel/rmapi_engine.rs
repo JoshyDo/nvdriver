@@ -9491,6 +9491,25 @@ impl LiveEngine {
         units & !queued
     }
 
+    /// Drops the Maxwell and Pascal MMU faults that still name `instance`, before its block can be used
+    /// again. [`Self::queue_pascal_mmu_faults`] leaves a unit pending while the RC ring is full, and
+    /// recovery finds the channel by the instance address: captured after the reuse, the record
+    /// would stop the new owner. Stock's service `_nv027958rm` leaves no unit pending [A]. The units of other
+    /// instances stay for the next poll. A record that cannot be read stays too.
+    fn drop_pascal_mmu_faults_of(&self, instance: u64) {
+        let units = self.read_pri_register(0x259c).unwrap_or(0);
+        let own = (0..32u32).filter(|&unit| {
+            units & (1 << unit) != 0
+                && self
+                    .read_pri_register(0x2800 + unit * 0x10)
+                    .is_some_and(|inst| u64::from(inst & 0x0fff_ffff) << 12 == instance)
+        });
+        let own = own.fold(0, |mask, unit| mask | 1 << unit);
+        if own != 0 {
+            let _ = self.write_pascal_register(0x259c, own);
+        }
+    }
+
     /// Services pending PFIFO runlist events (`0x2a00`, `_nv028258rm`) and PGRAPH
     /// interrupts/SW methods (`0x400100`, `_nv032696rm` -> `_nv031677rm`:
     /// `0x023c` `_nv033593rm`, `0x0238` `_nv033606rm`, `0x0250` `_nv033585rm`).
@@ -10450,6 +10469,9 @@ impl Engine for LiveEngine {
             };
             self.fault_ring
                 .invalidate_unread_ring_inst(entries, instance.address);
+        }
+        if self.arch_mode.is_pascal() || self.arch_mode.is_maxwell() {
+            self.drop_pascal_mmu_faults_of(instance.address);
         }
         if instance.aperture == Aperture::Video {
             // Invalidate any queued or in-flight deferred PGRAPH fault referencing this
@@ -16640,6 +16662,36 @@ mod tests {
         assert!(mock_writes_to(0x259c).iter().all(|&w| w & (1 << 3) == 0));
         assert!(mock_writes_to(0x2100).iter().all(|&w| w & (1 << 28) == 0));
         eng.clear_and_free();
+    }
+
+    /// A fault that waits for room in the RC ring while its channel is freed does not reach the
+    /// channel that gets the instance block next; a pending fault of another instance is still queued.
+    #[test]
+    fn a_pending_mmu_fault_does_not_outlive_its_instance_block() {
+        use nv_rs_core::rmapi::channel::Engine;
+        const OLD: u64 = 0x1234_5000;
+        const OTHER: u64 = 0x2234_5000;
+        for arch in [EngineArchMode::Pascal(ChipId::Gp102), EngineArchMode::Maxwell(ChipId::Gm107)] {
+            let mock = MockPraminGuard::install();
+            SCHEDULED_RC.with(|v| v.borrow_mut().clear());
+            let regs = [(0x259c, 1 << 3 | 1 << 7), (0x2870, 0x2_2345), (0x2874, 0x1000), (0x2878, 0), (0x287c, 0)];
+            let mut eng = pascal_engine_with_mmu_fault(&mock, &regs);
+            eng.arch_mode = arch;
+            RC_RING_FULL.with(|f| f.set(true));
+            eng.service_interrupts();
+            RC_RING_FULL.with(|f| f.set(false));
+            assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()), "{arch:?}");
+            let before = mock_writes_to(0x259c).len();
+            eng.instance_free(0x100, 0, Instance { address: OLD, aperture: Aperture::Video });
+            // The hardware clears the units that were written.
+            let cleared = mock_writes_to(0x259c)[before..].iter().fold(0, |all, w| all | w);
+            mock.with(|m| *m.plain_regs.get_mut(&0x259c).unwrap() &= !cleared);
+            // The block can have a new owner now. The worker polls again.
+            eng.service_interrupts();
+            let queued: Vec<u64> = SCHEDULED_RC.with(|v| v.borrow().iter().map(|f| f.0).collect());
+            assert_eq!(queued, [OTHER], "{arch:?}");
+            eng.clear_and_free();
+        }
     }
 
     /// The fault VA is data: a VA_LO of 0xbad00000 is not taken for a PRI error, so the fault is

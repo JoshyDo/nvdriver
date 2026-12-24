@@ -100,6 +100,15 @@ impl MemMapperNode {
     };
 }
 
+/// The shared node pool's bookkeeping: the nodes in use, and where a search for a free one starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemMapperPoolState {
+    pub pending: u32,
+    /// No slot below this index is free: `push` searches from it and moves it past the slot it
+    /// takes, `pop` lowers it to the slot it frees, so a push never walks the same used slots twice.
+    pub first_free: u32,
+}
+
 /// Per-instance FIFO queue metadata for `NV_MEMORY_MAPPER`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemMapperQueue {
@@ -136,18 +145,21 @@ impl MemMapperQueue {
     pub fn push(
         &mut self,
         pool: &mut [MemMapperNode],
-        pending_count: &mut u32,
+        state: &mut MemMapperPoolState,
         node: MemMapperNode,
     ) -> bool {
         if self.q_len >= self.max_queue_size {
             return false;
         }
-        let Some(pi) = pool.iter().position(|n| !n.used) else {
+        let len = pool.len();
+        let start = (state.first_free as usize).min(len);
+        let Some(pi) = (start..len).find(|&i| !pool[i].used) else {
             return false;
         };
         let Ok(handle) = u16::try_from(pi + 1) else {
             return false;
         };
+        state.first_free = u32::from(handle);
         pool[pi] = MemMapperNode {
             used: true,
             next: 0,
@@ -160,7 +172,7 @@ impl MemMapperQueue {
         }
         self.q_tail = handle;
         self.q_len = self.q_len.saturating_add(1);
-        *pending_count = pending_count.saturating_add(1);
+        state.pending = state.pending.saturating_add(1);
         true
     }
 
@@ -177,7 +189,7 @@ impl MemMapperQueue {
     pub fn pop(
         &mut self,
         pool: &mut [MemMapperNode],
-        pending_count: &mut u32,
+        state: &mut MemMapperPoolState,
     ) -> Option<MemMapperNode> {
         if self.q_head == 0 {
             return None;
@@ -191,13 +203,14 @@ impl MemMapperQueue {
         self.q_len = self.q_len.saturating_sub(1);
         self.head_retries = 0;
         pool[pi] = MemMapperNode::EMPTY;
-        *pending_count = pending_count.saturating_sub(1);
+        state.pending = state.pending.saturating_sub(1);
+        state.first_free = state.first_free.min(pi as u32);
         Some(n)
     }
 
     /// Drops all queued operations on this mapper.
-    pub fn clear(&mut self, pool: &mut [MemMapperNode], pending_count: &mut u32) {
-        while self.pop(pool, pending_count).is_some() {}
+    pub fn clear(&mut self, pool: &mut [MemMapperNode], state: &mut MemMapperPoolState) {
+        while self.pop(pool, state).is_some() {}
         self.head_retries = 0;
     }
 
@@ -206,12 +219,12 @@ impl MemMapperQueue {
     pub fn apply_op_outcome(
         &mut self,
         pool: &mut [MemMapperNode],
-        pending_count: &mut u32,
+        state: &mut MemMapperPoolState,
         outcome: Result<bool, u32>,
     ) -> bool {
         match outcome {
             Ok(true) => {
-                let _ = self.pop(pool, pending_count);
+                let _ = self.pop(pool, state);
                 true
             }
             Ok(false) => {
@@ -219,7 +232,7 @@ impl MemMapperQueue {
                     self.head_retries = self.head_retries.saturating_add(1);
                     if self.head_retries >= MAX_BLOCKED_MAP_RETRIES {
                         self.failed_status = status::INVALID_STATE.0;
-                        self.clear(pool, pending_count);
+                        self.clear(pool, state);
                     }
                 }
                 false
@@ -228,7 +241,7 @@ impl MemMapperQueue {
                 // Latch the failure and abort remaining queued ops (including any following
                 // SEMAPHORE_SIGNAL) so waiters are never released past a failed op.
                 self.failed_status = st;
-                self.clear(pool, pending_count);
+                self.clear(pool, state);
                 false
             }
         }
@@ -353,6 +366,48 @@ mod tests {
     }
 
     #[test]
+    fn queue_push_finds_freed_low_slots_without_rescanning() {
+        let mut pool = [MemMapperNode::EMPTY; 8];
+        let mut state = MemMapperPoolState::default();
+        let mut low = MemMapperQueue::with_max_size(8);
+        let mut high = MemMapperQueue::with_max_size(8);
+        for _ in 0..3 {
+            assert!(low.push(&mut pool, &mut state, MemMapperNode::EMPTY));
+        }
+        for _ in 0..2 {
+            assert!(high.push(&mut pool, &mut state, MemMapperNode::EMPTY));
+        }
+        assert_eq!(
+            state,
+            MemMapperPoolState {
+                pending: 5,
+                first_free: 5
+            }
+        );
+
+        // The low slots come free while the high ones stay taken.
+        assert!(low.pop(&mut pool, &mut state).is_some());
+        assert!(low.pop(&mut pool, &mut state).is_some());
+        assert_eq!(state.first_free, 0);
+
+        // Each push takes the lowest free slot and leaves the search past it.
+        for (slot, first_free) in [(1u16, 1u32), (2, 2), (6, 6), (7, 7)] {
+            assert!(high.push(&mut pool, &mut state, MemMapperNode::EMPTY));
+            assert_eq!((high.q_tail, state.first_free), (slot, first_free));
+        }
+        assert_eq!(state.pending, 7);
+        assert!(high.push(&mut pool, &mut state, MemMapperNode::EMPTY));
+        assert!(!high.push(&mut pool, &mut state, MemMapperNode::EMPTY));
+        assert_eq!(
+            state,
+            MemMapperPoolState {
+                pending: 8,
+                first_free: 8
+            }
+        );
+    }
+
+    #[test]
     fn queue_rejects_unrepresentable_pool_index() {
         let limit = usize::from(u16::MAX);
         extern crate alloc;
@@ -366,17 +421,17 @@ mod tests {
         pool[limit - 1] = MemMapperNode::EMPTY;
         pool[limit] = MemMapperNode::EMPTY;
         let mut queue = MemMapperQueue::with_max_size(2);
-        let mut pending = 0;
+        let mut pending = MemMapperPoolState::default();
 
         assert!(queue.push(&mut pool, &mut pending, MemMapperNode::EMPTY));
         assert_eq!(queue.q_tail, u16::MAX);
         let before = queue;
         assert!(!queue.push(&mut pool, &mut pending, MemMapperNode::EMPTY));
         assert_eq!(queue, before);
-        assert_eq!(pending, 1);
+        assert_eq!(pending.pending, 1);
         assert_eq!(pool[limit], MemMapperNode::EMPTY);
         assert!(queue.pop(&mut pool, &mut pending).is_some());
-        assert_eq!(pending, 0);
+        assert_eq!(pending.pending, 0);
     }
 
     #[test]
@@ -397,7 +452,7 @@ mod tests {
         );
 
         let mut pool = [MemMapperNode::EMPTY; 8];
-        let mut pending = 0u32;
+        let mut pending = MemMapperPoolState::default();
         let mut q = MemMapperQueue::with_max_size(8);
 
         let sig_op = MemMapperNode {
@@ -415,7 +470,7 @@ mod tests {
         assert!(q.push(&mut pool, &mut pending, sig_op));
         assert!(q.push(&mut pool, &mut pending, follow_op));
         assert_eq!(q.q_len, 2);
-        assert_eq!(pending, 2);
+        assert_eq!(pending.pending, 2);
         assert_eq!(
             q.peek(&pool).map(|n| (n.op_type, n.h_virt, n.virt_off)),
             Some((4, 0, 42))
@@ -430,7 +485,7 @@ mod tests {
         ));
         assert_eq!(q.failed_status, 0);
         assert_eq!(q.q_len, 2);
-        assert_eq!(pending, 2);
+        assert_eq!(pending.pending, 2);
         assert_eq!(
             q.peek(&pool).map(|n| (n.op_type, n.h_virt, n.virt_off)),
             Some((4, 0, 42)),
@@ -445,7 +500,7 @@ mod tests {
         ));
         assert_eq!(q.failed_status, 0);
         assert_eq!(q.q_len, 2);
-        assert_eq!(pending, 2);
+        assert_eq!(pending.pending, 2);
         assert_eq!(
             q.peek(&pool).map(|n| (n.op_type, n.h_virt, n.virt_off)),
             Some((4, 0, 42))
@@ -454,7 +509,7 @@ mod tests {
         // Once memory pressure clears, the original head completes first, advancing to `follow_op`.
         assert!(q.apply_op_outcome(&mut pool, &mut pending, classify_mm_signal_result(Ok(()))));
         assert_eq!(q.q_len, 1);
-        assert_eq!(pending, 1);
+        assert_eq!(pending.pending, 1);
         assert_eq!(
             q.peek(&pool).map(|n| (n.op_type, n.h_virt, n.virt_off)),
             Some((4, 1, 99)),
@@ -462,7 +517,7 @@ mod tests {
         );
         assert!(q.apply_op_outcome(&mut pool, &mut pending, classify_mm_signal_result(Ok(()))));
         assert_eq!(q.q_len, 0);
-        assert_eq!(pending, 0);
+        assert_eq!(pending.pending, 0);
         assert_eq!(q.peek(&pool), None);
         assert_eq!(q.failed_status, 0);
 
@@ -476,7 +531,7 @@ mod tests {
         ));
         assert_eq!(q.failed_status, status::INVALID_STATE.0);
         assert_eq!(q.q_len, 0);
-        assert_eq!(pending, 0);
+        assert_eq!(pending.pending, 0);
         assert_eq!(q.peek(&pool), None);
     }
 
@@ -501,7 +556,7 @@ mod tests {
         );
 
         let mut pool = [MemMapperNode::EMPTY; 8];
-        let mut pending = 0u32;
+        let mut pending = MemMapperPoolState::default();
         let mut q = MemMapperQueue::with_max_size(8);
 
         let map_op = MemMapperNode {
@@ -531,7 +586,7 @@ mod tests {
         ));
         assert_eq!(q.failed_status, 0);
         assert_eq!(q.q_len, 2);
-        assert_eq!(pending, 2);
+        assert_eq!(pending.pending, 2);
         assert_eq!(
             q.peek(&pool).map(|n| (n.op_type, n.h_virt, n.h_phys)),
             Some((1, 0x100, 0x200))
@@ -540,14 +595,14 @@ mod tests {
         // Once DMA teardown finishes, MAP completes cleanly and the following signal advances.
         assert!(q.apply_op_outcome(&mut pool, &mut pending, classify_mm_map_result(Ok(()))));
         assert_eq!(q.q_len, 1);
-        assert_eq!(pending, 1);
+        assert_eq!(pending.pending, 1);
         assert_eq!(
             q.peek(&pool).map(|n| (n.op_type, n.h_virt, n.virt_off)),
             Some((4, 0, 77))
         );
         assert!(q.apply_op_outcome(&mut pool, &mut pending, classify_mm_signal_result(Ok(()))));
         assert_eq!(q.q_len, 0);
-        assert_eq!(pending, 0);
+        assert_eq!(pending.pending, 0);
         assert_eq!(q.failed_status, 0);
 
         // Unconfirmed rollback on BUSY_RETRY remains terminal: latches INVALID_STATE and aborts FIFO.
@@ -560,14 +615,14 @@ mod tests {
         ));
         assert_eq!(q.failed_status, status::INVALID_STATE.0);
         assert_eq!(q.q_len, 0);
-        assert_eq!(pending, 0);
+        assert_eq!(pending.pending, 0);
         assert_eq!(q.peek(&pool), None);
     }
 
     #[test]
     fn mem_mapper_signal_retry_preserves_fifo_order() {
         let mut pool = [MemMapperNode::EMPTY; 8];
-        let mut pending = 0u32;
+        let mut pending = MemMapperPoolState::default();
         let mut q = MemMapperQueue::with_max_size(8);
 
         let split_sig = MemMapperNode {
@@ -593,7 +648,7 @@ mod tests {
             ));
             assert_eq!(q.failed_status, 0);
             assert_eq!(q.q_len, 2);
-            assert_eq!(pending, 2);
+            assert_eq!(pending.pending, 2);
             assert_eq!(
                 q.peek(&pool).map(|n| (n.op_type, n.h_virt, n.virt_off)),
                 Some((4, 2, 0x1_0000_0077))
@@ -608,14 +663,14 @@ mod tests {
         );
         assert!(q.apply_op_outcome(&mut pool, &mut pending, classify_mm_signal_result(Ok(()))));
         assert_eq!(q.q_len, 0);
-        assert_eq!(pending, 0);
+        assert_eq!(pending.pending, 0);
         assert_eq!(q.failed_status, 0);
     }
 
     #[test]
     fn mem_mapper_blocked_map_retries_are_bounded_and_reset_on_pop() {
         let mut pool = [MemMapperNode::EMPTY; 8];
-        let mut pending = 0u32;
+        let mut pending = MemMapperPoolState::default();
         let mut q = MemMapperQueue::with_max_size(8);
 
         let map1 = MemMapperNode {
@@ -653,14 +708,14 @@ mod tests {
             assert_eq!(q.head_retries, attempt);
             assert_eq!(q.failed_status, 0);
             assert_eq!(q.q_len, 3);
-            assert_eq!(pending, 3);
+            assert_eq!(pending.pending, 3);
         }
 
         // Completing `map1` pops it and resets `head_retries` to 0 so `map2` gets a full budget.
         assert!(q.apply_op_outcome(&mut pool, &mut pending, classify_mm_map_result(Ok(()))));
         assert_eq!(q.head_retries, 0);
         assert_eq!(q.q_len, 2);
-        assert_eq!(pending, 2);
+        assert_eq!(pending.pending, 2);
         assert_eq!(q.peek(&pool).map(|n| n.h_phys), Some(0x201));
 
         // Exhausting MAX_BLOCKED_MAP_RETRIES on `map2` terminates cleanly with INVALID_STATE,
@@ -682,7 +737,7 @@ mod tests {
         ));
         assert_eq!(q.failed_status, status::INVALID_STATE.0);
         assert_eq!(q.q_len, 0);
-        assert_eq!(pending, 0);
+        assert_eq!(pending.pending, 0);
         assert_eq!(q.head_retries, 0);
         assert_eq!(q.peek(&pool), None);
 

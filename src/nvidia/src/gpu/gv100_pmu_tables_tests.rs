@@ -1238,6 +1238,176 @@ fn gpu_thermal_device0_projection_checks_sparse_slots_and_publishes_header_last(
 }
 
 #[test]
+fn thermal_channel_group_image_requires_admission_and_publishes_atomically() {
+    use pmu_volt::{Gv100ThermDeviceClass::*, THERM_CHANNEL_HDR_BYTES};
+
+    let devices = [
+        [1, 0, 0],
+        [2, 0, 0],
+        [3, 0, 0],
+        [0x70, 3, 0],
+        [0x71, 0, 0],
+        [0, 0, 0],
+        [0x41, 0, 0],
+        [0x47, 0, 0], // In-range kind mapped to class zero.
+        [0x74, 0, 0],
+        [0x72, 0, 0],
+    ];
+    let adjustments = [2, 0x80, 1, 0x80, 0xff];
+    let mut channels = [[0; 5]; 33];
+    let selected = [
+        (0, Gpu),
+        (2, I2cMax6649),
+        (7, GpuGpcCombined),
+        (19, GpuGpcSci),
+        (31, Hbm2Combined),
+    ];
+    channels[1] = [2, 6, 0, 0, 0];
+    for (device, (slot, _)) in selected.into_iter().enumerate() {
+        channels[slot] = [1, device as u8, 0, 2, 0];
+    }
+    let build = |devices: &[[u8; 3]],
+                 channels: &[[u8; 5]],
+                 skip_missing,
+                 decline,
+                 out: &mut [u8; GV100_THERM_CHANNEL_GROUP_BYTES]| {
+        let view = Gv100ThermalChannelReferences {
+            devices: Gv100ThermalDeviceCandidates {
+                devices: RomRows {
+                    bytes: devices.as_flattened(),
+                    stride: 3,
+                },
+            },
+            tables: ThermChannelTables {
+                channels: RomRows {
+                    bytes: channels.as_flattened(),
+                    stride: 5,
+                },
+                adjustments: Some(RomRows {
+                    bytes: &adjustments,
+                    stride: 5,
+                }),
+            },
+        };
+        let mut admitted = 0u32;
+        let result = view.write_therm_channel_group_image(
+            skip_missing,
+            |slot, reference| {
+                assert_ne!(reference.device_slot, 0);
+                assert_eq!(reference.device_slot, channels[usize::from(slot)][1]);
+                admitted |= 1 << slot;
+                Some(slot) != decline
+            },
+            out,
+        );
+        (result, admitted)
+    };
+    let write = |rows: &[_], skip, decline, out: &mut _| build(&devices, rows, skip, decline, out);
+    let mut expected = [0; GV100_THERM_CHANNEL_GROUP_BYTES];
+    expected[..12].copy_from_slice(&[2, 1, 0x23, 0, 32, 0, 0, 0, 0x85, 0, 8, 0x80]);
+    let (rows, _) =
+        expected[THERM_CHANNEL_HDR_BYTES..].as_chunks_mut::<THERM_CHANNEL_ENTRY_BYTES>();
+    for (device, (slot, class)) in selected.into_iter().enumerate() {
+        let cal = (slot == 2).then_some(ThermChannelCalibration {
+            scaling: 0x180,
+            offset_sw: -128,
+        });
+        assert_eq!(
+            pmu_volt::write_gv100_therm_channel_device_entry_calibrated(
+                &mut rows[slot],
+                2,
+                device as u8,
+                class,
+                0,
+                cal,
+            ),
+            Some(())
+        );
+    }
+    assert_eq!(
+        &rows[2][0x0c..0x14],
+        &[0x80, 0xc3, 0xff, 0xff, 0x80, 0xe0, 0, 0]
+    );
+    let mask = 0x8008_0085;
+    let mut out = [0xa5; GV100_THERM_CHANNEL_GROUP_BYTES];
+    assert_eq!(
+        write(&channels, false, None, &mut out),
+        (Some(mask), mask & !1)
+    );
+    assert_eq!(out, expected);
+    assert_eq!(
+        write(&channels, true, Some(31), &mut out),
+        (None, mask & !1)
+    );
+    assert_eq!(out, expected);
+
+    for missing in [5, 7, 8, 10] {
+        channels[30] = [1, missing, 0, 0, 0];
+        assert_eq!(write(&channels, false, None, &mut out).0, None);
+        assert_eq!(out, expected);
+        assert_eq!(
+            write(&channels, true, None, &mut out),
+            (Some(mask), mask & !1)
+        );
+        assert_eq!(out, expected);
+    }
+    for rejected in [
+        [1, 6, 0, 0, 0],
+        [1, 9, 0, 0, 0],
+        [1, 4, 1, 0, 0],
+        [1, 4, 0, 5, 0],
+        [1, 4, 0, 0x80, 0],
+    ] {
+        channels[30] = rejected;
+        assert_eq!(write(&channels, true, None, &mut out).0, None);
+        assert_eq!(out, expected);
+    }
+    channels[30] = [0; 5];
+    channels[32] = [1, 5, 0, 0, 0];
+    assert_eq!(
+        write(&channels, true, None, &mut out),
+        (Some(mask), mask & !1)
+    );
+    assert_eq!(out, expected);
+    assert_eq!(write(&channels, false, None, &mut out), (None, 0));
+    assert_eq!(out, expected);
+    for present in [0, 1] {
+        channels[32][1] = present;
+        assert_eq!(write(&channels, true, None, &mut out), (None, 0));
+        assert_eq!(out, expected);
+    }
+    assert_eq!(write(&[[0; 5]], true, None, &mut out), (None, 0));
+    assert_eq!(out, expected);
+
+    let (gpu, missing0) = ([[1, 0, 0]], [[0, 0, 0], [3, 0, 0]]);
+    let both = [[1, 0, 0, 0, 0], [1, 1, 0, 0, 0]];
+    for (devices, channels, skip, mask) in [
+        (&[[2, 0, 0]][..], &both[..1], false, None), // Device 0 is not kind 1.
+        (&missing0, &both, true, Some(2)),
+        (&missing0, &both, false, None),
+        (&gpu, &[[0; 5], [1, 0, 9, 4, 0]], false, Some(2)), // Under 32 rows.
+    ] {
+        let mut out = [0xa5; GV100_THERM_CHANNEL_GROUP_BYTES];
+        assert_eq!(build(devices, channels, skip, None, &mut out).0, mask);
+        assert_eq!(out.iter().all(|&byte| byte == 0xa5), mask.is_none());
+    }
+}
+
+#[test]
+fn rom_device_missing_matches_the_stock_class_map() {
+    // _nv013051rm's map (.rodata+0x4c4bd40, by kind - 1): 01..05 to the same class,
+    // 20..21 to 06..07, 40..46 to 08..0e, 60 to 0f, 70..73 to 10..13, the rest to 0.
+    let mapped = [1..=5, 0x20..=0x21, 0x40..=0x46, 0x60..=0x60, 0x70..=0x73];
+    for kind in 0..=255 {
+        let (bytes, stride) = (&[kind, 0, 0][..], 3);
+        let devices = RomRows { bytes, stride };
+        let missing = Gv100ThermalDeviceCandidates { devices }.rom_device_missing(0);
+        let has_class = mapped.iter().any(|kinds| kinds.contains(&kind));
+        assert_eq!(missing, !has_class, "{kind:#x}");
+    }
+}
+
+#[test]
 fn table_slots_past_the_declared_p_data_are_absent() {
     let mut rom = rom_with_p(4);
     // Slot 0x3c holds a plausible in-ROM pointer, but the token declares 4 data bytes.

@@ -23,6 +23,8 @@ use nv_rs_core::{
     },
 };
 
+use nv_rs_core::gpu::timer::init as timer_init;
+
 use crate::gpu::DevinitProgress;
 use crate::{
     dma::LinuxDma,
@@ -43,6 +45,9 @@ const NOTE_STAGE: u32 = 0x4449_0001;
 const NOTE_POST_REG: u32 = 0x4449_0002;
 const NOTE_FB_RANGE: u32 = 0x4449_0003;
 const NOTE_STATUS: u32 = 0x4449_0004;
+/// Same code as the GV100-Stages timer note in `adapter_start.rs`, so a clean Pascal PTIMER
+/// seed on this legacy path reads `0x00000000` and any failure reads `0x8000xxxx` in dmesg.
+const NOTE_TIMER_INIT: u32 = 0x544d_0001;
 const NOTE_ROM_SOURCE: u32 = 0x4449_0005;
 
 const DMA_BUF_BYTES: usize = 0x8000;
@@ -740,6 +745,31 @@ fn stage_devinit_dma(
     Ok((backing, mapping))
 }
 
+/// Minimal timer `Io` over the locked registers, for the legacy cold-post PTIMER seed only.
+/// Only the GM107/Pascal branch of `initialize_locked_for_chip` runs here: `write_time` calls
+/// `system_time` and writes `TIME_HI` then `TIME_LO`; it never reads `0x9430`, so `diagnostic`
+/// is unreachable on this path and is intentionally a no-op (it must not emit a `544d00d0`).
+struct LegacyTimerInit<'a> {
+    registers: &'a mut LockedGpuRegisters,
+    clock: crate::clock::LinuxClock,
+}
+impl RegisterIo for LegacyTimerInit<'_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.registers.read32(offset)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.registers.write32(offset, value)
+    }
+}
+impl timer_init::Io for LegacyTimerInit<'_> {
+    fn system_time(&mut self) -> Result<timer_init::SystemTime, NvStatus> {
+        Ok(self.clock.system_time())
+    }
+    fn diagnostic(&mut self, _event: timer_init::Diagnostic) -> Result<(), NvStatus> {
+        Ok(())
+    }
+}
+
 #[inline(never)]
 fn run_gp104_devinit(
     guard: &mut LockedGpuRegisters,
@@ -776,6 +806,49 @@ fn run_gp104_devinit(
         ..acr_unload::PmuState::default()
     };
     let inputs = gp104_devinit_inputs();
+    // Rank-1 PTIMER seed on the ACTUALLY EXECUTED GP107M cold-post path. `run_gp104_devinit` is
+    // reached only from `gp104_runtime_vram`'s cold-post leg (`!posted || LaunchIncomplete`), i.e.
+    // exactly when needs_cold_post holds, and only for the Pascal GP10x family. Stock 580.178.04
+    // seeds `TIME_HI` (0x9410) then `TIME_LO` (0x9400) ~0.7 ms before the PMU Devinit launch and
+    // reads NV_PTIMER_TIME_CTRL (0x9430) ZERO times; the GV100 `program_time` instead faults on the
+    // 0x9430 read (0xbad00200) and never seeds, leaving PTIMER frozen for the Devinit delays that
+    // follow (Blocker #3). Route ONLY a Pascal `PMC_BOOT_0` through the existing GM107 `write_time`
+    // helper (no 0x9430 read); any other/unknown arch or a failed boot0 read leaves the sequence
+    // untouched, so this cannot regress non-Pascal boards. The `544d0001` note makes it observable:
+    // value 0x00000000 == a clean seed, 0x8000xxxx == an error.
+    let pascal_boot0 = io
+        .guard
+        .read(0x0)
+        .ok()
+        .filter(|boot0| timer_init::uses_direct_time_seed(*boot0));
+    if let Some(boot0) = pascal_boot0 {
+        // Cold POST: the timer object is freshly constructed (busy 0, not started), so a fresh
+        // selection reaches `write_time` exactly as stock seeds a not-yet-posted board.
+        let selection = timer_init::Selection {
+            gpu_90b: false,
+            timer_24e: false,
+            gpu_998: false,
+            gpu_69e4: 0,
+            gpu_e01: false,
+        };
+        let mut state = timer_init::InitState::from_owner(0);
+        let seeded = {
+            let mut timer_io = LegacyTimerInit {
+                registers: &mut *io.guard,
+                clock: crate::clock::LinuxClock,
+            };
+            timer_init::initialize_locked_for_chip(&mut timer_io, &mut state, &selection, boot0)
+                .map(|executed| executed.status())
+        };
+        let value = match seeded {
+            Ok(status) => status.0,
+            Err(status) => 0x8000_0000 | status.0,
+        };
+        // SAFETY: `pci` is the token of the locked live GPU lease held by `guard` for the whole
+        // of `run_gp104_devinit`; `nv_rs_bringup_note` is a fire-and-forget dmesg log against that
+        // still-valid device (same invariant as the other `nv_rs_bringup_note` calls in this fn).
+        unsafe { nv_rs_bringup_note(pci, NOTE_TIMER_INIT, value) };
+    }
     let result = acr_unload::gp104_devinit_on_pmu(
         &mut io,
         pack,

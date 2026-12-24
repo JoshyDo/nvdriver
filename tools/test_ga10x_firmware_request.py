@@ -670,6 +670,15 @@ mod attach {
         assert!(dev.bus_master.is_empty());
         assert!(dev.flush_writes.is_empty());
         assert!(!failure.dma_leaked && !failure.launch_reached && failure.retained.is_none());
+        assert_eq!(
+            gmc_family_check(
+                core::ptr::null_mut(),
+                true,
+                GspFirmwareChipFamily::Gb20x,
+                0x1b50_00a1,
+            ),
+            Ok(())
+        );
     }
 
     #[test]

@@ -142,6 +142,9 @@ class DesktopInstallRetryTests(unittest.TestCase):
             for dep in filter(None, stock_depends.split(",")):
                 if dep != deleted_dep:
                     (work / "kmod" / f"{dep}.ko").touch()
+            # A 615 install removes leftover Stage 2 modules from a private module tree, so a host
+            # that already has nvidia_rs_modeset.ko under /usr/lib/modules is left alone.
+            (work / "modules").mkdir()
             (work / "boot/grub/grub.cfg").write_text(
                 "menuentry Ubuntu {}\n" + stage1(published_arguments) + "\n" + STAGE2)
             (work / "lockdown").write_text("[none] integrity confidentiality\n")
@@ -158,6 +161,7 @@ class DesktopInstallRetryTests(unittest.TestCase):
                  "--bind", tmp, "/work", *profile_registry_binds(), "--bind", str(work / "etc"), "/etc",
                  "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
                  "--bind", str(work / "sbin"), "/usr/local/sbin",
+                 "--bind", str(work / "modules"), "/usr/lib/modules",
                  "--bind", str(work / "boot"), "/boot", "--dir", "/run/systemd/system",
                  "--ro-bind", str(work / "lockdown"), "/sys/kernel/security/lockdown",
                  "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",

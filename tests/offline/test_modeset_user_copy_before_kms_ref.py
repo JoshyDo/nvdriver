@@ -1,10 +1,11 @@
 """Static guard: the native modeset ioctls copy from and to user memory before they take a KMS reference.
 
 The GPU's removal waits for every reference of the KMS device. A user copy made while one is held can wait on a
-page fault that never resolves, and the removal then waits with it. The three ioctls that copy something besides
-their request header (the EDID override of the dynamic display query, the zero reply of NOTIFY_VBLANK and the
-per-head header of FLIP) must therefore do that copy before nv_rs_modeset_get_device_info() or kms_dev_get(), or
-after they dropped the reference.
+page fault that never resolves, and the removal then waits with it. The ioctls that copy something besides
+their request header (the EDID override of the dynamic display query, the zero reply of NOTIFY_VBLANK, the
+per-head header of FLIP, and the ENABLE_VBLANK_SEM_CONTROL handle) must therefore do that copy before
+nv_rs_modeset_get_device_info() or kms_dev_get(), or after they dropped the reference. ENABLE also drops
+nv_rs_modeset_owner_lock and f->lock around that copy.
 """
 
 from pathlib import Path
@@ -41,6 +42,24 @@ class UserCopyBeforeKmsRefTests(unittest.TestCase):
         body = function_body(self.source, "static long nv_rs_modeset_flip(")
         header = body.index("copy_from_user(fh_hdr,")
         self.assertLess(header, body.index("nv_rs_modeset_get_device_info("))
+
+    def test_enable_vblank_sem_copies_the_handle_outside_the_modeset_locks(self) -> None:
+        body = function_body(self.source, "static long nv_rs_modeset_enable_vblank_sem_control(")
+        copy = body.index("copy_to_user((u8 __user *)(uintptr_t)p->address + 24u, &handle")
+        drop_file = body.rindex("mutex_unlock(&f->lock);", 0, copy)
+        drop_owner = body.rindex("mutex_unlock(&nv_rs_modeset_owner_lock);", 0, copy)
+        get_info = body.index("nv_rs_modeset_get_device_info(")
+        relock_owner = body.index("mutex_lock(&nv_rs_modeset_owner_lock);", get_info)
+        relock_file = body.index("mutex_lock(&f->lock);", get_info)
+        publish = body.index("list_add(&s->dev_link")
+        self.assertLess(drop_file, copy)
+        self.assertLess(drop_owner, copy)
+        self.assertLess(copy, get_info)
+        self.assertLess(get_info, relock_owner)
+        self.assertLess(relock_owner, relock_file)
+        self.assertLess(relock_file, publish)
+        self.assertEqual(body.count("copy_to_user("), 1)
+        self.assertEqual(body.count("kms_dev_get("), 0)
 
     def test_dynamic_query_drops_the_reference_before_the_edid_override(self) -> None:
         body = function_body(self.source, "static long nv_rs_modeset_query_dpy_dynamic_data(")

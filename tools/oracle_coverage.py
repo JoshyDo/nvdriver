@@ -156,6 +156,10 @@ def executed_functions(functions, executed_addrs):
     return sorted(touched)
 
 
+# The run was good but its coverage could not be computed: `main` keeps an earlier `-o` report.
+STAGING_ERROR = "objdump input unavailable"
+
+
 def profile_oracle_script(script_path: Path, *, symbols: list[str] | None = None) -> dict[str, Any]:
     """Run an oracle script in-process with `Emulator.enable_coverage()` patched on."""
     import rmapi_binary_emulator as rbe  # noqa: E402
@@ -214,7 +218,19 @@ def profile_oracle_script(script_path: Path, *, symbols: list[str] | None = None
 
     emu = instances[0]
     target_syms = symbols or executed_functions(emu.functions, all_executed)
-    disasm = disassemble_binary(rbe.ORIGINAL, target_syms)
+    from _file_digest import private_object_copy
+    try:
+        object_copy = private_object_copy(rbe.ORIGINAL_BYTES)
+    except OSError as error:
+        # Temporary storage is full or not writable: a named result, as for a run without calls.
+        report = {"script": str(script_path), "functions": [], "error": f"{STAGING_ERROR}: {error}"}
+        if exit_code != 0:
+            report["exit_code"] = exit_code
+        return report
+    try:
+        disasm = disassemble_binary(object_copy, target_syms)
+    finally:
+        object_copy.unlink(missing_ok=True)
     reports = [
         compute_function_coverage(sym, disasm[sym], all_executed)
         for sym in target_syms
@@ -236,11 +252,12 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Profile Unicorn basic-block/instruction coverage of binary oracles")
     ap.add_argument("script", help="Path to oracle Python script (e.g. tools/check_rmapi_binary.py)")
     ap.add_argument("--symbol", action="append", default=None, help="Restrict coverage report to specific symbol(s)")
-    ap.add_argument("-o", "--output", default=None, help="Write JSON coverage report to file")
+    ap.add_argument("-o", "--output", default=None,
+                    help="Write JSON coverage report to file (not written if the objdump input cannot be staged)")
     args = ap.parse_args(argv)
 
     report = profile_oracle_script(Path(args.script), symbols=args.symbol)
-    if args.output:
+    if args.output and not report.get("error", "").startswith(STAGING_ERROR):
         out_path = Path(args.output)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(report, indent=2) + "\n")

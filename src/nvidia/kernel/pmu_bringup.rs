@@ -874,10 +874,7 @@ impl PmuIo<'_, '_> {
     fn surface_at(&mut self, offset: u32, bytes: usize) -> Result<u32, NvStatus> {
         let fixed = self.parts.fixed;
         let base = field!(self, space).surface_offset().ok_or(NvStatus(0x40))?;
-        if u64::from(offset) + bytes as u64 > fixed.surface_bytes {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        Ok(base + offset)
+        pmu_surface_at(base, fixed.surface_bytes, offset, bytes)
     }
     fn pass_gate(&self) -> pmu_level::PassGate {
         let fixed = self.parts.fixed;
@@ -5911,6 +5908,7 @@ struct Unloaded {
 #[inline(never)]
 fn pmu_unload_step(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>) -> Unloaded {
     let mut io = PmuIo { registers, parts };
+    field!(io, space).revoke_surface_claims();
     let state = *field!(io, kernel_state);
     let mut unloaded = Unloaded::default();
     if state == pmu_irq_service::STATE_NONE && !field!(io, space).in_use() {
@@ -7057,6 +7055,31 @@ fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
     )
 }
 
+fn pmu_surface_at(base: u32, extent: u64, offset: u32, bytes: usize) -> Result<u32, NvStatus> {
+    let invalid = NvStatus::INVALID_ARGUMENT;
+    let bytes = u32::try_from(bytes).map_err(|_| invalid)?;
+    let end = offset.checked_add(bytes).ok_or(invalid)?;
+    let at = base.checked_add(offset).ok_or(invalid)?;
+    if u64::from(end) > extent || at.checked_add(bytes).is_none() {
+        return Err(invalid);
+    }
+    Ok(at)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn pmu_read_claimed_surface(
+    io: &mut PmuIo<'_, '_>,
+    claim: pmu_bar2::SurfaceClaim,
+    offset: u32,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
+    let base = field!(io, space)
+        .claimed_surface_offset(claim)
+        .ok_or(NvStatus(0x40))?;
+    let at = pmu_surface_at(base, io.parts.fixed.surface_bytes, offset, out.len())?;
+    io.bar2_read_bytes(at, out)
+}
+
 /// Queries live `VOLT_RAIL[0]` status via `BOARDOBJ_GRP_CMD` (`bCopyOut = 1`,
 /// `_nv060968rm` `0x9cafa3`, PMU `0x24d8c` -> `0x2499a`) and logs stage 9
 /// `(status, max_limit_uv, cur_uv)` so we verify `[pRail + 0x3c] != 0` before any
@@ -7067,6 +7090,11 @@ fn runtime_pmu_volt_rail_status(
     io: &mut PmuIo<'_, '_>,
     gpu_id: u32,
 ) -> (u32, Option<pmu_volt::VoltRailStatus>) {
+    let Some(claim) = field!(io, space).claim_surface() else {
+        // SAFETY: The logger only consumes scalar diagnostics.
+        unsafe { nv_rs_pmu_power_log(gpu_id, 9, 0x84, 0, 0) };
+        return (0x84, None);
+    };
     // Do not overwrite the fixed `0x1e6da0` status buffer while a previously
     // cancelled `VOLT_RAIL` `GET_STATUS` request has not retired. Run at most
     // one bounded interrupt service pass when held so a queued late reply can
@@ -7102,13 +7130,13 @@ fn runtime_pmu_volt_rail_status(
         return (st, None);
     }
     let mut entry = [0u8; pmu_volt::VOLT_RAIL_STATUS_ENTRY_BYTES];
-    let read_ok = io
-        .surface_at(
-            pmu_volt::SS_OFF_VOLT_RAIL_GET_STATUS + pmu_volt::VOLT_RAIL_STATUS_HDR_BYTES as u32,
-            entry.len(),
-        )
-        .and_then(|at| io.bar2_read_bytes(at, &mut entry))
-        .is_ok();
+    let read_ok = pmu_read_claimed_surface(
+        io,
+        claim,
+        pmu_volt::SS_OFF_VOLT_RAIL_GET_STATUS + pmu_volt::VOLT_RAIL_STATUS_HDR_BYTES as u32,
+        &mut entry,
+    )
+    .is_ok();
     if !read_ok {
         unsafe { nv_rs_pmu_power_log(gpu_id, 9, 0x85, 0, 0) };
         return (0x85, None);

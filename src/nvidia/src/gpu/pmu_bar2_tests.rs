@@ -676,21 +676,41 @@ fn traced_load_is_reproduced_from_the_placement() {
 struct Quiet {
     next: u64,
     fail_at: Option<u32>,
+    /// Every call of this service fails with `REMOVAL_ERROR`.
+    fail_removal: Option<Removal>,
     allocated: u32,
     released: u32,
     unbound: u32,
     writes: u32,
 }
+
+/// The fallible services of a mapping's removal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Removal {
+    Fill,
+    ReleaseLevel,
+    Unbind,
+}
+const REMOVAL_ERROR: NvStatus = NvStatus(0x999);
+
 impl Quiet {
     fn new() -> Self {
         Self {
             next: 0x10_0000,
             fail_at: None,
+            fail_removal: None,
             allocated: 0,
             released: 0,
             unbound: 0,
             writes: 0,
         }
+    }
+
+    fn removal(&self, service: Removal) -> Result<(), NvStatus> {
+        if self.fail_removal == Some(service) {
+            return Err(REMOVAL_ERROR);
+        }
+        Ok(())
     }
 }
 impl bar2_setup::Io for Quiet {
@@ -723,6 +743,7 @@ impl Io for Quiet {
         Ok(())
     }
     fn bar2_fill(&mut self, _: u32, _: u8, _: u32) -> Result<(), NvStatus> {
+        self.removal(Removal::Fill)?;
         self.writes += 1;
         Ok(())
     }
@@ -739,10 +760,12 @@ impl Io for Quiet {
         Ok(Ok(self.next))
     }
     fn release_level(&mut self, _: u64) -> Result<(), NvStatus> {
+        self.removal(Removal::ReleaseLevel)?;
         self.released += 1;
         Ok(())
     }
     fn unbind(&mut self) -> Result<NvStatus, NvStatus> {
+        self.removal(Removal::Unbind)?;
         self.unbound += 1;
         Ok(NvStatus::OK)
     }
@@ -807,7 +830,14 @@ fn revoked_surface_claim_stays_invalid_across_same_offset_remap() {
 #[test]
 fn surface_unmap_paths_revoke_claims_while_the_cpu_offset_stays_reserved() {
     let plan = v100_plan();
-    for cpu_unmap in [true, false] {
+    // `surface_cpu_unmap` has no fallible access, so only `unmap` can fail.
+    for (cpu_unmap, fail_removal) in [
+        (true, None),
+        (false, None),
+        (false, Some(Removal::Fill)),
+        (false, Some(Removal::ReleaseLevel)),
+        (false, Some(Removal::Unbind)),
+    ] {
         let mut io = Quiet::new();
         let mut space = Space::new(0x2000, 2);
         let base = map_claim_test_surface(&mut space, &mut io, &plan);
@@ -821,10 +851,18 @@ fn surface_unmap_paths_revoke_claims_while_the_cpu_offset_stays_reserved() {
         if cpu_unmap {
             space.surface_cpu_unmap(&mut io).unwrap();
         } else {
-            assert_eq!(space.unmap(&mut io, &plan, VA_START), Ok(NvStatus::OK));
+            io.fail_removal = fail_removal;
+            assert_eq!(
+                space.unmap(&mut io, &plan, VA_START),
+                fail_removal.map_or(Ok(NvStatus::OK), |_| Err(REMOVAL_ERROR))
+            );
         }
         assert_eq!(space.surface_offset(), Some(base));
-        assert_eq!(space.claimed_surface_offset(claim), None);
+        assert_eq!(
+            space.claimed_surface_offset(claim),
+            None,
+            "claim after cpu_unmap={cpu_unmap}, failed removal {fail_removal:?}"
+        );
         assert_eq!(space.claim_surface(), None);
     }
 }

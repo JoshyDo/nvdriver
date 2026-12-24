@@ -86,6 +86,7 @@
 #include "procfs_params.h"
 #include "registry_adapter.h"
 #include "rmapi_node.h"
+#include "nv_rs_trace_emit.h"
 #include "uvm_node.h"
 #ifdef CONFIG_PROC_FS
 #ifdef __has_include
@@ -437,6 +438,20 @@ void nv_rs_version_unlock(void);
 void nv_rs_version_unlock(void)
 {
     mutex_unlock(&nv_rs_version_lock_mtx);
+}
+/* Leaf mutex serializing SyncVbiosPool reads/writes so preemptible and PREEMPT_RT
+ * kernels never spin with preemption enabled while holding a VBIOS table lock.
+ * Lock order: nv_rs_rm_api_lock -> nv_rs_rmapi_lock -> nv_rs_vbios_pool_mtx. Zero inner locks. */
+static DEFINE_MUTEX(nv_rs_vbios_pool_mtx);
+void nv_rs_vbios_pool_lock(void);
+void nv_rs_vbios_pool_lock(void)
+{
+    mutex_lock(&nv_rs_vbios_pool_mtx);
+}
+void nv_rs_vbios_pool_unlock(void);
+void nv_rs_vbios_pool_unlock(void)
+{
+    mutex_unlock(&nv_rs_vbios_pool_mtx);
 }
 static void *nv_rs_rmapi_state;
 static DEFINE_SPINLOCK(nv_rs_gpu_nice_sched_lock);
@@ -1230,7 +1245,6 @@ static inline void nv_rs_rmapi_fast_nonstall_reset(void) {}
 #endif
 /* The user mappings of system memory (nv_rs_rmapi_mmap); vm_private_data is the allocation. */
 static const struct vm_operations_struct nv_rs_rmapi_vm_operations;
-static unsigned long nv_rs_rmapi_gpu_cache_flushes;
 static atomic64_t nv_rs_rmapi_kvalloc_live = ATOMIC64_INIT(0);
 
 /*
@@ -1520,6 +1534,7 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
         .nvlink = nv_rs_nvlink_enabled(),
         .enable_resizable_bar = nv_rs_pci_resizable_bar_enabled(),
         .enable_pcie_relaxed_ordering = nv_rs_pci_relaxed_ordering_mode(),
+        .grdma_pci_topo_check_override = nv_rs_dmabuf_topo_check_override(),
     };
 
     (void)v;
@@ -3851,7 +3866,6 @@ u32 nv_rs_rmapi_os_pages_dma(u32 gpu_id, u64 token, u64 start_page, u64 count, u
 u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out);
 u32 nv_rs_rmapi_os_dma_single_seg(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dma_base_out);
 u32 nv_rs_rmapi_os_page_dma_peek_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out);
-void nv_rs_rmapi_os_flush_gpu_cache(void);
 
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id)
 {
@@ -11241,14 +11255,6 @@ void nv_rs_current_comm(u8 *out, size_t len)
     rcu_read_unlock();
 }
 
-/* The release of GPU-cacheable system memory. The original writes 1 to the BAR0
- * registers 0x70000, 0x70010 and 0x70004 and polls each; that needs the GPU's register
- * mapping, which these nodes do not have. Counted, nothing else. */
-void nv_rs_rmapi_os_flush_gpu_cache(void)
-{
-    nv_rs_rmapi_gpu_cache_flushes++;
-}
-
 /* Resolves a POSIX fd belonging to the calling process to the `owner` token of the
  * `/dev/nvidiactl` file it refers to, or 0 if invalid or not a control node file.
  * Caller holds nv_rs_rmapi_lock, preventing concurrent release of that owner. */
@@ -11276,6 +11282,21 @@ u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor);
 u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor)
 {
     return nv_rs_rmapi_fd_owner(descriptor, true);
+}
+
+/* Owner token of a retained `/dev/nvidiactl` export file, or 0 when `filp` is not one.
+ * The caller already holds a reference, so this does not fget. */
+u64 nv_rs_rmapi_os_file_owner(struct file *filp);
+u64 nv_rs_rmapi_os_file_owner(struct file *filp)
+{
+    struct nv_rs_rmapi_file *context;
+
+    if (!filp)
+        return 0;
+    context = filp->private_data;
+    if (filp->f_op == &nv_rs_rmapi_operations && context && context->gpu < 0)
+        return context->owner;
+    return 0;
 }
 
 /* The init-namespace TGID `pid` as the calling task's PID namespace sees it
@@ -12311,6 +12332,25 @@ static noinline int nv_rs_rmapi_hint_for_build_version(u64 file_owner, u32 comma
     }
 }
 
+/* RM_ALLOC (0x2b) and RM_CONTROL (0x2a): the class or control command a request block names and
+ * the RM status it carries; false for other requests and short blocks. */
+static bool nv_rs_rmapi_rm_op_status(u32 command, const u8 *top, u32 size, u32 *id, u32 *st)
+{
+    if (size < 0x20)
+        return false;
+    if (command == 0x2b) {
+        *id = *(const u32 *)(top + 12);
+        *st = size >= 0x30 ? *(const u32 *)(top + 40) : *(const u32 *)(top + 28);
+        return true;
+    }
+    if (command == 0x2a) {
+        *id = *(const u32 *)(top + 8);
+        *st = *(const u32 *)(top + 28);
+        return true;
+    }
+    return false;
+}
+
 static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned long argument)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
@@ -12632,49 +12672,48 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     if (build_major && result)
         goto out;
     if (nv_rs_runtime_engines() && result != 0)
-        pr_info_ratelimited("nvidia_rs: rt RM_ESC cmd=0x%x size=0x%x rc=%d\n",
+        pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_ESC cmd=0x%x size=0x%x rc=%d\n", current->comm, current->pid,
                             request.command, request.size, result);
-    if (nv_rs_runtime_engines() && result == 0) {
-        if (request.command == 0x2b && request.size >= 0x20) {
-            u32 hclass = *(u32 *)(top + 12);
-            u32 st = request.size >= 0x30 ? *(u32 *)(top + 40) : *(u32 *)(top + 28);
+    /* The rt log lines need runtime_engines; the rm_op trace at copy_top keeps every failure. */
+    if (result == 0 && nv_rs_runtime_engines()) {
+        u32 id, st;
+
+        if (nv_rs_rmapi_rm_op_status(request.command, top, request.size, &id, &st)) {
             /* libnvidia-glcore probes GT200_DEBUGGER (0x83de) twice with hardcoded
              * handle 0xc000000b on the same client without freeing the first;
              * NV_ERR_INSERT_DUPLICATE_NAME (0x19) is expected and must not exhaust
              * the shared pr_info_ratelimited bucket ahead of real alloc failures. */
-            if (st != 0 && !(hclass == 0x83deu && st == 0x19u))
-                pr_info_ratelimited("nvidia_rs: rt RM_ALLOC class=0x%x status=0x%x\n", hclass, st);
-        } else if (request.command == 0x2a && request.size >= 0x20) {
-            u32 cmd = *(u32 *)(top + 8);
-            u32 size = *(u32 *)(top + 24);
-            u32 st = *(u32 *)(top + 28);
             /* paramsSize (NVOS54 offset 24) shows a caller that sends another release's struct size.
              * cmd=0x215 (NV0000_CTRL_CMD_GPU_ATTACH_IDS, 132 B) with size=128 -> 0x1f is a known
              * benign libnvcuvid.so.620 teardown bug passing ATTACH_IDS instead of DETACH_IDS (0x216).
              * 0x2080012f (NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS) and 0x20808546
              * (NV2080_CTRL_CMD_THERMAL_EVENT_TEMP) returning 0x56 (NV_ERR_NOT_SUPPORTED) are
              * expected on non-ECC / VBIOS-subset SKUs, so suppress their routine dmesg chatter. */
-            if (st != 0 && cmd != 0x2080182a && cmd != 0x00de0001 &&
-                cmd != 0x2080a637 && cmd != 0x20808165 &&
-                !(cmd == 0x00000215u && st == 0x1fu && size == 128u) &&
-                !((cmd == 0x2080012fu || cmd == 0x20808546u) && st == 0x56u) &&
-                !((cmd == 0x90960101u || cmd == 0x90960102u ||
-                   cmd == 0x90960104u || cmd == 0x90960105u) && st == 0x80u))
-                pr_info_ratelimited("nvidia_rs: rt RM_CONTROL cmd=0x%x status=0x%x size=%u\n",
-                                    cmd, st, size);
+            if (st != 0 && request.command == 0x2b &&
+                !(id == 0x83deu && st == 0x19u))
+                pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_ALLOC class=0x%x status=0x%x\n", current->comm, current->pid, id, st);
+            else if (st != 0 && request.command == 0x2a && id != 0x2080182a && id != 0x00de0001 &&
+                     id != 0x2080a637 && id != 0x20808165 &&
+                     !(id == 0x00000215u && st == 0x1fu && *(u32 *)(top + 24) == 128u) &&
+                     !((id == 0x2080012fu || id == 0x20808546u) && st == 0x56u) &&
+                     !((id == 0x90960101u || id == 0x90960102u ||
+                        id == 0x90960104u || id == 0x90960105u) && st == 0x80u))
+                pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_CONTROL cmd=0x%x status=0x%x size=%u\n", current->comm, current->pid,
+                                    id, st, *(u32 *)(top + 24));
         } else if (request.command == 0x4e && request.size >= 0x38) {
-            u32 st = *(u32 *)(top + 40);
+            st = *(u32 *)(top + 40);
             if (st != 0)
-                pr_info_ratelimited("nvidia_rs: rt RM_MAP_MEMORY handle=0x%x status=0x%x\n",
-                                    *(u32 *)(top + 8), st);
+                pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_MAP_MEMORY handle=0x%x off=0x%llx len=0x%llx fl=0x%x status=0x%x\n",
+                                    current->comm, current->pid, *(u32 *)(top + 8),
+                                    *(u64 *)(top + 16), *(u64 *)(top + 24), *(u32 *)(top + 44), st);
         } else if (request.command == 0x57 && request.size >= 0x40) {
-            u32 st = *(u32 *)(top + 56);
+            st = *(u32 *)(top + 56);
             if (st != 0) {
                 u64 off = *(u64 *)(top + 16);
                 u64 len = *(u64 *)(top + 24);
                 u32 fl = *(u32 *)(top + 32);
                 u64 va = *(u64 *)(top + 48);
-                pr_info_ratelimited("nvidia_rs: rt RM_MAP_MEMORY_DMA handle=0x%x fl=0x%x off=0x%llx len=0x%llx va=0x%llx status=0x%x\n",
+                pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_MAP_MEMORY_DMA handle=0x%x fl=0x%x off=0x%llx len=0x%llx va=0x%llx status=0x%x\n", current->comm, current->pid,
                                     *(u32 *)(top + 12), fl, off, len, va, st);
             }
         }
@@ -12698,6 +12737,14 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         nv_rs_rmapi_copy_fault(request.command, top, request.size, true);
     }
 copy_top:
+    /* After the copy faults, which may have replaced the status: every RM failure, whatever
+     * runtime_engines says. */
+    if (result == 0) {
+        u32 id, st;
+
+        if (nv_rs_rmapi_rm_op_status(request.command, top, request.size, &id, &st) && st != 0)
+            nv_rs_trace_rm_op(*(u32 *)top, request.command, id, st);
+    }
     /* As nvidia_ioctl: the block goes back whatever the result is. A dma-buf fd it carries is
      * installed only if it arrived. */
     if (copy_to_user(user, top, request.size)) {
@@ -12915,10 +12962,15 @@ static void nv_rs_rmapi_bar1_publish_state(u32 gpu_id, bool runtime_live, u64 st
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     mutex_unlock(&nv_rs_dyn_bar1_lock);
     mutex_unlock(&nv_rs_dyn_bar1_revoke_lock);
-    /* Run without holding nv_rs_dyn_bar1_lock or nv_rs_rmapi_lock: revoke any raw BAR1 dma-buf
-     * exported before activation that extends beyond the verified static BAR1 ceiling. */
+    /* Run without holding nv_rs_dyn_bar1_lock or nv_rs_rmapi_lock (importers take the latter to
+     * unmap): revoke any dma-buf exported before activation that extends beyond the verified
+     * static BAR1 ceiling, then drop the pins of those that hold video memory. */
     if (pdev) {
-        nv_rs_dmabuf_revoke_raw_bar1_above(pdev, static_end);
+        nv_rs_dmabuf_revoke_bar1_above(pdev, static_end);
+        nv_rs_dmabuf_flush_unpins();
+        nv_rs_rmapi_lock_acquire();
+        nv_rs_dmabuf_drop_pdev_pins(pdev);
+        mutex_unlock(&nv_rs_rmapi_lock);
         pci_dev_put(pdev);
     }
 }

@@ -629,15 +629,15 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         53: "NVKMS_IOCTL_RELEASE_SWAP_GROUP",
         54: "NVKMS_IOCTL_SWITCH_MUX",
         55: "NVKMS_IOCTL_GET_MUX_STATE",
-        56: "NVKMS_IOCTL_ENABLE_VBLANK_SYNC_OBJECT",
-        57: "NVKMS_IOCTL_DISABLE_VBLANK_SYNC_OBJECT",
-        58: "NVKMS_IOCTL_NOTIFY_VBLANK",
-        59: "NVKMS_IOCTL_SET_FLIPLOCK_GROUP",
-        60: "NVKMS_IOCTL_ENABLE_VBLANK_SEM_CONTROL",
-        61: "NVKMS_IOCTL_DISABLE_VBLANK_SEM_CONTROL",
-        62: "NVKMS_IOCTL_ACCEL_VBLANK_SEM_CONTROLS",
-        63: "NVKMS_IOCTL_580_CMD_63",
-        64: "NVKMS_IOCTL_580_CMD_64",
+        56: "NVKMS_IOCTL_EXPORT_VRR_SEMAPHORE_SURFACE",
+        57: "NVKMS_IOCTL_ENABLE_VBLANK_SYNC_OBJECT",
+        58: "NVKMS_IOCTL_DISABLE_VBLANK_SYNC_OBJECT",
+        59: "NVKMS_IOCTL_NOTIFY_VBLANK",
+        60: "NVKMS_IOCTL_SET_FLIPLOCK_GROUP",
+        61: "NVKMS_IOCTL_ENABLE_VBLANK_SEM_CONTROL",
+        62: "NVKMS_IOCTL_DISABLE_VBLANK_SEM_CONTROL",
+        63: "NVKMS_IOCTL_ACCEL_VBLANK_SEM_CONTROLS",
+        64: "NVKMS_IOCTL_VRR_SIGNAL_SEMAPHORE",
         65: "NVKMS_IOCTL_FRAMEBUFFER_CONSOLE_DISABLED",
     }
 
@@ -672,7 +672,7 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
     # Handlers that have legitimate runtime hardware-absence -EOPNOTSUPP guards
     # (e.g. headless GPU without CursorImm MMIO or unregistered physical vblank IRQ)
     # while executing the full live path when hardware is present.
-    conditional_hw_guard_cmds = {11, 58}
+    conditional_hw_guard_cmds = {11, 59}
     ported_bodies: dict[int, str] = {}
     for m_case in re.finditer(r"case\s+(NV_RS_KMS_CMD_[A-Z0-9_]+)\s*:\s*return\s+(\w+)\(", our_ms):
         macro, fn_name = m_case.group(1), m_case.group(2)
@@ -741,15 +741,14 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
         53: ("nv_rs_nvkms_sg_release(", "test_release_swap_group"),
         54: ("nv_rs_nvkms_validate_switch_mux(", "test_switch_mux"),
         55: ("nv_rs_nvkms_validate_get_mux_state(", "test_get_mux_state"),
-        56: ("nv_rs_nvkms_validate_enable_vblank_sync_object(", "test_enable_vblank_sync_object"),
-        57: ("nv_rs_nvkms_validate_disable_vblank_sync_object(", "test_disable_vblank_sync_object"),
-        58: ("nv_rs_nvkms_validate_notify_vblank(", "test_notify_vblank"),
-        59: ("nv_rs_nvkms_fliplock_set(", "test_set_fliplock_group"),
-        60: ("nv_rs_nvkms_validate_enable_vblank_sem_control(", "test_enable_vblank_sem_control"),
-        61: ("nv_rs_nvkms_validate_disable_vblank_sem_control(", "test_disable_vblank_sem_control"),
-        62: ("nv_rs_nvkms_validate_accel_vblank_sem_controls(", "test_accel_vblank_sem_controls"),
-        63: ("nv_rs_nvkms_validate_580_cmd_63(", "test_580_cmd_63"),
-        64: ("nv_rs_nvkms_cmd64_mark(", "test_580_cmd_64"),
+        56: ("kms_vrr_semaphore_request(", "test_vrr_semaphore_request"),
+        57: ("nv_rs_nvkms_validate_enable_vblank_sync_object(", "test_enable_vblank_sync_object"),
+        58: ("nv_rs_nvkms_validate_disable_vblank_sync_object(", "test_disable_vblank_sync_object"),
+        59: ("nv_rs_nvkms_validate_notify_vblank(", "test_notify_vblank"),
+        61: ("nv_rs_nvkms_vblank_sem_offset_ok(", "vblank_sem_offset_matches_stock_validate"),
+        62: ("kms_vblank_sem_request(", "vblank_sem_control_validation_uses_stock_sizes"),
+        63: ("kms_vblank_sem_request(", "vblank_sem_control_validation_uses_stock_sizes"),
+        64: ("kms_vrr_semaphore_request(", "test_vrr_semaphore_request"),
         65: ("nv_rs_nvkms_validate_fbcon_disabled_userspace(", "test_fbcon_disabled_userspace"),
     }
 

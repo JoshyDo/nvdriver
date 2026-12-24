@@ -855,6 +855,15 @@ fn static_info_for_ga10x_matches_the_580_parser() {
     assert!(static_info_for_ga10x(&s).unwrap().is_mobile);
     s.branding[6] = false;
     assert!(!static_info_for_ga10x(&s).unwrap().is_mobile);
+    // MIG support: the 580 byte 0x679 and MISC_FEATURES bit 0
+    assert!(!want.mig_supported);
+    wr8(&mut b, 0x679, 1).unwrap();
+    assert!(parse_static_info(&b).unwrap().mig_supported);
+    wr8(&mut b, 0x679, 0).unwrap();
+    s.misc = [true; 11];
+    assert!(static_info_for_ga10x(&s).unwrap().mig_supported);
+    s.misc[0] = false;
+    assert!(!static_info_for_ga10x(&s).unwrap().mig_supported);
     // GC6 / GC-OFF: the 580 bytes 0x675 / 0x677 / 0x678 and POWER_FEATURES bits 0 / 2 / 3 (bit 1 and 0x676 are GC8)
     let gcx = |b: &[u8]| parse_static_info(b).unwrap().gcx;
     assert_eq!(gcx(&b), Default::default());

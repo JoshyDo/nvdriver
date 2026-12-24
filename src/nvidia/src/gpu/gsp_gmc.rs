@@ -2549,8 +2549,8 @@ pub mod rm_layout {
 
 /// What the GA10x kernel side takes from the static info (`parse_static_info` of the 580 path), from the 615
 /// `GSP_INIT` answer: the same fields, the UUID from `gidInfo.data` (16 bytes, `RM_SHA1_GID_SIZE`; all zero = none,
-/// as `gpu_gspclient.c` treats it), split VAS from `MISC_FEATURES` bit 7, GC6 / GC-OFF from `POWER_FEATURES` bits
-/// 0, 2 and 3 (`_kgspInitGpuProperties`), and the client heap chosen as the 580 path
+/// as `gpu_gspclient.c` treats it), split VAS and MIG support from `MISC_FEATURES` bits 7 and 0, GC6 / GC-OFF from
+/// `POWER_FEATURES` bits 0, 2 and 3 (`_kgspInitGpuProperties`), and the client heap chosen as the 580 path
 /// chooses it (the largest unprotected region less its reserved part). `None`: no usable region.
 pub fn static_info_for_ga10x(s: &StaticInfo) -> Option<crate::gpu::ga10x_gsp::StaticInfo> {
     let mut out = crate::gpu::ga10x_gsp::StaticInfo {
@@ -2569,6 +2569,7 @@ pub fn static_info_for_ga10x(s: &StaticInfo) -> Option<crate::gpu::ga10x_gsp::St
             gcoff_rtd3: s.power[2],
             gcoff_legacy: s.power[3],
         },
+        mig_supported: s.misc[0],
         ..crate::gpu::ga10x_gsp::StaticInfo::default()
     };
     let gid = &s.gid[..16];

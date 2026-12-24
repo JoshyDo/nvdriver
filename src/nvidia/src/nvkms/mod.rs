@@ -37,6 +37,37 @@ pub const fn param_size_580(cmd: u32) -> u32 {
     }
 }
 
+/// The 580.178.04 command number for each 620.73.04 command that keeps the 580 params
+/// layout and enum values, so the 580 handler serves it unchanged. Taken by name from the
+/// `enum NvKmsIoctlCommand` of both `nvkms-api.h` releases. `NONE` marks a command with no
+/// 580 equivalent, or one whose layout or enums changed and that is not ported yet:
+/// VALIDATE_MODE, SET_MODE, FLIP, QUERY_DPY_STATIC_DATA, the three
+/// DPY_ATTRIBUTE commands (dpy attribute enum renumbered), GET_NEXT_EVENT, the three
+/// PERMISSIONS commands, ALLOC_SWAP_GROUP, SET_FLIPLOCK_GROUP and the two new
+/// VBLANK_INTR_CALLBACK commands. Also refused: DECLARE_DYNAMIC_DPY_INTEREST and
+/// DECLARE_EVENT_INTEREST, the only commands that make a hotplug queue an event (it could not be
+/// drained while GET_NEXT_EVENT is refused, so poll() would stay readable; stock divergence SD-33),
+/// and, until checked, the two 3DVISION commands (620 sizes not derived). 620 drops 580's
+/// EXPORT_VRR_SEMAPHORE_SURFACE (56) and VRR_SIGNAL_SEMAPHORE (64), so 620 numbers 55..57 are
+/// 580's 57..59. ALLOC_DEVICE, QUERY_DPY_DYNAMIC_DATA and VALIDATE_MODE_INDEX changed layout too;
+/// their handlers take the 620 layout from the fd's ABI.
+const NONE: u8 = u8::MAX;
+const CMD_620_TO_580: [u8; 65] = [
+    0, 1, 2, 3, 4, NONE, 6, 7, NONE, NONE, 10, 11, 12, 14, NONE, NONE, 17, 18, 19, 20, 21, NONE,
+    NONE, NONE, 25, 26, 27, 28, 29, 30, 31, NONE, NONE, 34, NONE, NONE, 37, 38, 39, NONE, NONE,
+    NONE, 43, 44, 45, NONE, 47, 48, 49, 50, 51, 52, 53, 54, 55, 57, 58, 59, NONE, 61, 62, 63, 65,
+    NONE, NONE,
+];
+
+/// Maps a 620.73.04 NVKMS command to the 580.178.04 command that serves it, or `EINVAL`.
+pub const fn cmd_from_620(cmd: u32) -> Result<u32, i32> {
+    if (cmd as usize) < CMD_620_TO_580.len() && CMD_620_TO_580[cmd as usize] != NONE {
+        Ok(CMD_620_TO_580[cmd as usize] as u32)
+    } else {
+        Err(EINVAL)
+    }
+}
+
 /// Validates `NVKMS_IOCTL_ALLOC_DEVICE` (`cmd = 0`) request parameters.
 pub const fn validate_alloc_device(
     address: u64,
@@ -273,8 +304,6 @@ pub const MAX_SURFACES: usize = 64;
 pub const MAX_SURFACE_GRANTS: usize = 64;
 /// Maximum simultaneous acquired client surface handles.
 pub const MAX_SURFACE_ACQUIRES: usize = 128;
-/// Maximum NVKMS surface width/height in pixels.
-pub const MAX_SURFACE_DIM_PX: u32 = 32768;
 /// Stock 580.178.04 `NvKmsSurfaceMemoryFormatMax` (`NvKmsSurfaceMemoryFormatRF16GF16BF16XF16 = 35`).
 pub const MAX_SURFACE_FORMAT: u32 = 35;
 
@@ -479,10 +508,9 @@ impl SurfaceRegistry {
         if !use_fd || plane0_fd < 0 {
             return Err(EINVAL);
         }
-        if (width == 0) != (height == 0)
-            || width > MAX_SURFACE_DIM_PX
-            || height > MAX_SURFACE_DIM_PX
-        {
+        // Stock `ValidatePlaneProperties` has no upper bound: Vulkan registers its
+        // 512 KiB semaphore buffer as a 524288x1 surface.
+        if (width == 0) != (height == 0) {
             return Err(EINVAL);
         }
         if layout > 1 {
@@ -595,35 +623,35 @@ impl SurfaceRegistry {
 
     /// Returns `true` if `surface_handle` is a live owned or acquired surface for `(file_id, device_handle)`.
     pub fn exists(&self, file_id: u64, device_handle: u32, surface_handle: u32) -> bool {
+        self.backing(file_id, device_handle, surface_handle)
+            .is_some()
+    }
+
+    /// The backing token of the live owned or acquired surface `surface_handle` of
+    /// `(file_id, device_handle)`.
+    pub fn backing(&self, file_id: u64, device_handle: u32, surface_handle: u32) -> Option<u64> {
         if file_id == 0 || device_handle == 0 || surface_handle == 0 {
-            return false;
+            return None;
         }
-        let mut i = 0;
-        while i < MAX_SURFACES {
-            let s = &self.surfaces[i];
-            if s.in_use
+        if let Some(s) = self.surfaces.iter().find(|s| {
+            s.in_use
                 && !s.orphaned
                 && s.owner_file_id == file_id
                 && s.owner_device_handle == device_handle
                 && s.owner_surface_handle == surface_handle
-            {
-                return true;
-            }
-            i += 1;
+        }) {
+            return Some(s.backing_token);
         }
-        let mut a = 0;
-        while a < MAX_SURFACE_ACQUIRES {
-            let ac = &self.acquires[a];
-            if ac.in_use
+        let ac = self.acquires.iter().find(|ac| {
+            ac.in_use
                 && ac.acquirer_file_id == file_id
                 && ac.acquirer_device_handle == device_handle
                 && ac.acquirer_surface_handle == surface_handle
-            {
-                return true;
-            }
-            a += 1;
-        }
-        false
+        })?;
+        self.surfaces
+            .iter()
+            .find(|s| s.in_use && s.surface_id == ac.surface_id)
+            .map(|s| s.backing_token)
     }
 
     /// Unregisters a surface owned by `(file_id, device_handle, surface_handle)`.
@@ -1196,7 +1224,7 @@ pub const fn validate_set_swap_group_clip_list(
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_ENABLE_VBLANK_SYNC_OBJECT` (`cmd = 56`, 12 bytes).
+/// Validates `NVKMS_IOCTL_ENABLE_VBLANK_SYNC_OBJECT` (`cmd = 57`, 20 bytes).
 pub const fn validate_enable_vblank_sync_object(
     address: u64,
     size: u32,
@@ -1204,7 +1232,7 @@ pub const fn validate_enable_vblank_sync_object(
     disp_handle: u32,
     head: u32,
 ) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 12).is_err()
+    if check_addr_and_size(address, size, 20).is_err()
         || device_handle == 0
         || disp_handle == 0
         || head >= MAX_HEADS_PER_DISP
@@ -1214,7 +1242,7 @@ pub const fn validate_enable_vblank_sync_object(
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_DISABLE_VBLANK_SYNC_OBJECT` (`cmd = 57`, 20 bytes).
+/// Validates `NVKMS_IOCTL_DISABLE_VBLANK_SYNC_OBJECT` (`cmd = 58`, 20 bytes).
 pub const fn validate_disable_vblank_sync_object(
     address: u64,
     size: u32,
@@ -1232,7 +1260,7 @@ pub const fn validate_disable_vblank_sync_object(
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_NOTIFY_VBLANK` (`cmd = 58`, 20 bytes).
+/// Validates `NVKMS_IOCTL_NOTIFY_VBLANK` (`cmd = 59`, 20 bytes).
 pub const fn validate_notify_vblank(
     address: u64,
     size: u32,
@@ -1308,11 +1336,13 @@ pub const fn validate_query_dpy_static_data(
 pub const fn validate_query_dpy_dynamic_data(
     address: u64,
     size: u32,
+    abi_620: bool,
     device_handle: u32,
     disp_handle: u32,
     dpy_id: u32,
 ) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 37_160).is_err()
+    let expected = if abi_620 { 37_168 } else { 37_160 };
+    if check_addr_and_size(address, size, expected).is_err()
         || device_handle == 0
         || disp_handle == 0
         || dpy_id == 0
@@ -1326,11 +1356,13 @@ pub const fn validate_query_dpy_dynamic_data(
 pub const fn validate_mode_index(
     address: u64,
     size: u32,
+    abi_620: bool,
     device_handle: u32,
     disp_handle: u32,
     dpy_id: u32,
 ) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 720).is_err()
+    let expected = if abi_620 { 736 } else { 720 };
+    if check_addr_and_size(address, size, expected).is_err()
         || device_handle == 0
         || disp_handle == 0
         || dpy_id == 0
@@ -1693,83 +1725,74 @@ pub const fn validate_get_mux_state(
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_SET_FLIPLOCK_GROUP` (`cmd = 59`, 20 bytes).
-pub const fn validate_set_fliplock_group(
+/// Stock 580 `NVKMS_IOCTL_ENABLE_VBLANK_SEM_CONTROL` (61), `DISABLE_VBLANK_SEM_CONTROL` (62)
+/// and `ACCEL_VBLANK_SEM_CONTROLS` (63); 620 numbers them 59..61 with the same params.
+pub const CMD_ENABLE_VBLANK_SEM_CONTROL: u32 = 61;
+pub const CMD_DISABLE_VBLANK_SEM_CONTROL: u32 = 62;
+pub const CMD_ACCEL_VBLANK_SEM_CONTROLS: u32 = 63;
+
+/// Validates the three vblank-semaphore-control commands: each request starts with
+/// `deviceHandle`, `dispHandle`.
+pub const fn validate_vblank_sem_control(
     address: u64,
     size: u32,
+    cmd: u32,
     device_handle: u32,
     disp_handle: u32,
-    head: u32,
 ) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 20).is_err()
+    if cmd < CMD_ENABLE_VBLANK_SEM_CONTROL
+        || cmd > CMD_ACCEL_VBLANK_SEM_CONTROLS
+        || check_addr_and_size(address, size, param_size_580(cmd)).is_err()
         || device_handle == 0
         || disp_handle == 0
-        || head >= MAX_HEADS_PER_DISP
     {
         return Err(EINVAL);
     }
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_ENABLE_VBLANK_SEM_CONTROL` (`cmd = 60`, 328 bytes).
-pub const fn validate_enable_vblank_sem_control(
+/// `sizeof(struct NvKmsVblankSemControlData)`: `NV_MAX_HEADS` x 24-byte per-head records.
+pub const VBLANK_SEM_CONTROL_DATA_SIZE: u64 = 96;
+
+/// Stock `EnableVblankSemControlValidate`: the data fits in the surface and is 8-byte aligned.
+pub const fn vblank_sem_offset_ok(offset: u64, surface_size: u64) -> bool {
+    offset.is_multiple_of(8)
+        && offset <= surface_size
+        && surface_size - offset >= VBLANK_SEM_CONTROL_DATA_SIZE
+}
+
+/// What stock `VblankSemControlCallback` does with one head record at a vblank.
+pub const VBLANK_SEM_UPDATE_COUNT: u32 = 0;
+pub const VBLANK_SEM_SKIP: u32 = 1;
+pub const VBLANK_SEM_RELEASE: u32 = 2;
+
+/// Stock `VblankSemControlCallback` for one entry: no new request only refreshes
+/// `vblankCount`; a request waits until `swapInterval` (flags bits 15:0) vblanks have
+/// passed since the last release.
+pub const fn vblank_sem_action(
+    request_counter: u32,
+    previous_request_counter: u32,
+    flags: u32,
+    vblank_count: u64,
+    previous_vblank_count: u64,
+) -> u32 {
+    if request_counter == previous_request_counter {
+        return VBLANK_SEM_UPDATE_COUNT;
+    }
+    let swap_interval = (flags & 0xffff) as u64;
+    if swap_interval != 0 && vblank_count < previous_vblank_count.wrapping_add(swap_interval) {
+        return VBLANK_SEM_SKIP;
+    }
+    VBLANK_SEM_RELEASE
+}
+
+/// Validates `NVKMS_IOCTL_EXPORT_VRR_SEMAPHORE_SURFACE` (`cmd = 56`) and
+/// `NVKMS_IOCTL_VRR_SIGNAL_SEMAPHORE` (`cmd = 64`): 12 bytes, `deviceHandle` first.
+pub const fn validate_vrr_semaphore_request(
     address: u64,
     size: u32,
     device_handle: u32,
-    disp_handle: u32,
-    head: u32,
 ) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 328).is_err()
-        || device_handle == 0
-        || disp_handle == 0
-        || head >= MAX_HEADS_PER_DISP
-    {
-        return Err(EINVAL);
-    }
-    Ok(())
-}
-
-/// Validates `NVKMS_IOCTL_DISABLE_VBLANK_SEM_CONTROL` (`cmd = 61`, 32 bytes).
-pub const fn validate_disable_vblank_sem_control(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-    disp_handle: u32,
-    head: u32,
-) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 32).is_err()
-        || device_handle == 0
-        || disp_handle == 0
-        || head >= MAX_HEADS_PER_DISP
-    {
-        return Err(EINVAL);
-    }
-    Ok(())
-}
-
-/// Validates `NVKMS_IOCTL_ACCEL_VBLANK_SEM_CONTROLS` (`cmd = 62`, 16 bytes).
-pub const fn validate_accel_vblank_sem_controls(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-    disp_handle: u32,
-) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 16).is_err() || device_handle == 0 || disp_handle == 0 {
-        return Err(EINVAL);
-    }
-    Ok(())
-}
-
-/// Validates `NVKMS_IOCTL_580_CMD_63` (`cmd = 63`, 16 bytes).
-pub const fn validate_580_cmd_63(address: u64, size: u32, device_handle: u32) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 16).is_err() || device_handle == 0 {
-        return Err(EINVAL);
-    }
-    Ok(())
-}
-
-/// Validates `NVKMS_IOCTL_580_CMD_64` (`cmd = 64`, 12 bytes).
-pub const fn validate_580_cmd_64(address: u64, size: u32, device_handle: u32) -> Result<(), i32> {
     if check_addr_and_size(address, size, 12).is_err() || device_handle == 0 {
         return Err(EINVAL);
     }
@@ -2193,15 +2216,15 @@ mod tests {
     #[test]
     fn test_enable_vblank_sync_object() {
         assert_eq!(
-            validate_enable_vblank_sync_object(0x1000, 12, 1, 1, 0),
+            validate_enable_vblank_sync_object(0x1000, 20, 1, 1, 0),
             Ok(())
         );
         assert_eq!(
-            validate_enable_vblank_sync_object(0x1000, 12, 1, 1, 8),
+            validate_enable_vblank_sync_object(0x1000, 20, 1, 1, 8),
             Err(EINVAL)
         );
         assert_eq!(
-            validate_enable_vblank_sync_object(0x1000, 16, 1, 1, 0),
+            validate_enable_vblank_sync_object(0x1000, 12, 1, 1, 0),
             Err(EINVAL)
         );
     }
@@ -2246,6 +2269,55 @@ mod tests {
         );
     }
 
+    /// `sizeof` of every 620.73.04 `NvKms*Params`, compiled from that release's
+    /// `nvkms-api.h` (the same method reproduces `NVKMS_PARAM_SIZES_580` exactly).
+    const NVKMS_PARAM_SIZES_620: [u32; 65] = [
+        1440, 8, 172, 44, 20, 96, 37168, 736, 664, 190880, 52, 20, 72, 36, 3104, 20, 152, 16, 16,
+        12, 12, 32, 24, 40, 32, 24, 40, 20, 24, 16, 32, 48, 8, 8, 32, 24, 1196, 8, 8, 32, 28, 32,
+        36, 12, 12, 12, 12, 2568, 1032, 32, 16, 12, 12, 24, 16, 20, 20, 20, 72, 32, 16, 16, 8, 40,
+        20,
+    ];
+
+    #[test]
+    fn cmd_from_620_serves_only_unchanged_sizes() {
+        for (cmd, &size) in NVKMS_PARAM_SIZES_620.iter().enumerate() {
+            let Ok(cmd580) = cmd_from_620(cmd as u32) else {
+                continue;
+            };
+            // These handlers read the 620 layout themselves.
+            if matches!(cmd580, 0 | 6 | 7) {
+                continue;
+            }
+            assert_eq!(
+                param_size_580(cmd580),
+                size,
+                "620 cmd {cmd} -> 580 cmd {cmd580}"
+            );
+        }
+        assert_eq!(cmd_from_620(13), Ok(14)); // IDLE_BASE_CHANNEL
+        assert_eq!(cmd_from_620(16), Ok(17)); // REGISTER_SURFACE
+        assert_eq!(cmd_from_620(62), Ok(65)); // FRAMEBUFFER_CONSOLE_DISABLED
+        assert_eq!(cmd_from_620(55), Ok(57)); // ENABLE_VBLANK_SYNC_OBJECT
+        assert_eq!(cmd_from_620(57), Ok(59)); // NOTIFY_VBLANK
+        assert_eq!(cmd_from_620(58), Err(EINVAL)); // SET_FLIPLOCK_GROUP: 328 -> 72 bytes
+        assert_eq!(cmd_from_620(9), Err(EINVAL)); // SET_MODE: layout changed
+
+        // Without GET_NEXT_EVENT no command may make the file queue events.
+        assert_eq!(cmd_from_620(31), Err(EINVAL)); // GET_NEXT_EVENT
+        assert_eq!(cmd_from_620(15), Err(EINVAL)); // DECLARE_DYNAMIC_DPY_INTEREST
+        assert_eq!(cmd_from_620(32), Err(EINVAL)); // DECLARE_EVENT_INTEREST
+        assert_eq!(cmd_from_620(63), Err(EINVAL)); // REGISTER_VBLANK_INTR_CALLBACK: new
+        assert_eq!(cmd_from_620(65), Err(EINVAL));
+        assert_eq!(
+            validate_query_dpy_dynamic_data(0x1000, 37_168, true, 1, 1, 1),
+            Ok(())
+        );
+        assert_eq!(
+            validate_query_dpy_dynamic_data(0x1000, 37_160, true, 1, 1, 1),
+            Err(EINVAL)
+        );
+    }
+
     #[test]
     fn test_query_connector_dynamic_data() {
         assert_eq!(
@@ -2270,19 +2342,24 @@ mod tests {
     #[test]
     fn test_query_dpy_dynamic_data() {
         assert_eq!(
-            validate_query_dpy_dynamic_data(0x1000, 37_160, 1, 1, 1),
+            validate_query_dpy_dynamic_data(0x1000, 37_160, false, 1, 1, 1),
             Ok(())
         );
         assert_eq!(
-            validate_query_dpy_dynamic_data(0x1000, 37_156, 1, 1, 1),
+            validate_query_dpy_dynamic_data(0x1000, 37_156, false, 1, 1, 1),
             Err(EINVAL)
         );
     }
 
     #[test]
     fn test_validate_mode_index() {
-        assert_eq!(validate_mode_index(0x1000, 720, 1, 1, 1), Ok(()));
-        assert_eq!(validate_mode_index(0x1000, 716, 1, 1, 1), Err(EINVAL));
+        assert_eq!(validate_mode_index(0x1000, 720, false, 1, 1, 1), Ok(()));
+        assert_eq!(
+            validate_mode_index(0x1000, 716, false, 1, 1, 1),
+            Err(EINVAL)
+        );
+        assert_eq!(validate_mode_index(0x1000, 736, true, 1, 1, 1), Ok(()));
+        assert_eq!(validate_mode_index(0x1000, 720, true, 1, 1, 1), Err(EINVAL));
     }
 
     #[test]
@@ -2469,56 +2546,68 @@ mod tests {
     }
 
     #[test]
-    fn test_set_fliplock_group() {
-        assert_eq!(validate_set_fliplock_group(0x1000, 20, 1, 1, 0), Ok(()));
+    fn vblank_sem_control_validation_uses_stock_sizes() {
+        assert_eq!(validate_vblank_sem_control(0x1000, 32, 61, 1, 1), Ok(()));
+        assert_eq!(validate_vblank_sem_control(0x1000, 16, 62, 1, 1), Ok(()));
+        assert_eq!(validate_vblank_sem_control(0x1000, 16, 63, 1, 1), Ok(()));
         assert_eq!(
-            validate_set_fliplock_group(0x1000, 20, 1, 1, 8),
+            validate_vblank_sem_control(0x1000, 328, 61, 1, 1),
             Err(EINVAL)
         );
-    }
-
-    #[test]
-    fn test_enable_vblank_sem_control() {
         assert_eq!(
-            validate_enable_vblank_sem_control(0x1000, 328, 1, 1, 0),
-            Ok(())
-        );
-        assert_eq!(
-            validate_enable_vblank_sem_control(0x1000, 324, 1, 1, 0),
+            validate_vblank_sem_control(0x1000, 16, 60, 1, 1),
             Err(EINVAL)
         );
-    }
-
-    #[test]
-    fn test_disable_vblank_sem_control() {
         assert_eq!(
-            validate_disable_vblank_sem_control(0x1000, 32, 1, 1, 0),
-            Ok(())
-        );
-        assert_eq!(
-            validate_disable_vblank_sem_control(0x1000, 28, 1, 1, 0),
+            validate_vblank_sem_control(0x1000, 32, 61, 1, 0),
             Err(EINVAL)
         );
-    }
-
-    #[test]
-    fn test_accel_vblank_sem_controls() {
-        assert_eq!(validate_accel_vblank_sem_controls(0x1000, 16, 1, 1), Ok(()));
         assert_eq!(
-            validate_accel_vblank_sem_controls(0x1000, 12, 1, 1),
+            validate_vblank_sem_control(0x1000, 32, 61, 0, 1),
             Err(EINVAL)
         );
+        // #517 treated DISABLE as 32 bytes; stock 580/620 size is 16.
+        assert_eq!(
+            validate_vblank_sem_control(0x1000, 32, 62, 1, 1),
+            Err(EINVAL)
+        );
+        assert_eq!(validate_vblank_sem_control(0, 32, 61, 1, 1), Err(EINVAL));
     }
 
     #[test]
-    fn test_580_cmd_63() {
-        assert_eq!(validate_580_cmd_63(0x1000, 16, 1), Ok(()));
-        assert_eq!(validate_580_cmd_63(0x1000, 16, 0), Err(EINVAL));
+    fn vblank_sem_offset_matches_stock_validate() {
+        // stock 620 kmscube: 512 KiB surface, data at 0x7fe00
+        assert!(vblank_sem_offset_ok(0x7fe00, 0x80000));
+        assert!(vblank_sem_offset_ok(0x80000 - 96, 0x80000));
+        assert!(!vblank_sem_offset_ok(0x80000 - 88, 0x80000));
+        assert!(!vblank_sem_offset_ok(0x7fe04, 0x80000));
+        assert!(!vblank_sem_offset_ok(u64::MAX - 7, 0x80000));
+        // nvkms-vblank-sem-control.c:184-218: 96-byte data, 8-byte alignment, overflow.
+        assert!(vblank_sem_offset_ok(0, 96));
+        assert!(!vblank_sem_offset_ok(0, 95));
+        assert!(!vblank_sem_offset_ok(8, 96));
+        assert!(!vblank_sem_offset_ok(1, 96));
+        assert!(!vblank_sem_offset_ok(4, 96));
     }
 
     #[test]
-    fn test_580_cmd_64() {
-        assert_eq!(validate_580_cmd_64(0x1000, 12, 1), Ok(()));
-        assert_eq!(validate_580_cmd_64(0x1000, 12, 0), Err(EINVAL));
+    fn vblank_sem_action_follows_stock_callback() {
+        assert_eq!(vblank_sem_action(5, 5, 1, 100, 10), VBLANK_SEM_UPDATE_COUNT);
+        assert_eq!(vblank_sem_action(6, 5, 0, 11, 10), VBLANK_SEM_RELEASE);
+        assert_eq!(vblank_sem_action(6, 5, 2, 11, 10), VBLANK_SEM_SKIP);
+        assert_eq!(vblank_sem_action(6, 5, 2, 12, 10), VBLANK_SEM_RELEASE);
+        // only bits 15:0 are the swap interval
+        assert_eq!(
+            vblank_sem_action(6, 5, 0x1_0000, 10, 10),
+            VBLANK_SEM_RELEASE
+        );
+        assert_eq!(vblank_sem_action(6, 5, 1, 0, u64::MAX), VBLANK_SEM_RELEASE);
+    }
+
+    #[test]
+    fn test_vrr_semaphore_request() {
+        assert_eq!(validate_vrr_semaphore_request(0x1000, 12, 1), Ok(()));
+        assert_eq!(validate_vrr_semaphore_request(0x1000, 12, 0), Err(EINVAL));
+        assert_eq!(validate_vrr_semaphore_request(0x1000, 16, 1), Err(EINVAL));
     }
 }

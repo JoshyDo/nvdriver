@@ -9,7 +9,7 @@ use crate::rmapi::client::{
 };
 use crate::rmapi::gpu::{GpuFacts, SystemProps};
 use crate::rmapi::server::Caller;
-use nv_rs_abi::CardInfo;
+use nv_rs_abi::{CardInfo, NvStatus};
 
 pub const EINVAL: i32 = -22;
 pub const EBUSY: i32 = -16;
@@ -131,7 +131,7 @@ impl GpuTable {
         self.next_instance_gen = if next == 0 { 1 } else { next };
         self.instance_gens[slot] = instance_gen;
         self.kernel_clients[slot] = 0;
-        self.pbl_entries[slot].count = 0;
+        self.pbl_entries[slot].clear();
         Ok(position)
     }
     /// The GPU at `index` in probe order.
@@ -157,7 +157,7 @@ impl GpuTable {
         self.instance_gens[slot] = 0;
         self.kernel_clients[slot] = 0;
         // The GPU is gone: its PBL entries must not answer for a GPU later reusing the slot.
-        self.pbl_entries[slot].count = 0;
+        self.pbl_entries[slot].clear();
         let position = self
             .order
             .iter()
@@ -460,13 +460,14 @@ impl GpuTable {
             .and_then(|gpu| gpu.facts.as_mut())
     }
     /// Records the InfoROM `PBL` retired-page entries that the activation parsed for
-    /// `gpu_id`; an empty list clears what an earlier activation left. The entries are
+    /// `gpu_id`, or why it has none; this replaces what an earlier activation left. The entries are
     /// copied field by field so the kernel object gets no `memcpy` call.
     pub fn set_pbl_entries(&mut self, gpu_id: u32, entries: &PblEntries) {
         let Some(slot) = self.slot_of_gpu(gpu_id) else {
             return;
         };
         let dst = &mut self.pbl_entries[slot];
+        dst.status = entries.status;
         dst.count = entries.count;
         let mut i = 0usize;
         while i < INFOROM_PBL_MAX_ENTRIES {
@@ -479,10 +480,15 @@ impl GpuTable {
         }
     }
     /// The PBL retired-page entries of `gpu_id`, or `None` when it holds none (no PBL read,
-    /// or an empty one); the control then keeps its zero reply.
+    /// or an empty one). [`Self::pbl_status`] tells the two apart.
     pub fn pbl_entries(&self, gpu_id: u32) -> Option<&PblEntries> {
         let slot = self.slot_of_gpu(gpu_id)?;
         (self.pbl_entries[slot].count != 0).then_some(&self.pbl_entries[slot])
+    }
+    /// The [`PblEntries::status`] of the list that the last activation of `gpu_id` read.
+    pub fn pbl_status(&self, gpu_id: u32) -> NvStatus {
+        self.slot_of_gpu(gpu_id)
+            .map_or(PblEntries::NOT_READ, |slot| self.pbl_entries[slot].status)
     }
     fn slot_of_gpu(&self, gpu_id: u32) -> Option<usize> {
         self.gpus

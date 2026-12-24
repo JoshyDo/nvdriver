@@ -72,6 +72,11 @@ copy_if_changed "$ROOT/tests/vm/gpu_close_fault.c" "$OUT/gpu_close_fault.c"
 for name in rmapi_node.c rmapi_node.h rmapi_plat_io.h uvm_node.h nv_rs_vm_flags.h nv_rs_wq.h dmabuf_p2p.c dmabuf_p2p.h ioctl_policy.h procfs_params.h; do
     copy_if_changed "$ROOT/kernel-open/nvidia/$name" "$OUT/$name"
 done
+# Tracepoints (rmapi_node.c reports through them) and their shared emitter header.
+for name in nv_rs_trace.c nv_rs_trace.h; do
+    copy_if_changed "$ROOT/kernel-open/nvidia/$name" "$OUT/$name"
+done
+copy_if_changed "$ROOT/kernel-open/common/nv_rs_trace_emit.h" "$OUT/nv_rs_trace_emit.h"
 
 gcc -O1 -Wall -Wextra -Werror -static -o "$OUT/rmapi_user_test" "$ROOT/tests/vm/rmapi_user_test.c"
 
@@ -232,7 +237,8 @@ copy_if_changed "$ROOT/kernel-open/compat_probes.mk" "$OUT/compat_probes.mk"
 cat > "$OUT/Makefile.tmp.$$" <<'MAKEFILE'
 include $(src)/compat_probes.mk
 obj-m += nv_rs_edu_test.o
-nv_rs_edu_test-y := edu_adapter_test.o acpi_power_adapter.o pci_adapter.o dma_adapter.o irq_adapter.o clock_adapter.o nano_timer_adapter.o event_work_adapter.o rom_buffer.o rom_cpu_test.o scheduling_adapter.o thread_adapter.o thread_state_adapter.o rom_fw_adapter.o rom_fw_test.o fault_word_test.o gpu_owner.o gpu_close_fault.o memory_copy.o clock_store_adapter.o registry_adapter.o software_manager_adapter.o dmabuf_p2p.o rmapi_node.o rust_backing.o page_table_oracle.o
+nv_rs_edu_test-y := edu_adapter_test.o acpi_power_adapter.o pci_adapter.o dma_adapter.o irq_adapter.o clock_adapter.o nano_timer_adapter.o event_work_adapter.o rom_buffer.o rom_cpu_test.o scheduling_adapter.o thread_adapter.o thread_state_adapter.o rom_fw_adapter.o rom_fw_test.o fault_word_test.o gpu_owner.o gpu_close_fault.o memory_copy.o clock_store_adapter.o registry_adapter.o software_manager_adapter.o dmabuf_p2p.o rmapi_node.o rust_backing.o page_table_oracle.o nv_rs_trace.o
+CFLAGS_nv_rs_trace.o := -I$(src)
 ccflags-y += -DNV_RS_PCI_TEST_EDU -DNV_RS_ROM_FW_VM_FIXTURE -Dnv_rs_dma_context_close=nv_rs_dma_context_close_inner
 ifeq ($(NV_RS_EDU_FORCE_SCALAR_MMAP),1)
 ccflags-y += -DNV_RS_EDU_FORCE_SCALAR_MMAP

@@ -32,7 +32,7 @@ OpenRmEnableUnsupportedGpus: 1
 DmaRemapPeerMmio: 1
 ImexChannelCount: 2048
 CreateImexChannel0: 0
-GrdmaPciTopoCheckOverride: 0
+GrdmaPciTopoCheckOverride: 1
 CoherentGPUMemoryMode: ""
 RegistryDwords: "RMForceP2PType=2;RmLogonRC=0"
 RegistryDwordsPerDevice: "pci=0000:01:00.0;EnableMSI=0"

@@ -2746,9 +2746,9 @@ pub struct GpuFacts {
     pub uuid: [u8; 16],
     /// Marketing GPU name populated from GSP-RM static config (NUL-terminated ASCII).
     pub gpu_name: [u8; 64],
-    /// Tesla P100 PCIe 16 GB (10de:15f8) only: the InfoROM read out of its flash file system
-    /// (`gpu::gp100_inforom`) by the Maxwell/Pascal activation; `None` elsewhere or when no
-    /// file system was found, which keeps the InfoROM answers of every other GPU. The object
+    /// The InfoROM that activation read out of the board's flash file system
+    /// (`gpu::gp100_inforom`), on the boards of [`Self::has_flash_inforom`] only; `None`
+    /// elsewhere or when no file system was found, which keeps the other InfoROM answers. The object
     /// lives in a per-GPU static of the kernel crate; the facts only hold the reference.
     pub gp100_inforom: Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom>,
     /// Live VBIOS revision from PROM BIT `'B'` (`BIOSDATA`) token (e.g. `0x8800_8000` + `0x01`).
@@ -2777,6 +2777,8 @@ pub struct GpuFacts {
     /// VBIOS Thermal Device Table 1.0 (`BIT 'P'` v2 slot `0x14`) used to serve `0x20808536`
     /// on non-GP100/non-GV100 boards; `None` falls back to the GV100 thermal device table.
     pub vbios_thermal_device: Option<&'static crate::rmapi::nvml_ctrl::VbiosThermalDevice>,
+    pub vbios_thermal_policy:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosThermalPolicy>>,
     /// Tesla P100 PCIe 16 GB (10de:15f8), GP102 and GP104 (the name is historical): the GPU
     /// PDI from the fuse words at
     /// `pdi_fuse_offsets` (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation.
@@ -3147,6 +3149,7 @@ impl GpuFacts {
             perf_test_spec: None,
             vbios_ecc_capable: None,
             vbios_thermal_device: None,
+            vbios_thermal_policy: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
             live_gpc_khz: base_gpc_khz,
@@ -3459,13 +3462,17 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x130, 0)
     }
-    /// The InfoROM read from the flash file system, on a Tesla P100 PCIe 16 GB (GP100,
-    /// 10de:15f8) only; `None` on every other chip and board, or when it was not found.
-    pub fn gp100_pcie_16gb_inforom(
-        &self,
-    ) -> Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom> {
-        self.gp100_inforom
-            .filter(|_| self.is_gp100() && self.pci_device_id >> 16 == 0x15f8)
+    /// Boards whose board-info, image and object-version queries are answered from the InfoROM
+    /// flash file system: the Tesla P100 PCIe 16 GB and GV100. Stock 580.178.04 runs the same
+    /// handlers for both chips (chip HAL 0x1d and 0x23: `_nv037280rm`, `_nv037086rm`,
+    /// `_nv037095rm`).
+    pub fn has_flash_inforom(&self) -> bool {
+        is_gp100_pcie_16gb(self) || self.is_gv100()
+    }
+    /// The InfoROM read from the flash file system; `None` on a board without
+    /// [`Self::has_flash_inforom`], or when it was not found.
+    pub fn flash_inforom(&self) -> Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom> {
+        self.gp100_inforom.filter(|_| self.has_flash_inforom())
     }
     /// Whether the board's product name is a Tesla-branded SKU. `0x20800102` index `0x11`
     /// (`TESLA_GRID_VWS_CAPABILITY`) is non-zero only on those boards, which is what lets
@@ -13534,24 +13541,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_GPU_QUERY_ECC_CONFIGURATION => {
                 crate::rmapi::nvml_ctrl::gpu_query_ecc_configuration(gpu.ecc_enabled, params)
             }
-            // Tesla P100 PCIe 16 GB: board info, InfoROM image and object versions from the
-            // InfoROM flash file system [O], which the flat-object scan below does not read.
-            // Other chips and boards, and a P100 whose file system was not found, keep the
+            // Tesla P100 PCIe 16 GB and GV100: board info, InfoROM image and object versions
+            // from the InfoROM flash file system [O], which the flat-object scan below does not
+            // read. Other chips and boards, and one whose file system was not found, keep the
             // answers below.
-            CMD_GPU_GET_OEM_BOARD_INFO if gpu.gp100_pcie_16gb_inforom().is_some() => {
-                crate::rmapi::nvml_ctrl::gp100_oem_board_info(gpu.gp100_pcie_16gb_inforom(), params)
+            CMD_GPU_GET_OEM_BOARD_INFO if gpu.flash_inforom().is_some() => {
+                crate::rmapi::nvml_ctrl::gp100_oem_board_info(gpu.flash_inforom(), params)
             }
-            CMD_GPU_GET_INFOROM_OBJECT_VERSION if gpu.gp100_pcie_16gb_inforom().is_some() => {
-                crate::rmapi::nvml_ctrl::gp100_inforom_object_version(
-                    gpu.gp100_pcie_16gb_inforom(),
-                    params,
-                )
+            CMD_GPU_GET_INFOROM_OBJECT_VERSION if gpu.flash_inforom().is_some() => {
+                crate::rmapi::nvml_ctrl::gp100_inforom_object_version(gpu.flash_inforom(), params)
             }
-            CMD_GPU_GET_INFOROM_IMAGE_VERSION if gpu.gp100_pcie_16gb_inforom().is_some() => {
-                crate::rmapi::nvml_ctrl::gp100_inforom_image_version(
-                    gpu.gp100_pcie_16gb_inforom(),
-                    params,
-                )
+            CMD_GPU_GET_INFOROM_IMAGE_VERSION if gpu.flash_inforom().is_some() => {
+                crate::rmapi::nvml_ctrl::gp100_inforom_image_version(gpu.flash_inforom(), params)
             }
             CMD_GPU_GET_OEM_BOARD_INFO => {
                 if params.len() < 136 {
@@ -13646,15 +13647,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_FB_GET_OFFLINED_PAGES => {
                 // Stock answers this from the GPU's PBL list (`_nv057676rm`, reached through
-                // the method table); GSP-RM GPUs keep their GSP route. A GPU whose PBL was
-                // not read keeps the previous zero reply.
+                // the method table); GSP-RM GPUs keep their GSP route.
                 let gsp = gpu.uses_gsp_rm();
+                let physical_gv100 = gpu.is_gv100() && !gpu.props.is_virtual;
                 if !gsp {
                     if let Some(entries) = self.gpus.pbl_entries(entry.gpu_id) {
                         return fb_get_offlined_pages(entries, params);
                     }
                 }
                 clear(params);
+                // Stock returns why there is no list. Only the GV100 reader was checked against
+                // stock, so other GPUs keep the zero reply with `OK`. Before the first activation
+                // the status is `PblEntries::NOT_READ` (stock divergence SD-104).
+                if physical_gv100 {
+                    return self.gpus.pbl_status(entry.gpu_id);
+                }
                 status::OK
             }
             CMD_NVLINK_GET_PLATFORM_INFO => {
@@ -13686,9 +13693,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_THERMAL_CHANNEL_GET_INFO if gpu.is_gp100() => {
                 crate::rmapi::nvml_ctrl::thermal_channel_info_gp100(params)
             }
-            CMD_THERMAL_POLICY_GET_INFO => crate::rmapi::nvml_ctrl::thermal_policy_info(params),
+            CMD_THERMAL_POLICY_GET_INFO => {
+                crate::rmapi::nvml_ctrl::thermal_policy_info_for_gpu(gpu, params)
+            }
             CMD_THERMAL_POLICY_GET_CONTROL => {
-                crate::rmapi::nvml_ctrl::thermal_policy_control(params)
+                crate::rmapi::nvml_ctrl::thermal_policy_control_for_gpu(gpu, params)
             }
             CMD_THERMAL_DEVICE_GET_INFO if gpu.is_gp100() || gpu.is_gv100() => {
                 crate::rmapi::nvml_ctrl::thermal_device_info(params)

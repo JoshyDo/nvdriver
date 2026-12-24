@@ -53,7 +53,8 @@ extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
                                                u32 head_or_dpy_mask,
                                                u32 rg_line_num,
                                                unsigned long callback_fn,
-                                               unsigned long user_data);
+                                               unsigned long user_data,
+                                               bool *out_armed);
 extern bool nv_rs_modeset_unregister_irq_callback(u32 slot);
 extern u32 nv_rs_modeset_dispatch_irq(u32 kind, u32 gpu_id, u32 head_or_dpy,
                                       u32 extra_unplug_mask);
@@ -67,6 +68,8 @@ extern int nv_rs_modeset_bar1_map(u32 gpu_id, u64 vram_offset, u64 size,
 extern void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie);
 extern int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
                                       struct nv_rs_modeset_vram_alloc *out);
+extern int nv_rs_modeset_import_rm_file(u32 h_client, void *filp, u32 h_parent,
+                                        u32 *h_object);
 extern int nv_rs_modeset_acquire_rm_sysmem_pages_v2(u32 h_client, u32 h_memory,
                                                     struct page ***out_pages,
                                                     u32 *out_page_count,
@@ -96,6 +99,7 @@ extern int nv_rs_modeset_calc_dp_sst_watermark(const u8 *dp_caps_raw, u32 dp_cap
                                                u32 *out_tu_size, u32 *out_watermark,
                                                u32 *out_hblank_sym, u32 *out_vblank_sym);
 extern u32 nv_rs_nvkms_param_size_580(u32 cmd);
+extern int nv_rs_nvkms_cmd_from_620(u32 cmd);
 extern int nv_rs_nvkms_validate_alloc_device(u64 address, u32 size, u32 rm_device_id,
                                              u32 mig_device);
 extern int nv_rs_nvkms_validate_event_interest(u64 address, u32 size, u32 mask);
@@ -169,9 +173,11 @@ extern int nv_rs_nvkms_validate_query_connector_dynamic_data(u64 address, u32 si
                                                              u32 disp_handle, u32 connector_handle);
 extern int nv_rs_nvkms_validate_query_dpy_static_data(u64 address, u32 size, u32 device_handle,
                                                       u32 disp_handle, u32 dpy_id);
-extern int nv_rs_nvkms_validate_query_dpy_dynamic_data(u64 address, u32 size, u32 device_handle,
+extern int nv_rs_nvkms_validate_query_dpy_dynamic_data(u64 address, u32 size, bool abi_620,
+                                                       u32 device_handle,
                                                        u32 disp_handle, u32 dpy_id);
-extern int nv_rs_nvkms_validate_mode_index(u64 address, u32 size, u32 device_handle,
+extern int nv_rs_nvkms_validate_mode_index(u64 address, u32 size, bool abi_620,
+                                           u32 device_handle,
                                            u32 disp_handle, u32 dpy_id);
 extern int nv_rs_nvkms_validate_mode(u64 address, u32 size, u32 device_handle,
                                      u32 disp_handle, u32 dpy_id);
@@ -212,30 +218,28 @@ extern int nv_rs_nvkms_validate_release_swap_group(u64 address, u32 size, u32 de
                                                    u32 swap_group_handle);
 extern int nv_rs_nvkms_validate_switch_mux(u64 address, u32 size, u32 device_handle, u32 disp_handle);
 extern int nv_rs_nvkms_validate_get_mux_state(u64 address, u32 size, u32 device_handle, u32 disp_handle);
-extern int nv_rs_nvkms_validate_set_fliplock_group(u64 address, u32 size, u32 device_handle,
-                                                   u32 disp_handle, u32 head);
-extern int nv_rs_nvkms_validate_enable_vblank_sem_control(u64 address, u32 size, u32 device_handle,
-                                                          u32 disp_handle, u32 head);
-extern int nv_rs_nvkms_validate_disable_vblank_sem_control(u64 address, u32 size, u32 device_handle,
-                                                           u32 disp_handle, u32 head);
-extern int nv_rs_nvkms_validate_accel_vblank_sem_controls(u64 address, u32 size, u32 device_handle,
-                                                          u32 disp_handle);
-extern int nv_rs_nvkms_validate_580_cmd_63(u64 address, u32 size, u32 device_handle);
-extern int nv_rs_nvkms_validate_580_cmd_64(u64 address, u32 size, u32 device_handle);
+extern int nv_rs_nvkms_validate_vblank_sem_control(u64 address, u32 size, u32 cmd,
+                                                   u32 device_handle, u32 disp_handle);
+extern u8 nv_rs_nvkms_vblank_sem_offset_ok(u64 offset, u64 surface_size);
+extern u32 nv_rs_nvkms_vblank_sem_action(u32 request_counter, u32 previous_request_counter,
+                                         u32 flags, u64 vblank_count, u64 previous_vblank_count);
+extern int nv_rs_nvkms_validate_vrr_semaphore_request(u64 address, u32 size, u32 device_handle);
 extern int nv_rs_nvkms_mode_from_edid(const u8 *edid, u32 edid_len, u32 mode_index, void *out_timing);
 extern int nv_rs_nvkms_mode_validate(const void *timing, u32 max_w, u32 max_h, u32 max_pclk_khz);
 extern u32 nv_rs_nvkms_edid_name(const u8 *edid, u32 edid_len, u8 *out_name, u32 out_cap);
 extern u8 nv_rs_nvkms_surface_exists(u64 file_id, u32 device_handle, u32 surface_handle);
+extern u64 nv_rs_nvkms_surface_backing(u64 file_id, u32 device_handle, u32 surface_handle);
 extern int nv_rs_nvkms_validate_flip_580(u64 address, u32 size, u32 device_handle,
                                          u64 p_flip_head, u32 num_flip_heads);
 extern int nv_rs_nvkms_event_interest_ok(u64 address, u32 size, u32 mask);
 extern int nv_rs_nvkms_perm_grant(u64 owner_file_id, u32 owner_device_handle, u32 rm_device_id,
-                                  u64 grant_file_id, u32 perm_type, const u8 *payload);
+                                  u64 grant_file_id, u32 perm_type, const u8 *payload,
+                                  u8 from_sub_owner);
 extern int nv_rs_nvkms_perm_grant_rm_dev(u64 grant_file_id, u32 *out_rm_device_id);
 extern int nv_rs_nvkms_perm_acquire(u64 acquirer_file_id, u32 acquirer_device_handle,
                                     u32 acquirer_rm_device_id, u64 grant_file_id,
                                     u32 *out_perm_type, u8 *out_payload, u64 *out_pending_token);
-extern void nv_rs_nvkms_perm_commit(u64 grant_file_id, u64 pending_token);
+extern int nv_rs_nvkms_perm_commit(u64 grant_file_id, u64 pending_token);
 extern void nv_rs_nvkms_perm_rollback(u64 acquirer_file_id, u32 acquirer_device_handle,
                                       u64 grant_file_id, u64 pending_token);
 extern int nv_rs_nvkms_perm_revoke_expl(u64 owner_file_id, u32 rm_device_id, u32 perm_type,
@@ -243,6 +247,8 @@ extern int nv_rs_nvkms_perm_revoke_expl(u64 owner_file_id, u32 rm_device_id, u32
 extern int nv_rs_nvkms_perm_revoke(u64 owner_file_id, u32 rm_device_id,
                                    u32 type_mask, u32 dpy_mask);
 extern u8 nv_rs_nvkms_perm_has(u64 file_id, u32 rm_device_id, u32 perm_type);
+extern u8 nv_rs_nvkms_perm_has_head(u64 file_id, u32 rm_device_id, u32 disp_idx, u32 head,
+                                    u32 head_dpy_mask, u8 required_layers);
 extern int nv_rs_nvkms_fifo_register(u64 file_id, u32 device_handle, u32 surface_handle,
                                      u32 *out_fifo_handle);
 extern int nv_rs_nvkms_fifo_unregister(u64 file_id, u32 device_handle, u32 fifo_handle);
@@ -272,14 +278,8 @@ extern int nv_rs_nvkms_disp_attr_valid(u32 attr, void *out_valid);
 extern int nv_rs_nvkms_vblank_sync_en(u64 file_id, u32 device_handle, u32 rm_device_id,
                                       u32 head, u32 *out_handle);
 extern int nv_rs_nvkms_vblank_sync_dis(u64 file_id, u32 device_handle, u32 head, u32 handle);
-extern int nv_rs_nvkms_vblank_sem_en(u64 file_id, u32 device_handle, u32 rm_device_id,
-                                     u32 head, u32 *out_handle);
-extern int nv_rs_nvkms_vblank_sem_dis(u64 file_id, u32 device_handle, u32 head, u32 handle);
-extern int nv_rs_nvkms_vblank_sem_accel(u32 rm_device_id, u32 head_mask);
-extern int nv_rs_nvkms_fliplock_set(u32 rm_device_id, u32 head, u32 group_id);
 extern int nv_rs_nvkms_mux_switch(u32 rm_device_id, u32 target_state);
 extern int nv_rs_nvkms_mux_get(u32 rm_device_id, u32 *out_state);
-extern int nv_rs_nvkms_cmd64_mark(u32 rm_device_id, u32 index);
 extern int nv_rs_nvkms_decode_crc32_notifier(const u32 *words, u32 *comp_out, u32 *rg_out, u32 *out_out);
 extern void nv_rs_nvkms_state_rel_dev(u64 file_id, u32 device_handle);
 extern void nv_rs_nvkms_state_rel_file(u64 file_id);
@@ -974,6 +974,7 @@ EXPORT_SYMBOL(nv_rs_modeset_vram_bar1_info);
 EXPORT_SYMBOL(nv_rs_modeset_bar1_map);
 EXPORT_SYMBOL(nv_rs_modeset_bar1_unmap);
 EXPORT_SYMBOL(nv_rs_modeset_query_rm_mem);
+EXPORT_SYMBOL(nv_rs_modeset_import_rm_file);
 EXPORT_SYMBOL(nv_rs_modeset_acquire_rm_sysmem_pages_v2);
 EXPORT_SYMBOL(nv_rs_modeset_read_semsurf);
 EXPORT_SYMBOL(nv_rs_modeset_dma_alloc);
@@ -985,6 +986,7 @@ EXPORT_SYMBOL(nv_rs_modeset_gsp_detach_pushbuf);
 EXPORT_SYMBOL(nv_rs_modeset_plan_dp_dsc);
 EXPORT_SYMBOL(nv_rs_modeset_calc_dp_sst_watermark);
 EXPORT_SYMBOL(nv_rs_nvkms_param_size_580);
+EXPORT_SYMBOL(nv_rs_nvkms_cmd_from_620);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_alloc_device);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_event_interest);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_alloc_swap_group);
@@ -1052,16 +1054,15 @@ EXPORT_SYMBOL(nv_rs_nvkms_validate_acquire_swap_group);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_release_swap_group);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_switch_mux);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_get_mux_state);
-EXPORT_SYMBOL(nv_rs_nvkms_validate_set_fliplock_group);
-EXPORT_SYMBOL(nv_rs_nvkms_validate_enable_vblank_sem_control);
-EXPORT_SYMBOL(nv_rs_nvkms_validate_disable_vblank_sem_control);
-EXPORT_SYMBOL(nv_rs_nvkms_validate_accel_vblank_sem_controls);
-EXPORT_SYMBOL(nv_rs_nvkms_validate_580_cmd_63);
-EXPORT_SYMBOL(nv_rs_nvkms_validate_580_cmd_64);
+EXPORT_SYMBOL(nv_rs_nvkms_validate_vblank_sem_control);
+EXPORT_SYMBOL(nv_rs_nvkms_vblank_sem_offset_ok);
+EXPORT_SYMBOL(nv_rs_nvkms_vblank_sem_action);
+EXPORT_SYMBOL(nv_rs_nvkms_validate_vrr_semaphore_request);
 EXPORT_SYMBOL(nv_rs_nvkms_mode_from_edid);
 EXPORT_SYMBOL(nv_rs_nvkms_mode_validate);
 EXPORT_SYMBOL(nv_rs_nvkms_edid_name);
 EXPORT_SYMBOL(nv_rs_nvkms_surface_exists);
+EXPORT_SYMBOL(nv_rs_nvkms_surface_backing);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_flip_580);
 EXPORT_SYMBOL(nv_rs_nvkms_event_interest_ok);
 EXPORT_SYMBOL(nv_rs_nvkms_perm_grant);
@@ -1072,6 +1073,7 @@ EXPORT_SYMBOL(nv_rs_nvkms_perm_rollback);
 EXPORT_SYMBOL(nv_rs_nvkms_perm_revoke_expl);
 EXPORT_SYMBOL(nv_rs_nvkms_perm_revoke);
 EXPORT_SYMBOL(nv_rs_nvkms_perm_has);
+EXPORT_SYMBOL(nv_rs_nvkms_perm_has_head);
 EXPORT_SYMBOL(nv_rs_nvkms_fifo_register);
 EXPORT_SYMBOL(nv_rs_nvkms_fifo_unregister);
 EXPORT_SYMBOL(nv_rs_nvkms_sg_alloc);
@@ -1093,13 +1095,8 @@ EXPORT_SYMBOL(nv_rs_nvkms_disp_attr_get);
 EXPORT_SYMBOL(nv_rs_nvkms_disp_attr_valid);
 EXPORT_SYMBOL(nv_rs_nvkms_vblank_sync_en);
 EXPORT_SYMBOL(nv_rs_nvkms_vblank_sync_dis);
-EXPORT_SYMBOL(nv_rs_nvkms_vblank_sem_en);
-EXPORT_SYMBOL(nv_rs_nvkms_vblank_sem_dis);
-EXPORT_SYMBOL(nv_rs_nvkms_vblank_sem_accel);
-EXPORT_SYMBOL(nv_rs_nvkms_fliplock_set);
 EXPORT_SYMBOL(nv_rs_nvkms_mux_switch);
 EXPORT_SYMBOL(nv_rs_nvkms_mux_get);
-EXPORT_SYMBOL(nv_rs_nvkms_cmd64_mark);
 EXPORT_SYMBOL(nv_rs_nvkms_decode_crc32_notifier);
 EXPORT_SYMBOL(nv_rs_nvkms_state_rel_dev);
 EXPORT_SYMBOL(nv_rs_nvkms_state_rel_file);

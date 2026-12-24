@@ -35,6 +35,7 @@ class TestPortableToolchainTools(unittest.TestCase):
             fake = Path(td) / "nv-kernel.o_binary"
             fake.write_bytes(b"ELF")
             old = os.environ.get("NV_RS_RM_OBJECT")
+            old_kernel = os.environ.pop("NV_KERNEL_O_BINARY", None)
             try:
                 os.environ["NV_RS_RM_OBJECT"] = str(fake)
                 self.assertEqual(mod.find_rm_object(), fake)
@@ -43,6 +44,8 @@ class TestPortableToolchainTools(unittest.TestCase):
                     os.environ.pop("NV_RS_RM_OBJECT", None)
                 else:
                     os.environ["NV_RS_RM_OBJECT"] = old
+                if old_kernel is not None:
+                    os.environ["NV_KERNEL_O_BINARY"] = old_kernel
 
     def test_clock_cache_data_import_safe_and_rustfmt_override(self) -> None:
         mod = load_module("gpu_gen_cache", "tools/gpu_generate_clock_cache_data.py")
@@ -62,6 +65,7 @@ class TestPortableToolchainTools(unittest.TestCase):
             fake = Path(td) / "nv-kernel.o_binary"
             fake.write_bytes(b"ELF")
             old = os.environ.get("NV_RS_RM_OBJECT")
+            old_kernel = os.environ.pop("NV_KERNEL_O_BINARY", None)
             try:
                 os.environ["NV_RS_RM_OBJECT"] = str(fake)
                 self.assertEqual(mod.find_original_rm_object(), fake)
@@ -70,6 +74,26 @@ class TestPortableToolchainTools(unittest.TestCase):
                     os.environ.pop("NV_RS_RM_OBJECT", None)
                 else:
                     os.environ["NV_RS_RM_OBJECT"] = old
+                if old_kernel is not None:
+                    os.environ["NV_KERNEL_O_BINARY"] = old_kernel
+
+    def test_first_open_coverage_honors_kernel_object_override(self) -> None:
+        mod = load_module("first_open_coverage_kernel_override", "tools/first_open_coverage.py")
+        with tempfile.TemporaryDirectory() as td:
+            fake = Path(td) / "nv-kernel.o_binary"
+            fake.write_bytes(b"ELF")
+            old_kernel = os.environ.get("NV_KERNEL_O_BINARY")
+            old_rm = os.environ.pop("NV_RS_RM_OBJECT", None)
+            try:
+                os.environ["NV_KERNEL_O_BINARY"] = str(fake)
+                self.assertEqual(mod.find_original_rm_object(), fake)
+            finally:
+                if old_kernel is None:
+                    os.environ.pop("NV_KERNEL_O_BINARY", None)
+                else:
+                    os.environ["NV_KERNEL_O_BINARY"] = old_kernel
+                if old_rm is not None:
+                    os.environ["NV_RS_RM_OBJECT"] = old_rm
 
     def test_find_rustfmt_runs_rustup_in_repo_root_with_absolute_path(self) -> None:
         for rel in (

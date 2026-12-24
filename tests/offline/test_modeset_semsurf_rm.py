@@ -29,7 +29,7 @@ class ModesetSemSurfRmTests(unittest.TestCase):
                 "static void kms_semsurf_waiter_put(",
                 "static void kms_semsurf_rm_callback_ex(",
                 "static void kms_semsurf_destroy(",
-                "static u64 kms_semsurf_read(",
+                "static int kms_semsurf_read(",
                 "static void kms_semsurf_link_local(",
                 "static void kms_semsurf_unlink_local(",
                 "static void kms_semsurf_publish_unlock(",
@@ -103,6 +103,10 @@ static int live_allocs;
 static void *kzalloc(size_t sz, int gfp) { (void)gfp; live_allocs++; return calloc(1, sz); }
 static void kfree(void *p) { if (p) { live_allocs--; free(p); } }
 static void kvfree(void *p) { free(p); }
+typedef int32_t s32;
+enum { NV_RS_SEMSURF_WAITER_REGISTER, NV_RS_SEMSURF_WAITER_FIRE, NV_RS_SEMSURF_SET_VALUE };
+static void nv_rs_trace_semsurf(u32 kind, u64 obj, u64 index, u64 a, u64 b, s32 status)
+{ (void)kind; (void)obj; (void)index; (void)a; (void)b; (void)status; }
 
 struct nv_rs_kms_device { int dummy; };
 struct nv_rs_rm_kernel_cb_ex {
@@ -241,13 +245,18 @@ int main(void)
     assert(kms_semsurf_signal(ss, 2, 100) == 0);
     assert(last_ctrl_cmd == NV_SEMSURF_CMD_SET_VALUE && last_ctrl_size == 16U);
     assert(last_ctrl_words[0] == 2ULL && last_ctrl_words[1] == 100ULL);
-    assert(kms_semsurf_read(ss, 2) == 100ULL);
-    assert(kms_semsurf_read(ss, 0) == 0ULL);
+    u64 v = 1;
+    assert(kms_semsurf_read(ss, 2, &v) == 0 && v == 100ULL);
+    assert(kms_semsurf_read(ss, 0, &v) == 0 && v == 0ULL);
     /* RM-backed read consults RM even past local ss->count (ss->count == 4). */
     rm_slots[6] = 777ULL;
-    assert(kms_semsurf_read(ss, 6) == 777ULL);
+    assert(kms_semsurf_read(ss, 6, &v) == 0 && v == 777ULL);
+    /* A failed RM read reports its errno, not a zero value. */
     next_read_rc = -EAGAIN;
-    assert(kms_semsurf_read(ss, 2) == 0ULL);
+    assert(kms_semsurf_read(ss, 2, &v) == -EAGAIN);
+    /* Busy RM locks: the diagnostic read does not wait. */
+    next_read_rc = -EBUSY;
+    assert(kms_semsurf_read(ss, 2, &v) == -EBUSY);
     next_read_rc = 0;
     next_ctrl_rc = NV_ERR_BUSY_RETRY;
     assert(kms_semsurf_signal(ss, 2, 101) == -EAGAIN);
@@ -294,18 +303,18 @@ int main(void)
     local->count = 2;
     INIT_LIST_HEAD(&local->waiters);
     assert(kms_semsurf_signal(local, 1, 55) == 0);
-    assert(kms_semsurf_read(local, 1) == 55ULL);
-    assert(kms_semsurf_read(local, 2) == 0ULL);
+    assert(kms_semsurf_read(local, 1, &v) == 0 && v == 55ULL);
+    assert(kms_semsurf_read(local, 2, &v) == -EINVAL);
     assert(nv_rs_kms_semsurf_advance(local, 1, 56, 57) == 0);
-    assert(kms_semsurf_read(local, 1) == 55ULL);
+    assert(kms_semsurf_read(local, 1, &v) == 0 && v == 55ULL);
     assert(nv_rs_kms_semsurf_advance(local, 1, 55, 56) == 0);
-    assert(kms_semsurf_read(local, 1) == 57ULL);
+    assert(kms_semsurf_read(local, 1, &v) == 0 && v == 57ULL);
     assert(nv_rs_kms_semsurf_advance(local, 1, 58, 59) == 0);
     assert(nv_rs_kms_semsurf_cancel_advances(local));
     assert(kms_semsurf_signal(local, 1, 58) == 0);
-    assert(kms_semsurf_read(local, 1) == 58ULL);
+    assert(kms_semsurf_read(local, 1, &v) == 0 && v == 58ULL);
     assert(nv_rs_kms_semsurf_advance(local, 1, 55, 57) == 0);
-    assert(kms_semsurf_read(local, 1) == 58ULL);
+    assert(kms_semsurf_read(local, 1, &v) == 0 && v == 58ULL);
     visits = 0;
     for (u64 i = 20000; i; --i)
         assert(nv_rs_kms_semsurf_advance(local, 0, i, i + 1) == 0);
@@ -313,14 +322,14 @@ int main(void)
     visits = 0;
     assert(nv_rs_kms_semsurf_advance(local, 0, 0, 1) == 0);
     assert(visits == 40000); /* once to publish and once to release */
-    assert(kms_semsurf_read(local, 0) == 20001);
+    assert(kms_semsurf_read(local, 0, &v) == 0 && v == 20001);
     assert(!local->last_advance);
     visits = 0;
     for (u64 i = 20002; i <= 40001; ++i)
         assert(nv_rs_kms_semsurf_advance(local, 0, i, i + 1) == 0);
     assert(visits == 0);
     assert(kms_semsurf_signal(local, 0, 20002) == 0);
-    assert(kms_semsurf_read(local, 0) == 40002 && !local->last_advance);
+    assert(kms_semsurf_read(local, 0, &v) == 0 && v == 40002 && !local->last_advance);
     assert(nv_rs_kms_semsurf_advance(local, 0, 40003, 40004) == 0);
     assert(nv_rs_kms_semsurf_advance(local, 1, 60, 61) == 0);
     assert(kms_semsurf_signal(local, 0, 40003) == 0);

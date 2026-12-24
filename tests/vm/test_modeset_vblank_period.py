@@ -61,6 +61,7 @@ static int work;
 static unsigned int test_hz;
 #define HZ test_hz
 #define READ_ONCE(v) (v)
+static bool kms_vblank_sem_active(struct nv_rs_kms_head_state *hs) { (void)hs; return false; }
 #define DRM_MODE_FLAG_INTERLACE (1U << 4)
 #define DRM_MODE_FLAG_DBLSCAN (1U << 5)
 #define max_t(t, a, b) ((t)(a) > (t)(b) ? (t)(a) : (t)(b))
@@ -177,7 +178,8 @@ class VblankPeriodTests(unittest.TestCase):
     def test_cta_fields_and_kernel_timer_resolution(self):
         source = SOURCE.read_text()
         start = source.index("static u64 kms_vblank_ticks(")
-        end = source.index("static void nv_rs_modeset_signal_unicast_file(", start)
+        # vblank-sem helpers sit between the virtual clock and the unicast signal
+        end = source.index("struct nv_rs_kms_vblank_sem_data_one_head {", start)
         enable = source.index("static int kms_enable_vblank(", end)
         disable = source.index("static int kms_get_crc32(", enable)
         program = MOCK + source[start:end] + source[enable:disable] + WRAPPER

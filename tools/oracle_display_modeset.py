@@ -19,7 +19,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from rmapi_binary_emulator import Emulator, ORIGINAL, read_elf64_section  # noqa: E402
+import rmapi_binary_emulator as rbe  # noqa: E402
+from rmapi_binary_emulator import Emulator, read_original_section  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -552,7 +553,7 @@ def check_sor_head_ihub_regs_unicorn(emu: Emulator) -> dict:
 def check_rodata_class_db_and_nv0073_table() -> dict:
     """Verify `.rodata` per-chip display class tables and `NV0073` ctrl table sizes."""
     diffs = []
-    rodata = read_elf64_section(ORIGINAL, ".rodata")
+    rodata = read_original_section(".rodata")
 
     # Verify all 15 NV0073 control IDs & exact parameter sizes in .rodata+0x4d984e0
     found_ctrls: dict[int, int] = {}
@@ -665,7 +666,7 @@ def check_rm_kernel_rmapi_op_dispatch_unicorn(emu: Emulator) -> dict:
 def stock_drm_include_root() -> Path:
     override = os.environ.get("STOCK_NVIDIA_SRC")
     candidates = [Path(override).expanduser()] if override else [
-        ORIGINAL.parent.parent,
+        rbe.ORIGINAL.parent.parent,
         Path("/usr/src/nvidia-580.178.04"),
         Path("/usr/src/nvidia-srv-580.178.04"),
     ]

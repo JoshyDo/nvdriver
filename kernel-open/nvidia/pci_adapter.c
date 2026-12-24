@@ -2375,6 +2375,30 @@ int nv_rs_pci_bar1_wc_read64(struct nv_rs_pci *p, u64 rel_off, u64 *value)
     }
     return 0;
 }
+/*
+ * `count` consecutive 64-bit words of the BAR1 WC window into `vals`, in one copy. Over PCIe a copy costs about one
+ * uncached read per 64-byte line rather than one per word. Words are not read atomically; the caller is the only
+ * writer of what it reads.
+ */
+int nv_rs_pci_bar1_wc_read_block(struct nv_rs_pci *p, u64 rel_off, u64 *vals, u32 count)
+{
+    if (!p || !vals || (rel_off & 7)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p) || !p->bar1_wc) return -ENODEV;
+    if (!count) return 0;
+    if (rel_off > p->bar1_wc_length || (u64)count * 8 > p->bar1_wc_length - rel_off)
+        return -ERANGE;
+#ifdef NV_RS_PCI_HOST_FIXTURE
+    {
+        u32 i;
+        char __iomem *src = (char __iomem *)p->bar1_wc + rel_off;
+        for (i = 0; i < count; i++)
+            vals[i] = (u64)readl(src + (u64)i * 8) | ((u64)readl(src + (u64)i * 8 + 4) << 32);
+    }
+#else
+    memcpy_fromio(vals, (char __iomem *)p->bar1_wc + rel_off, (size_t)count * 8);
+#endif
+    return 0;
+}
 static inline void nv_rs_pci_write_pte64(u64 pte, void __iomem *dst)
 {
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_64BIT)

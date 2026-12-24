@@ -4,7 +4,9 @@
 //   gcc -shared -fPIC -O1 -pthread -o nv_ioctl_capture.so nv_ioctl_capture.c -ldl
 //   NV_CAPTURE_OUT=/path/capture.jsonl LD_PRELOAD=./nv_ioctl_capture.so <workload>
 //
-// Per record: seq, tid, dev, request, nr, rc, errno, "in" (top-level struct before), "out" (after),
+// Per record: seq, tid, t_ns (CLOCK_MONOTONIC when the call started; comparable across the processes of
+// one boot that share a time namespace, since each namespace may offset the clock), dur_ns, dev, request,
+// nr, rc, errno, "in" (top-level struct before), "out" (after),
 // and for RM_CONTROL (0x2a) / RM_ALLOC (0x2b), NVKMS (0x0), and DRM buffer ioctls the nested
 // parameter buffer "pin"/"pout", heap-allocated per call up to MAX_PARAM_BYTES (16 MiB).
 // If a requested parameter buffer exceeds MAX_PARAM_BYTES, cannot be allocated, or cannot be read
@@ -234,8 +236,9 @@ int ioctl(int fd, unsigned long req, ...) {
         int param_truncated = param_alloc_failed ||
             (req_plen > 0 && (req_plen > MAX_PARAM_BYTES || pin_n < req_plen || pout_n < req_plen));
         pthread_mutex_lock(&lock);
-        fprintf(out, "{\"seq\":%lu,\"tid\":%ld,\"dur_ns\":%lld,\"dev\":\"",
-                seq++, (long)syscall(SYS_gettid), dur_ns);
+        long long t_ns = (long long)ts0.tv_sec * 1000000000LL + (long long)ts0.tv_nsec;
+        fprintf(out, "{\"seq\":%lu,\"tid\":%ld,\"t_ns\":%lld,\"dur_ns\":%lld,\"dev\":\"",
+                seq++, (long)syscall(SYS_gettid), t_ns, dur_ns);
         json_str(dev);
         fprintf(out, "\",\"request\":\"0x%lx\",\"nr\":\"0x%x\",\"rc\":%d,\"errno\":%d,\"in\":\"",
                 req, nr, rc, rc < 0 ? err : 0);

@@ -37,10 +37,13 @@ static void pr_warn(const char *fmt, ...) { (void)fmt; }
 #define msleep(ms) (sleep_calls++, last_sleep_ms = (ms))
 #define ktime_get_boottime_ns() 0ULL
 #define NV_RS_KMS_ABI_FLAG_GMC (1U << 0)
-static int nv_rs_kms_lock;
-static int nv_rs_dp_sink_lock;
-static void mutex_lock(int *m) { (void)m; }
-static void mutex_unlock(int *m) { (void)m; }
+struct mutex { bool held; };
+static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
+static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
+#define lockdep_assert_held(m) assert((m)->held)
+#define __ffs(x) ((u32)__builtin_ctz(x))
+static struct mutex nv_rs_kms_lock;
+static struct mutex nv_rs_dp_sink_lock;
 static bool dp_notify_lt;
 static bool dp_manual_at_init;
 
@@ -83,7 +86,7 @@ struct nv_rs_kms_device {
     } caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
     u32 dp_sink_gen[32];
-    int conn_probe_lock;
+    struct mutex conn_probe_lock, commit_lock, dp_aux_lock[32];
     struct nv_rs_modeset_dma_buf core_pb;
     u32 core_put;
     u32 dsc_teardown_sink_mask;
@@ -624,6 +627,7 @@ int c_test_main(void) {
     memset(&dev, 0, sizeof(dev));
     dev.h_client = 0xc1d00000U;
     dev.caps.core_channel_class = 0xc77dU;
+    dev.commit_lock.held = true; /* training runs inside kms_commit_head() */
 
     /* 1. Pure uncompressed bypass (<= 25,764 Mbps on 4L HBR3 with 0.6% downspread):
      * 27GL850 1440p144 leaves dp_manual_enabled=false and uses RM automatic watermarks. */
@@ -705,6 +709,7 @@ int c_test_main(void) {
     mock_aux_retry_st = NV_ERR_TIMEOUT_RETRY;
     mock_aux_retry_ms = 9U;
     u8 aux_buf[16];
+    mutex_lock(&dev.dp_aux_lock[13]); /* the transfers below run inside one sequence */
     assert(kms_dp_aux_transfer_gsp(&dev, 0x2000U, 0x00060U, aux_buf, 16U, false));
     assert(sleep_calls == 1U && last_sleep_ms == 9U && log_n == 2U);
 
@@ -776,6 +781,7 @@ int c_test_main(void) {
         assert(log_ev[1].arg1 == 0x302U && log_ev[1].arg2 == 1U);
         assert(memcmp(mock_aux_write_buf, wr_data, 4U) == 0);
     }
+    mutex_unlock(&dev.dp_aux_lock[13]);
 
     /* Verify Core DSC push on Ada head 1 (hbase=0x2400): 35 push1 calls = 280 bytes. */
     pb_n = 0;
@@ -2321,6 +2327,7 @@ class ModesetDpDscTests(unittest.TestCase):
         )
         funcs = [
             kms_fail_macro(source),
+            extract_function(source, "static struct mutex *kms_dp_aux_mutex("),
             extract_function(source, "static bool kms_set_sor_flush_mode_gsp("),
             extract_function(source, "static bool kms_train_dp2x_uhbr_gsp("),
             extract_function(source, "static bool kms_query_dp_caps_gsp("),
@@ -2345,14 +2352,16 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static u32 kms_dp_pending_dsc_mask_locked("),
             extract_function(source, "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{"),
             extract_function(source, "static void kms_dp_clear_disconnected("),
-            extract_function(source, "static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id)\n{"),
+            extract_function(source, "static bool kms_dp_teardown_dsc_locked("),
             extract_function(source, "static bool kms_dp_select_sst_rate("),
             extract_function(source, "static u32 kms_dp_ctrl_gsp("),
             extract_function(source, "static bool kms_dp_notify_lt_send("),
             extract_function(source, "static u32 kms_dp_ornament_cmd("),
             extract_function(source, "static u32 kms_dp_ctrl_train("),
             extract_function(source, "static int kms_dp_read_rx_uhbr_mask_gsp("),
+            extract_function(source, "static void kms_dp_refresh_sink_caps_locked("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_gsp("),
+            extract_function(source, "static bool kms_train_dp_link_locked("),
             extract_function(source, "static bool kms_train_dp_link_gsp("),
             extract_function(source, "static void kms_hw_push_dsc_core("),
         ]
@@ -2747,6 +2756,7 @@ typedef int64_t s64;
 #define NV_KMS_H_DEVICE       0x00080001U
 #define NV_KMS_H_NVDISPLAY    0x00080004U
 #define NVDISP_CORE_HEAD_BASE 0x2000U
+#define NVDISP_CORE_SOR_SET_CTRL_BASE 0x0300U
 #define NVDISP_CORE_WIN_SET_CTRL_BASE 0x1000U
 #define NVDISP_HEAD_SET_CTRL_CURSOR   0x009cU
 #define NVDISP_HEAD_SET_CRC_CONTROL   0x0184U
@@ -2829,11 +2839,11 @@ struct nv_rs_kms_device {{
     u32 dsc_disconnected_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_retained_session *session_retention;
-    int hotplug_irq_slot;
+    int hotplug_irq_slot, hotplug_work;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
     int fb_slot_ida;
-    int scanout_bind_lock, commit_lock, retained_mem_lock;
+    int scanout_bind_lock, commit_lock, retained_mem_lock, dp_aux_lock[32];
     struct list_head retained_mem_list;
 }};
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
@@ -2878,6 +2888,7 @@ static u64 atomic64_inc_return(u64 *v) {{ return ++(*v); }}
 static void mutex_lock(int *m) {{ (void)m; }}
 static void mutex_unlock(int *m) {{ (void)m; }}
 static void mutex_destroy(int *m) {{ (void)m; }}
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 static void ida_destroy(int *i) {{ (void)i; }}
 #define spin_lock_irqsave(l, f) do {{ (void)(l); (f) = 0; }} while (0)
 #define spin_unlock_irqrestore(l, f) do {{ (void)(l); (void)(f); }} while (0)
@@ -2885,6 +2896,7 @@ static void wake_up_all(int *wq) {{ (void)wq; }}
 static void atomic_set(int *v, int val) {{ *v = val; }}
 static void nv_rs_modeset_unregister_irq_callback(u32 slot) {{ (void)slot; }}
 static void cancel_delayed_work_sync(int *w) {{ (void)w; }}
+static void cancel_work_sync(int *w) {{ (void)w; }}
 #define kms_virtual_timer_fini(hs) ((void)(hs))
 static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, void *f, u32 h, bool a) {{
     (void)d; (void)f; (void)h; (void)a;
@@ -3140,6 +3152,7 @@ struct nv0073_specific_get_connector_data_params {{
 struct nv_rs_kms_connector_info {{
     u32 dpy_id, physical_index, sor_index, possible_heads, type;
     u8 display_type, connected, internal;
+    u32 physical_location, or_type, or_protocol, or_location;
 }};
 struct nv_rs_kms_device {{
     u32 h_client;
@@ -3191,6 +3204,10 @@ static void test_mutex_lock(pthread_mutex_t *m) {{
 static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev) {{ return dev->has_physical_connectors ? 0U : 1U; }}
 static u32 kms_map_nv0073_connector_type(u32 t, u32 dt, u8 *internal) {{
     (void)t; (void)dt; *internal = 0U; return NV_RS_KMS_CONN_DP;
+}}
+static void kms_query_connector_or_info(struct nv_rs_kms_device *dev,
+                                        struct nv_rs_kms_connector_info *c) {{
+    (void)dev; c->or_type = 0U; c->or_protocol = 0xffffffffU; c->or_location = 0U;
 }}
 
 {bump_fn}
@@ -3416,6 +3433,7 @@ int main(void) {{
         has_closing_fn = extract_function(source, "static bool kms_has_closing_device(")
         open_fn = extract_function(source, "static int kms_open_device(")
         close_fn = close_device(source)
+        perm_has_dpy_fn = extract_function(source, "static bool nv_rs_modeset_perm_has_dpy_locked(")
         set_dpy_attr_fn = extract_function(source, "static long nv_rs_modeset_set_dpy_attribute(")
         # the removal table and the in-creation mark kms_open_device consults (nv_rs_ms_cb_remove sets them), up to
         # kms_gpu_removing_locked: kms_dev_removing_locked after it has no caller here (-Wunused-function)
@@ -3476,6 +3494,7 @@ static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
          &pos->member != (head); \\
          pos = n, n = (typeof(pos))((char *)(pos->member.next) - ((char *)&((typeof(pos))0)->member - (char *)0)))
 
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 typedef pthread_mutex_t mutex_t;
 typedef pthread_mutex_t spinlock_t;
 typedef struct {{ pthread_mutex_t m; pthread_cond_t c; }} wq_t;
@@ -3532,7 +3551,9 @@ struct nv_rs_kms_head_state {{
     struct nv_rs_kms_device *dev;
     u32 head;
     int vblank_enabled, vblank_waiters_count, hw_vblank_seq, vblank_irq_slot;
+    bool vblank_irq_armed;
     u32 vblank_seq;
+    u64 virt_vblank_seq, sem_hw_seq;
     spinlock_t vblank_work_lock;
     mutex_t vblank_deliver_lock;
     int vblank_work;
@@ -3554,13 +3575,14 @@ struct nv_rs_kms_device {{
     u64 dsc_teardown_gen;
     mutex_t conn_probe_lock;
     struct nv_rs_kms_retained_session *session_retention;
-    int hotplug_irq_slot;
+    int hotplug_irq_slot, hotplug_work;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
     int fb_slot_ida;
-    mutex_t scanout_bind_lock, commit_lock;
+    mutex_t scanout_bind_lock, commit_lock, dp_aux_lock[32];
     spinlock_t retained_mem_lock;
     struct list_head retained_mem_list;
+    struct list_head vblank_sem_list;
 }};
 
 static mutex_t nv_rs_kms_open_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -3585,6 +3607,8 @@ static u64 atomic64_inc_return(atomic_uint_fast64_t *v) {{ return (u64)atomic_fe
 #define INIT_DELAYED_WORK(w, fn) ((void)(w), (void)(fn))
 #define kms_virtual_timer_init(hs) ((void)(hs))
 #define kms_vblank_work_fn NULL
+#define INIT_WORK(w, fn) ((void)(w), (void)(fn))
+#define kms_hotplug_work_fn NULL
 #define kms_hotplug_irq_trampoline NULL
 #define kms_vblank_irq_trampoline NULL
 static bool rm_open_fails;
@@ -3629,13 +3653,16 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *d) {{
         d->win_ready[h] = true;
     }}
 }}
-static int nv_rs_modeset_register_irq_callback(int t, u32 g, u32 h, int z, unsigned long f, unsigned long a) {{ (void)t;(void)g;(void)h;(void)z;(void)f;(void)a;
+static int nv_rs_modeset_register_irq_callback(int t, u32 g, u32 h, int z, unsigned long f, unsigned long a, bool *armed) {{ (void)t;(void)g;(void)z;(void)f;(void)a;
     if (probe_channels)
         ++irq_calls;
+    if (armed)
+        *armed = h == 1U;
     return -1;
 }}
 static void nv_rs_modeset_unregister_irq_callback(u32 s) {{ (void)s; }}
 static void cancel_delayed_work_sync(int *w) {{ (void)w; }}
+static void cancel_work_sync(int *w) {{ (void)w; }}
 #define kms_virtual_timer_fini(hs) ((void)(hs))
 static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, void *f, u32 h, bool a) {{ (void)d;(void)f;(void)h;(void)a; }}
 static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{ (void)d;(void)e; }}
@@ -3660,16 +3687,23 @@ static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 dpy, bool o
 static mutex_t nv_rs_modeset_owner_lock = PTHREAD_MUTEX_INITIALIZER;
 struct nv_rs_kms_ioctl_params {{ u64 address; u32 size; }};
 struct nv_rs_nvkms_attr_valid_values {{ u32 flags; s64 min_or_mask; s64 max_val; }};
-struct nv_rs_kms_device_slot {{ u32 gpu_id, rm_device_id; struct nv_rs_kms_device *kms_dev; }};
-struct nv_rs_modeset_file {{ mutex_t lock; struct nv_rs_kms_device_slot slot; }};
+struct nv_rs_kms_device_slot {{ u32 gpu_id, rm_device_id, num_disps, num_heads; struct nv_rs_kms_device *kms_dev; }};
+struct nv_rs_modeset_file {{ mutex_t lock; bool is_owner; u32 perm_head_mask; u32 perm_dpy_mask; struct nv_rs_kms_device_slot slot; }};
 static unsigned long copy_from_user(void *dst, const void *src, unsigned long n) {{ memcpy(dst, src, n); return 0UL; }}
 static unsigned long copy_to_user(void *dst, const void *src, unsigned long n) {{ memcpy(dst, src, n); return 0UL; }}
 static int nv_rs_nvkms_validate_set_dpy_attribute(u64 a, u32 s, u32 d, u32 h, u32 dpy) {{ (void)a;(void)s;(void)d;(void)h;(void)dpy; return 0; }}
 static bool nv_rs_modeset_find_conn_type(struct nv_rs_modeset_file *f, u32 d, u32 h, u32 dpy, u32 *rm, u32 *ct) {{ (void)f;(void)d;(void)h;(void)dpy; if (rm) *rm = 0U; if (ct) *ct = 1U; return true; }}
 static int nv_rs_nvkms_dpy_attr_valid(u32 attr, struct nv_rs_nvkms_attr_valid_values *vv) {{ (void)attr; vv->flags = 2U; vv->min_or_mask = 0; vv->max_val = 3; return 0; }}
 static struct nv_rs_kms_device_slot *nv_rs_modeset_find_device_locked(struct nv_rs_modeset_file *f, u32 h) {{ (void)h; return &f->slot; }}
-static bool nv_rs_modeset_is_owner_locked(struct nv_rs_modeset_file *f, struct nv_rs_kms_device_slot *s) {{ (void)f;(void)s; return true; }}
-static bool nv_rs_nvkms_perm_has(u64 f, u32 r, u32 p) {{ (void)f;(void)r;(void)p; return false; }}
+static bool nv_rs_modeset_is_owner_locked(struct nv_rs_modeset_file *f, struct nv_rs_kms_device_slot *s) {{ (void)s; return f->is_owner; }}
+static u8 nv_rs_nvkms_perm_has_head(u64 file_id, u32 r, u32 disp_idx, u32 head, u32 dpy_mask, u8 req_layers) {{
+    const struct nv_rs_modeset_file *mf = (const struct nv_rs_modeset_file *)(uintptr_t)file_id;
+    (void)r;
+    assert(head < NV_RS_KMS_MAX_HEADS);
+    if (disp_idx != 0U || req_layers != 0U) return 0U;
+    if ((mf->perm_head_mask & (1U << head)) == 0U) return 0U;
+    return (dpy_mask != 0U && (mf->perm_dpy_mask & dpy_mask) != 0U) ? 1U : 0U;
+}}
 static int nv_rs_nvkms_dpy_attr_set(u32 r, u32 dpy, u32 attr, s64 val) {{ (void)r;(void)dpy;(void)attr;(void)val; return 0; }}
 static u32 kms_dp_pending_dsc_mask_locked(const struct nv_rs_kms_device *d) {{ return d->dsc_teardown_sink_mask; }}
 static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) {{ return kms_dp_pending_dsc_mask_locked(d); }}
@@ -3762,6 +3796,7 @@ static u32 nv_rs_modeset_gsp_detach_pushbuf(u32 gpu, u32 client, u32 cls, u32 he
 }}
 {close_fn}
 {open_fn}
+{perm_has_dpy_fn}
 {set_dpy_attr_fn}
 
 static void *closer_thread(void *arg) {{
@@ -3804,6 +3839,8 @@ static void test_partial_window_open(void) {{
         detached_windows = freed_windows = core_frees = client_frees = 0;
         assert(kms_open_device(0x10U, &dev) == 0 && dev && dev->win_ready[missing]);
         assert(irq_calls == 1 + dev->num_heads);
+        /* A head whose vblank IRQ cannot be armed is recorded and does not fail the open. */
+        assert(!dev->heads[0].vblank_irq_armed && dev->heads[1].vblank_irq_armed);
         kms_close_device(dev);
         assert(gpu_closes == 2 && core_frees == 1 && client_frees == 1);
         assert(freed_windows == (1U << NV_RS_KMS_MAX_HEADS) - 1);
@@ -3994,7 +4031,10 @@ int main(void) {{
 
             memset(&mf, 0, sizeof(mf));
             pthread_mutex_init(&mf.lock, NULL);
+            mf.is_owner = true;
             mf.slot.rm_device_id = 0U;
+            mf.slot.num_disps = 1U;
+            mf.slot.num_heads = 2U;
             mf.slot.kms_dev = live30;
             memset(&dpms_req, 0, sizeof(dpms_req));
             dpms_req.dev_h = 1U;
@@ -4035,6 +4075,33 @@ int main(void) {{
             assert(pwr_set_calls == 0U);
             assert(live30->heads[0].hw_pending_cleanup_dpy_mask == 0x0800U);
             live30->dp_dpy_mask = 0U;
+
+            /* Delegated DPMS checks display scope and bounds heads to min(num_heads, MAX_HEADS):
+             * on a 2-head device, a MODESET grant for nonexistent head 3 cannot authorize DPMS,
+             * revoked display 0x0800 returns -EPERM, and an existing head with display 0x0400 succeeds. */
+            mf.is_owner = false;
+            mf.slot.num_heads = 2U;
+            mf.perm_head_mask = 1U << 3;
+            mf.perm_dpy_mask = 0x0400U;
+            dpms_req.dpy_id = 0x0400U;
+            pwr_set_calls = 0U;
+            assert(nv_rs_modeset_set_dpy_attribute(&mf, &ip) == -EPERM);
+            assert(pwr_set_calls == 0U);
+
+            mf.perm_head_mask = 1U << 1;
+            dpms_req.dpy_id = 0x0800U;
+            assert(nv_rs_modeset_set_dpy_attribute(&mf, &ip) == -EPERM);
+            assert(pwr_set_calls == 0U);
+            dpms_req.dpy_id = 0x0400U;
+            assert(nv_rs_modeset_set_dpy_attribute(&mf, &ip) == 0);
+            assert(pwr_set_calls == 1U && pwr_set_last_dpy == 0x0400U && pwr_set_last_on);
+
+            /* num_heads above NV_RS_KMS_MAX_HEADS clamps cleanly (stub asserts head < MAX_HEADS). */
+            mf.slot.num_heads = NV_RS_KMS_MAX_HEADS + 2U;
+            mf.perm_head_mask = 0U;
+            pwr_set_calls = 0U;
+            assert(nv_rs_modeset_set_dpy_attribute(&mf, &ip) == -EPERM);
+            assert(pwr_set_calls == 0U);
         }}
 
         mock_pause_free_client = 0U;
@@ -4140,6 +4207,7 @@ typedef int32_t s32;
 #define NVDISP_SOR_PROTO_DP_B 9U
 #define NV_UDISP_CHANNEL_STRIDE 0x1000U
 #define NVDISP_CORE_HEAD_BASE 0x2000U
+#define NVDISP_CORE_SOR_SET_CTRL_BASE 0x0300U
 #define NVDISP_CORE_WIN_SET_CTRL_BASE 0x1000U
 #define NVDISP_CORE_WIN_FMT_BOUNDS_OFF 0x04U
 #define NVDISP_CORE_WIN_MAX_SCALE_OFF 0x0cU
@@ -4414,6 +4482,7 @@ static bool ca_multi, ca_rgb8;
 {commit_fn}
 static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *d) {{ (void)d; }}
 static void kms_virtual_set_period(struct nv_rs_kms_head_state *hs) {{ (void)hs; }}
+static void kms_vblank_sem_start(struct nv_rs_kms_head_state *hs) {{ (void)hs; }}
 {extract_function(source, "static int kms_commit_head(")}
 
 int main(void) {{
@@ -4853,6 +4922,7 @@ int main(void) {{
         )
         funcs = [
             kms_fail_macro(source),
+            extract_function(source, "static struct mutex *kms_dp_aux_mutex("),
             extract_function(source, "static void kms_dp_log_connect_state("),
             extract_function(source, "static void kms_dp_log_caps("),
             extract_function(source, "static int kms_dp_sink_index("),
@@ -4863,6 +4933,7 @@ int main(void) {{
             extract_function(source, "static void kms_dp_sink_load("),
             extract_function(source, "static bool kms_dp_aux_transfer_gsp("),
             extract_function(source, "static int kms_dp_read_rx_uhbr_mask_gsp("),
+            extract_function(source, "static void kms_dp_refresh_sink_caps_locked("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_gsp("),
             extract_function(source, "static bool kms_dp2x_uhbr_has_rate("),
             extract_function(source, "static bool kms_query_dp_caps_gsp("),
@@ -4890,9 +4961,12 @@ static void pr_info(const char *fmt, ...) {{ (void)fmt; }}
 static void pr_warn(const char *fmt, ...) {{ (void)fmt; }}
 #define pr_warn_ratelimited pr_info
 #define ktime_get_boottime_ns() 0ULL
-static int nv_rs_dp_sink_lock;
-static void mutex_lock(int *m) {{ (void)m; }}
-static void mutex_unlock(int *m) {{ (void)m; }}
+struct mutex {{ bool held; }};
+static void mutex_lock(struct mutex *m) {{ assert(!m->held); m->held = true; }}
+static void mutex_unlock(struct mutex *m) {{ assert(m->held); m->held = false; }}
+#define lockdep_assert_held(m) assert((m)->held)
+#define __ffs(x) ((u32)__builtin_ctz(x))
+static struct mutex nv_rs_dp_sink_lock;
 #define GFP_KERNEL 0
 /* Production KAPI connector values from nv_rs_kms_abi.h (DP=1, eDP=3). */
 #define NV_RS_KMS_CONN_DP    1U
@@ -4916,7 +4990,7 @@ struct nv_rs_kms_device {{
     struct {{ u32 core_channel_class, max_sors; }} caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
     u32 dp_sink_gen[32];
-    int conn_probe_lock;
+    struct mutex conn_probe_lock, dp_aux_lock[32];
 }};
 
 static u32 mock_cap_rate = 4U; /* HBR3 */
@@ -5274,6 +5348,8 @@ int main(void) {{
         self.assertIn("nv_rs_kms_closing_lock", has_retiring)
 
         open_for_rm = extract_function(src, "static int kms_open_for_rm_device(")
+        reply_failed = extract_function(src, "static void kms_alloc_reply_failed_locked(")
+        broadcast = extract_function(src, "static void nv_rs_modeset_broadcast_hotplug_event(")
         alloc_dev = extract_function(src, "static long nv_rs_modeset_alloc_device(")
         alloc_abi = "\n".join(
             line for line in src.splitlines()
@@ -5307,12 +5383,21 @@ typedef uint64_t u64;
 #define NV_RS_KMS_MAX_CONNECTORS 16U
 #define NV_RS_KMS_MAX_DEVICES_PER_FILE 8U
 {alloc_abi}
+#define WRITE_ONCE(x, v) ((x) = (v))
 
 static void *kcalloc(size_t n, size_t sz, int gfp) {{ (void)gfp; return calloc(n, sz); }}
 static void *kzalloc(size_t sz, int gfp) {{ (void)gfp; return calloc(1, sz); }}
 static void kfree(void *p) {{ free(p); }}
 static int copy_from_user(void *dst, const void *src, size_t n) {{ memcpy(dst, src, n); return 0; }}
-static int copy_to_user(void *dst, const void *src, size_t n) {{ memcpy(dst, src, n); return 0; }}
+static int fail_copy_to_user;
+static void (*during_copy_to_user)(void);
+static int copy_to_user(void *dst, const void *src, size_t n) {{
+    void (*hook)(void) = during_copy_to_user;
+    during_copy_to_user = NULL;
+    if (hook) hook();
+    if (fail_copy_to_user) return 1;
+    memcpy(dst, src, n); return 0;
+}}
 static int nv_rs_modeset_owner_lock, nv_rs_modeset_files_lock, nv_rs_kms_lock;
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
@@ -5333,11 +5418,25 @@ struct nv_rs_kms_device_slot {{
     struct nv_rs_kms_device *kms_dev;
     struct nv_rs_kms_connector_info conns[NV_RS_KMS_MAX_CONNECTORS];
 }};
+#define NV_RS_KMS_EVENT_QUEUE_CAP 8U
+struct nv_rs_kms_event_item {{ u32 type, device_handle, disp_handle, head; u64 seq, reserved; }};
 struct nv_rs_modeset_file {{
     int lock;
     u32 next_handle;
+    bool abi_620;
+    bool abi_committed;
+    u32 abi_replies;
+    struct nv_rs_modeset_file *open_link;
+    int event_wq;
+    u32 event_interest_mask, ev_head, ev_tail;
+    struct nv_rs_kms_event_item events[NV_RS_KMS_EVENT_QUEUE_CAP];
     struct nv_rs_kms_device_slot devices[NV_RS_KMS_MAX_DEVICES_PER_FILE];
 }};
+static struct nv_rs_modeset_file *nv_rs_modeset_open_files;
+#define READ_ONCE(x) (x)
+#define smp_store_release(p, v) (*(p) = (v))
+#define wake_up_interruptible(q) ((void)(q))
+#define list_for_each_entry(f, head, m) for (f = *(head); f; f = f->m)
 
 static bool virtual_display = true;
 static u32 mock_gpu_count = 1U;
@@ -5377,7 +5476,38 @@ static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, struct nv_rs_m
 }}
 
 {open_for_rm}
+{reply_failed}
 {alloc_dev}
+{broadcast}
+
+static struct nv_rs_modeset_file *race_file;
+static const char *race_version;
+static bool race_copy_fails;
+static long race_rc;
+/* While an ALLOC_DEVICE copies its reply: FREE_DEVICE of its device, then a second ALLOC_DEVICE. */
+static void race_free_and_alloc(void) {{
+    u8 buf[1024] = {{0}};
+    struct nv_rs_kms_ioctl_params p = {{ .address = (u64)(uintptr_t)buf, .size = sizeof(buf) }};
+    struct nv_rs_kms_alloc_device_req_head *req = (void *)buf;
+    int outer = fail_copy_to_user;
+
+    race_file->devices[0].in_use = false;
+    race_file->devices[0].kms_dev = NULL;
+    memcpy(req->version_string, race_version, strlen(race_version));
+    fail_copy_to_user = race_copy_fails;
+    race_rc = nv_rs_modeset_alloc_device(race_file, &p);
+    fail_copy_to_user = outer;
+}}
+/* A failed 620 call, then a 580 one, while the first 620 reply is still being copied. */
+static void race_failed_620_then_580(void) {{
+    race_version = "620.73.04";
+    race_copy_fails = true;
+    race_free_and_alloc();
+    assert(race_rc == -EFAULT);
+    race_version = "580.178.04";
+    race_copy_fails = false;
+    race_free_and_alloc();
+}}
 
 int main(void) {{
     struct nv_rs_modeset_file f;
@@ -5424,11 +5554,598 @@ int main(void) {{
     req->rm_device_id = 2U;
     assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
     assert(f.devices[2].in_use && f.devices[2].kms_dev == NULL && rep->num_disps == 0U);
+
+    /* Failed first 620 allocation unlatches; a later 580 allocation may proceed. */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    memset(buf, 0, sizeof(buf));
+    memcpy(req->version_string, "620.73.04", 9);
+    req->rm_device_id = 0U;
+    fail_copy_to_user = 1;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EFAULT);
+    fail_copy_to_user = 0;
+    assert(!f.devices[0].in_use);
+    assert(!f.abi_replies && !f.abi_620);
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(!f.abi_replies && f.abi_committed && !f.abi_620);
+
+    /* A committed 620 latch survives last FREE_DEVICE and a later failed allocation. */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    memset(buf, 0, sizeof(buf));
+    memcpy(req->version_string, "620.73.04", 9);
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(!f.abi_replies && f.abi_committed && f.abi_620);
+    f.devices[0].in_use = false;
+    f.devices[0].kms_dev = NULL;
+    fail_copy_to_user = 1;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EFAULT);
+    fail_copy_to_user = 0;
+    assert(!f.devices[0].in_use);
+    assert(!f.abi_replies && f.abi_committed && f.abi_620);
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EINVAL);
+
+    /* A reply being copied holds its ABI, whatever happens to its device meanwhile: a failed
+     * allocation does not drop it and one of the other ABI is refused. */
+    race_file = &f;
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    memset(buf, 0, sizeof(buf));
+    memcpy(req->version_string, "620.73.04", 9);
+    during_copy_to_user = race_failed_620_then_580;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(race_rc == -EINVAL);
+    assert(!f.abi_replies && f.abi_committed && f.abi_620);
+
+    /* The first call fails, the one inside it succeeded: the ABI stays. */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    race_version = "620.73.04";
+    race_copy_fails = false;
+    during_copy_to_user = race_free_and_alloc;
+    fail_copy_to_user = 1;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EFAULT && race_rc == 0);
+    assert(!f.abi_replies && f.abi_committed && f.abi_620);
+
+    /* Both fail: the last one out drops it. */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    race_copy_fails = true;
+    during_copy_to_user = race_free_and_alloc;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EFAULT && race_rc == -EFAULT);
+    assert(!f.abi_replies && !f.abi_committed && !f.abi_620);
+    fail_copy_to_user = 0;
+
+    /* Event interest declared before the first ALLOC_DEVICE: a hotplug is queued for a 580
+     * client, and never for a 620 one, which could not drain it. Leftovers are dropped. */
+    nv_rs_modeset_open_files = &f;
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    f.event_interest_mask = 1U;
+    memset(buf, 0, sizeof(buf));
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    nv_rs_modeset_broadcast_hotplug_event(0x10U, 1U);
+    assert(f.ev_head != f.ev_tail);
+    f.devices[0].in_use = false;
+    f.abi_committed = false; /* as after a 580 allocation whose reply failed */
+    memcpy(req->version_string, "620.73.04", 9);
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(f.ev_head == f.ev_tail);
+    f.devices[0].dynamic_dpy_interest_mask = 1U;
+    nv_rs_modeset_broadcast_hotplug_event(0x10U, 1U);
+    assert(f.ev_head == f.ev_tail);
     return 0;
 }}
 """
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "alloc_dev_probe"
+            subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+
+    def test_cursor_off_invalidates_hw_cursor_cache_and_enforces_ownership(self) -> None:
+        source = MODESET_SOURCE.read_text(encoding="utf-8")
+        commit_fn = extract_function(source, "static int kms_hw_commit_head(")
+        find_disp_head_fn = extract_function(
+            source, "static struct nv_rs_kms_device_slot *nv_rs_modeset_find_disp_head_locked("
+        )
+        auth_fn = extract_function(source, "static int nv_rs_modeset_authorize_disp_head_locked(")
+        set_cursor_fn = extract_function(source, "static long nv_rs_modeset_set_cursor_image(")
+        set_lut_fn = extract_function(source, "static long nv_rs_modeset_set_lut(")
+        harness = f"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int32_t s32;
+
+#define __KERNEL__
+#define __iomem
+#define __user
+#define NV_RS_KMS_MAX_HEADS 4U
+#define NV_RS_KMS_MAX_DEVICES_PER_FILE 8U
+#define NV_RS_KMS_CONN_HDMI 2U
+#define NV_RS_KMS_CONN_DP   3U
+#define NV_RS_KMS_CONN_EDP  4U
+{extract_block(source, "#define NV_UDISP_CHANNEL_STRIDE", "#define NVDISP_WIN_SET_SURF_LO_ISO0    0x0670U")}
+{extract_block(source, "#define NVDISP_HEAD_SET_CONTEXT_DMA_CRC", "#define NVDISP_HEAD_SET_CRC_CONTROL     0x0184U")}
+#ifndef ETIMEDOUT
+#define ETIMEDOUT 110
+#endif
+#define pr_warn(...) ((void)0)
+#define pr_warn_ratelimited pr_warn
+static int nv_rs_modeset_owner_lock, nv_rs_kms_lock;
+static int *tracked_commit_lock = NULL;
+static u32 commit_lock_acquires = 0U;
+static int *commit_lock_hook_target = NULL;
+static u32 *commit_lock_hook_dpy_ptr = NULL;
+static u32 commit_lock_hook_dpy_val = 0U;
+static bool *commit_lock_hook_removing_ptr = NULL;
+static void mutex_lock(int *m) {{
+    assert(*m == 0);
+    *m = 1;
+    if (m == tracked_commit_lock)
+        commit_lock_acquires++;
+    if (m == commit_lock_hook_target) {{
+        if (commit_lock_hook_dpy_ptr) {{
+            *commit_lock_hook_dpy_ptr = commit_lock_hook_dpy_val;
+            commit_lock_hook_dpy_ptr = NULL;
+        }}
+        if (commit_lock_hook_removing_ptr) {{
+            *commit_lock_hook_removing_ptr = true;
+            commit_lock_hook_removing_ptr = NULL;
+        }}
+        commit_lock_hook_target = NULL;
+    }}
+}}
+static void mutex_unlock(int *m) {{ assert(*m == 1); *m = 0; }}
+static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
+static inline u32 readl(const void *p) {{ (void)p; return 0U; }}
+static int copy_from_user(void *dst, const void *src, size_t n) {{ memcpy(dst, src, n); return 0; }}
+static int copy_to_user(void *dst, const void *src, size_t n);
+
+struct nv_rs_kms_ioctl_params {{ u64 address; u32 size; u32 cmd; }};
+struct nv_rs_kms_mode_timings {{
+    u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
+    u32 vdisplay, vsync_start, vsync_end, vtotal, flags;
+}};
+struct nv_rs_kms_memory {{ u64 handle_id; u8 block_linear, is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; }};
+struct nv_rs_dp_dsc_plan {{ u32 dsc_enabled; }};
+struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
+#define NV_RS_KMS_ELD_MAX_BYTES 96U
+#define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
+struct nv_rs_kms_head_state {{
+    bool hw_active, hw_win_off, hw_win_off_unconfirmed, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
+    u32 dpy_id, hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
+    u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
+    u32 cursor_surface_handle, lut_seq;
+    u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES], hw_audio_eld_len, hw_audio_max_freq;
+    u64 hw_cursor_handle_id;
+    struct nv_rs_kms_mode_timings hw_mode;
+    struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
+}};
+struct nv_rs_kms_device {{
+    int commit_lock;
+    bool removing;
+    bool rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
+    bool dp_manual_enabled;
+    u32 ca_boot_dpy, ca_boot_head, ca_boot_sor, num_heads;
+    struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors; bool is_gsp_rm; }} caps;
+    void __iomem *disp_bar0;
+    struct nv_rs_modeset_dma_buf core_pb, win_pb[NV_RS_KMS_MAX_HEADS];
+    u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
+    bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
+    u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_disconnected_mask;
+    u64 dsc_teardown_gen;
+    struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
+}};
+struct nv_rs_kms_head_commit {{
+    u32 src_x, src_y, src_w, src_h;
+    u32 head, enable, dpy_id, connector_type, sor_index, fb_width, fb_height, fb_pitch, fb_format, fb_offset;
+    u64 fb_modifier, primary_dma_addr;
+    u8 tearing;
+    struct nv_rs_kms_mode_timings mode;
+    struct nv_rs_kms_memory *primary_mem, *cursor_mem;
+    s32 cursor_x, cursor_y;
+    u32 cursor_w, cursor_h;
+    u8 audio_eld[NV_RS_KMS_ELD_MAX_BYTES], audio_eld_len, audio_max_freq;
+}};
+struct nv_rs_kms_device_slot {{
+    bool in_use;
+    u32 handle, rm_device_id, num_disps, num_heads;
+    struct nv_rs_kms_device *kms_dev;
+}};
+struct nv_rs_modeset_file {{
+    int lock;
+    bool is_owner;
+    u32 perm_head_mask;
+    u32 perm_dpy_mask;
+    u8 perm_layer_mask;
+    struct nv_rs_kms_device_slot dev;
+}};
+
+static u32 cursor_push_calls = 0, core_kickoff_calls = 0;
+static u32 nvkms_kickoff_lock_checks = 0, nvkms_cursor_push_lock_checks = 0;
+static u32 nvkms_copy_to_user_lock_checks = 0;
+static const struct nv_rs_kms_device *active_nvkms_dev = NULL;
+static const struct nv_rs_modeset_file *active_nvkms_file = NULL;
+static u64 last_cursor_push_handle = 0;
+static u32 last_cursor_push_w = 0;
+
+static int copy_to_user(void *dst, const void *src, size_t n) {{
+    if (active_nvkms_dev) {{
+        assert(nv_rs_modeset_owner_lock == 0);
+        assert(nv_rs_kms_lock == 0);
+        assert(active_nvkms_dev->commit_lock == 0);
+        if (active_nvkms_file)
+            assert(active_nvkms_file->lock == 0);
+        nvkms_copy_to_user_lock_checks++;
+    }}
+    memcpy(dst, src, n);
+    return 0;
+}}
+
+static void assert_nvkms_push_locks_held(const struct nv_rs_kms_device *d) {{
+    if (!active_nvkms_dev)
+        return;
+    if (d)
+        assert(d == active_nvkms_dev);
+    assert(nv_rs_modeset_owner_lock == 1);
+    assert(active_nvkms_dev->commit_lock == 1);
+    assert(nv_rs_kms_lock == 0);
+    if (active_nvkms_file)
+        assert(active_nvkms_file->lock == 1);
+}}
+
+static struct nv_rs_kms_device_slot *nv_rs_modeset_find_device_locked(struct nv_rs_modeset_file *f, u32 h) {{
+    return (f->dev.in_use && f->dev.handle == h) ? &f->dev : NULL;
+}}
+static bool kms_dev_removing_locked(const struct nv_rs_kms_device *d) {{
+    assert(nv_rs_kms_lock == 1);
+    return d->removing;
+}}
+static bool nv_rs_modeset_is_owner_locked(const struct nv_rs_modeset_file *f,
+                                          const struct nv_rs_kms_device_slot *d) {{
+    (void)d;
+    assert(nv_rs_modeset_owner_lock == 1);
+    assert(f->lock == 1);
+    return f->is_owner;
+}}
+static u8 nv_rs_nvkms_perm_has_head(u64 file_id, u32 rm_id, u32 disp_idx, u32 head,
+                                    u32 head_dpy_mask, u8 required_layers) {{
+    const struct nv_rs_modeset_file *f = (const struct nv_rs_modeset_file *)(uintptr_t)file_id;
+    (void)rm_id;
+    assert(nv_rs_modeset_owner_lock == 1);
+    assert(f->lock == 1);
+    if (disp_idx != 0U || head >= NV_RS_KMS_MAX_HEADS)
+        return 0U;
+    if ((f->perm_head_mask & (1U << head)) == 0U)
+        return 0U;
+    if (head_dpy_mask == 0U || (f->perm_dpy_mask & head_dpy_mask) == 0U)
+        return 0U;
+    if (required_layers != 0U && (f->perm_layer_mask & required_layers) != required_layers)
+        return 0U;
+    return 1U;
+}}
+static int nv_rs_nvkms_validate_set_cursor_image(u64 a, u32 sz, u32 d, u32 disp, u32 head) {{
+    (void)a; (void)sz; (void)d; (void)disp; (void)head; return 0;
+}}
+static int nv_rs_nvkms_validate_set_lut(u64 a, u32 sz, u32 d, u32 disp, u32 head) {{
+    (void)a; (void)sz; (void)d; (void)disp; (void)head; return 0;
+}}
+static int nv_rs_nvkms_surface_exists(u64 f, u32 d, u32 s) {{ (void)f; (void)d; (void)s; return 1; }}
+static int kms_validate_output_bpc_locked(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u32 sor,
+                                          const struct nv_rs_kms_mode_timings *m, u32 fmt,
+                                          bool *out_10bpc) {{
+    (void)d; (void)dpy; (void)ct; (void)sor; (void)m; (void)fmt;
+    if (out_10bpc)
+        *out_10bpc = false;
+    return 0;
+}}
+static bool nvdisp_win_resolve_src_rect(const struct nv_rs_kms_head_commit *c, u32 *xy, u32 *wh) {{
+    (void)c; (void)xy; (void)wh; return false;
+}}
+static bool nvdisp_fourcc_is_10bpc(u32 f) {{ (void)f; return false; }}
+static u32 nvdisp_fourcc_to_hw_fmt(u32 c, u32 f) {{ (void)c; (void)f; return 0xcfU; }}
+static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 n) {{
+    (void)c; (void)pb; (void)put; (void)n;
+    assert_nvkms_push_locks_held(NULL);
+    return true;
+}}
+static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u32 d) {{
+    (void)pb; (void)m; (void)d;
+    assert_nvkms_push_locks_held(NULL);
+    *put += 8U;
+}}
+static void nvdisp_pb_kickoff(void *c, u32 put) {{
+    (void)c; (void)put;
+    if (active_nvkms_dev) {{
+        assert_nvkms_push_locks_held(NULL);
+        nvkms_kickoff_lock_checks++;
+    }}
+    core_kickoff_calls++;
+}}
+static bool nvdisp_pb_wait_idle(void *c, u32 put) {{ (void)c; (void)put; return true; }}
+static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 fb) {{ (void)d; (void)dpy; return fb; }}
+static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u64 hz) {{
+    (void)d; (void)dpy; (void)ct; (void)hz; return NVDISP_SOR_PROTO_DP_A;
+}}
+static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on) {{ (void)d; (void)dpy; (void)on; }}
+static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *d, u32 dpy, u64 hz) {{ (void)d; (void)dpy; (void)hz; return true; }}
+static void kms_hw_push_dsc_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_dp_dsc_plan *p) {{ (void)d; (void)hbase; (void)p; }}
+static void kms_hw_push_cursor_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_kms_head_commit *c) {{
+    (void)hbase;
+    if (active_nvkms_dev) {{
+        assert_nvkms_push_locks_held(d);
+        nvkms_cursor_push_lock_checks++;
+    }}
+    cursor_push_calls++;
+    last_cursor_push_handle = c->cursor_mem ? c->cursor_mem->handle_id : 0ULL;
+    last_cursor_push_w = c->cursor_w;
+}}
+static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *d, u32 h, s32 x, s32 y) {{ (void)d; (void)h; (void)x; (void)y; }}
+static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool pre) {{ (void)d; (void)hs; (void)pre; }}
+static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *d) {{ (void)d; return true; }}
+static void kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 head) {{ (void)d; (void)dpy; (void)head; }}
+static void kms_audio_enable_head(struct nv_rs_kms_device *d, u32 h, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{ (void)d; (void)h; (void)hs; (void)c; }}
+static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 dpy) {{ (void)d; (void)dpy; return true; }}
+static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 sor, u32 head,
+                                  u32 proto, const struct nv_rs_kms_mode_timings *m, u64 pclk_hz,
+                                  bool is_10bpc, bool prev_dsc, struct nv_rs_dp_dsc_plan *out_plan) {{
+    (void)d; (void)dpy; (void)sor; (void)head; (void)proto; (void)m; (void)pclk_hz; (void)is_10bpc; (void)prev_dsc;
+    memset(out_plan, 0, sizeof(*out_plan));
+    return true;
+}}
+static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 a, u32 b, u32 c) {{ (void)d; (void)a; (void)b; (void)c; }}
+static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) {{ (void)d; return 0U; }}
+static bool kms_dp_is_disconnected(const struct nv_rs_kms_device *d, u32 dpy) {{ (void)d; (void)dpy; return false; }}
+static void kms_dp_clear_disconnected(struct nv_rs_kms_device *d, u32 dpy) {{ (void)d; (void)dpy; }}
+{extract_function(source, "static void kms_dp_update_head_cleanup(")}
+static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 skip) {{
+    (void)d; (void)hs; (void)skip; return true;
+}}
+static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 dpy) {{ (void)d; (void)hs; (void)dpy; }}
+static bool kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; return true; }}
+static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u32 dpy) {{ (void)d; (void)h; (void)dpy; return true; }}
+
+#define BIT(n) (1U << (n))
+#define msleep(ms) ((void)(ms))
+static bool ca_multi, ca_rgb8;
+{extract_block(source, "#define NVDISP_WIN_COMMIT_BYTES", "\n")}
+{extract_function(source, "static bool kms_hw_window_usable(")}
+{extract_function(source, "static void kms_hw_push_window_off(")}
+{extract_function(source, "static void kms_hw_kick_window_update(")}
+{extract_function(source, "static bool ca_firmware_head(")}
+{extract_function(source, "static inline bool nvdisp_core_is_c9_plus(")}
+{extract_function(source, "static bool ca_dp_route_matches(")}
+{extract_function(source, "static u32 ca_possible_heads(")}
+{extract_function(source, "static int ca_check_route(")}
+{extract_function(source, "static bool ca_use_rgb8(")}
+{extract_function(source, "static int ca_secondary_tile(")}
+{extract_block(source, "struct ca_boot_state {", "};")}
+{extract_function(source, "static void ca_independent_core_update(")}
+{extract_function(source, "static void ca_restore_boot(")}
+{commit_fn}
+{find_disp_head_fn}
+{auth_fn}
+{set_cursor_fn}
+{set_lut_fn}
+
+static void assert_no_locks_held(const struct nv_rs_modeset_file *f,
+                                 const struct nv_rs_kms_device *d) {{
+    assert(nv_rs_modeset_owner_lock == 0);
+    assert(nv_rs_kms_lock == 0);
+    assert(f->lock == 0);
+    assert(d->commit_lock == 0);
+}}
+
+static long call_set_cursor_image(struct nv_rs_modeset_file *f,
+                                  const struct nv_rs_kms_device *d,
+                                  const struct nv_rs_kms_ioctl_params *p) {{
+    active_nvkms_dev = d;
+    active_nvkms_file = f;
+    long rc = nv_rs_modeset_set_cursor_image(f, p);
+    active_nvkms_dev = NULL;
+    active_nvkms_file = NULL;
+    assert_no_locks_held(f, d);
+    return rc;
+}}
+
+static long call_set_lut(struct nv_rs_modeset_file *f,
+                         const struct nv_rs_kms_device *d,
+                         const struct nv_rs_kms_ioctl_params *p) {{
+    active_nvkms_dev = d;
+    active_nvkms_file = f;
+    long rc = nv_rs_modeset_set_lut(f, p);
+    active_nvkms_dev = NULL;
+    active_nvkms_file = NULL;
+    assert_no_locks_held(f, d);
+    return rc;
+}}
+
+int main(void) {{
+    struct nv_rs_kms_device dev;
+    struct nv_rs_modeset_file f_owner, f_other, f_perm;
+    struct nv_rs_kms_memory cur_mem;
+    struct nv_rs_kms_head_commit commit;
+    u8 bar0[0x70000];
+    u32 pb = 0;
+
+    memset(&dev, 0, sizeof(dev));
+    memset(&f_owner, 0, sizeof(f_owner));
+    memset(&f_other, 0, sizeof(f_other));
+    memset(&f_perm, 0, sizeof(f_perm));
+    memset(&cur_mem, 0, sizeof(cur_mem));
+    memset(&commit, 0, sizeof(commit));
+    memset(bar0, 0, sizeof(bar0));
+
+    dev.rm_disp_ready = true;
+    dev.connector_probe_ok = true;
+    dev.has_physical_connectors = true;
+    dev.hw_channels_ready = true;
+    dev.caps.core_channel_class = 0xc77dU;
+    dev.caps.window_channel_class = 0xc67eU;
+    dev.caps.max_sors = 4U;
+    dev.disp_bar0 = bar0;
+    dev.core_pb.cpu_va = &pb;
+    dev.cursor_ready[0] = true;
+
+    f_owner.is_owner = true;
+    f_owner.dev = (struct nv_rs_kms_device_slot){{ .in_use = true, .handle = 1U, .rm_device_id = 0U, .num_disps = 1U, .num_heads = 2U, .kms_dev = &dev }};
+    f_other.is_owner = false;
+    f_other.dev = f_owner.dev;
+    f_perm.is_owner = false;
+    f_perm.perm_head_mask = 1U << 0;
+    f_perm.perm_dpy_mask = 1U;
+    f_perm.perm_layer_mask = 1U;
+    f_perm.dev = f_owner.dev;
+
+    /* 1. Initial DRM commit with a cursor. */
+    cur_mem.handle_id = 0x42ULL;
+    commit.head = 0U;
+    commit.enable = 1U;
+    commit.dpy_id = 1U;
+    commit.connector_type = NV_RS_KMS_CONN_DP;
+    commit.mode = (struct nv_rs_kms_mode_timings){{
+        .pixel_clock_khz = 148500U, .hdisplay = 1920U, .hsync_start = 2008U, .hsync_end = 2052U, .htotal = 2200U,
+        .vdisplay = 1080U, .vsync_start = 1084U, .vsync_end = 1089U, .vtotal = 1125U,
+    }};
+    commit.cursor_mem = &cur_mem;
+    commit.cursor_w = 64U;
+    commit.cursor_h = 64U;
+    assert(kms_hw_commit_head(&dev, &commit, NULL, NULL) == 0);
+    assert(cursor_push_calls == 1U);
+    assert(last_cursor_push_handle == 0x42ULL && last_cursor_push_w == 64U);
+    assert(dev.heads[0].hw_cursor_handle_id == 0x42ULL && dev.heads[0].hw_cursor_w == 64U);
+
+    /* 2. Second file without ownership MUST be refused (-EPERM) on cursor-off and SET_LUT,
+     * pushing nothing to the Core channel, never waiting on commit_lock, and leaving cached
+     * cursor/LUT state untouched. */
+    tracked_commit_lock = &dev.commit_lock;
+    u8 cur_buf[52];
+    memset(cur_buf, 0, sizeof(cur_buf));
+    u32 cur_req[4] = {{ 1U, 1U, 0U, 0U }};
+    memcpy(cur_buf, cur_req, sizeof(cur_req));
+    struct nv_rs_kms_ioctl_params cur_p = {{ .address = (u64)(uintptr_t)cur_buf, .size = sizeof(cur_buf) }};
+    u32 put_before = dev.core_put;
+    u32 kicks_before = core_kickoff_calls;
+    u32 commit_locks_before = commit_lock_acquires;
+    assert(call_set_cursor_image(&f_other, &dev, &cur_p) == -EPERM);
+    assert(dev.core_put == put_before);
+    assert(core_kickoff_calls == kicks_before);
+    assert(commit_lock_acquires == commit_locks_before);
+    assert(cursor_push_calls == 1U);
+    assert(dev.heads[0].hw_cursor_handle_id == 0x42ULL && dev.heads[0].hw_cursor_w == 64U);
+
+    u8 lut_buf[72];
+    memset(lut_buf, 0, sizeof(lut_buf));
+    u32 lut_req[3] = {{ 1U, 1U, 0U }};
+    memcpy(lut_buf, lut_req, sizeof(lut_req));
+    struct nv_rs_kms_ioctl_params lut_p = {{ .address = (u64)(uintptr_t)lut_buf, .size = sizeof(lut_buf) }};
+    assert(call_set_lut(&f_other, &dev, &lut_p) == -EPERM);
+    assert(dev.core_put == put_before);
+    assert(core_kickoff_calls == kicks_before);
+    assert(commit_lock_acquires == commit_locks_before);
+    assert(dev.heads[0].lut_seq == 0U);
+
+    /* 3. Owner turns cursor off via NVKMS SET_CURSOR_IMAGE(surface=0): Core cursor-off runs and
+     * cached DRM cursor state (hw_cursor_handle_id, hw_cursor_w) is invalidated. */
+    dev.heads[0].cursor_surface_handle = 7U;
+    assert(call_set_cursor_image(&f_owner, &dev, &cur_p) == 0);
+    assert(cursor_push_calls == 2U);
+    assert(last_cursor_push_handle == 0ULL && last_cursor_push_w == 0U);
+    assert(dev.heads[0].cursor_surface_handle == 0U);
+    assert(dev.heads[0].hw_cursor_handle_id == 0ULL && dev.heads[0].hw_cursor_w == 0U);
+
+    /* 4. Next DRM commit with the exact same cursor buffer & width MUST re-program the cursor. */
+    assert(kms_hw_commit_head(&dev, &commit, NULL, NULL) == 0);
+    assert(cursor_push_calls == 3U);
+    assert(last_cursor_push_handle == 0x42ULL && last_cursor_push_w == 64U);
+    assert(dev.heads[0].hw_cursor_handle_id == 0x42ULL && dev.heads[0].hw_cursor_w == 64U);
+
+    /* 5. Owner and a file with head/display-scoped permission can issue disabled SET_LUT
+     * on the granted head/display, while ungranted head, ungranted display, and cursor-off fail -EPERM. */
+    assert(call_set_lut(&f_owner, &dev, &lut_p) == 0);
+    assert(dev.heads[0].lut_seq == 1U);
+    assert(call_set_lut(&f_perm, &dev, &lut_p) == 0);
+    assert(dev.heads[0].lut_seq == 2U);
+    assert(call_set_cursor_image(&f_perm, &dev, &cur_p) == -EPERM);
+
+    u8 lut_head1_buf[72];
+    memset(lut_head1_buf, 0, sizeof(lut_head1_buf));
+    u32 lut_head1_req[3] = {{ 1U, 1U, 1U }};
+    memcpy(lut_head1_buf, lut_head1_req, sizeof(lut_head1_req));
+    struct nv_rs_kms_ioctl_params lut_head1_p = {{ .address = (u64)(uintptr_t)lut_head1_buf, .size = sizeof(lut_head1_buf) }};
+    commit_locks_before = commit_lock_acquires;
+    assert(call_set_lut(&f_perm, &dev, &lut_head1_p) == -EPERM);
+    assert(commit_lock_acquires == commit_locks_before);
+    assert(dev.heads[1].lut_seq == 0U);
+
+    dev.heads[0].hw_dpy_id = 0U;
+    dev.heads[0].dpy_id = 0U;
+    assert(call_set_lut(&f_perm, &dev, &lut_p) == -EPERM);
+    assert(dev.heads[0].lut_seq == 2U);
+
+    dev.heads[0].hw_dpy_id = 2U;
+    assert(call_set_lut(&f_perm, &dev, &lut_p) == -EPERM);
+    assert(dev.heads[0].lut_seq == 2U);
+
+    /* 6. Concurrent DRM commit handoff: head 0 starts on ungranted display 2U and transitions
+     * to granted display 1U before commit_lock is acquired. SET_LUT must wait for commit_lock
+     * and judge the delegated caller against the post-commit binding rather than rejecting early. */
+    commit_lock_hook_target = &dev.commit_lock;
+    commit_lock_hook_dpy_ptr = &dev.heads[0].hw_dpy_id;
+    commit_lock_hook_dpy_val = 1U;
+    assert(call_set_lut(&f_perm, &dev, &lut_p) == 0);
+    assert(dev.heads[0].lut_seq == 3U);
+
+    /* 7. GPU-removal cutoff:
+     * (a) Removal racing between authorization and commit_lock acquisition in SET_CURSOR_IMAGE
+     *     must be caught by the post-commit_lock recheck (-ENODEV, no Core push/kickoff).
+     * (b) Once dev.removing is already set (before slot revocation), authorized cursor-off and
+     *     SET_LUT calls must return -ENODEV without polling/kicking Core. */
+    put_before = dev.core_put;
+    kicks_before = core_kickoff_calls;
+    u32 cursor_pushes_before = cursor_push_calls;
+    dev.removing = false;
+    commit_lock_hook_target = &dev.commit_lock;
+    commit_lock_hook_removing_ptr = &dev.removing;
+    assert(call_set_cursor_image(&f_owner, &dev, &cur_p) == -ENODEV);
+    assert(dev.removing == true);
+    assert(dev.core_put == put_before);
+    assert(core_kickoff_calls == kicks_before);
+    assert(cursor_push_calls == cursor_pushes_before);
+    assert(call_set_cursor_image(&f_owner, &dev, &cur_p) == -ENODEV);
+    assert(call_set_lut(&f_owner, &dev, &lut_p) == -ENODEV);
+    assert(call_set_lut(&f_perm, &dev, &lut_p) == -ENODEV);
+    assert(dev.core_put == put_before);
+    assert(core_kickoff_calls == kicks_before);
+    assert(cursor_push_calls == cursor_pushes_before);
+    assert(dev.heads[0].lut_seq == 3U);
+    assert(nvkms_cursor_push_lock_checks == 1U);
+    assert(nvkms_kickoff_lock_checks == 4U);
+    assert(nvkms_copy_to_user_lock_checks == 4U);
+    dev.removing = false;
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "cursor_off_owner_probe"
             subprocess.run(
                 ["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                 input=harness,

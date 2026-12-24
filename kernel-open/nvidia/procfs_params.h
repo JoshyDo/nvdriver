@@ -40,6 +40,7 @@ struct nv_rs_proc_params_live {
     bool nvlink;                            /* nvlink -> NvLinkDisable (inverted) */
     bool enable_resizable_bar;              /* enable_resizable_bar -> EnableResizableBar */
     u32 enable_pcie_relaxed_ordering;       /* NVreg_EnablePCIERelaxedOrderingMode */
+    u32 grdma_pci_topo_check_override;      /* NVreg_GrdmaPciTopoCheckOverride, only listed on 580 */
     const char *registry_dwords;            /* NVreg_RegistryDwords */
     const char *registry_dwords_per_device; /* NVreg_RegistryDwordsPerDevice */
     u32 profile_major;                      /* driver profile: 580, 615, 620 (621 renders as 620) */
@@ -75,6 +76,7 @@ enum nv_rs_proc_param_source {
     NV_RS_PROC_PARAM_NVLINK_DISABLE,
     NV_RS_PROC_PARAM_PCIE_RELAXED_ORDERING,
     NV_RS_PROC_PARAM_RESIZABLE_BAR,
+    NV_RS_PROC_PARAM_GRDMA_TOPO_CHECK,
 };
 
 struct nv_rs_proc_param {
@@ -123,7 +125,7 @@ static const struct nv_rs_proc_param nv_rs_proc_params_580[] = {
     /* nvdriver serves the profile default, 2048, to GET_FEATURES (rmapi/system.rs imex_channel_count). */
     { "ImexChannelCount", 2048, NV_RS_PROC_PARAM_FIXED },
     { "CreateImexChannel0", 0, NV_RS_PROC_PARAM_FIXED },
-    { "GrdmaPciTopoCheckOverride", 0, NV_RS_PROC_PARAM_FIXED },
+    { "GrdmaPciTopoCheckOverride", 0, NV_RS_PROC_PARAM_GRDMA_TOPO_CHECK },
     { NULL, 0, NV_RS_PROC_PARAM_FIXED },
 };
 
@@ -206,6 +208,8 @@ static inline u32 nv_rs_proc_param_value(const struct nv_rs_proc_param *p,
         return live->enable_pcie_relaxed_ordering;
     case NV_RS_PROC_PARAM_RESIZABLE_BAR:
         return live->enable_resizable_bar ? 1u : 0u;
+    case NV_RS_PROC_PARAM_GRDMA_TOPO_CHECK:
+        return live->grdma_pci_topo_check_override;
     case NV_RS_PROC_PARAM_FIXED:
     default:
         return p->value;

@@ -21,6 +21,12 @@ loopback check passes (`6a102b1a` / `51de0ba1`); session open,
 teardown is clean (`rmmod` rc=0, no Xid) and stock `620.85.02` restores.
 The card's compute speed-select lock was released before boot by a community EFI unlock (outside nvdriver).
 
+## GeForce RTX 3070 LHR (GA104, `10de:2488`, 8 GiB), VFIO guest, Ubuntu kernel 7.0.0-48 (`580.196.07` GSP-RM) — [full report](../reports/rtx-3070-lhr-vfio-cuda-smoke-2026-12-14.md)
+
+Stock 580.196.07 and nvdriver ran in separate guests on the same card. Both pass `ga10x_cuda_smoke.py` and unload cleanly.
+A 9B model in Ollama gives identical output bytes on both, with a median warm generation of 71.18 tokens/s on stock and
+70.83 on nvdriver (three short runs each). Graphics, display, video engines, long runs and cold POST were not tested.
+
 ## Tesla V100-SXM2-32GB, stock driver baseline (575.57.08), kernel 6.12.113 — [full report](FIELD-REPORT-v100-sxm2-stock-baseline.md)
 
 Stock driver only, for comparison with nvdriver. At idle with GPC 1290 MHz, stock runs XBAR / SYS / NVD at 1237 / 1207 / 1170 MHz with

@@ -9,8 +9,8 @@ tools/check_drm_ioctl_abi.py, and the 620 ioctls we do not implement from the 62
 installed. Field offsets and sizes are compiled, never typed: a gcc probe prints them and the
 result is cached in target/ioctl_capture/, keyed by the hashes of the headers it read.
 
-Captures carry no timestamp, only seq (per process) and dur_ns, so each file is printed in seq
-order and several files are not interleaved. Non-DRM records (RM, UVM, NVKMS) are listed under a
+Each file is printed in seq (per process) order, and several files are not interleaved. Newer
+captures also carry t_ns, the call's CLOCK_MONOTONIC start, which this decoder does not use. Non-DRM records (RM, UVM, NVKMS) are listed under a
 generic name with --all. Pointers inside a struct (arrays of handles, points) are shown as
 addresses: the capture does not follow them.
 """

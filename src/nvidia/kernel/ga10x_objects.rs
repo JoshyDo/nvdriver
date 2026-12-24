@@ -2715,6 +2715,21 @@ fn map_ctx_buf(
         .map4k_range_ctx(root, va, pa, sz, sys, priv_only, read_only)
 }
 
+/// A GR or falcon context buffer of `size` bytes, 4 KiB aligned, zeroed by the CE scrubber
+/// (`ga10x_scrub::zero_vram`, which falls back to CPU stores when the scrubber is not up), like client video
+/// memory here and like stock's scrubbing (`ceutilsMemset`, see SD-50). CPU stores through the BAR0 window ran at about
+/// 29 MB/s on a Thunderbolt-attached GA102, holding the RM API lock for each 1.6 MiB buffer. `None`: no room, or the zeroing failed; then the pages stay
+/// allocated, since a CE write may still be in flight to them.
+fn alloc_ctx_zeroed(g: &mut Ga10xGpu, size: u64) -> Option<u64> {
+    let pa = g.mem.alloc_ctx(size, 0x1000)?;
+    let bytes = size.next_multiple_of(0x1000);
+    if crate::ga10x_scrub::zero_vram(g, pa, bytes).is_err() {
+        ga10x_gsp::error(g.pci, b"context buffer not zeroed, kept out of use (address, bytes)\0", pa, bytes, 0, 0);
+        return None;
+    }
+    Some(pa)
+}
+
 /// A GR object (compute / 3D / 2D / I2M) under a channel: promotes the group's GR context buffers
 /// (`NV2080_CTRL_CMD_GPU_PROMOTE_CTX` 0x2080012b on the client's subdevice) before the group's first
 /// GR object. For externally owned UVM VA spaces (CUDA), buffers are promoted `bNonmapped = 1`. For
@@ -2787,7 +2802,7 @@ pub(crate) fn gr_object_alloc(
         let ctx = g.ctx_sizes();
         let mut pa = [0u64; 3];
         for k in 0..3 {
-            let Some(a) = g.mem.alloc(ctx[k], 0x1000) else {
+            let Some(a) = alloc_ctx_zeroed(g, ctx[k]) else {
                 for (a, sz) in pa.into_iter().zip(ctx) {
                     if a != 0 {
                         g.mem.free(a, sz);
@@ -3059,7 +3074,7 @@ pub(crate) fn media_object_alloc(
             let ch = &g.objs.chan[c];
             (ch.flcn_ctx_pa, ch.flcn_ctx_va, ch.flcn_ctx_size)
         } else {
-            let Some(pa) = g.mem.alloc(sz, 0x1000) else {
+            let Some(pa) = alloc_ctx_zeroed(g, sz) else {
                 return Ok(ST_NO_MEMORY);
             };
             let mut va = 0u64;

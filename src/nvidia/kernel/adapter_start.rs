@@ -558,11 +558,22 @@ fn timer_init_locked(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result
     }
     .map_err(|error| error.kernel)??;
     let mut state = timer_init::InitState::from_owner(0);
+    // GP107M reads NV_PTIMER_TIME_CTRL (0x9430) as a 0xbad00200 PRI decode
+    // fault, so the GV100 program_time bails and never seeds PTIMER. Route the
+    // Pascal family onto the direct TIME_HI/TIME_LO seed the stock 580 driver
+    // uses; a failed PMC_BOOT_0 read leaves the existing GV100 programming.
+    let boot0 = guard.read(0x0).ok();
     let mut io = TimerInit {
         registers: guard,
         clock: crate::clock::LinuxClock,
     };
-    timer_init::initialize_locked(&mut io, &mut state, &selection)
+    let executed = match boot0 {
+        Some(boot0) => {
+            timer_init::initialize_locked_for_chip(&mut io, &mut state, &selection, boot0)
+        }
+        None => timer_init::initialize_locked(&mut io, &mut state, &selection),
+    };
+    executed
         .map(|executed| executed.status())
         .map_err(status_errno)
 }
@@ -1410,7 +1421,17 @@ impl<'a> StageOwner<'a> {
                 guard.retire_gv100_recovery_after_verified_reset();
             }
             if needs_cold_post {
-                let _ = timer_init_locked(self.lease, guard);
+                // PTIMER must tick for the devinit delays that follow. The
+                // pre-devinit seed is intentionally non-fatal, but discarding
+                // its result hid a real failure; record it as a bring-up note
+                // (matching the level >= 2 timer path) so a Pascal regression
+                // is observable without changing control flow.
+                let timer = timer_init_locked(self.lease, guard);
+                Self::note_status(
+                    self.pci_token,
+                    NOTE_TIMER_INIT,
+                    timer.map_err(|_| NvStatus::NOT_SUPPORTED),
+                );
                 #[cfg(test)]
                 let cold_post = self.cold_post_override.map_or_else(
                     || crate::devinit_bringup::cold_post_if_needed(guard, self.firmware.as_ref()),

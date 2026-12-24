@@ -1139,7 +1139,7 @@ impl Transport {
                         self.fixed_surface_owner(FixedSurface::ClkVfPointStatus) == Some(sequence)
                     }
                 };
-                // Stock divergences SD-36 and SD-95: irregular replies cannot
+                // Stock divergences SD-36 and SD-107: irregular replies cannot
                 // complete or retire these owners.
                 if mutating_voltage || vf_status {
                     // A polling waiter can drain past an unrelated late reply.

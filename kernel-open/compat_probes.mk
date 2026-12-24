@@ -62,6 +62,11 @@ ifeq ($(shell grep -qs 'extern struct fs_struct \*userspace_init_fs;' $(srctree)
 ccflags-y += -DNV_RS_HAVE_USERSPACE_INIT_FS
 endif
 
+# __assign_str() lost its source argument in 6.10 (the TRACE_EVENT helpers in include/trace/stages/)
+ifeq ($(shell grep -qs 'define __assign_str(dst)' $(srctree)/include/trace/stages/stage6_event_callback.h && echo y),y)
+ccflags-y += -DNV_RS_ASSIGN_STR_ONE_ARG
+endif
+
 # class_create() lost its owner argument in 6.4 and class.devnode took a const device in 6.2;
 # RHEL 9 backports both to 5.14, so probe the header instead of LINUX_VERSION_CODE.
 NV_RS_CLASS_H := $(srctree)/include/linux/device/class.h

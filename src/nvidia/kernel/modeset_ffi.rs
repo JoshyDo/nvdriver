@@ -714,7 +714,9 @@ pub unsafe extern "C" fn nv_rs_modeset_notify_resume(gpu_id: u32) {
     }
 }
 
-/// Registers a hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callback.
+/// Registers a hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callback. A vblank registration succeeds
+/// also on a GPU that cannot raise the interrupt, so that a device open does not depend on it; `out_armed` (may be
+/// null) tells the caller whether the GPU raises it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
     kind: u32,
@@ -723,7 +725,10 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
     rg_line_num: u32,
     callback_fn: usize,
     user_data: usize,
+    out_armed: *mut bool,
 ) -> i32 {
+    // SAFETY: the C callers pass null or a pointer to a `bool` that outlives the call; the registries are reached
+    // under `nv_rs_rm_api_lock` and the GPU context also under `nv_rs_rmapi_lock`.
     unsafe {
         let Some(ev) = DispIrqEventKind::from_u32(kind) else {
             return -22;
@@ -740,16 +745,20 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
             Ok(slot) => slot as i32,
             Err(_) => return -22,
         };
+        #[cfg(nv_rs_edu_guest)]
+        let armed = false;
         #[cfg(not(nv_rs_edu_guest))]
-        if matches!(ev, DispIrqEventKind::Hotplug | DispIrqEventKind::Vblank) {
+        let armed = matches!(ev, DispIrqEventKind::Hotplug | DispIrqEventKind::Vblank) && {
             // Strict lock order: nv_rs_rm_api_lock (`_guard`) -> nv_rs_rmapi_lock (`_node_guard`).
             let _node_guard = RmapiNodeLockGuard::acquire();
-            if let Some(g) = crate::ga10x::get(gpu_id) {
-                if ev == DispIrqEventKind::Vblank {
-                    crate::ga10x_events::set_vblank_intr(g, head_or_dpy_mask, true);
-                }
-                crate::ga10x_events::arm(g);
-            }
+            crate::ga10x::get(gpu_id).is_some_and(|g| {
+                let intr_on = ev != DispIrqEventKind::Vblank
+                    || crate::ga10x_events::set_vblank_intr(g, head_or_dpy_mask, true);
+                crate::ga10x_events::arm(g) && intr_on
+            })
+        };
+        if !out_armed.is_null() {
+            out_armed.write(armed);
         }
         slot
     }
@@ -1656,6 +1665,39 @@ pub unsafe extern "C" fn nv_rs_modeset_bar1_unmap(gpu_id: u32, cookie: u64) {
     let _ = (gpu_id, cookie);
 }
 
+/// Imports a retained RM export `struct file *` into modeset client `h_client` without
+/// installing a temporary userspace descriptor. `h_object` is updated on success.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_import_rm_file(
+    h_client: u32,
+    filp: *mut core::ffi::c_void,
+    h_parent: u32,
+    h_object: *mut u32,
+) -> i32 {
+    // SAFETY: C callers pass a live retained `struct file *` and a writable `h_object`,
+    // or we return -EINVAL; the RM API and node locks serialize the import.
+    unsafe {
+        if h_object.is_null() {
+            return -22;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let _guard = LockGuard::acquire();
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            crate::rmapi_node::import_modeset_rm_file(h_client, filp, h_parent, &mut *h_object)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (h_client, filp, h_parent);
+            *h_object = 0;
+            -19
+        }
+    }
+}
+
 /// Queries backing VRAM/BAR1/pte_kind metadata for an RM memory handle owned by `h_client`
 /// (e.g. imported via `0x00003d06` or allocated via `0x0040`) so `nvidia_rs_modeset.ko` can
 /// bind host-side `NV01_CONTEXT_DMA` descriptors on Ada/Ampere display channels.
@@ -1702,6 +1744,8 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages_v2(
     out_cache: *mut u32,
     out_pin_token: *mut u64,
 ) -> i32 {
+    // SAFETY: C callers pass writable out pointers or we return -EINVAL; the RM API
+    // and node locks serialize the acquire for the duration of this call.
     unsafe {
         if out_pages.is_null()
             || out_page_count.is_null()
@@ -1741,6 +1785,9 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages_v2(
 /// Reads slot `index` of a `0x00da` `NV_SEMAPHORE_SURFACE` handle owned by modeset client
 /// `h_client` directly from its retained RM backing.
 ///
+/// Best-effort: both RM locks are taken with trylock. Returns `-EBUSY` (`-16`) when
+/// either lock is held, so a timeout worker never waits on RM progress.
+///
 /// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
@@ -1756,8 +1803,14 @@ pub unsafe extern "C" fn nv_rs_modeset_read_semsurf(
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
-            let _guard = LockGuard::acquire();
-            let _node_guard = RmapiNodeLockGuard::acquire();
+            // SAFETY: trylock of `nv_rs_rm_api_lock`; None means another holder has it.
+            let Some(_guard) = LockGuard::try_acquire() else {
+                return -16;
+            };
+            // SAFETY: trylock of the node mutex after rm_api, matching the blocking order.
+            let Some(_node_guard) = RmapiNodeLockGuard::try_acquire() else {
+                return -16;
+            };
             crate::rmapi_node::read_modeset_semsurf_value(h_client, h_semsurf, index, &mut *out_value)
         }
         #[cfg(nv_rs_edu_guest)]
@@ -2045,6 +2098,12 @@ unsafe fn get_rm_ops(rm_ops: *mut NvModesetRmOps, form: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_nvkms_param_size_580(cmd: u32) -> u32 {
     nv_rs_core::nvkms::param_size_580(cmd)
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: the 580 command serving a 620 command, or `-EINVAL`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_cmd_from_620(cmd: u32) -> i32 {
+    nv_rs_core::nvkms::cmd_from_620(cmd).map_or_else(|e| e, |c| c as i32)
 }
 
 /// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_ALLOC_DEVICE`.
@@ -2399,6 +2458,7 @@ pub extern "C" fn nv_rs_nvkms_validate_query_dpy_static_data(
 pub extern "C" fn nv_rs_nvkms_validate_query_dpy_dynamic_data(
     address: u64,
     size: u32,
+    abi_620: bool,
     device_handle: u32,
     disp_handle: u32,
     dpy_id: u32,
@@ -2406,6 +2466,7 @@ pub extern "C" fn nv_rs_nvkms_validate_query_dpy_dynamic_data(
     nv_rs_core::nvkms::validate_query_dpy_dynamic_data(
         address,
         size,
+        abi_620,
         device_handle,
         disp_handle,
         dpy_id,
@@ -2417,11 +2478,12 @@ pub extern "C" fn nv_rs_nvkms_validate_query_dpy_dynamic_data(
 pub extern "C" fn nv_rs_nvkms_validate_mode_index(
     address: u64,
     size: u32,
+    abi_620: bool,
     device_handle: u32,
     disp_handle: u32,
     dpy_id: u32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_mode_index(address, size, device_handle, disp_handle, dpy_id)
+    nv_rs_core::nvkms::validate_mode_index(address, size, abi_620, device_handle, disp_handle, dpy_id)
         .map_or_else(|e| e, |()| 0)
 }
 
@@ -2711,80 +2773,47 @@ pub extern "C" fn nv_rs_nvkms_validate_get_mux_state(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_set_fliplock_group(
+pub extern "C" fn nv_rs_nvkms_validate_vblank_sem_control(
     address: u64,
     size: u32,
+    cmd: u32,
     device_handle: u32,
     disp_handle: u32,
-    head: u32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_set_fliplock_group(address, size, device_handle, disp_handle, head)
+    nv_rs_core::nvkms::validate_vblank_sem_control(address, size, cmd, device_handle, disp_handle)
         .map_or_else(|e| e, |()| 0)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_enable_vblank_sem_control(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-    disp_handle: u32,
-    head: u32,
-) -> i32 {
-    nv_rs_core::nvkms::validate_enable_vblank_sem_control(
-        address,
-        size,
-        device_handle,
-        disp_handle,
-        head,
-    )
-    .map_or_else(|e| e, |()| 0)
+pub extern "C" fn nv_rs_nvkms_vblank_sem_offset_ok(offset: u64, surface_size: u64) -> u8 {
+    u8::from(nv_rs_core::nvkms::vblank_sem_offset_ok(offset, surface_size))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_disable_vblank_sem_control(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-    disp_handle: u32,
-    head: u32,
-) -> i32 {
-    nv_rs_core::nvkms::validate_disable_vblank_sem_control(
-        address,
-        size,
-        device_handle,
-        disp_handle,
-        head,
+pub extern "C" fn nv_rs_nvkms_vblank_sem_action(
+    request_counter: u32,
+    previous_request_counter: u32,
+    flags: u32,
+    vblank_count: u64,
+    previous_vblank_count: u64,
+) -> u32 {
+    nv_rs_core::nvkms::vblank_sem_action(
+        request_counter,
+        previous_request_counter,
+        flags,
+        vblank_count,
+        previous_vblank_count,
     )
-    .map_or_else(|e| e, |()| 0)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_accel_vblank_sem_controls(
+pub extern "C" fn nv_rs_nvkms_validate_vrr_semaphore_request(
     address: u64,
     size: u32,
     device_handle: u32,
-    disp_handle: u32,
 ) -> i32 {
-    nv_rs_core::nvkms::validate_accel_vblank_sem_controls(address, size, device_handle, disp_handle)
+    nv_rs_core::nvkms::validate_vrr_semaphore_request(address, size, device_handle)
         .map_or_else(|e| e, |()| 0)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_580_cmd_63(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-) -> i32 {
-    nv_rs_core::nvkms::validate_580_cmd_63(address, size, device_handle).map_or_else(|e| e, |()| 0)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_nvkms_validate_580_cmd_64(
-    address: u64,
-    size: u32,
-    device_handle: u32,
-) -> i32 {
-    nv_rs_core::nvkms::validate_580_cmd_64(address, size, device_handle).map_or_else(|e| e, |()| 0)
 }
 
 /// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_QUERY_FRAMELOCK`.
@@ -3399,6 +3428,19 @@ pub unsafe extern "C" fn nv_rs_nvkms_edid_name(
     nv_rs_core::nvkms::modes::extract_edid_monitor_name(slice, dst) as u32
 }
 
+/// The backing token of a live owned or acquired surface, or 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_surface_backing(
+    file_id: u64,
+    device_handle: u32,
+    surface_handle: u32,
+) -> u64 {
+    // SAFETY: NVKMS_SURFACES is the process-wide registry; ioctl dispatch serializes
+    // access for the duration of this lookup.
+    let reg = unsafe { &*core::ptr::addr_of!(NVKMS_SURFACES) };
+    reg.backing(file_id, device_handle, surface_handle).unwrap_or(0)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_nvkms_surface_exists(
     file_id: u64,
@@ -3449,19 +3491,21 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_grant(
     grant_file_id: u64,
     perm_type: u32,
     payload: *const u8,
+    from_sub_owner: u8,
 ) -> i32 {
     if payload.is_null() {
         return nv_rs_core::nvkms::EINVAL;
     }
     let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
     let pay = unsafe { &*(payload as *const [u8; nv_rs_core::nvkms::state::PERM_PAYLOAD_BYTES]) };
-    match tbl.grant(
+    match tbl.grant_with_authority(
         owner_file_id,
         owner_device_handle,
         rm_device_id,
         grant_file_id,
         perm_type,
         pay,
+        from_sub_owner != 0,
     ) {
         Ok(()) => 0,
         Err(e) => e,
@@ -3522,9 +3566,13 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_acquire(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_perm_commit(grant_file_id: u64, pending_token: u64) {
+pub unsafe extern "C" fn nv_rs_nvkms_perm_commit(grant_file_id: u64, pending_token: u64) -> i32 {
     let tbl = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_PERMS) };
-    tbl.commit_acquire(grant_file_id, pending_token);
+    if tbl.commit_acquire(grant_file_id, pending_token) {
+        0
+    } else {
+        -2 /* -ENOENT */
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -3583,6 +3631,32 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_has(
 ) -> u8 {
     let tbl = unsafe { &*core::ptr::addr_of!(NVKMS_PERMS) };
     if tbl.has_permission(file_id, rm_device_id, perm_type) {
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_perm_has_head(
+    file_id: u64,
+    rm_device_id: u32,
+    disp_idx: u32,
+    head: u32,
+    head_dpy_mask: u32,
+    required_layers: u8,
+) -> u8 {
+    // SAFETY: Caller holds `nv_rs_modeset_owner_lock`, which serializes all
+    // accesses to `NVKMS_PERMS`.
+    let tbl = unsafe { &*core::ptr::addr_of!(NVKMS_PERMS) };
+    if tbl.has_head_layer_permission(
+        file_id,
+        rm_device_id,
+        disp_idx,
+        head,
+        head_dpy_mask,
+        required_layers,
+    ) {
         1
     } else {
         0
@@ -3945,65 +4019,6 @@ pub unsafe extern "C" fn nv_rs_nvkms_vblank_sync_dis(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_vblank_sem_en(
-    file_id: u64,
-    device_handle: u32,
-    rm_device_id: u32,
-    head: u32,
-    out_handle: *mut u32,
-) -> i32 {
-    let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
-    match st.enable_vblank_sem(file_id, device_handle, rm_device_id, head) {
-        Ok(h) => {
-            if !out_handle.is_null() {
-                unsafe { *out_handle = h };
-            }
-            0
-        }
-        Err(e) => e,
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_vblank_sem_dis(
-    file_id: u64,
-    device_handle: u32,
-    head: u32,
-    handle: u32,
-) -> i32 {
-    let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
-    match st.disable_vblank_sem(file_id, device_handle, head, handle) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_vblank_sem_accel(
-    rm_device_id: u32,
-    head_mask: u32,
-) -> i32 {
-    let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
-    match st.accel_vblank_sems(rm_device_id, head_mask) {
-        Ok(_) => 0,
-        Err(e) => e,
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_fliplock_set(
-    rm_device_id: u32,
-    head: u32,
-    group_id: u32,
-) -> i32 {
-    let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
-    match st.set_fliplock_group(rm_device_id, head, group_id) {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_nvkms_mux_switch(rm_device_id: u32, target_state: u32) -> i32 {
     let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
     match st.switch_mux(rm_device_id, target_state) {
@@ -4022,15 +4037,6 @@ pub unsafe extern "C" fn nv_rs_nvkms_mux_get(rm_device_id: u32, out_state: *mut 
             }
             0
         }
-        Err(e) => e,
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_nvkms_cmd64_mark(rm_device_id: u32, index: u32) -> i32 {
-    let st = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_DISP_CTRL) };
-    match st.mark_cmd64_slot(rm_device_id, index) {
-        Ok(()) => 0,
         Err(e) => e,
     }
 }
@@ -4368,5 +4374,36 @@ pub unsafe extern "C" fn nv_rs_modeset_calc_dp_sst_watermark(
         }
         Err(DscError::InvalidParameter) => -22,
         Err(_) => -34, // -ERANGE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "C" fn no_op(_: usize, _: u32) {}
+
+    #[test]
+    fn vblank_registration_reports_an_unarmed_interrupt() {
+        const VBLANK: u32 = DispIrqEventKind::Vblank as u32;
+        let register = |gpu_id: u32, armed: *mut bool| {
+            // SAFETY: `armed` is null or points to a live `bool`; `no_op` has the callback's signature.
+            let slot = unsafe {
+                nv_rs_modeset_register_irq_callback(VBLANK, gpu_id, 0, 0, no_op as *const () as usize, 0, armed)
+            };
+            // SAFETY: `slot` was just registered here and nothing dispatches to it.
+            assert!(slot >= 0 && unsafe { nv_rs_modeset_unregister_irq_callback(slot as u32) });
+        };
+        // The registration, and with it the device open, succeeds on a GPU without a context.
+        let mut armed = true;
+        register(0x7e00, &mut armed);
+        assert!(!armed);
+        register(0x7e00, ptr::null_mut());
+        // A GPU whose VBLANK enable is refused (no display vector, no register window) reports the same.
+        armed = true;
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(0x7e01, gsp, || register(0x7e01, &mut armed));
+        });
+        assert!(!armed);
     }
 }

@@ -61,6 +61,9 @@ struct nv_rs_dmabuf_pin {
     u32 bar1_deferred; /* enum nv_rs_dmabuf_bar1 */
 };
 
+/* NVreg_GrdmaPciTopoCheckOverride */
+unsigned int nv_rs_dmabuf_topo_check_override(void);
+
 /* Export a single GPU BAR1/VRAM window as a mainline Linux dma-buf for P2PDMA
  * (ConnectX RDMA NICs, NVMe GPUDirect Storage / io_uring, PCIe FPGAs).
  * -EAGAIN: the GPU is runtime-suspended, or still recovering from a failed runtime resume
@@ -137,7 +140,9 @@ struct nv_rs_dmabuf_removal {
  * removal. Freeing exported memory needs no revoke: the export's pin keeps it. */
 void nv_rs_dmabuf_revoke_pdev(struct pci_dev *pdev, struct nv_rs_dmabuf_removal *removal);
 void nv_rs_dmabuf_revoke_dyn_bar1(struct pci_dev *pdev);
-void nv_rs_dmabuf_revoke_raw_bar1_above(struct pci_dev *pdev, u64 static_end);
+/* The static BAR1 window now ends at static_end: revoke the exports with an address above it. As
+ * with a removal, the caller then drops their pins under nv_rs_rmapi_lock. */
+void nv_rs_dmabuf_revoke_bar1_above(struct pci_dev *pdev, u64 static_end);
 void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *pdev);
 void nv_rs_dmabuf_removal_done(struct nv_rs_dmabuf_removal *removal);
 

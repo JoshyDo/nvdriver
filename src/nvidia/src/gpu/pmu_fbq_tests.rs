@@ -3507,22 +3507,56 @@ fn gv100_vf_output_timeout_waits_for_clean_matching_late_retirement() {
         Err(STATE_IN_USE)
     );
     assert_eq!(model.published_lpq.len(), status_count);
-    for (sequence, checksum_error, result) in [
-        (2, 0, Err(NOT_SUPPORTED)),
-        (1, 1, Err(INVALID_STATE)),
-        (1, 0, Ok(())),
+    for (sequence, skipped, checksum_error, result) in [
+        (2, 0, 0, Err(NOT_SUPPORTED)),
+        (1, 0, 1, Err(INVALID_STATE)),
+        (1, 1, 0, Err(INVALID_STATE)),
+        (1, 0, 0, Ok(())),
     ] {
+        let number = transport.next_number + skipped;
         enqueue_raw(
             &mut model,
-            &reply_message(
-                sequence,
-                (0, 0, transport.next_number, 0, 0, checksum_error, 4),
-            ),
+            &reply_message(sequence, (0, 0, number, 0, 0, checksum_error, 4)),
         );
-        assert_eq!(transport.receive(&mut model, &mut []), result);
+        assert_eq!(
+            transport.receive(&mut model, &mut []),
+            result,
+            "sequence {sequence}, {skipped} numbers skipped, checksum error {checksum_error}"
+        );
         assert_eq!(transport.is_fixed_surface_held(surface), result.is_err());
+        assert_eq!(transport.cancelled_offset(1).is_some(), result.is_err());
     }
     assert_eq!(command_free(&transport), heap_before);
+
+    // A clean late reply whose retirement fails ends the cancelled sequence,
+    // but the window stays held until teardown (SD-107), also when the reply
+    // is repeated.
+    model.checks = vec![0x65];
+    assert_eq!(
+        transport.read_gv100_vf_status(&mut model, out),
+        Err(TIMEOUT)
+    );
+    assert_eq!(transport.fixed_surface_owner(surface), Some(2));
+    model.fail_head_after_successful_copy = true;
+    model.reply_copy_succeeded = true;
+    for result in [Err(NvStatus(0x999)), Err(NOT_SUPPORTED)] {
+        inject_reply(&mut model, 2, transport.next_number);
+        assert_eq!(transport.receive(&mut model, &mut []), result);
+        assert_eq!(
+            transport.fixed_surface_owner(surface),
+            Some(2),
+            "VF owner after a late reply that returned {result:?}"
+        );
+        assert_eq!(transport.cancelled_offset(2), None);
+    }
+    let status_count = model.published_lpq.len();
+    assert_eq!(
+        transport.read_gv100_vf_status(&mut model, out),
+        Err(STATE_IN_USE)
+    );
+    assert_eq!(model.published_lpq.len(), status_count);
+    transport.shut_down();
+    assert!(!transport.is_fixed_surface_held(surface));
     assert!(out.iter().all(|&byte| byte == 0));
 
     let output_read = format!(

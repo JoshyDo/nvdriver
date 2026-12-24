@@ -870,6 +870,11 @@ mod test_locks {
     extern "C" fn nv_rs_rm_api_lock() {}
 
     #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_rm_api_trylock() -> bool {
+        true
+    }
+
+    #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rm_api_unlock() {}
 }
 

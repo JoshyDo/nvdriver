@@ -2,6 +2,7 @@
 #ifndef NV_RS_RMAPI_NODE_H
 #define NV_RS_RMAPI_NODE_H
 struct device;
+struct file;
 struct pci_dev;
 struct nv_rs_gpu_owner;
 struct nv_rs_pci;
@@ -116,6 +117,7 @@ void nv_rs_rmapi_set_rtd3_enabled(u32 gpu_id, bool enabled);
 u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code);
 void nv_rs_gv100_irq_diag_log(u32 gpu_id, u32 kind, u32 a, u32 b, u32 c, u32 d);
 u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor);
+u64 nv_rs_rmapi_os_file_owner(struct file *filp);
 u32 nv_rs_rmapi_os_ns_pid(u32 pid);
 u32 nv_rs_rmapi_os_acquire_cap(u32 expected_minor, s32 fd, u64 *token_out);
 void nv_rs_rmapi_os_release_cap(u64 token);

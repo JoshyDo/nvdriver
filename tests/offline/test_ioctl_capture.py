@@ -883,6 +883,10 @@ int main(void) {
 
             recs = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines()]
             self.assertEqual(len(recs), 9)
+            # Every record has its start time, in call order on this single thread.
+            starts = [r["t_ns"] for r in recs]
+            self.assertTrue(all(t > 0 for t in starts))
+            self.assertEqual(starts, sorted(starts))
 
             # 1. Small 64 B control: whole, no truncation fields.
             r0 = recs[0]

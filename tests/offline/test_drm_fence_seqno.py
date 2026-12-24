@@ -136,6 +136,18 @@ static enum nv_rs_prime_sem_read nv_rs_prime_fence_read_sem(struct nv_rs_gem_obj
 	*out = 0;
 	return NV_RS_PRIME_SEM_READ;
 }
+
+enum { NV_RS_SEMSURF_FENCE_CREATE };
+static void nv_rs_trace_semsurf(u32 kind, u64 obj, u64 index, u64 a, u64 b, int status)
+{
+	(void)kind; (void)obj; (void)index; (void)a; (void)b; (void)status;
+}
+struct nv_rs_semsurf_fence;
+static void nv_rs_semsurf_force_complete(struct nv_rs_semsurf_fence *nf, bool expired)
+{
+	(void)nf; (void)expired;
+	abort(); /* no waiter registration fails here */
+}
 """
 
 MAIN = r"""

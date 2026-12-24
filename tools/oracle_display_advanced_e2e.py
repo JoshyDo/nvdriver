@@ -24,7 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from rmapi_binary_emulator import Emulator, ORIGINAL, read_elf64_section  # noqa: E402
+from rmapi_binary_emulator import Emulator, read_original_section  # noqa: E402
 
 NV_OK = 0x0000
 NV_ERR_INVALID_ARGUMENT = 0x001F
@@ -618,7 +618,7 @@ def check_framelock_sli_unlocked_unicorn(emu: Emulator) -> dict:
 def check_advanced_nv0073_nv30f1_rodata() -> dict:
     """Verify advanced display NV0073 & NV30F1 control IDs and param sizes against `.rodata`."""
     diffs = []
-    rodata = read_elf64_section(ORIGINAL, ".rodata")
+    rodata = read_original_section(".rodata")
 
     found: dict[int, int] = {}
     for start, prefix in [(0x4D984E0, 0x0073), (0x4DA11C0, 0x30F1)]:

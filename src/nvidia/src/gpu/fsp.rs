@@ -106,8 +106,12 @@ const SIGNATURE_BYTES: usize = 96;
 const RSA3K_PUBLIC_KEY_BYTES: usize = 384;
 const RSA3K_SIGNATURE_BYTES: usize = 384;
 
-/// `sizeof(GSP_FMC_BOOT_PARAMS)`.
+/// `sizeof(GSP_FMC_BOOT_PARAMS)` on 580 (`fsp_boot` pre-GMCAPI).
 pub const FMC_ARGS_BYTES: usize = 88;
+/// `sizeof(GSP_FMC_BOOT_PARAMS)` on 615/620 GMCAPI (`kgspAllocBootArgs_GH100` / `kgspSetupGspFmcArgs_GH100`).
+pub const FMC_ARGS_GMC_BYTES: usize = 256;
+/// `"FMC "` magic word at `+0x00` of 615/620 `GSP_FMC_BOOT_PARAMS`.
+pub const FMC_ARGS_GMC_MAGIC: u32 = 0x2043_4d46;
 /// `GSP_DMA_TARGET_COHERENT_SYSTEM`.
 const DMA_TARGET_COHERENT_SYSTEM: u32 = 1;
 
@@ -149,7 +153,7 @@ const fn fmc_key_sig_sizes(family: GspFirmwareChipFamily) -> Result<(usize, usiz
     }
 }
 
-/// Distance from the end of FB to the FRTS region, below `kfspPrepareBootCommands_GH100`'s reserve.
+/// Distance from the end of FB to the FRTS region on 580, below `kfspPrepareBootCommands_GH100`'s reserve.
 pub const fn frts_offset_from_fb_end(pmu_reserved: u64) -> u64 {
     let off = FB_END_RESERVE + pmu_reserved;
     if pmu_reserved == 0 {
@@ -157,6 +161,12 @@ pub const fn frts_offset_from_fb_end(pmu_reserved: u64) -> u64 {
     } else {
         (off + 0x1f_ffff) & !0x1f_ffff
     }
+}
+
+/// Distance from the end of FB to the FRTS region on 615/620 GMCAPI (`kfspPrepareBootCommands_GH100`:
+/// `ALIGN_UP(GH100_VGA_WORKSPACE_SIZE + pmu_reserved, 0x2_0000)`).
+pub const fn frts_offset_from_fb_end_gmc(pmu_reserved: u64) -> u64 {
+    (0x2_0000 + pmu_reserved + 0x1_ffff) & !0x1_ffff
 }
 
 /// The parts of a linux-firmware `fmc-*.bin`.
@@ -286,7 +296,7 @@ pub fn write_cot_packet(
     )
 }
 
-/// Writes `GSP_FMC_BOOT_PARAMS`: where the FMC finds `GspFwWprMeta` and where GSP-RM finds its LibOS arguments.
+/// Writes `GSP_FMC_BOOT_PARAMS` (580 88-byte layout): where the FMC finds `GspFwWprMeta` and where GSP-RM finds its LibOS arguments.
 pub fn write_fmc_args(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Result<()> {
     let out = span_mut(out, 0, FMC_ARGS_BYTES)?;
     zero(out);
@@ -298,6 +308,22 @@ pub fn write_fmc_args(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Resu
                        // gspRmParams
     wr32(out, 40, DMA_TARGET_COHERENT_SYSTEM)?;
     wr64(out, 48, libos_dma)
+}
+
+/// Writes `GSP_FMC_BOOT_PARAMS` for 615/620 GMCAPI (`kgspSetupGspFmcArgs_GH100`, 256-byte `"FMC "` layout).
+pub fn write_fmc_args_gmc(out: &mut [u8], wpr_meta_dma: u64, libos_dma: u64) -> Result<()> {
+    let out = span_mut(out, 0, FMC_ARGS_GMC_BYTES)?;
+    zero(out);
+    wr32(out, 0x00, FMC_ARGS_GMC_MAGIC)?;
+    crate::le::set::u16(out, 0x04, FMC_ARGS_GMC_BYTES as u16);
+    // bootGspRmParams
+    wr32(out, 0x40, DMA_TARGET_COHERENT_SYSTEM)?;
+    wr32(out, 0x44, 256)?; // sizeof(GspFwWprMeta)
+    wr64(out, 0x48, wpr_meta_dma)?;
+    out[0x5c] = 1; // bIsGspRmBoot (`+0x5e..+0x63` stay 0 on discrete GB20x)
+                   // gspRmParams
+    wr32(out, 0x80, DMA_TARGET_COHERENT_SYSTEM)?;
+    wr64(out, 0x88, libos_dma)
 }
 
 /// `kmemsysProgramSysmemFlushBuffer_GB10B`.
@@ -524,9 +550,33 @@ mod tests {
     }
 
     #[test]
+    fn fmc_args_gmc_match_620_gsp_fmc_boot_params() {
+        let mut short = [0u8; FMC_ARGS_GMC_BYTES - 1];
+        assert!(write_fmc_args_gmc(&mut short, 0x1111_1000, 0x2222_2000).is_err());
+
+        let mut a = [0xffu8; FMC_ARGS_GMC_BYTES];
+        write_fmc_args_gmc(&mut a, 0x1111_1000, 0x2222_2000).unwrap();
+        assert_eq!(rd32(&a, 0x00).unwrap(), FMC_ARGS_GMC_MAGIC);
+        assert_eq!(crate::le::u16(&a, 0x04), 0x0100);
+        assert_eq!(crate::le::u16(&a, 0x06), 0);
+        assert!(a[0x08..0x40].iter().all(|&b| b == 0));
+        assert_eq!((rd32(&a, 0x40).unwrap(), rd32(&a, 0x44).unwrap()), (1, 256));
+        assert_eq!(rd64(&a, 0x48).unwrap(), 0x1111_1000);
+        assert!(a[0x50..0x5c].iter().all(|&b| b == 0));
+        assert_eq!(a[0x5c], 1);
+        assert!(a[0x5d..0x80].iter().all(|&b| b == 0));
+        assert_eq!(rd32(&a, 0x80).unwrap(), 1);
+        assert_eq!(rd32(&a, 0x84).unwrap(), 0);
+        assert_eq!(rd64(&a, 0x88).unwrap(), 0x2222_2000);
+        assert!(a[0x90..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
     fn frts_sits_below_the_pmu_reserve() {
         assert_eq!(frts_offset_from_fb_end(0), 0x22_0000);
         assert_eq!(frts_offset_from_fb_end(0x192_0000), 0x1c0_0000);
+        assert_eq!(frts_offset_from_fb_end_gmc(0), 0x2_0000);
+        assert_eq!(frts_offset_from_fb_end_gmc(0x90_0000), 0x92_0000);
     }
 
     /// A register file with an EMEM channel behind EMEMC / EMEMD.

@@ -87,6 +87,7 @@
 #endif
 
 #include "nv_rs_kms_abi.h"
+#include "nv_rs_trace_emit.h"
 
 /*
  * RHEL_RELEASE_CODE/RHEL_RELEASE_VERSION only exist on RHEL-family kernels.
@@ -534,6 +535,9 @@ struct nv_rs_semsurf_fence {
 	struct delayed_work timeout_work;
 	struct work_struct release_work;
 	u64 ctx_gen;
+	u64 wait_value;
+	u64 sem_index;
+	u32 timeout_ms;
 	u32 prime_thresh;
 	unsigned long prime_deadline;
 	bool done;
@@ -1485,6 +1489,8 @@ static void nv_rs_semsurf_waiter_fired(void *ctx)
 	nf->waiter = NULL;
 	spin_unlock_irqrestore(&nf->lock, flags);
 
+	nv_rs_trace_semsurf(NV_RS_SEMSURF_FENCE_SIGNAL, nf->base.context, nf->sem_index,
+			    nf->wait_value, nf->base.seqno, do_signal ? 0 : -EALREADY);
 	if (do_signal)
 		dma_fence_signal(&nf->base);
 	if (cancel_timeout && cancel_delayed_work(&nf->timeout_work))
@@ -1492,10 +1498,13 @@ static void nv_rs_semsurf_waiter_fired(void *ctx)
 	dma_fence_put(&nf->base); /* Drop waiter ref. */
 }
 
-static void nv_rs_semsurf_timeout_work(struct work_struct *work)
+/*
+ * Completes a fence whose waiter has not fired. `expired` = its timeout ran out (the delayed work
+ * fired); otherwise the fence is forced complete (context close, or a timeout that could not be
+ * armed), which the trace records as -ECANCELED and the log leaves alone.
+ */
+static void nv_rs_semsurf_force_complete(struct nv_rs_semsurf_fence *nf, bool expired)
 {
-	struct nv_rs_semsurf_fence *nf =
-		container_of(work, struct nv_rs_semsurf_fence, timeout_work.work);
 	struct nv_rs_kms_semsurf_waiter *w;
 	unsigned long flags;
 	bool do_signal;
@@ -1512,6 +1521,25 @@ static void nv_rs_semsurf_timeout_work(struct work_struct *work)
 	if (do_signal) {
 		dma_fence_set_error(&nf->base, -ETIMEDOUT);
 		dma_fence_signal(&nf->base);
+	}
+	if (do_signal && !expired)
+		nv_rs_trace_semsurf(NV_RS_SEMSURF_FENCE_SIGNAL, nf->base.context, nf->sem_index,
+				    nf->wait_value, nf->base.seqno, -ECANCELED);
+	if (do_signal && expired) {
+		/* After signaling: a best-effort read that does not wait for the RM locks. */
+		u64 value = 0;
+		int rc = nf->semsurf ? nv_kms.semsurf_read(nf->semsurf, nf->sem_index, &value) : -ENODEV;
+		char held[24] = "unknown";
+
+		if (!rc)
+			snprintf(held, sizeof(held), "%llu", value);
+		/* A fence that only completes here stalls its client for the whole timeout. The
+		 * status is the read's errno when the held value b is unknown. */
+		nv_rs_trace_semsurf(NV_RS_SEMSURF_FENCE_TIMEOUT, nf->base.context, nf->sem_index,
+				    nf->wait_value, value, rc ? rc : -ETIMEDOUT);
+		NV_RS_WAIT_TIMEOUT("nvidia_rs_drm", true, nf->timeout_ms,
+				   "semaphore surface fence %llu:%llu (index %llu reaching %llu, holds %s)",
+				   nf->base.context, nf->base.seqno, nf->sem_index, nf->wait_value, held);
 	}
 	dma_fence_put(&nf->base); /* Drop timeout_work ref. */
 }
@@ -1560,6 +1588,12 @@ static bool nv_rs_semsurf_cancels_idle(struct nv_rs_drm_device *nv_dev)
 	return idle;
 }
 
+static void nv_rs_semsurf_timeout_work(struct work_struct *work)
+{
+	nv_rs_semsurf_force_complete(container_of(work, struct nv_rs_semsurf_fence, timeout_work.work),
+				     true);
+}
+
 static bool nv_rs_cancel_active_fences(struct nv_rs_gem_object *match_ctx)
 {
 	bool canceled = false;
@@ -1591,7 +1625,7 @@ static bool nv_rs_cancel_active_fences(struct nv_rs_gem_object *match_ctx)
 		}
 		canceled = true;
 		if (cancel_delayed_work_sync(&nf->timeout_work))
-			nv_rs_semsurf_timeout_work(&nf->timeout_work.work);
+			nv_rs_semsurf_force_complete(nf, false);
 		dma_fence_put(&nf->base);
 		nv_rs_semsurf_cancel_done(held);
 	}
@@ -1632,7 +1666,7 @@ static void nv_rs_cancel_device_semsurf_fences(struct nv_rs_drm_device *nv_dev)
 			continue;
 		}
 		if (cancel_delayed_work_sync(&nf->timeout_work))
-			nv_rs_semsurf_timeout_work(&nf->timeout_work.work);
+			nv_rs_semsurf_force_complete(nf, false);
 		dma_fence_put(&nf->base);
 	}
 }
@@ -1767,7 +1801,7 @@ static void nv_rs_prime_poll_work(struct work_struct *work)
 	    READ_ONCE(nf->ctx_gem->fence_ctx_gen) != nf->ctx_gen ||
 	    !queue_delayed_work(nv_rs_fence_wq, &nf->timeout_work,
 				msecs_to_jiffies(1))) {
-		nv_rs_semsurf_timeout_work(&nf->timeout_work.work);
+		nv_rs_semsurf_force_complete(nf, false);
 	}
 }
 
@@ -1810,6 +1844,8 @@ static struct dma_fence *nv_rs_create_prime_fence(struct nv_rs_gem_object *ctx_g
 	nf->ctx_gem = ctx_gem;
 	nf->ctx_gen = ctx_gen;
 	nf->prime_thresh = sem_thresh;
+	nf->sem_index = ctx_gem->fence_sem_index; /* For the traces. */
+	nf->wait_value = sem_thresh;
 	nf->prime_deadline = jiffies + msecs_to_jiffies(NV_RS_SEMSURF_FENCE_MAX_TIMEOUT_MS);
 	nv_rs_semsurf_fence_init(nf, sem_thresh);
 
@@ -1832,9 +1868,9 @@ static struct dma_fence *nv_rs_create_prime_fence(struct nv_rs_gem_object *ctx_g
 			list_add_tail(&nf->active_link, &nv_rs_active_fences);
 		spin_unlock_irqrestore(&nv_rs_active_fences_lock, flags);
 		if (closing && cancel_delayed_work_sync(&nf->timeout_work))
-			nv_rs_semsurf_timeout_work(&nf->timeout_work.work);
+			nv_rs_semsurf_force_complete(nf, false);
 	} else {
-		nv_rs_semsurf_timeout_work(&nf->timeout_work.work);
+		nv_rs_semsurf_force_complete(nf, false);
 	}
 
 	return &nf->base;
@@ -1873,6 +1909,8 @@ static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *ctx
 	nf->ctx_gem = ctx_gem;
 	nf->ctx_gen = ctx_gen;
 	nf->semsurf = ctx_gem->semsurf;
+	nf->wait_value = wait_value;
+	nf->sem_index = ctx_gem->fence_sem_index;
 	nv_rs_semsurf_fence_init(nf, wait_value);
 
 	dma_fence_get(&nf->base); /* Ref held by waiter until fired or canceled. */
@@ -1882,6 +1920,8 @@ static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *ctx
 					    wait_value,
 					    nv_rs_semsurf_waiter_fired,
 					    nf, &nf->waiter);
+	nv_rs_trace_semsurf(NV_RS_SEMSURF_FENCE_CREATE, nf->base.context, nf->sem_index,
+			    wait_value, nf->base.seqno, rc);
 	if (rc == 1) {
 		/* Already signaled. */
 		nf->done = true;
@@ -1920,6 +1960,7 @@ static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *ctx
 
 	if (timeout_ms == 0 || timeout_ms > NV_RS_SEMSURF_FENCE_MAX_TIMEOUT_MS)
 		timeout_ms = NV_RS_SEMSURF_FENCE_MAX_TIMEOUT_MS;
+	nf->timeout_ms = timeout_ms;
 
 	{
 		bool already_done;
@@ -1944,7 +1985,7 @@ static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *ctx
 			/* Waiter already fired before timeout_work was armed: drop timeout ref. */
 			dma_fence_put(&nf->base);
 		} else if (!queued) {
-			nv_rs_semsurf_timeout_work(&nf->timeout_work.work);
+			nv_rs_semsurf_force_complete(nf, false);
 		} else {
 			bool closing;
 
@@ -1955,7 +1996,7 @@ static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *ctx
 				list_add_tail(&nf->active_link, &nv_rs_active_fences);
 			spin_unlock_irqrestore(&nv_rs_active_fences_lock, flags);
 			if (closing && cancel_delayed_work_sync(&nf->timeout_work))
-				nv_rs_semsurf_timeout_work(&nf->timeout_work.work);
+				nv_rs_semsurf_force_complete(nf, false);
 		}
 	}
 	return &nf->base;
@@ -2099,6 +2140,8 @@ static void nv_rs_semsurf_drain_pending(struct nv_rs_gem_object *ctx_gem)
 			rc = nv_rs_semsurf_signal_retry(ctx_gem, wcb->semsurf, wcb->index,
 							wcb->pre_wait_value,
 							wcb->post_wait_value);
+			nv_rs_trace_semsurf(NV_RS_SEMSURF_WAIT_FIRE, ctx_gem->fence_ctx_id, wcb->index,
+					    wcb->post_wait_value, 0, rc);
 			if (rc == -ENOMEM || rc == -EAGAIN) {
 				/* Keep the list ref until registration succeeds or last
 				 * close drains it. Back off outside the signal mutex. */
@@ -3141,8 +3184,12 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 	bool closing_early;
 	int idx, ret = 0;
 
-	if (p->pre_wait_value >= p->post_wait_value)
-		return -EINVAL;
+	/* As stock (620.85.02 nvidia-drm-fence.c:1656-1662): logged, and success without waiting. */
+	if (p->pre_wait_value >= p->post_wait_value) {
+		pr_err_ratelimited("nvidia_rs_drm: non-monotonic wait values %llu, %llu\n",
+				   p->pre_wait_value, p->post_wait_value);
+		return 0;
+	}
 	if (!drm_dev_enter(dev, &idx))
 		return -ENODEV;
 	ctx_obj = drm_gem_object_lookup(file_priv, p->fence_context_handle);
@@ -3201,6 +3248,9 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 
 	drm_gem_object_get(ctx_obj);
 	ret = dma_fence_add_callback(in_fence, &wcb->cb, nv_rs_semsurf_wait_cb_fn);
+	/* obj = this context's fence context; b = the awaited in-fence as context:seqno. */
+	nv_rs_trace_semsurf(NV_RS_SEMSURF_WAIT_ARM, ctx_gem->fence_ctx_id, wcb->index,
+			    p->post_wait_value, (in_fence->context << 32) | (u32)in_fence->seqno, ret);
 	if (ret == -ENOENT) {
 		/* Input fence is already signaled; flush any older queued
 		 * signals for this context first so inline completion stays ordered. */
@@ -3280,6 +3330,8 @@ static int nv_rs_ioctl_semsurf_fence_attach(struct drm_device *dev, void *data,
 		goto out;
 	}
 	ret = nv_rs_dma_resv_attach_fence(buf_obj->resv, fence, p->shared != 0);
+	nv_rs_trace_semsurf(NV_RS_SEMSURF_ATTACH, fence->context, p->handle, p->wait_value,
+			    fence->seqno, ret);
 	dma_fence_put(fence);
 out:
 	drm_gem_object_put(ctx_obj);
@@ -4692,6 +4744,10 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 					break;
 				usleep_range(1000, 2000);
 			}
+			/* Flip-done delivery is traced by drm:drm_vblank_event_delivered. */
+			nv_rs_trace_kms_flip(commit_rc ? NV_RS_FLIP_FAIL : NV_RS_FLIP_COMMIT, commit.head,
+					     commit.primary_mem ? commit.primary_mem->handle_id : 0,
+					     crtc_state ? crtc_state->async_flip : 0, commit_rc);
 			if (commit_rc == 0) {
 				WRITE_ONCE(nv_crtc->hw_cursor_fb_id,
 					   (commit.cursor_mem && cs && cs->fb) ?

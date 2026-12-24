@@ -29,6 +29,8 @@ FUNCTIONS = [
     "pmu_exec_unit_grp_rpc",
     "pmu_exec_volt_grp_rpc",
     "runtime_pmu_therm_load",
+    "pmu_surface_at",
+    "pmu_read_claimed_surface",
     "runtime_pmu_volt_rail_status",
     "runtime_pmu_volt_get_live_uv",
     "pmu_exec_live_volt_set",
@@ -48,6 +50,7 @@ def extract_production(bringup_path: Path) -> str:
         start = source.index(marker)
         end = source.index("\n}", start) + 2
         body = source[start:end]
+        body = body.replace("io.parts.fixed.surface_bytes", "io.surface.len() as u64")
         body = body.replace("crate::clock::", "clock::")
         if name == "pmu_read_vid_pwm":
             # The host fixture owns its registers. The kernel PmuIo borrows them.
@@ -63,6 +66,18 @@ def extract_production(bringup_path: Path) -> str:
         body = re.sub(r"unsafe \{\s*(nv_rs_[^}]*?);\s*\};", r"\1;", body, flags=re.S)
         body = re.sub(r"unsafe \{\s*(nv_rs_[^}]*?)\s*\}", r"\1", body, flags=re.S)
         chunks.append(body)
+    start = source.index("fn pmu_unload_step(")
+    start = source.index("    let mut io = PmuIo { registers, parts };\n", start)
+    entry = source[source.index("\n", start):source.index("    let state =", start)]
+    chunks.append("fn unload_entry(io: &mut PmuIo<'_, '_>) {" + entry + "}")
+
+    # Reuse the core's BAR2 model to exercise real map/release/claim state.
+    bar2 = (bringup_path.parent.parent / "src/gpu/pmu_bar2_tests.rs").read_text(encoding="utf-8")
+    start = bar2.index("fn v100_plan(")
+    chunks.append(bar2[start:bar2.index("\n}", start) + 2])
+    start = bar2.index("struct Quiet {")
+    end = bar2.index("\n}", bar2.index("impl Io for Quiet", start)) + 2
+    chunks.append(bar2[start:end].replace("impl Io for Quiet", "impl pmu_bar2::Io for Quiet"))
     return "\n\n".join(chunks) + "\n"
 
 

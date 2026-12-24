@@ -15,10 +15,9 @@ boot is one reboot away from a working desktop. Elsewhere it leaves `GRUB_DEFAUL
 is the stock entry, and pick it in the GRUB menu after a failed boot if it is not. Either way the stock entry only
 helps while the stock modules may load: an earlier `./install.sh` with `AUTOLOAD=1` wrote `/etc/modprobe.d/nvdriver.conf`,
 which blacklists them and turns `install nvidia` into `/bin/false`, and `/etc/modules-load.d/nvdriver.conf`, which
-loads `nvidia_rs` at boot before the stock driver can claim the GPU. Before relying on the stock entry, rerun
-`./install.sh` with `AUTOLOAD=0`, or remove both files and `systemctl disable nvdriver-devnodes.service` (it would
-wait for nvidia_rs's control node on every stock boot); on a GV100 set up as in [INSTALL.md](INSTALL.md#volta-gv100-on-bare-metal), also remove
-`/etc/modprobe.d/nvidia-blacklist.conf`. Then rebuild the initramfs, which may hold copies of them.
+loads `nvidia_rs` at boot before the stock driver can claim the GPU. Before relying on the stock entry, follow the
+[trial-mode recovery steps](INSTALL.md#trial-mode-autoload0-the-default). They cover rerunning the installer with
+your signing options, manual cleanup if it cannot run, Volta overrides and rebuilding the initramfs.
 `tools/reload_stage1.sh` reloads Stage 1 on a running system from an SSH session.
 
 ## Bridges for the stock modules

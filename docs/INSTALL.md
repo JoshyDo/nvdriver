@@ -330,11 +330,20 @@ If stock `nvidia.ko` previously initialized your GPU during the current boot, **
 
 ### Trial mode (`AUTOLOAD=0`, the default)
 
-By default the installer loads `nvidia_rs` for the current boot only. If you previously enabled `AUTOLOAD=1`, run `CONFIGURE_MODPROBE=1 AUTOLOAD=0 ./install.sh` to remove `/etc/modules-load.d/nvdriver.conf` and rewrite `/etc/modprobe.d/nvdriver.conf` without the stock blacklist. The installer aborts if either policy remains. If interrupted, rerun the same command or check by hand:
+By default the installer loads `nvidia_rs` for the current boot only. If you previously enabled `AUTOLOAD=1`, choose one way to undo it:
+
+- **Rerun the installer:** use `CONFIGURE_MODPROBE=1 AUTOLOAD=0 ./install.sh` with your other required install options, including `MOK_PRIV` and `MOK_DER` if you use custom Secure Boot keys (Step 3). This removes `/etc/modules-load.d/nvdriver.conf` and rewrites `/etc/modprobe.d/nvdriver.conf` without the stock blacklist.
+- **Without rebuilding or signing:** if the installer fails or you cannot run it, remove the installer-created `/etc/modules-load.d/nvdriver.conf` first, then `/etc/modprobe.d/nvdriver.conf`. If you customized either file, remove only nvdriver's autoload entries, blacklists, `install` overrides and `alias char-major-195-* nvidia_rs`. On systemd hosts, disable each installed nvdriver unit for the next boot with `sudo systemctl disable nvdriver-devnodes.service` and `sudo systemctl disable nvdriver-tune.service`.
+
+Check the result before rebooting. Both searches should find no matches. Investigate any read errors:
 
 ```sh
-ls /etc/modules-load.d/nvdriver.conf 2>/dev/null             # must print nothing
-grep -E '^(blacklist|install) nvidia' /etc/modprobe.d/nvdriver.conf   # must match nothing
+if [ -f /etc/modules-load.d/nvdriver.conf ]; then
+  grep -E '^[[:space:]]*nvidia_rs' /etc/modules-load.d/nvdriver.conf
+fi
+if [ -f /etc/modprobe.d/nvdriver.conf ]; then
+  grep -E '^[[:space:]]*((blacklist|install)[[:space:]]+nvidia|alias[[:space:]]+char-major-195-.*[[:space:]]+nvidia_rs)' /etc/modprobe.d/nvdriver.conf
+fi
 ```
 
 **Before rebooting into the stock driver:**
@@ -387,7 +396,7 @@ done
    install nvidia /bin/false
    install nvidia_uvm /bin/false
    ```
-   **To return to stock**, first undo any earlier `AUTOLOAD=1` install with `CONFIGURE_MODPROBE=1 AUTOLOAD=0 ./install.sh`. This removes `/etc/modules-load.d/nvdriver.conf` and clears the blacklist in `/etc/modprobe.d/nvdriver.conf`.
+   **To return to stock**, undo any earlier `AUTOLOAD=1` install as in [Step 5, trial mode](#trial-mode-autoload0-the-default). Keep your required options (including custom `MOK_PRIV` and `MOK_DER`) when running `CONFIGURE_MODPROBE=1 AUTOLOAD=0 ./install.sh`. If you cannot build or sign, follow the manual steps there to clear both `nvdriver.conf` files and disable the services.
    Then delete `/etc/modprobe.d/nvidia-blacklist.conf` if you created it here, or remove only the two lines you added. The installer leaves this file in place. If the initramfs contains any of these files or other stock-driver overrides, rebuild it before rebooting (Step 5).
 3. **Load `nvidia_rs` with live runtime engines** (for example via `./install.sh` with `MODPROBE_ARGS="pci_target=* runtime_engines=1"`), and run unmodified `nvidia-smi` / CUDA workloads through `tools/rmapi_namespace_launcher.py` (which bind-mounts `/sys/module/nvidia_rs` -> `/sys/module/nvidia` so NVML sees `/sys/module/nvidia/initstate` == `live`).
 
@@ -544,13 +553,11 @@ If `./install.sh` stops during the unload step with `Module nvidia_rs is in use`
 
 ## Rolling Back / Uninstalling
 
-To remove `nvdriver` and return to your distribution's stock `nvidia` or `nouveau` driver:
+To remove `nvdriver` and return to your distribution's stock `nvidia` or `nouveau` driver, first follow the [manual recovery steps](#trial-mode-autoload0-the-default), including removal of any manual Volta overrides. Remove any remaining `options nvidia_rs*` lines from customized files, preserving unrelated settings. Then remove the remaining installer files:
 
 ```sh
 sudo systemctl disable --now nvdriver-devnodes.service 2>/dev/null || true
 sudo rm -f \
-  /etc/modprobe.d/nvdriver.conf \
-  /etc/modules-load.d/nvdriver.conf \
   /etc/udev/rules.d/70-nvdriver.rules \
   /etc/systemd/system/nvdriver-devnodes.service \
   /etc/systemd/system/nvidia-cdi-refresh.service.d/10-nvdriver-dev-char.conf \
@@ -559,9 +566,9 @@ sudo rm -f \
 sudo rm -rf "/lib/modules/$(uname -r)/updates/nvdriver"
 sudo depmod -a
 sudo systemctl daemon-reload
-# Rebuild your distro's initramfs (update-initramfs -u / dracut --force --regenerate-all / mkinitcpio -P)
-sudo reboot
 ```
+
+Use the initramfs command for your distribution in Step 5, then reboot.
 
 ### NixOS Rollback
 

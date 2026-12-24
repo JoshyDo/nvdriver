@@ -65,6 +65,28 @@ class BuildProductAndLiveTimerToolsTest(unittest.TestCase):
             self.assertTrue(checks["all_28_samples_parsed"])
             self.assertFalse(checks["all_samples_grouped_by_load_owner"])
 
+    def test_live_timer_init_rejects_duplicate_owner_offsetting_orphans(self):
+        mod = _load("check_original_live_timer_init", "tools/check_original_live_timer_init.py")
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = shutil.copytree(ROOT / "reports/original-live-timer-init", Path(tmp) / "capture")
+            self.assertEqual(mod.main([str(root)]), 0)
+            groups = json.loads((root / "validation.json").read_text())["gpu_groups"]
+            kept, orphaned = [g["gpu_owner"] for g in groups if len(g["timeout_us"]) == 1][:2]
+
+            # Point one load at another load's GPU. The kept owner's samples are then
+            # counted twice, which hides the orphaned owner's samples in the total.
+            script = root / "perf-script.txt"
+            head, *loads = script.read_text().split("_nv059665rm")
+            loads = [re.sub(rf"DI:{orphaned}\b", f"DI:{kept}", load, count=1)
+                     if re.search(r"DI:(0x[0-9a-f]+)", load).group(1) == orphaned else load
+                     for load in loads]
+            script.write_text("_nv059665rm".join([head, *loads]))
+            self.assertEqual(mod.main([str(root)]), 1)
+            report = json.loads((root / "validation.json").read_text())
+            self.assertEqual([g["gpu_owner"] for g in report["gpu_groups"]].count(kept), 2)
+            self.assertTrue(report["checks"]["all_28_samples_parsed"])
+            self.assertFalse(report["checks"]["all_samples_grouped_by_load_owner"])
+
     def test_live_timer_init_handles_empty_timeout_us_without_index_error(self):
         mod = _load("check_original_live_timer_init", "tools/check_original_live_timer_init.py")
         with tempfile.TemporaryDirectory() as tmp:

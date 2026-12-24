@@ -148,6 +148,8 @@ pub struct PmuState {
     pub word_f60: u32,
     /// Whether this launch wrote the PMU DMA index words for its descriptor.
     pub dma_addresses_published: bool,
+    /// This ACR image observed a reset and halted after launch.
+    pub stop_confirmed: bool,
 }
 
 /// OBJACR bytes.
@@ -784,9 +786,9 @@ fn launch<S: Services>(
     state.byte_3a7 = false;
     state.byte_3aa = false;
     acr_load::mc_gate(io, inputs.gpu_997)?;
-    // Both statuses are discarded.
-    reset(io, &falcon, state, inputs, false)?;
-    reset(io, &falcon, state, inputs, true)?;
+    // Keep the launcher status and MMIO order. Use the observations for teardown.
+    let hold = reset(io, &falcon, state, inputs, false)?;
+    let release = reset(io, &falcon, state, inputs, true)?;
     interrupt_mask(io, &falcon, false)?;
     // PMU+278 and +280: indexes 0 and 2 for the framebuffer, 1 unused, 3
     // and 4 for system memory.
@@ -823,20 +825,8 @@ fn launch<S: Services>(
     flcn::wr(io, &falcon, flcn::CPUCTL, value | flcn::CPUCTL_STARTCPU)?;
     pmu_state.byte_42f = true;
     pmu_state.word_f60 = image_type;
-    // _nv052647rm with _nv052260rm: a status other than zero and 0x65 does
-    // not end the wait and is returned once the Falcon halts.
-    let mut timeout = io.timeout_start(0, 0)?;
-    let mut status = NvStatus::OK;
-    loop {
-        if flcn::rd(io, &falcon, flcn::CPUCTL)? & flcn::CPUCTL_HALTED != 0 {
-            break;
-        }
-        if status == flcn::TIMEOUT {
-            io.pmu_slot_508()?;
-            break;
-        }
-        status = io.timeout_check(&mut timeout, RUN_CHECK_LINE)?;
-    }
+    let (status, stopped) = wait_acr_stop(io, &falcon, hold, release)?;
+    pmu_state.stop_confirmed = stopped;
     if status == NvStatus::OK {
         flcn::wr(io, &falcon, IRQSCLR, 0x10)?;
         pmu_state.byte_42f = false;
@@ -844,6 +834,31 @@ fn launch<S: Services>(
     state.byte_3a7 = saved.0;
     state.byte_3aa = saved.1;
     Ok(status)
+}
+
+fn wait_acr_stop<S: Services>(
+    io: &mut S,
+    falcon: &Falcon,
+    hold: ResetStep,
+    release: ResetStep,
+) -> Result<(NvStatus, bool), Error> {
+    // _nv052647rm with _nv052260rm: a status other than zero and 0x65 does
+    // not end the wait and is returned once the Falcon halts.
+    let mut timeout = io.timeout_start(0, 0)?;
+    let mut status = NvStatus::OK;
+    let halted = loop {
+        let cpuctl = flcn::rd(io, falcon, flcn::CPUCTL)?;
+        if cpuctl & flcn::CPUCTL_HALTED != 0 {
+            break !is_pri_fault_word(cpuctl);
+        }
+        if status == flcn::TIMEOUT {
+            io.pmu_slot_508()?;
+            break false;
+        }
+        status = io.timeout_check(&mut timeout, RUN_CHECK_LINE)?;
+    };
+    let stopped = hold == ResetStep::Confirmed && release == ResetStep::Confirmed && halted;
+    Ok((status, stopped))
 }
 
 /// OBJACR+130, _nv016972rm.
@@ -995,6 +1010,7 @@ pub fn unload<S: Services>(
     acr_37d: &mut bool,
     inputs: &Inputs,
 ) -> Result<NvStatus, Error> {
+    pmu_state.stop_confirmed = false;
     let mut status = NvStatus::OK;
     if !inputs.gpu_91d && (inputs.gpu_69e4 != 1 || inputs.gpu_22c0_1eb) {
         status = unlock(

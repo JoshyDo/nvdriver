@@ -771,9 +771,8 @@ fn fan_policy_references_check_cooler_mode_and_explicit_channel() {
     );
 }
 
-#[test]
-fn fan_policy_set_row_serializes_nonzero_fan_stop() {
-    let (mut rom, [_, channel, policy]) = fan_policy_reference_rom();
+fn fan_policy_set_row_rom() -> (Vec<u8>, [usize; 3]) {
+    let (mut rom, offsets @ [_, _, policy]) = fan_policy_reference_rom();
     let row = &mut rom[policy..policy + 54];
     row[1] = 0b111; // RPM mode with both fan-stop bits set.
     row[5..13].copy_from_slice(&[0x42, 0, 0xbe, 0xff, 0x23, 0x2b, 10, 1]);
@@ -786,6 +785,12 @@ fn fan_policy_set_row_serializes_nonzero_fan_stop() {
     row[33..50].copy_from_slice(&[
         0x23, 1, 0x34, 2, 0x78, 0x56, 0x34, 0x12, 0x21, 0x43, 0x65, 0x87, 0x65, 0x04, 3, 0, 0xff,
     ]);
+    (rom, offsets)
+}
+
+#[test]
+fn fan_policy_set_row_serializes_nonzero_fan_stop() {
+    let (mut rom, [_, channel, policy]) = fan_policy_set_row_rom();
     let write = |rom: &[u8], slot, out: &mut [u8; GV100_FAN_POLICY_SET_ROW_BYTES]| {
         Vbios::new(rom, 0, 0x900, 0)
             .unwrap()
@@ -838,6 +843,60 @@ fn fan_policy_set_row_serializes_nonzero_fan_stop() {
         rom[field] = saved;
     }
     assert_eq!(write(&rom, 0, &mut out), None);
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn fan_policy_group_image_preserves_sparse_slots_and_publishes_only_on_success() {
+    use Gv100FanPolicyGroupMode::{InitialRomV1, RestoreRomV1};
+
+    let (mut rom, [_, _, last]) = fan_policy_set_row_rom();
+    let table = last - 31 * 54 - 4;
+    let first = table + 4 + 2 * 54;
+    rom.copy_within(last..last + 54, first);
+    rom[first + 3] = 10;
+    rom[table + 4 + 7 * 54] = 2; // A non-type-1 hole.
+    let write = |rom: &[u8], mode, out: &mut [u8; GV100_FAN_POLICY_GROUP_BYTES]| {
+        Vbios::new(rom, 0, 0x900, 0)
+            .unwrap()
+            .write_gv100_fan_policy_group_image(mode, out)
+    };
+
+    let mut expected = [0; GV100_FAN_POLICY_GROUP_BYTES];
+    expected[..0x10].copy_from_slice(&[1, 0xff, 0x17, 0, 32, 0, 0, 0, 4, 0, 0, 0x80, 1, 0, 0, 0]);
+    let (rows, _) = expected[0x10..].as_chunks_mut::<GV100_FAN_POLICY_SET_ROW_BYTES>();
+    let vbios = Vbios::new(&rom, 0, 0x900, 0).unwrap();
+    for slot in [2, 31] {
+        assert_eq!(
+            vbios.write_gv100_fan_policy_set_row(slot, &mut rows[usize::from(slot)]),
+            Some(())
+        );
+    }
+    assert_ne!(rows[2], rows[31]);
+    let mut out = [0xa5; GV100_FAN_POLICY_GROUP_BYTES];
+    assert_eq!(write(&rom, InitialRomV1, &mut out), Some(()));
+    assert_eq!(out, expected);
+    expected[0x0c] = 0;
+    assert_eq!(write(&rom, RestoreRomV1, &mut out), Some(()));
+    assert_eq!(out, expected);
+
+    // A late row with a bad reference must leave a prior successful image intact.
+    rom[last + 2] = 1;
+    assert_eq!(write(&rom, InitialRomV1, &mut out), None);
+    assert_eq!(out, expected);
+    rom[last + 2] = 2;
+
+    rom.copy_within(last..last + 54, last + 54);
+    rom[table + 3] = 33;
+    assert_eq!(write(&rom, RestoreRomV1, &mut out), None);
+    assert_eq!(out, expected);
+    rom[last + 54] = 0;
+    assert_eq!(write(&rom, RestoreRomV1, &mut out), Some(()));
+    assert_eq!(out, expected);
+
+    rom[first] = 0;
+    rom[last] = 0;
+    assert_eq!(write(&rom, RestoreRomV1, &mut out), None);
     assert_eq!(out, expected);
 }
 

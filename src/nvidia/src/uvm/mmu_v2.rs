@@ -953,11 +953,13 @@ mod tests {
         for f in ["    fn write_pte_2m(", "    fn write_pte_4k("] {
             let write = body(node, f);
             assert!(
-                write.contains("self.vid_lost") && write.contains("ga10x_kind(pte, self.v3)"),
+                write.contains("self.vid_lost") && write.contains("self.convert_leaf_pte(pte)"),
                 "{f}"
             );
             assert!(!write.contains("self.gpu_id"), "{f}");
         }
+        let convert = body(node, "    fn convert_leaf_pte(");
+        assert!(convert.contains("ga10x_kind(raw, self.v3)") && !convert.contains("self.gpu_id"));
         let vid_area = body(node, "    fn vid_write_area(");
         assert!(
             vid_area.contains("area.generation == page.vid_gen")

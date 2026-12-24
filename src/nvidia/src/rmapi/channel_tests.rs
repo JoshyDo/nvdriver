@@ -4126,8 +4126,10 @@ fn ga10x_dma_map_requires_local_video_and_uses_target_gpu_for_system_pages() {
 #[test]
 fn modeset_video_uses_pre_turing_allocation_settings() {
     let node = include_str!("../../kernel/rmapi_node.rs");
+    let window = fn_body(node, "modeset_vram_window");
+    assert!(window.contains("f.page_geometry()"));
     let alloc = fn_body(node, "modeset_vram_alloc");
-    assert!(alloc.contains("gpu::grant_client_video("));
+    assert!(alloc.contains("gpu::grant_client_video_for_geom("));
     assert!(alloc.contains("zero_granted_video("));
 }
 

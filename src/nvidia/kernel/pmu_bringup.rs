@@ -1753,6 +1753,7 @@ impl Between for Level<'_> {
             computed: self.computed,
             fixed: None,
             storage: None,
+            pending_cleanup: None,
             result: None,
             runtime_retirement: None,
             falcons_started: false,
@@ -1816,9 +1817,16 @@ struct Inner<'a> {
     fixed: Option<Fixed>,
     /// Storage of the `Persist`.
     storage: Option<Storage>,
+    pending_cleanup: Option<PendingCleanup>,
     result: Option<Result<(), i32>>,
     runtime_retirement: Option<RuntimeRetirement>,
     falcons_started: bool,
+}
+
+struct PendingCleanup {
+    unloaded: Unloaded,
+    steps: u32,
+    runtime_hold: Result<(), RuntimeHoldError>,
 }
 
 impl Inner<'_> {
@@ -1966,14 +1974,14 @@ impl WhileLoaded for Inner<'_> {
         composed: &wpr_blob::Composed,
         used: &wpr_blob::Gv100Inputs,
         falcon: &mut acr_unload::PmuFalcon,
-    ) -> bool {
+    ) {
         let notes = Notes(io.registers.pci_token());
         let (Some(fixed), Some(storage)) = (self.fixed.as_ref(), self.storage.as_ref()) else {
-            return false;
+            return;
         };
         let persist = storage.pointer.cast::<Persist>();
         let Some(descriptor) = ls::sec2_boot_descriptor(prepared.region_image(), composed) else {
-            return false;
+            return;
         };
         #[cfg(not(nv_rs_edu_guest))]
         let nvdec_wpr_addr = composed
@@ -2038,22 +2046,18 @@ impl WhileLoaded for Inner<'_> {
         }
         // What the class's Unload leaves of the PMU Falcon, for the
         // launcher of the ACR unload: bytes +3a7, +3aa and +3af clear.
+        // SAFETY: init_locked initialized Persist and the register lock is held.
         let state = unsafe { (*persist.as_ptr()).kernel_state };
         if unloaded.ran || unloaded.fallback {
             *falcon = acr_unload::PmuFalcon::default();
         }
-        // This path still treats normal detach as stopped. For the reset
-        // fallback, the reset sequence must have observed completion.
-        let mut pmu_stopped = unloaded.ran && unloaded.detached && !unloaded.reset;
         if unloaded.reset {
-            // `_nv052253rm` with the ACR level's services, then the
-            // unmappings that waited for it.
+            // `_nv052253rm` with the ACR level's services.
             let mut unload = core::mem::MaybeUninit::uninit();
             acr_bringup::unload_inputs(prepared, &mut unload);
             // Written completely by `unload_inputs`.
             let unload = unsafe { unload.assume_init_ref() };
             let result = acr_unload::pmu_reset_sequence(io, falcon, unload);
-            pmu_stopped = result.as_ref().is_ok_and(|reset| reset.reset_confirmed);
             notes.note(
                 NOTE_RESET,
                 match result {
@@ -2062,6 +2066,31 @@ impl WhileLoaded for Inner<'_> {
                 },
             );
         }
+        if unloaded.ran
+            && unloaded.detached
+            && !unloaded.reset
+            && state == pmu_irq_service::STATE_NONE
+        {
+            steps |= STEP_PMU_UNLOAD;
+        }
+        self.pending_cleanup = Some(PendingCleanup { unloaded, steps, runtime_hold });
+    }
+
+    #[inline(never)]
+    fn after_unload(
+        &mut self,
+        io: &mut AcrIo<'_>,
+        prepared: &Prepared<'_>,
+        pmu_stopped: bool,
+    ) -> bool {
+        let (Some(pending), Some(fixed), Some(storage)) =
+            (self.pending_cleanup.take(), self.fixed.as_ref(), self.storage.as_ref())
+        else {
+            return false;
+        };
+        let PendingCleanup { unloaded, mut steps, runtime_hold } = pending;
+        let notes = Notes(io.registers.pci_token());
+        let persist = storage.pointer.cast::<Persist>();
         let cleaned = {
             let mut parts = Parts {
                 notes: Notes(notes.0),
@@ -2077,16 +2106,10 @@ impl WhileLoaded for Inner<'_> {
             };
             cleanup(&mut *io.registers, &mut parts, pmu_stopped, &unloaded)
         };
-        if unloaded.ran
-            && unloaded.detached
-            && !unloaded.reset
-            && state == pmu_irq_service::STATE_NONE
-        {
-            steps |= STEP_PMU_UNLOAD;
-        }
         if cleaned == CleanupOutcome::Complete {
             steps |= STEP_CLEANUP;
         }
+        // SAFETY: Only run, after init_locked, constructs pending_cleanup.
         let service = unsafe { (*persist.as_ptr()).service };
         if service != 0 {
             notes.note(NOTE_SERVICE, service);
@@ -5895,10 +5918,8 @@ fn pmu_unload_step(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>) ->
         io.parts.notes.note(NOTE_PMU_UNLOAD, 0);
         return unloaded;
     }
-    // The class's STARTED branch toggles reset without confirming a stop.
-    if state == pmu_irq_service::STATE_STARTED {
-        *field!(io, reset_pending) = true;
-    }
+    // Class unload returns before ACR has fenced the PMU, even on detach.
+    *field!(io, reset_pending) = true;
     let transport = field!(io, transport);
     let result = pmu_unload::unload(
         &mut io,
@@ -5921,7 +5942,6 @@ fn pmu_unload_step(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>) ->
             provider = status.0 & 0xffff;
             unloaded.fallback = true;
             unloaded.reset = true;
-            *field!(io, reset_pending) = true;
             *field!(io, deferred) = 7;
             field!(io, transport).shut_down();
             *field!(io, kernel_state) = pmu_irq_service::STATE_NONE;

@@ -43,6 +43,33 @@ STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
 [ -f "$KO" ] || { echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
 
+bridge_ko() {
+    # install.sh copies every module flat into its install directory; a source tree builds
+    # each bridge in its own subdirectory.
+    if [ -f "$KO_DIR/$1.ko" ]; then
+        echo "$KO_DIR/$1.ko"
+        return
+    fi
+    case "$1" in
+    nvidia_rs_uvm_bridge) echo "$KO_DIR/uvm_bridge/$1.ko" ;;
+    nvidia_rs_modeset_bridge) echo "$KO_DIR/modeset_bridge/$1.ko" ;;
+    esac
+}
+
+# A bridge removed before a later unload is refused goes back next to the old core, so it must
+# come from a file of the loaded generation: the rebuilt one may not link against the old core.
+# Prints the first candidate whose srcversion matches the loaded module, or nothing.
+loaded_bridge_ko() {
+    want=$(cat "/sys/module/$1/srcversion" 2>/dev/null) || return 0
+    [ -n "$want" ] || return 0
+    for f in "$(modinfo -n "$1" 2>/dev/null)" "$(bridge_ko "$1")"; do
+        if [ -f "$f" ] && [ "$(modinfo -F srcversion "$f" 2>/dev/null)" = "$want" ]; then
+            echo "$f"
+            return 0
+        fi
+    done
+}
+
 RELOAD_MODESET=0
 RELOAD_DRM=0
 MODESET_ARGS=""
@@ -89,6 +116,64 @@ if [ -e /sys/module/nvidia_rs_drm ]; then
         [ -n "$v" ] && DRM_ARGS="$DRM_ARGS $p=$v"
     done
 fi
+
+# install.sh also loads the optional UVM/modeset bridges. Each holds a reference on nvidia_rs,
+# so the core cannot be removed while one is loaded: unload them before teardown starts and
+# load the rebuilt ones after the new core is in.
+# A module stacked on a bridge (for example a stock nvidia-uvm) would make its rmmod fail
+# after teardown has started, so refuse before anything is touched.
+BRIDGES=
+UVM_BRIDGE_OLD=
+MODESET_BRIDGE_OLD=
+for b in nvidia_rs_uvm_bridge nvidia_rs_modeset_bridge; do
+    [ -e "/sys/module/$b" ] || continue
+    [ -f "$(bridge_ko "$b")" ] || { echo "missing $(bridge_ko "$b") (needed to reload loaded $b)"; exit 2; }
+    users=
+    for h in "/sys/module/$b/holders"/*; do
+        [ -e "$h" ] && users="$users ${h##*/}"
+    done
+    [ -z "$users" ] || { echo "refusing: $b is in use by:$users (unload those first)"; exit 2; }
+    case "$b" in
+    nvidia_rs_uvm_bridge) UVM_BRIDGE_OLD=$(loaded_bridge_ko "$b") ;;
+    nvidia_rs_modeset_bridge) MODESET_BRIDGE_OLD=$(loaded_bridge_ko "$b") ;;
+    esac
+    BRIDGES="$BRIDGES $b"
+done
+# Any other module on the core (for example nvidia_rs_peermem) is not reloaded here and would
+# make the core rmmod fail after the GPU is unbound.
+users=
+for h in /sys/module/nvidia_rs/holders/*; do
+    [ -e "$h" ] || continue
+    case "${h##*/}" in
+    nvidia_rs_drm|nvidia_rs_modeset|nvidia_rs_uvm_bridge|nvidia_rs_modeset_bridge) ;;
+    *) users="$users ${h##*/}" ;;
+    esac
+done
+[ -z "$users" ] || { echo "refusing: nvidia_rs is in use by:$users (unload those first)"; exit 2; }
+
+# Puts back the bridges this run removed, from files of the loaded generation, while the old
+# core is still in. A bridge without such a file is reported instead of loading the rebuilt one.
+restore_removed_bridges() {
+    for r in $REMOVED_BRIDGES; do
+        case "$r" in
+        nvidia_rs_uvm_bridge) f=$UVM_BRIDGE_OLD ;;
+        *) f=$MODESET_BRIDGE_OLD ;;
+        esac
+        if [ -z "$f" ]; then
+            echo "$r was unloaded and no module file matches the loaded build; load it again by hand" >&2
+        else
+            sudo insmod "$f" || echo "failed to restore $r from $f; load it again by hand" >&2
+        fi
+    done
+    # Each bridge is back or was named above.
+    REMOVED_BRIDGES=
+}
+
+# Bridges this run unloaded that are still out. Named on every exit after teardown starts,
+# because a later run only finds bridges that are loaded. Only reports; loads nothing.
+report_removed_bridges() {
+    [ -z "$REMOVED_BRIDGES" ] || echo "left unloaded:$REMOVED_BRIDGES (load them again by hand)" >&2
+}
 
 sh tools/dev_health.sh pre || { echo "health check failed: no reload attempted"; exit 1; }
 
@@ -183,6 +268,7 @@ restore_persistence() {
 
 PERSISTED=0
 SAVED_ALIASES=
+REMOVED_BRIDGES=
 if [ -e /sys/module/nvidia_rs ]; then
     SAVED_ALIASES=$(sudo bash tools/bind_dev_nodes.sh --list-bound) || {
         echo "cannot snapshot device aliases; no reload attempted" >&2
@@ -210,12 +296,27 @@ if [ -e /sys/module/nvidia_rs ]; then
         restore_persistence || :
         exit 1
     fi
+    trap report_removed_bridges 0
+    for b in $BRIDGES; do
+        rmmod_rc=0
+        rmmod_wait "$b" || rmmod_rc=$?
+        if [ "$rmmod_rc" -ne 0 ]; then
+            # A user of the bridge (e.g. a stock nvidia-uvm/nvidia-modeset) keeps it loaded.
+            [ "$rmmod_rc" -ne 124 ] || exit 1
+            restore_removed_bridges
+            [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
+            restore_persistence || :
+            exit 1
+        fi
+        REMOVED_BRIDGES="$REMOVED_BRIDGES $b"
+    done
     if [ "$RELOAD_DRM" -ne 0 ]; then
         rmmod_rc=0
         rmmod_wait nvidia_rs_drm || rmmod_rc=$?
         if [ "$rmmod_rc" -ne 0 ]; then
             # A timed-out worker may still unregister devices; do not race it.
             [ "$rmmod_rc" -ne 124 ] || exit 1
+            restore_removed_bridges
             [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
             restore_persistence || :
             exit 1
@@ -230,6 +331,7 @@ if [ -e /sys/module/nvidia_rs ]; then
                 # shellcheck disable=SC2086
                 sudo insmod "$DRM_KO" $DRM_ARGS || echo "failed to restore $DRM_KO after nvidia_rs_modeset rmmod failure" >&2
             fi
+            restore_removed_bridges
             [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
             restore_persistence || :
             exit 1
@@ -253,7 +355,15 @@ if [ -e /sys/module/nvidia_rs ]; then
             exit 1
         fi
     done
-    rmmod_wait nvidia_rs || exit 1
+    rmmod_rc=0
+    rmmod_wait nvidia_rs || rmmod_rc=$?
+    if [ "$rmmod_rc" -ne 0 ]; then
+        # A refused rmmod leaves the old core live, so its bridges can go back.
+        if [ "$rmmod_rc" -ne 124 ] && [ "$(cat /sys/module/nvidia_rs/initstate 2>/dev/null)" = live ]; then
+            restore_removed_bridges
+        fi
+        exit 1
+    fi
 fi
 
 sudo insmod "$KO" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
@@ -262,10 +372,22 @@ sudo insmod "$KO" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager 
 restore_persistence_on_exit() {
     reload_rc=$?
     trap - 0
+    report_removed_bridges
     restore_persistence || { [ "$reload_rc" -ne 0 ] || reload_rc=1; }
     exit "$reload_rc"
 }
 trap restore_persistence_on_exit 0
+# A bridge is optional: if one fails to load, still bring back the display modules and aliases,
+# then report the failure.
+BRIDGE_FAILED=
+for b in $BRIDGES; do
+    sudo insmod "$(bridge_ko "$b")" || {
+        echo "insmod $(bridge_ko "$b") failed"
+        sudo journalctl -k --no-pager --since "$STAMP" | tail -30
+        BRIDGE_FAILED="$BRIDGE_FAILED $b"
+    }
+done
+REMOVED_BRIDGES=$BRIDGE_FAILED
 if [ "$RELOAD_MODESET" -ne 0 ]; then
     # shellcheck disable=SC2086
     sudo insmod "$MODESET_KO" $MODESET_ARGS || { echo "insmod $MODESET_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
@@ -292,5 +414,6 @@ fi
 # Restore before probing; a failed/timed-out probe must not reopen GPU nodes.
 restore_persistence || exit 1
 trap - 0
+[ -z "$BRIDGE_FAILED" ] || { echo "reloaded without:$BRIDGE_FAILED (load them again by hand)" >&2; exit 1; }
 [ "$UDEV_FAILED" -eq 0 ] || exit 3
 sh tools/dev_health.sh post

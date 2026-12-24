@@ -654,6 +654,7 @@ pub(crate) fn cold_post_if_needed(
         byte_42f: false,
         word_f60: acr_unload::NO_IMAGE,
         dma_addresses_published: false,
+        stop_confirmed: false,
     };
     let ws = unsafe { &mut *(ws_buf.ptr.as_ptr() as *mut Workspace) };
     let mut io = DevinitIo {

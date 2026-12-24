@@ -393,6 +393,39 @@ impl<'a> Vbios<'a> {
         Some(())
     }
 
+    /// Encodes a ROM-derived class-0x17 E32 host image for surface
+    /// `[0x11060, 0x11e70)`. Both modes use the same checked ROM rows.
+    /// Non-type-1 slots are holes. Empty groups or unencodable type-1
+    /// slots leave `out` untouched. Platform admission is separate.
+    #[cfg(not(target_os = "none"))]
+    pub fn write_gv100_fan_policy_group_image(
+        &self,
+        mode: Gv100FanPolicyGroupMode,
+        out: &mut [u8; GV100_FAN_POLICY_GROUP_BYTES],
+    ) -> Option<()> {
+        let candidates = self.gv100_fan_policy_candidates()?;
+        let mut image = [0; GV100_FAN_POLICY_GROUP_BYTES];
+        let (header, rows) = image.split_at_mut(FAN_POLICY_SET_HEADER_BYTES);
+        let (rows, _) = rows.as_chunks_mut::<GV100_FAN_POLICY_SET_ROW_BYTES>();
+        let mut mask = 0u32;
+        for (slot, row) in candidates.rows.iter().enumerate() {
+            if Gv100FanPolicyCandidates::is_type_one(row) {
+                self.write_gv100_fan_policy_set_row(slot as u8, rows.get_mut(slot)?)?;
+                mask |= 1 << slot;
+            }
+        }
+        if mask == 0 {
+            return None;
+        }
+        let span = e32_slot_span(mask) as u8;
+        super::pmu_pmgr::write_boardobjgrp_e32_header(header, 0x17, span, mask);
+        // _nv013292rm writes the ROM v1 byte. The restore group retains
+        // the generic serializer and leaves this byte zero after staging clear.
+        header[0x0c] = u8::from(mode == Gv100FanPolicyGroupMode::InitialRomV1);
+        le::idx::copy(out, &image);
+        Some(())
+    }
+
     #[cfg(not(target_os = "none"))]
     fn check_fan_policy_channel(&self, token: usize, slot: u8) -> Option<()> {
         let devices = self.thermal_device_rows(token)?;
@@ -514,6 +547,22 @@ pub struct Gv100FanPolicyReference {
 pub const GV100_FAN_POLICY_SET_ROW_BYTES: usize = 0x70;
 
 #[cfg(not(target_os = "none"))]
+const FAN_POLICY_SET_HEADER_BYTES: usize = 0x10;
+
+/// Size of the class-0x17 E32 super-surface image.
+#[cfg(not(target_os = "none"))]
+pub const GV100_FAN_POLICY_GROUP_BYTES: usize =
+    FAN_POLICY_SET_HEADER_BYTES + u32::BITS as usize * GV100_FAN_POLICY_SET_ROW_BYTES;
+
+/// Header mode for an image of the ROM-derived policies.
+#[cfg(not(target_os = "none"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gv100FanPolicyGroupMode {
+    InitialRomV1,
+    RestoreRomV1,
+}
+
+#[cfg(not(target_os = "none"))]
 pub struct Gv100FanPolicyCandidates<'a> {
     rows: RomRows<'a>,
 }
@@ -532,7 +581,7 @@ impl<'a> Gv100FanPolicyCandidates<'a> {
             return None;
         }
         let row = self.rows.at(usize::from(slot))?;
-        let &[kind, flags, cooler_slot] = row.first_chunk()?;
+        let &[_, flags, cooler_slot] = row.first_chunk()?;
         // _nv013030rm keeps type 1 and reads the channel byte only beyond 53.
         let sampling_period_ms = le::idx::u16(row, 3);
         let thermal_channel_slot = match row.get(53).copied() {
@@ -541,7 +590,8 @@ impl<'a> Gv100FanPolicyCandidates<'a> {
             Some(_) => return None,
         };
         // _nv027115rm checks the cooler reference and nonzero sample period.
-        if kind != 1 || u32::from(cooler_slot) >= u32::BITS || sampling_period_ms == 0 {
+        if !Self::is_type_one(row) || u32::from(cooler_slot) >= u32::BITS || sampling_period_ms == 0
+        {
             return None;
         }
         Some((
@@ -553,6 +603,11 @@ impl<'a> Gv100FanPolicyCandidates<'a> {
             },
             row,
         ))
+    }
+
+    fn is_type_one(row: &[u8]) -> bool {
+        // _nv013030rm skips other types without compacting the ROM ordinals.
+        row[0] == 1
     }
 }
 
@@ -1662,7 +1717,7 @@ fn pwr_sensor<S: FnMut(u32, u8)>(
         }
         mask |= 1 << i;
     }
-    let slots = (u32::BITS - mask.leading_zeros()) as u16;
+    let slots = e32_slot_span(mask);
     o.e32_header(0x27, slots, mask, 0)?;
     o.u32(0x0c, 1)?; // [O] constant
     o.u32(0x10, 108_000) // [A] _nv020519rm: clock domain 0x17 -> 108000 kHz
@@ -2659,7 +2714,11 @@ pub fn request_byte(cmd: usize, i: usize) -> u8 {
 /// (mask 0x83); 16 for mask 0x83ff on a PCIe board in #136, where the hard-coded 8 made the
 /// PMU fault in the device walk and the derived count let the group SET return status 0.
 pub fn pwr_device_slots(mask: u32) -> u16 {
-    (32 - mask.leading_zeros()) as u16
+    e32_slot_span(mask)
+}
+
+fn e32_slot_span(mask: u32) -> u16 {
+    (u32::BITS - mask.leading_zeros()) as u16
 }
 
 /// What the copy-out region needs from the VBIOS: the PWR_DEVICE mask (devices of type

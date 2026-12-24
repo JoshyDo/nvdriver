@@ -252,10 +252,50 @@ a new entry starts at SD-26.
   access to managed, peer or pinned user memory; integrated UVM and the bridge differ for memory of a Volta that a
   Turing or later GPU maps; or a Hopper or later GPU faults on depth/stencil memory of a GPU before Turing although the
   map call succeeded.
-- **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_page_4k`, `map_external`, `map_peer_bar1`, the semaphore pool and 2 MiB
-  managed mappings), `src/nvidia/src/uvm/managed.rs` (`make_sys_pte`), `src/nvidia/kernel/uvm_interface_ffi.rs`
-  (`nv_rs_uvm_iface_get_external_alloc_ptes`), `src/nvidia/kernel/rmapi_node.rs` (`lookup_memory`),
-  `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`), `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_page_4k`, `map_external`, `map_peer_bar1`, `map_semaphore_pool` and the
+  2 MiB managed mappings), `src/nvidia/src/uvm/managed.rs` (`make_sys_pte`),
+  `src/nvidia/kernel/uvm_interface_ffi.rs` (`nv_rs_uvm_iface_get_external_alloc_ptes`),
+  `src/nvidia/kernel/rmapi_node.rs` (`lookup_memory`), `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`),
+  `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
+- **Status**: open.
+
+### SD-82: a GPU VA space with an unconfirmed page table write takes no new mappings
+- **Stock**: UVM writes page table entries in a channel push (by CPU only to bootstrap some GPUs, `uvm_mmu_use_cpu`,
+  580.178.04 `uvm_mmu.c:268-276`). A push that fails is a channel error, and `uvm_channel_check_errors` makes it a
+  global fatal error (`uvm_channel.c:2092-2125`): from then on the UVM ioctls of every process return that error
+  (`uvm_api.h:53`, `:92`), and open and mmap fail (`uvm.c:147`, `:763`). So stock does not look at the status when it
+  clears the entries of a channel buffer (`uvm_va_range_destroy_channel`, `uvm_va_range.c:537-541`), and the split of
+  a 64 KiB entry (`block_gpu_map_big_and_4k`, `uvm_va_block.c:7103`) has no rollback.
+- **nvdriver**: Integrated UVM's CPU writes the entries, and a write or clear of a table in video memory can be refused.
+  Only the GPU VA space concerned is then held back:
+  - A channel resource, global GR context buffer, SKED-reflected range or external mapping whose entries are not
+    confirmed clear: the VA space takes no new mapping and no new channel until it is unregistered. Nothing retries the
+    clear.
+  - A 64 KiB split that fails and whose rollback is refused: what is missing (the 64 KiB entry, or the clear of the
+    4 KiB entries under it) is recorded and tried again at the next map, bind or unmap. Until it lands and a TLB
+    invalidate completes, the VA space takes no new mapping. Until it lands, no other 64 KiB entry of it is split
+    either, because only one restore can be recorded.
+  - A fresh 4 KiB table whose PDE write failed and whose rollback clear was refused: the unlinked table and its
+    populated PTE range are recorded (`PendingOrphanClear`) and retried before the VA space takes new mappings, and
+    quarantine clears only after the clear and a checked TLB invalidate both succeed.
+  - A TLB invalidate that does not complete after a rollback, an unmap or a channel bind (`flush_rollback_tlb`): the
+    next external map, channel map or bind, prefetch or SKED map tries it again, and the VA space takes no new mapping
+    until one completes. A managed mmap that maps at once tries it too, unless another task holds the RM API lock,
+    which it cannot wait for. A replayable fault is cancelled without trying: its handler holds the state that an
+    invalidate needs.
+- **Why**: an entry that may still be valid can point at memory that has another owner by now. One refused write does
+  not have to stop UVM for every process.
+- **Stock's likely reason**: guess: a failed push means that the GPU or its channel is broken, and there is no other way
+  to write the entries.
+- **Suspect it when**: every later map call for one GPU VA space returns `INVALID_STATE` (0x40), also binding a channel
+  (first case), or `NO_MEMORY` (0x51) or `TIMEOUT` (0x65) with memory free (the other cases). In all cases
+  replayable faults of the VA space are cancelled, and a managed mmap that maps at once is refused with `BUSY_RETRY`
+  (0x03), which the program sees as `EAGAIN`. Or: memory that was mapped as external memory stays allocated after the
+  program freed it. When the unmap, or the rollback of a failed map, is not confirmed, the page tree keeps the memory
+  pinned until the tree is destroyed, and the unregister of the GPU VA space can return before that.
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`clear_channel_range`, `note_refused_clear`, `PendingBigRestore`, and
+  `PendingOrphanClear`, comments `stock divergence SD-82`; `split_64k_if_valid`, `write_pte_4k_batch_converted`,
+  `retry_pending_big_restore`, `retry_pending_orphan_clear`, `ensure_ready`, `is_quarantined`).
 - **Status**: open.
 
 ### SD-34: a CPU mmap places a dma-buf export into BAR1 and holds it

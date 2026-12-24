@@ -1,4 +1,5 @@
-use nv_rs_core::gpu::{pmu_irq_service, pmu_unload};
+use nv_rs_abi::NvStatus;
+use nv_rs_core::gpu::{level_guard, pmu_irq_service, pmu_unload};
 use std::ptr::NonNull;
 
 const NOTE_DMA_KEPT: u32 = 1;
@@ -69,16 +70,18 @@ macro_rules! field {
 }
 
 impl PmuIo<'_, '_> {
-    fn unmap_step(&mut self, step: u32) -> Result<(), ()> {
+    fn unmap_step(&mut self, step: u32) -> Result<(), NvStatus> {
         self.registers.push(step);
         if step == 1 && *field!(self, fail_step_one) {
-            return Err(());
+            return Err(NvStatus::NOT_SUPPORTED);
         }
         let mask = 1 << step;
         field!(self, space).mapped &= !mask;
         *field!(self, cleanup) |= mask;
         Ok(())
     }
+
+    /* DEFER HOOK */
 }
 
 fn system_release(dma: &mut Vec<u32>, backing: u32) -> bool {
@@ -97,7 +100,10 @@ fn only_confirmed_or_unpublished_mappings_can_be_released() {
         ("failed unmap", 7, true, Retained),
         ("confirmed", 7, true, Complete),
         ("pre-Load", 0, false, Complete),
+        ("detach confirmed", 7, true, Complete),
+        ("detach unconfirmed", 7, false, Retained),
     ] {
+        let detach = case.starts_with("detach");
         let mut state = Persist {
             space: Space {
                 mapped,
@@ -105,8 +111,8 @@ fn only_confirmed_or_unpublished_mappings_can_be_released() {
             },
             buffer: Some(8),
             second: Some(9),
-            deferred: mapped & 3,
-            reset_pending: true,
+            deferred: if detach { 0 } else { mapped & 3 },
+            reset_pending: false,
             load_attempted: case != "pre-Load",
             kernel_state: pmu_irq_service::STATE_NONE,
             fail_step_one: case == "failed unmap",
@@ -122,8 +128,16 @@ fn only_confirmed_or_unpublished_mappings_can_be_released() {
             dma: Some(&mut freed),
         };
 
-        let outcome = cleanup(&mut registers, &mut parts, stopped, &Unloaded::default());
-        let unmaps: &[u32] = if stopped { &[0, 1, 0, 1, 2] } else { &[] };
+        let outcome = if detach {
+            detach_through_acr(&mut registers, &mut parts, stopped)
+        } else {
+            cleanup(&mut registers, &mut parts, stopped, &Unloaded::default())
+        };
+        let unmaps: &[u32] = match (stopped, detach) {
+            (false, _) => &[],
+            (true, true) => &[0, 1, 2],
+            (true, false) => &[0, 1, 0, 1, 2],
+        };
         assert_eq!(registers, unmaps, "unmap order: {case}");
         assert_eq!(outcome, expected, "cleanup outcome: {case}");
         assert_eq!(state.space.descriptors_live, expected == Retained, "{case}");
@@ -136,4 +150,75 @@ fn only_confirmed_or_unpublished_mappings_can_be_released() {
             assert!(freed.is_empty(), "{case}");
         }
     }
+}
+
+struct AcrFixture<'a, 'b> {
+    registers: &'a mut LockedGpuRegisters,
+    parts: &'a mut Parts<'b>,
+    unload_seen: bool,
+    stopped: bool,
+    outcome: Option<CleanupOutcome>,
+}
+
+struct DetachedPmu;
+impl DetachedPmu {
+    fn run(&mut self, acr: &mut AcrFixture<'_, '_>, _: &(), _: &(), _: &(), _: &mut ()) {
+        let mut io = PmuIo {
+            registers: acr.registers,
+            parts: acr.parts,
+        };
+        /* CLASS UNLOAD */
+        for step in 0..3 {
+            io.unmap_or_defer(step).unwrap();
+        }
+        assert!(io.registers.is_empty(), "detach unmapped before ACR unload");
+    }
+
+    fn after_unload(&mut self, io: &mut AcrFixture<'_, '_>, _: &(), stopped: bool) -> bool {
+        assert!(io.unload_seen, "cleanup before ACR unload");
+        let unloaded = Unloaded {
+            ran: true,
+            fallback: false,
+        };
+        let outcome = cleanup(io.registers, io.parts, stopped, &unloaded);
+        io.outcome = Some(outcome);
+        outcome == CleanupOutcome::Retained
+    }
+}
+
+fn unload_step(io: &mut AcrFixture<'_, '_>, _: &(), _: &(), _: &mut ()) -> (Result<(), ()>, bool) {
+    assert!(io.registers.is_empty());
+    assert!(io.parts.dma.as_deref().unwrap().is_empty());
+    io.unload_seen = true;
+    (Ok(()), io.stopped)
+}
+
+fn any_region_set(_: &mut AcrFixture<'_, '_>) -> bool {
+    false
+}
+
+fn detach_through_acr(
+    registers: &mut LockedGpuRegisters,
+    parts: &mut Parts<'_>,
+    stopped: bool,
+) -> CleanupOutcome {
+    let mut io = AcrFixture {
+        registers,
+        parts,
+        unload_seen: false,
+        stopped,
+        outcome: None,
+    };
+    let mut detached = DetachedPmu;
+    let while_loaded = Some(&mut detached);
+    let (loaded, set_after_load, set_at_entry) = (true, true, false);
+    let (prepared, composed, used, unload, mut falcon) = (&(), &(), (), &(), ());
+    /* ACR ORDER */
+    assert_eq!(unload_result, Some(Ok(())));
+    assert!(!still_set);
+    assert_eq!(
+        pmu_mappings_retained, !stopped,
+        "unconfirmed ACR stop released DMA"
+    );
+    io.outcome.unwrap()
 }

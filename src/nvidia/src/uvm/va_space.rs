@@ -574,9 +574,10 @@ pub trait Backend {
     ) -> Result<NvStatus, Unavailable> {
         Ok(status::OK)
     }
-    /// Attaches an external memory pin (`map.pin`) to `gpu_va_space` during VA-space teardown when
-    /// per-mapping unmap aborted (`UnmapOutcome::PreUnmapFailed`), so the pin stays held while the
-    /// page tree may still be walked and is released via `unpin_external` only once
+    /// Attaches an external memory pin to `gpu_va_space` when the GPU may still reach the memory: a
+    /// per-mapping unmap aborted during VA-space teardown (`UnmapOutcome::PreUnmapFailed`), or an
+    /// unmap or the rollback of a failed map was not confirmed. The pin stays held while the page
+    /// tree may still be walked and is released via `unpin_external` only once
     /// [`Self::destroy_gpu_va_space`] confirms the tree is retired and destroyed.
     fn defer_external_pin_on_va_space_destroy(
         &mut self,
@@ -696,9 +697,10 @@ pub trait Backend {
         Ok(())
     }
     /// `bind_channel_resources` (`BindChannelResources` with one (resource id, VA) pair per
-    /// buffer).
+    /// buffer) of a channel that `add_user_channel` entered in `gpu_va_space`.
     fn bind_channel(
         &mut self,
+        gpu_va_space: u64,
         channel: u64,
         bindings: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable>;
@@ -1268,8 +1270,16 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     return Ok(UnmapOutcome::PreUnmapFailed(st));
                 }
                 UnmapOutcome::PostUnmapUnconfirmed(st) => {
-                    // An unconfirmed invalidate keeps the pin: the GPU may still reach the memory,
-                    // so it stays allocated (a leak on a TLB fault, never a reuse).
+                    // An unconfirmed invalidate keeps the pin: the GPU may still reach the memory. It goes with the
+                    // page tree, whose end is a confirmed invalidate.
+                    if unpin
+                        && let Some(token) = token
+                        && let Err(error) =
+                            backend.defer_external_pin_on_va_space_destroy(token, map.pin)
+                    {
+                        self.remove_maps(first, index);
+                        return Err(error);
+                    }
                     if unconfirmed == status::OK {
                         unconfirmed = st;
                     }
@@ -2238,55 +2248,57 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                             return Ok(st);
                         }
                     }
-                    // Preflight bookkeeping table capacity across all target GPUs in execution
-                    // order before preparing any tables or removing any mappings.
-                    let mut checked_gpus = 0u32;
+                    // Preflight bookkeeping table capacity, GPU VA-space readiness, deferred-pin
+                    // capacity, and page-table preparations across all target GPUs in separate
+                    // passes so an early refusal on any GPU never reserves, splits, or removes
+                    // mappings on earlier GPUs.
                     let mut projected_maps = self.map_count;
                     let mut peak_maps = self.map_count;
-                    for index in 0..count as usize {
-                        let attributes =
-                            MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
-                        let Some((gpu, _)) = self.gpu_with_va_space(&attributes.gpu_uuid) else {
-                            return Ok(status::INVALID_DEVICE);
-                        };
-                        if (checked_gpus >> gpu.id) & 1 == 0 {
-                            checked_gpus |= 1 << gpu.id;
+                    let st =
+                        self.for_each_unique_external_gpu(block, count as usize, |gpu_id, _| {
                             projected_maps = self.projected_map_count_after_replace(
                                 projected_maps,
-                                gpu.id,
+                                gpu_id,
                                 base,
                                 end,
                             );
                             if projected_maps > R {
-                                backend.external_map_table_full(gpu.id);
+                                backend.external_map_table_full(gpu_id);
                                 return Ok(status::NO_MEMORY);
                             }
                             peak_maps = peak_maps.max(projected_maps);
-                        }
+                            Ok(status::OK)
+                        })?;
+                    if st != status::OK {
+                        return Ok(st);
                     }
-                    for index in 0..count as usize {
-                        let attributes =
-                            MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
-                        let Some((gpu, token)) = self.gpu_with_va_space(&attributes.gpu_uuid)
-                        else {
-                            return Ok(status::INVALID_DEVICE);
-                        };
-                        if (prepared_gpus >> gpu.id) & 1 == 0 {
-                            let reserve_status = backend.reserve_deferred_external_pins(
-                                token,
-                                peak_maps.saturating_add(2),
-                            )?;
-                            if reserve_status != status::OK {
-                                return Ok(reserve_status);
-                            }
-                            prepared_gpus |= 1 << gpu.id;
-                            let st = self.prepare_external_replace_for_gpu(
-                                backend, gpu.id, token, base, end, &memory, offset,
-                            )?;
-                            if st != status::OK {
-                                return Ok(st);
-                            }
-                        }
+                    let st =
+                        self.for_each_unique_external_gpu(block, count as usize, |_, token| {
+                            backend.flush_pending_external_rollback(token)
+                        })?;
+                    if st != status::OK {
+                        return Ok(st);
+                    }
+                    let pin_reserve = peak_maps.saturating_add(2);
+                    let st =
+                        self.for_each_unique_external_gpu(block, count as usize, |_, token| {
+                            backend.reserve_deferred_external_pins(token, pin_reserve)
+                        })?;
+                    if st != status::OK {
+                        return Ok(st);
+                    }
+                    let st = self.for_each_unique_external_gpu(
+                        block,
+                        count as usize,
+                        |gpu_id, token| {
+                            prepared_gpus |= 1 << gpu_id;
+                            self.prepare_external_replace_for_gpu(
+                                backend, gpu_id, token, base, end, &memory, offset,
+                            )
+                        },
+                    )?;
+                    if st != status::OK {
+                        return Ok(st);
                     }
                 }
             }
@@ -2309,11 +2321,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         break;
                     }
                 };
-                // Reserve deferred-pin capacity before removing or splitting any
-                // existing mappings of this GPU so a NO_MEMORY failure leaves
-                // prior records and PTEs intact.
-                let reserve_status = backend
-                    .reserve_deferred_external_pins(token, self.map_count.saturating_add(2))?;
+                // Check the GPU VA space and reserve deferred-pin capacity before
+                // removing or splitting any existing mappings of this GPU so a
+                // refusal leaves prior records and PTEs intact.
+                let reserve_status =
+                    Self::ready_external_replace(backend, token, self.map_count.saturating_add(2))?;
                 if reserve_status != status::OK {
                     result = reserve_status;
                     break;
@@ -2364,7 +2376,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     if backend.external_map_rollback_pending(token) {
                         // Rollback TLB invalidation was not confirmed: quarantine the GPU VA
                         // space and retain the pin so backing cannot be freed while cached GPU
-                        // translations may survive.
+                        // translations may survive. The page tree releases it when it is destroyed.
+                        backend.defer_external_pin_on_va_space_destroy(token, pin)?;
                         self.quarantine_gpu_va_space(backend, gpu.id, Some(token))?;
                     } else {
                         backend.unpin_external(pin)?;
@@ -2630,6 +2643,45 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+
+    /// Invokes `f(gpu_id, token)` once per distinct target GPU in `block[0..count]`, stopping on
+    /// the first non-OK status (or `INVALID_DEVICE` if an entry lacks a registered GPU VA space).
+    fn for_each_unique_external_gpu(
+        &self,
+        block: &[u8],
+        count: usize,
+        mut f: impl FnMut(u8, u64) -> Result<NvStatus, Unavailable>,
+    ) -> Result<NvStatus, Unavailable> {
+        let mut seen = 0u32;
+        for index in 0..count {
+            let attributes = MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
+            let Some((gpu, token)) = self.gpu_with_va_space(&attributes.gpu_uuid) else {
+                return Ok(status::INVALID_DEVICE);
+            };
+            if (seen >> gpu.id) & 1 == 0 {
+                seen |= 1 << gpu.id;
+                let st = f(gpu.id, token)?;
+                if st != status::OK {
+                    return Ok(st);
+                }
+            }
+        }
+        Ok(status::OK)
+    }
+
+    /// What can refuse a replacement on `token` without looking at its range: a GPU VA space that takes no new
+    /// mapping, and room for `pins` deferred pins. Called before any old mapping is removed.
+    fn ready_external_replace(
+        backend: &mut impl Backend,
+        token: u64,
+        pins: usize,
+    ) -> Result<NvStatus, Unavailable> {
+        let ready_status = backend.flush_pending_external_rollback(token)?;
+        if ready_status != status::OK {
+            return Ok(ready_status);
+        }
+        backend.reserve_deferred_external_pins(token, pins)
     }
 
     /// Prepares boundary page-table splits for any existing external mappings of `gpu_id`
@@ -3221,7 +3273,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             result = backend.add_user_channel(token, rm, info.token)?;
             if result == status::OK {
                 *added = true;
-                result = backend.bind_channel(info.token, &bindings[..count])?;
+                result = backend.bind_channel(token, info.token, &bindings[..count])?;
             }
         }
         Ok(result)

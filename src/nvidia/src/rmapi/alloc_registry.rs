@@ -420,8 +420,8 @@ impl AllocLedger {
         self.account_remove(charge, user_pinned);
     }
 
-    /// Pages admitted and reserved whose record does not exist yet; 0 while the driver is idle, which node exit
-    /// reports (`nv_rs_alloc_reg_reserved_pages`).
+    /// Pages admitted and reserved whose record does not exist yet. While the driver is idle only the pages failed
+    /// allocations had to leak are left, normally 0; node exit reports them (`nv_rs_alloc_reg_reserved_pages`).
     pub const fn reserved_pages(&self) -> u64 {
         self.reserved_pages
     }
@@ -2905,20 +2905,20 @@ mod tests {
         // multi-GPU and distinct-address hash-bucket collisions.
         ledger.reset();
         slots.clear();
-        let target_bkt = UvmCpuDmaLedger::bucket_index(0x1000, 1024);
+        let target_bkt = UvmCpuDmaLedger::bucket_index(0x1000, 4);
         let colliding_ptr = (2usize..100_000)
             .map(|i| i * 0x1000)
-            .find(|&p| UvmCpuDmaLedger::bucket_index(p, 1024) == target_bkt)
-            .expect("must find hash collision in 1024-bucket table");
+            .find(|&p| UvmCpuDmaLedger::bucket_index(p, 4) == target_bkt)
+            .expect("must find hash collision in 4-bucket table");
         let other_ptr_a = (2usize..100_000)
             .map(|i| i * 0x1000)
-            .find(|&p| UvmCpuDmaLedger::bucket_index(p, 1024) != target_bkt)
+            .find(|&p| UvmCpuDmaLedger::bucket_index(p, 4) != target_bkt)
             .unwrap();
-        let other_bkt_a = UvmCpuDmaLedger::bucket_index(other_ptr_a, 1024);
+        let other_bkt_a = UvmCpuDmaLedger::bucket_index(other_ptr_a, 4);
         let other_ptr_b = (2usize..100_000)
             .map(|i| i * 0x1000)
             .find(|&p| {
-                let b = UvmCpuDmaLedger::bucket_index(p, 1024);
+                let b = UvmCpuDmaLedger::bucket_index(p, 4);
                 b != target_bkt && b != other_bkt_a
             })
             .unwrap();
@@ -2963,6 +2963,7 @@ mod tests {
             assert_eq!(insert_rec(&mut ledger, &mut slots, rec), Ok(()));
         }
         assert_eq!(ledger.live_count(), exit_recs.len());
+        assert_eq!(ledger.bucket_count, 4);
         let mut exit_drained = Vec::new();
         while let Some(rec) = ledger.pop_any(&mut slots) {
             exit_drained.push(rec);
@@ -3095,6 +3096,36 @@ mod tests {
     }
 
     #[test]
+    fn uvm_cpu_dma_ledger_spreads_sparse_pages_and_keeps_neighbours_together() {
+        extern crate alloc;
+        const BASE: usize = 0xffff_8880_0000_0000;
+        for buckets in [64usize, 4096, 65_536] {
+            for stride in [1usize, 2, 16, 64, 512, 4096] {
+                let mut counts = alloc::vec![0u32; buckets];
+                for i in 0..buckets {
+                    counts[UvmCpuDmaLedger::bucket_index(BASE + i * stride * 0x1000, buckets)] += 1;
+                }
+                let longest = counts.iter().max().unwrap();
+                assert!(
+                    *longest <= 12,
+                    "{buckets} buckets, stride {stride}: {longest}"
+                );
+            }
+        }
+        // The 64 pages of a block fill one run of buckets, each once.
+        for block in 0..1000usize {
+            let at =
+                |i: usize| UvmCpuDmaLedger::bucket_index(BASE + (block * 64 + i) * 0x1000, 65_536);
+            let mut seen = 0u64;
+            for i in 0..64 {
+                assert_eq!(at(i) / 64, at(0) / 64);
+                seen |= 1 << (at(i) % 64);
+            }
+            assert_eq!(seen, u64::MAX);
+        }
+    }
+
+    #[test]
     fn uvm_cpu_dma_ledger_shrink_target_and_compact_into() {
         extern crate alloc;
         use alloc::vec;
@@ -3193,7 +3224,10 @@ mod tests {
         }
         assert_eq!(popped, 4);
         assert_eq!(ledger.detached_count(), 0);
-        assert_eq!(ledger.shrink_target(UVM_DMA_SHRINK_FLOOR_CAP), Some(0));
+        // An empty slab at the floor stays warm now that the keep cap is 1,024;
+        // one record above it still releases to 0.
+        assert_eq!(ledger.shrink_target(UVM_DMA_SHRINK_FLOOR_CAP), None);
+        assert_eq!(ledger.shrink_target(UVM_DMA_EMPTY_KEEP_CAP + 1), Some(0));
     }
 
     #[test]
@@ -3208,11 +3242,11 @@ mod tests {
         // Pick a target bucket and find distinct cpu_ptrs that collide into the same bucket,
         // plus three multi-GPU entries sharing the exact same cpu_ptr.
         let shared_cpu = 0x10_0000usize;
-        let target_bucket = UvmCpuDmaLedger::bucket_index(shared_cpu, 1024);
+        let target_bucket = UvmCpuDmaLedger::bucket_index(shared_cpu, 4);
         let mut colliding_cpus = Vec::new();
         let mut cand = shared_cpu + 0x1000;
         while colliding_cpus.len() < 2 {
-            if UvmCpuDmaLedger::bucket_index(cand, 1024) == target_bucket {
+            if UvmCpuDmaLedger::bucket_index(cand, 4) == target_bucket {
                 colliding_cpus.push(cand);
             }
             cand += 0x1000;
@@ -3267,6 +3301,7 @@ mod tests {
             test_push_uvm_dma_rec(&mut ledger, &mut slots, r);
         }
         assert_eq!(ledger.live_count(), 6);
+        assert_eq!(ledger.bucket_count, 4);
 
         // 1. Transactional rejection: passing a truncated `old_slots` slice (omitting later
         //    live slot indices) must return None and leave `ledger` completely untouched.
@@ -4939,12 +4974,16 @@ mod sysmem_memtype_tests {
 }
 
 /// Maximum slab capacity kept without freeing when completely idle
-/// (`64 * 56 B = 3,584 B`, fits in `kmalloc-4k` with zero `vmalloc` pages).
-pub const UVM_DMA_EMPTY_KEEP_CAP: usize = 64;
+/// (`1,024 * 56 B = 56 KiB`). A 2 MiB mapping is 512 records, so a repeated
+/// allocate/free cycle refills the kept slab instead of re-growing from zero
+/// and rehashing at every doubling step; idle cost rises to 56 KiB.
+pub const UVM_DMA_EMPTY_KEEP_CAP: usize = 1024;
 
 /// Minimum slab capacity before low-occupancy compaction triggers
-/// (`1,024 * 56 B = 56 KiB`, the `vmalloc` threshold).
-pub const UVM_DMA_SHRINK_MIN_CAP: usize = 1024;
+/// (`2,048 * 56 B = 112 KiB`). Leaves a slab sized by a recent 512-record
+/// burst (1,024 slots) untouched when a few records stay behind, so the next
+/// burst inserts without growing and rehashing again.
+pub const UVM_DMA_SHRINK_MIN_CAP: usize = 2048;
 
 /// Floor capacity retained after low-occupancy compaction while live entries exist
 /// (`256 * 56 B = 14 KiB`, `kmalloc-16k`, zero `vmalloc` pages).
@@ -5200,13 +5239,21 @@ impl UvmCpuDmaLedger {
         }
     }
 
-    /// Bucket of `cpu_ptr` among `buckets` (a power of two up to `2^32`): the top bits of its hash.
+    /// Bucket of `cpu_ptr` among `buckets` (a power of two up to `2^32`). The hash picks a run of
+    /// 64 buckets for each 64 pages, and the page's place in them picks the bucket in the run:
+    /// managed pages come in such blocks, and a table of millions of slots is far larger than the
+    /// CPU caches, so scattering the neighbours would cost a cache miss for every page. The hash
+    /// also rotates the run, so pages 64 apart (a sparse mapping) do not all share one place in it.
     #[inline]
     fn bucket_index(cpu_ptr: usize, buckets: usize) -> usize {
-        let raw = cpu_ptr as u64;
-        let mixed = (raw >> 12) ^ raw;
-        let hash = mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
-        (hash.wrapping_mul(buckets as u64) >> 32) as usize
+        const RUN: u64 = 64;
+        let page = (cpu_ptr >> 12) as u64;
+        let hash = (page / RUN).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+        let buckets = buckets as u64;
+        if buckets <= RUN {
+            return (page.wrapping_add(hash) & buckets.saturating_sub(1)) as usize;
+        }
+        ((hash.wrapping_mul(buckets / RUN) >> 32) * RUN + page.wrapping_add(hash) % RUN) as usize
     }
 
     /// 1-based index of the first slot in `bucket`'s chain, 0 when it is empty.

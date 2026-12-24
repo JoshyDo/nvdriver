@@ -16,12 +16,16 @@ pub enum NvlinkVersion {
     None = 0,
     V1_0 = 1,
     V2_0 = 2,
-    V2_2 = 3,
-    V3_0 = 4,
-    V3_1 = 5,
-    V4_0 = 6,
-    V5_0 = 7,
+    V2_2 = 4,
+    V3_0 = 5,
+    V3_1 = 6,
+    V4_0 = 7,
+    V5_0 = 8,
 }
+
+/// `NV2080_CTRL_NVLINK_CAPS_SLI_BRIDGE_SENSABLE` (byte 0 of `capsTbl`): a property of the
+/// board's links, not of the protocol version.
+const CAPS_SLI_BRIDGE_SENSABLE: u32 = 0x80;
 
 /// Hardware NVLink profile for one GPU architecture family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,8 +46,12 @@ impl NvlinkProfile {
         };
         let mut hi: u32 = match version {
             NvlinkVersion::None => 0,
-            NvlinkVersion::V1_0 | NvlinkVersion::V2_0 | NvlinkVersion::V2_2 => 0x01,
-            NvlinkVersion::V3_0 | NvlinkVersion::V3_1 | NvlinkVersion::V4_0 => 0x05,
+            NvlinkVersion::V1_0 | NvlinkVersion::V2_0 => 0x01,
+            // L0 and L2 (`_calculateNvlinkCaps`).
+            NvlinkVersion::V2_2
+            | NvlinkVersion::V3_0
+            | NvlinkVersion::V3_1
+            | NvlinkVersion::V4_0 => 0x05,
             NvlinkVersion::V5_0 => 0x03,
         };
         if enabled {
@@ -101,7 +109,12 @@ impl NvlinkProfile {
                 (NvlinkVersion::V5_0, 18, true)
             }
         };
-        Self::protocol_metadata(version, max_links, enabled)
+        let mut profile = Self::protocol_metadata(version, max_links, enabled);
+        // TU102 stock capsTbl=0x159f [O]: its links can sense an SLI bridge.
+        if matches!(family, ArchFamily::Turing) {
+            profile.caps_tbl |= CAPS_SLI_BRIDGE_SENSABLE;
+        }
+        profile
     }
 }
 
@@ -185,7 +198,7 @@ pub const fn pre_gsp_kernel_nvlink_present(architecture: u32, implementation: u3
     }
 }
 
-use crate::le::idx::zero;
+use crate::le::idx::{self, zero};
 
 /// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS` (`0x20803001`) when the GPU has no `KernelNvlink`:
 /// `_nv047202rm` clears `enabledLinkMask` (+0x0c), the `enabledLinkMask` bitmask (+0x20, 16
@@ -222,6 +235,78 @@ pub fn encode_status_no_enabled_links(out: &mut [u8]) -> NvStatus {
         return st;
     }
     out[0x08] = 1;
+    NvStatus::OK
+}
+
+/// Offset and stride of `linkInfo[]` in the 580 status layout.
+const LINK_INFO_OFFSET_580: usize = 0x20;
+const LINK_INFO_BYTES_580: usize = 0xd0;
+
+/// `localDeviceInfo` (+0x98 of a link record): PCI flag, DBDF from `gpu_id`, PCI id, GPU type.
+fn put_local_device_info(out: &mut [u8], link: usize, gpu_id: u32, pci_dev_id: u32) {
+    let base = link + 0x98;
+    idx::put_u32(out, base, 1); // FLAGS_PCI
+    idx::put_u32(out, base + 0x04, (gpu_id >> 16) & 0xffff);
+    idx::put_u16(out, base + 0x08, ((gpu_id >> 8) & 0xff) as u16);
+    idx::put_u16(out, base + 0x0a, (gpu_id & 0xff) as u16);
+    idx::put_u16(out, base + 0x0c, 0);
+    idx::put_u32(out, base + 0x10, pci_dev_id);
+    idx::put_u64(out, base + 0x18, 2); // DEVICE_TYPE_GPU
+}
+
+/// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` on TU102 (NVLink 2.2, links 0 and 1), 580 layout:
+/// the fields `subdeviceCtrlCmdBusGetNvlinkStatus_IMPL` / `_getNvlinkStatus` write, with the
+/// values stock 580.178.04 answers on a Quadro RTX 6000 with no bridge fitted [O]. Every other
+/// byte (including `bSublinkStateInst`) stays as the caller passed it.
+///
+/// Limit: with a bridge fitted, link state, connection and remote-device fields would differ.
+/// Nothing here reads them from the hardware, so no live state is claimed.
+pub fn encode_status_tu102(gpu_id: u32, pci_dev_id: u32, out: &mut [u8]) -> NvStatus {
+    if out.len() < STATUS_PARAMS_BYTES_580 {
+        return NvStatus(0x3a);
+    }
+    // enabledLinkMask and enabledLinks { lenMasks = 1, masks[0] }.
+    let st = encode_status_without_kernel_nvlink(out);
+    if st != NvStatus::OK {
+        return st;
+    }
+    idx::put_u32(out, 0x00, 0x3);
+    out[0x08] = 1;
+    idx::put_u64(out, 0x10, 0x3);
+    out[0x19] = 0; // bNvleModeEnabled
+    let mut i = 0usize;
+    while i < 2 {
+        let link = LINK_INFO_OFFSET_580 + i * LINK_INFO_BYTES_580;
+        // capsTbl (2 bytes): SLI_BRIDGE_SENSABLE; POWER_STATE_L0 | VALID.
+        idx::put_u16(out, link, 0x1180);
+        out[link + 0x04] = 1; // phyType = NVHS
+        out[link + 0x05] = 8; // subLinkWidth
+        idx::put_u32(out, link + 0x08, 0); // linkState = INIT
+        out[link + 0x0c] = 7; // rxSublinkStatus = OFF
+        out[link + 0x0d] = 7; // txSublinkStatus = OFF
+        out[link + 0x0e] = 0; // bLaneReversal
+        out[link + 0x0f] = NvlinkVersion::V2_2 as u8; // nvlinkVersion
+        out[link + 0x10] = NvlinkVersion::V2_2 as u8; // nciVersion (same code)
+        out[link + 0x11] = 1; // phyVersion = NVHS 1.0
+        idx::put_u32(out, link + 0x14, 25_781_250); // nvlinkLinkClockKHz
+        idx::put_u32(out, link + 0x18, 1_611_328); // nvlinkCommonClockSpeedKHz (link / 16)
+        idx::put_u32(out, link + 0x1c, 156_250); // nvlinkRefClkSpeedKHz
+        idx::put_u32(out, link + 0x20, 1_611); // nvlinkCommonClockSpeedMhz
+        idx::put_u32(out, link + 0x24, 25_781); // nvlinkLineRateMbps
+        idx::put_u32(out, link + 0x28, 25_781); // nvlinkLinkClockMhz
+        out[link + 0x2c] = 1; // nvlinkRefClkType = NVHS
+        idx::put_u32(out, link + 0x30, 0); // nvlinkLinkDataRateKiBps
+        idx::put_u32(out, link + 0x34, 25_781); // nvlinkRefClkSpeedMhz (requested link clock)
+        out[link + 0x38] = 0; // connected
+        out[link + 0x3a] = 0xff; // remoteDeviceLinkNumber = INVALID
+        out[link + 0x3b] = i as u8; // localDeviceLinkNumber
+        idx::put_u32(out, link + 0x50, 0); // laneRxdetStatusMask
+        zero(&mut out[link + 0x54..link + 0x60]); // L1 thresholds and units
+        idx::put_u64(out, link + 0x60 + 0x18, 0xff); // remote DEVICE_TYPE_NONE
+        put_local_device_info(out, link, gpu_id, pci_dev_id);
+        idx::put_u32(out, link + 0x98 + 0x30, 0); // fabricRecoveryStatusMask
+        i += 1;
+    }
     NvStatus::OK
 }
 
@@ -267,9 +352,6 @@ pub fn encode_status_gv100_with_pci(
     let put64 = |buf: &mut [u8], off: usize, v: u64| {
         buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
     };
-    let local_domain = (local_gpu_id >> 16) & 0xffff;
-    let local_bus = ((local_gpu_id >> 8) & 0xff) as u16;
-    let local_dev = (local_gpu_id & 0xff) as u16;
     let loc_pci = if local_pci_dev_id != 0 {
         local_pci_dev_id
     } else {
@@ -343,14 +425,7 @@ pub fn encode_status_gv100_with_pci(
             put64(out, base + 0x60 + 0x18, 0xff); // DEVICE_TYPE_NONE
         }
         // localDeviceInfo at +0x98 (0x60 + 0x38 = 0x98, matching 580.178.04 ABI):
-        let loc_base = base + 0x98;
-        put32(out, loc_base, 1); // FLAGS_PCI
-        put32(out, loc_base + 0x04, local_domain);
-        put16(out, loc_base + 0x08, local_bus);
-        put16(out, loc_base + 0x0a, local_dev);
-        put16(out, loc_base + 0x0c, 0);
-        put32(out, loc_base + 0x10, loc_pci);
-        put64(out, loc_base + 0x18, 2); // DEVICE_TYPE_GPU
+        put_local_device_info(out, base, local_gpu_id, loc_pci);
     }
     NvStatus::OK
 }

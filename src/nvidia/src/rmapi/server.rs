@@ -371,6 +371,9 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
         0x2080_3083 => Some(40),
         0x2080_852e => Some(1_432),
         0x2080_852f => Some(844),
+        // 620.85.02 sizes (stock `nvidia-smi -q` on an RTX 3090): THERMAL_DEVICE_GET_INFO, 0x2080_a0f1
+        0x2080_8536 => Some(24_532),
+        0x2080_a0f1 => Some(9_216),
         0x2080_a612 => Some(54_352),
         0x2080_a618 => Some(20_512),
         0x2081_0108 => Some(1_376),
@@ -2648,7 +2651,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !abi::native_body_applies(active, request.cmd, request.params_size) {
             return status::NOT_SUPPORTED;
         }
-        // R610-only parameter sizes (and the 595 fan and power policy ones) are translated onto the 580 layout by the GSP route
+        // R610-only parameter sizes (the 595 fan and power policy ones, and the 620 thermal
+        // device and 0x2080_a0f1 ones) are translated onto the 580 layout by the GSP route
         // (`r620_translate::target_580_size`). A request that reaches a native (pre-GSP) body has
         // no translation: the 580 handler would answer OK in the 580 layout, which a 610 reader
         // cannot parse (for example `0x2080_a613` power status at `+0x1558`). Refuse it here
@@ -2656,7 +2660,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if active == abi::Abi::R580
             && (r610_resized_control(request.cmd) == Some(request.params_size)
                 || matches!(request.cmd, 0x2080_852e | 0x2080_a618 | 0x2080_a61a)
-                    && r595_resized_control(request.cmd) == Some(request.params_size))
+                    && r595_resized_control(request.cmd) == Some(request.params_size)
+                // The 620 THERMAL_DEVICE_GET_INFO and 0x2080_a0f1 layouts are translated
+                // only on the GSP route, like the R610 ones.
+                || matches!(request.cmd, 0x2080_8536 | 0x2080_a0f1)
+                    && r620_resized_control(request.cmd) == Some(request.params_size))
             && !control_info(request.cmd).is_some_and(|m| m.param_size == request.params_size)
         {
             return status::NOT_SUPPORTED;

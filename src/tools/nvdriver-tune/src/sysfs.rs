@@ -345,6 +345,11 @@ impl ManualOverrides {
 /// Parses `options nvidia_rs ...` lines from a modprobe config snippet.
 pub fn parse_modprobe_overrides(text: &str) -> ManualOverrides {
     let mut out = ManualOverrides::default();
+    parse_modprobe_into(text, &mut out);
+    out
+}
+
+fn parse_modprobe_into(text: &str, out: &mut ManualOverrides) {
     let mut logical = String::new();
     for raw in text.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
@@ -357,13 +362,12 @@ pub fn parse_modprobe_overrides(text: &str) -> ManualOverrides {
             continue;
         }
         logical.push_str(line);
-        parse_modprobe_logical_line(&logical, &mut out);
+        parse_modprobe_logical_line(&logical, out);
         logical.clear();
     }
     if !logical.is_empty() {
-        parse_modprobe_logical_line(&logical, &mut out);
+        parse_modprobe_logical_line(&logical, out);
     }
-    out
 }
 
 /// Parses an unsigned integer parameter using Linux kernel `kstrtouint(s, 0, ...)` syntax
@@ -417,9 +421,12 @@ fn parse_modprobe_logical_line(line: &str, out: &mut ManualOverrides) {
         return;
     }
     for tok in tokens {
-        let Some((key, raw_val)) = tok.split_once('=') else {
+        let Some((raw_key, raw_val)) = tok.split_once('=') else {
             continue;
         };
+        // the kernel's parameq treats '-' and '_' in parameter names as equal
+        let key = raw_key.replace('-', "_");
+        let key = key.as_str();
         let val = raw_val.trim_matches(['"', '\'']);
         match key {
             "v100_hbm_ndiv" | "p100_hbm_ndiv" | "ga100_hbm_ndiv" => {
@@ -432,10 +439,12 @@ fn parse_modprobe_logical_line(line: &str, out: &mut ManualOverrides) {
             "v100_p0_gpc_ndiv" => {
                 // `511` (`AUTO_VBIOS_GPC_NDIV`) is the kernel default; `0` / `0x0` explicitly
                 // disables normal P0 GPC boost (boot 555 MHz), so any value != 511 locks tuning.
-                if parse_kernel_uint(val).is_some_and(|n| n != 511)
-                    && !out.global_params.iter().any(|p| p == key)
-                {
-                    out.global_params.push(key.to_string());
+                // The kernel applies the last assignment, so a later `511` clears the lock.
+                if let Some(n) = parse_kernel_uint(val) {
+                    out.global_params.retain(|p| p != key);
+                    if n != 511 {
+                        out.global_params.push(key.to_string());
+                    }
                 }
             }
             "v100_hbm_ndiv_map"
@@ -469,15 +478,7 @@ pub fn load_modprobe_overrides(modprobe_dir: &Path) -> ManualOverrides {
     paths.sort();
     for path in paths {
         if let Ok(text) = fs::read_to_string(&path) {
-            let parsed = parse_modprobe_overrides(&text);
-            for p in parsed.global_params {
-                if !combined.global_params.iter().any(|x| x == &p) {
-                    combined.global_params.push(p);
-                }
-            }
-            for (k, v) in parsed.mapped_bdfs {
-                combined.mapped_bdfs.entry(k).or_default().extend_from(v);
-            }
+            parse_modprobe_into(&text, &mut combined);
         }
     }
     combined
@@ -717,6 +718,45 @@ options nvidia_rs runtime_engines=1 \
         let ov =
             parse_modprobe_overrides("options nvidia_rs runtime_engines=1\x0bv100_hbm_ndiv=0\n");
         assert!(ov.is_locked(Some("v100_hbm_ndiv"), None, "0000:81:00.0"));
+    }
+
+    #[test]
+    fn modprobe_overrides_treat_dashes_in_param_names_as_underscores() {
+        let conf = "options nvidia_rs v100-hbm-ndiv=82 v100-p0-gpc-ndiv=190 v100-hbm-ndiv-map=81:00.0=74\n";
+        let ov = parse_modprobe_overrides(conf);
+        assert!(ov.is_locked(Some("v100_hbm_ndiv"), None, "0000:82:00.0"));
+        assert!(ov.is_locked(Some("v100_p0_gpc_ndiv"), None, "0000:82:00.0"));
+        assert!(ov.is_locked(None, Some("v100_hbm_ndiv_map"), "0000:81:00.0"));
+    }
+
+    #[test]
+    fn modprobe_overrides_use_the_last_gpc_assignment() {
+        let key = Some("v100_p0_gpc_ndiv");
+        for (args, locked) in [
+            ("v100-p0-gpc-ndiv=190 v100_p0_gpc_ndiv=511", false),
+            ("v100_p0_gpc_ndiv=511 v100-p0-gpc-ndiv=190", true),
+            ("v100_p0_gpc_ndiv=190 v100_p0_gpc_ndiv=bad", true),
+        ] {
+            let ov = parse_modprobe_overrides(&format!("options nvidia_rs {args}\n"));
+            assert_eq!(ov.is_locked(key, None, "0000:82:00.0"), locked, "{args}");
+        }
+
+        // A later file wins over an earlier one.
+        let dir = std::env::temp_dir().join(format!("nvdriver-tune-gpc-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("a.conf"),
+            "options nvidia_rs v100_p0_gpc_ndiv=190\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("b.conf"),
+            "options nvidia_rs v100_p0_gpc_ndiv=511\n",
+        )
+        .unwrap();
+        let ov = load_modprobe_overrides(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(!ov.is_locked(key, None, "0000:82:00.0"));
     }
 
     #[test]

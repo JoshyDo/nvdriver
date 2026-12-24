@@ -252,10 +252,50 @@ a new entry starts at SD-26.
   access to managed, peer or pinned user memory; integrated UVM and the bridge differ for memory of a Volta that a
   Turing or later GPU maps; or a Hopper or later GPU faults on depth/stencil memory of a GPU before Turing although the
   map call succeeded.
-- **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_page_4k`, `map_external`, `map_peer_bar1`, the semaphore pool and 2 MiB
-  managed mappings), `src/nvidia/src/uvm/managed.rs` (`make_sys_pte`), `src/nvidia/kernel/uvm_interface_ffi.rs`
-  (`nv_rs_uvm_iface_get_external_alloc_ptes`), `src/nvidia/kernel/rmapi_node.rs` (`lookup_memory`),
-  `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`), `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_page_4k`, `map_external`, `map_peer_bar1`, `map_semaphore_pool` and the
+  2 MiB managed mappings), `src/nvidia/src/uvm/managed.rs` (`make_sys_pte`),
+  `src/nvidia/kernel/uvm_interface_ffi.rs` (`nv_rs_uvm_iface_get_external_alloc_ptes`),
+  `src/nvidia/kernel/rmapi_node.rs` (`lookup_memory`), `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`),
+  `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
+- **Status**: open.
+
+### SD-82: a GPU VA space with an unconfirmed page table write takes no new mappings
+- **Stock**: UVM writes page table entries in a channel push (by CPU only to bootstrap some GPUs, `uvm_mmu_use_cpu`,
+  580.178.04 `uvm_mmu.c:268-276`). A push that fails is a channel error, and `uvm_channel_check_errors` makes it a
+  global fatal error (`uvm_channel.c:2092-2125`): from then on the UVM ioctls of every process return that error
+  (`uvm_api.h:53`, `:92`), and open and mmap fail (`uvm.c:147`, `:763`). So stock does not look at the status when it
+  clears the entries of a channel buffer (`uvm_va_range_destroy_channel`, `uvm_va_range.c:537-541`), and the split of
+  a 64 KiB entry (`block_gpu_map_big_and_4k`, `uvm_va_block.c:7103`) has no rollback.
+- **nvdriver**: Integrated UVM's CPU writes the entries, and a write or clear of a table in video memory can be refused.
+  Only the GPU VA space concerned is then held back:
+  - A channel resource, global GR context buffer, SKED-reflected range or external mapping whose entries are not
+    confirmed clear: the VA space takes no new mapping and no new channel until it is unregistered. Nothing retries the
+    clear.
+  - A 64 KiB split that fails and whose rollback is refused: what is missing (the 64 KiB entry, or the clear of the
+    4 KiB entries under it) is recorded and tried again at the next map, bind or unmap. Until it lands and a TLB
+    invalidate completes, the VA space takes no new mapping. Until it lands, no other 64 KiB entry of it is split
+    either, because only one restore can be recorded.
+  - A fresh 4 KiB table whose PDE write failed and whose rollback clear was refused: the unlinked table and its
+    populated PTE range are recorded (`PendingOrphanClear`) and retried before the VA space takes new mappings, and
+    quarantine clears only after the clear and a checked TLB invalidate both succeed.
+  - A TLB invalidate that does not complete after a rollback, an unmap or a channel bind (`flush_rollback_tlb`): the
+    next external map, channel map or bind, prefetch or SKED map tries it again, and the VA space takes no new mapping
+    until one completes. A managed mmap that maps at once tries it too, unless another task holds the RM API lock,
+    which it cannot wait for. A replayable fault is cancelled without trying: its handler holds the state that an
+    invalidate needs.
+- **Why**: an entry that may still be valid can point at memory that has another owner by now. One refused write does
+  not have to stop UVM for every process.
+- **Stock's likely reason**: guess: a failed push means that the GPU or its channel is broken, and there is no other way
+  to write the entries.
+- **Suspect it when**: every later map call for one GPU VA space returns `INVALID_STATE` (0x40), also binding a channel
+  (first case), or `NO_MEMORY` (0x51) or `TIMEOUT` (0x65) with memory free (the other cases). In all cases
+  replayable faults of the VA space are cancelled, and a managed mmap that maps at once is refused with `BUSY_RETRY`
+  (0x03), which the program sees as `EAGAIN`. Or: memory that was mapped as external memory stays allocated after the
+  program freed it. When the unmap, or the rollback of a failed map, is not confirmed, the page tree keeps the memory
+  pinned until the tree is destroyed, and the unregister of the GPU VA space can return before that.
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`clear_channel_range`, `note_refused_clear`, `PendingBigRestore`, and
+  `PendingOrphanClear`, comments `stock divergence SD-82`; `split_64k_if_valid`, `write_pte_4k_batch_converted`,
+  `retry_pending_big_restore`, `retry_pending_orphan_clear`, `ensure_ready`, `is_quarantined`).
 - **Status**: open.
 
 ### SD-34: a CPU mmap places a dma-buf export into BAR1 and holds it
@@ -473,6 +513,26 @@ a new entry starts at SD-26.
   number.
 - **Code:** `src/nvidia/src/rmapi/providers/bif.rs` (`pex_counters`).
 - **Status:** open.
+
+## Channel preemption
+
+### SD-96: a GV100 group preempt waits 100 ms by default, not 4 s
+
+- **Stock**: `_nv028339rm` waits for the group to leave its engines for up to 4 s (`OBJGPU+0x1e0c`). In each iteration
+  it services the pending interrupts (`_nv037739rm`).
+- **nvdriver**: waits 100 ms (`PREEMPT_LIMIT_US`) when the client gives no timeout, and only reads status registers.
+- **Why**: the wait holds the RM node lock. That lock also holds off the fault and recovery workers, so a hung group
+  must reach the caller's recovery soon. A teardown waits one or more times for each channel, and the total has to stay
+  under the hardware context-switch timeout (register `0x2a0c`, 4.19 s).
+- **Stock's likely reason**: Guess: 4 s is the general GPU timeout, and stock can wait that long because it services
+  interrupts in the wait.
+- **Suspect it when**: a shader or compute kernel that runs longer than 100 ms is on the GPU, and `0xa06c0105`
+  (`NVA06C_CTRL_CMD_PREEMPT`) or the destroy of a UVM copy-engine channel returns `TIMEOUT` (0x65). `EVICT_CTX` returns OK
+  after a timeout and leaves its target channel disabled: the sign is a channel that no longer runs. A channel free
+  returns nothing: the sign is an engine recovery that stops the work of another channel
+  of the group, or GPU memory of the freed channel that stays in use until the next schedule on its runlist.
+- **Code**: `src/nvidia/kernel/rmapi_engine.rs` (`PREEMPT_LIMIT_US`).
+- **Status**: Open.
 
 ## Timer
 
@@ -708,6 +768,26 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_import_scannable`).
 - **Status:** open.
 
+### SD-98: teardown stops the display FE by clearing the instance memory pointer, and the next session writes it back
+- **Stock:** RM writes the display instance memory pointer (FE `0x610010` enable and aperture, `0x610014` address >> 16)
+  once, at GPU state init, through `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM` (620.85.02
+  `disp_inst_mem.c:362-399`, `instmemStateInitLocked`); it is not written on a channel allocation. nvidia-modeset
+  never touches the FE: it frees its channels through RM.
+- **nvdriver:** when the last NVKMS client of a GPU closes, teardown clears both registers before it detaches the
+  channels from their push buffers (#1181), and keeps the values it read per GPU. The next display session on that GPU
+  writes them back, address first, before its first RM object, but only while both registers still read 0.
+- **Why:** the clearing keeps the FE from polling channel memory that is being freed, so the next driver can allocate
+  its core channel (on TU106 stock's core channel alloc failed with `NV_ERR_TIMEOUT` after a session that scanned
+  out). Without the write-back every later session in the same load fails: `[O]` on an RTX 3090 the new core channel
+  stopped at GET `0x50` of PUT 200 ("core channel init did not complete", no windows, ALLOC_DEVICE `-EIO`).
+- **Stock's likely reason:** RM owns the register for the GPU's lifetime and nothing else writes it.
+- **Suspect it when:** a display session after the first one in a load logs "core channel init did not complete", or
+  "display instance memory pointer restored" is followed by display faults (the kept pointer no longer matches RM's
+  instance memory, for example after a GPU reinit that left both registers 0).
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_put_device_locked`, `kms_save_disp_instmem`,
+  `kms_restore_disp_instmem`).
+- **Status:** open.
+
 ## DRM
 
 ### SD-14: the 620 explicit-sync ioctls clean up after a failed fence and accept a missing one
@@ -724,6 +804,16 @@ a new entry starts at SD-26.
 - **Suspect it when:** not expected to matter.
 - **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_ioctl_semsurf_export_to_syncobj_point`,
   `nv_rs_ioctl_syncobj_get_syncfd`).
+- **Status:** open.
+
+### SD-95: another device's DMA-BUF attach fails for memory without system pages
+- **Stock:** 580.178.04 `nvidia-drm-gem.c` sets no `.pin` in its GEM object functions, so another device's attach
+  succeeds and `nv_drm_gem_prime_get_sg_table` fails when the importer maps the buffer.
+- **nvdriver:** `nv_rs_gem_pin` refuses the attach. An import by the same device does not attach and still works.
+- **Why:** i915 imports without mapping, so the failure otherwise comes from the importer's later GPU work.
+- **Stock's likely reason:** none known.
+- **Suspect it when:** another driver cannot import a video memory DMA-BUF that it never maps.
+- **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_gem_pin`).
 - **Status:** open.
 
 ### SD-89: a head is detached with two updates, the window first

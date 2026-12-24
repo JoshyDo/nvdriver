@@ -5,13 +5,18 @@
 //   NV_CAPTURE_OUT=/path/capture.jsonl LD_PRELOAD=./nv_ioctl_capture.so <workload>
 //
 // Per record: seq, tid, dev, request, nr, rc, errno, "in" (top-level struct before), "out" (after),
-// and for RM_CONTROL (0x2a) / RM_ALLOC (0x2b) the nested parameter buffer "pin"/"pout".
+// and for RM_CONTROL (0x2a) / RM_ALLOC (0x2b), NVKMS (0x0), and DRM buffer ioctls the nested
+// parameter buffer "pin"/"pout", heap-allocated per call up to MAX_PARAM_BYTES (16 MiB).
+// If a requested parameter buffer exceeds MAX_PARAM_BYTES, cannot be allocated, or cannot be read
+// in full, the record sets "param_truncated":true with "param_size", "param_kept_in", and
+// "param_kept_out" instead of silently cutting the payload.
 // Nested pointers inside a parameter buffer are not followed. Set NV_CAPTURE_UVM_ABI
 // to 580 or 620 to capture known UVM blocks and rm_status. Otherwise keep the
 // original 512-byte fallback for unencoded requests.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -64,6 +69,9 @@ static struct uvm_layout uvm_layout_for(unsigned long request) {
     }
     return (struct uvm_layout){0};
 }
+
+/* Upper bound per nested parameter buffer (pin/pout) so a bogus length cannot OOM the caller. */
+static const size_t MAX_PARAM_BYTES = 16UL << 20;
 
 static void resolve_real_ioctl(void) {
     real_ioctl = dlsym(RTLD_NEXT, "ioctl");
@@ -151,9 +159,11 @@ int ioctl(int fd, unsigned long req, ...) {
     size_t limit = uvm.size ? UVM_TOP_MAX : RM_TOP_MAX;
     if (cap > limit) cap = limit;
 
-    static __thread unsigned char top_in[RM_TOP_MAX], top_out[RM_TOP_MAX], pin[1 << 16], pout[1 << 16];
-    size_t top_in_n = 0, plen = 0;
-    uint64_t pptr = 0;
+    static __thread unsigned char top_in[RM_TOP_MAX], top_out[RM_TOP_MAX];
+    unsigned char *pin = NULL, *pout = NULL;
+    size_t top_in_n = 0, plen = 0, pin_n = 0;
+    uint64_t pptr = 0, req_plen = 0;
+    int param_alloc_failed = 0;
     if (out) {
         top_in_n = safe_read(arg, top_in, cap);
         if (is_rm && (nr == 0x2a || nr == 0x2b)) {
@@ -175,24 +185,36 @@ int ioctl(int fd, unsigned long req, ...) {
                 if (class == 0x05 || class == 0x79)
                     l = RM_ALLOC_EVENT_PARAMS;
             }
-            if (pptr != 0) {
-                plen = l > sizeof pin ? sizeof pin : l;
-            }
+            if (pptr != 0)
+                req_plen = l;
         } else if (is_nvkms && nr == 0 && top_in_n >= 16) {
             uint32_t l = 0;
             memcpy(&l, top_in + 4, 4);
             memcpy(&pptr, top_in + 8, 8);
             if (pptr != 0)
-                plen = l > sizeof pin ? sizeof pin : l;
+                req_plen = l;
         } else if (is_drm && (nr == 0x41 || nr == 0x49 || nr == 0x4d || nr == 0x54) && top_in_n >= 24) {
             uint64_t l = 0;
             memcpy(&pptr, top_in + 8, 8);
             memcpy(&l, top_in + 16, 8);
             if (pptr != 0)
-                plen = l > sizeof pin ? sizeof pin : (size_t)l;
+                req_plen = l;
+        }
+        if (req_plen > 0) {
+            plen = req_plen > MAX_PARAM_BYTES ? MAX_PARAM_BYTES : (size_t)req_plen;
+            pin = malloc(plen);
+            pout = malloc(plen);
+            if (pin && pout) {
+                pin_n = safe_read((void *)(uintptr_t)pptr, pin, plen);
+            } else {
+                free(pin);
+                free(pout);
+                pin = pout = NULL;
+                plen = 0;
+                param_alloc_failed = 1;
+            }
         }
     }
-    size_t pin_n = plen ? safe_read((void *)(uintptr_t)pptr, pin, plen) : 0;
 
     errno = saved_errno;
     struct timespec ts0 = {0, 0}, ts1 = {0, 0};
@@ -206,6 +228,8 @@ int ioctl(int fd, unsigned long req, ...) {
     if (out) {
         size_t top_out_n = safe_read(arg, top_out, cap);
         size_t pout_n = plen ? safe_read((void *)(uintptr_t)pptr, pout, plen) : 0;
+        int param_truncated = param_alloc_failed ||
+            (req_plen > 0 && (req_plen > MAX_PARAM_BYTES || pin_n < req_plen || pout_n < req_plen));
         pthread_mutex_lock(&lock);
         fprintf(out, "{\"seq\":%lu,\"tid\":%ld,\"dur_ns\":%lld,\"dev\":\"",
                 seq++, (long)syscall(SYS_gettid), dur_ns);
@@ -229,17 +253,25 @@ int ioctl(int fd, unsigned long req, ...) {
             if (have)
                 fprintf(out, ",\"rm_status\":%u", status);
         }
-        if (plen) {
+        if (plen || param_truncated) {
             fprintf(out, ",\"pin\":\"");
-            hex(pin, pin_n);
+            if (pin_n) hex(pin, pin_n);
             fprintf(out, "\",\"pout\":\"");
-            hex(pout, pout_n);
+            if (pout_n) hex(pout, pout_n);
             fprintf(out, "\"");
+            if (param_truncated) {
+                fprintf(out,
+                        ",\"param_truncated\":true,\"param_size\":%" PRIu64
+                        ",\"param_kept_in\":%zu,\"param_kept_out\":%zu",
+                        req_plen, pin_n, pout_n);
+            }
         }
         fprintf(out, "}\n");
         fflush(out);
         pthread_mutex_unlock(&lock);
     }
+    free(pin);
+    free(pout);
     errno = err;
     return rc;
 }

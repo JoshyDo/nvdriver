@@ -1957,6 +1957,33 @@ fn probe_domain_ladder<B: TuneBackend>(
                 }
                 save_if_enabled(store, state_path)?;
             }
+            // The driver can hold GPC at a lower rung (the #1676 1290 MHz cap), which can still be
+            // confirmed. Nothing is certified or blacklisted for this one. A clock between rungs is
+            // not a cap: throttling causes that, and must not certify a lower rung for good.
+            ProbeOutcome::ClockNotApplied {
+                requested_mhz,
+                observed_mhz: Some(observed),
+            } if domain == ClockDomain::Gpc
+                && ladder.iter().any(|&lower| {
+                    lower < ndiv
+                        && (gpu.family.gpc_ndiv_to_mhz(lower) - observed as f32).abs() < 1.0
+                }) =>
+            {
+                eprintln!(
+                    "nvdriver-tune: {} GPC requested NDIV {ndiv} ({requested_mhz:.1} MHz) was not confirmed on hwmon (observed {observed} MHz); trying a lower rung",
+                    gpu.bdf,
+                );
+                // The unconfirmed rung stays in the live map until something replaces it.
+                failed_rung_active = true;
+                if let Some(prof) = store.profiles.get_mut(&gpu.id) {
+                    prof.testing_domain = ClockDomain::None;
+                    prof.testing_ndiv = 0;
+                    prof.status = prev_status;
+                    prof.pending_restore_gpc = Some(safe_prior);
+                    prof.updated_epoch = now_epoch();
+                }
+                save_if_enabled(store, state_path)?;
+            }
             other => {
                 let result = match other {
                     ProbeOutcome::YieldedBusy => LadderResult::YieldedBusy,
@@ -2793,6 +2820,8 @@ mod tests {
         yield_on_hbm: bool,
         /// Optional forced HBM probe outcome override.
         forced_hbm_outcome: Option<ProbeOutcome>,
+        /// Highest GPC NDIV the driver applies; higher requests read back at this clock.
+        gpc_applied_cap: Option<u16>,
         /// Optional forced write failure on next `write_sysfs_map` for a param.
         fail_next_write: Option<(String, bool)>,
         /// Optional forced read failure on `read_sysfs_map` for a param.
@@ -2830,6 +2859,7 @@ mod tests {
                 max_good_gpc,
                 yield_on_hbm: false,
                 forced_hbm_outcome: None,
+                gpc_applied_cap: None,
                 fail_next_write: None,
                 fail_read_param: None,
                 write_counts: BTreeMap::new(),
@@ -2937,6 +2967,12 @@ mod tests {
             ndiv: u16,
             _multi_gv100: bool,
         ) -> ProbeOutcome {
+            if let Some(cap) = self.gpc_applied_cap.filter(|&cap| ndiv > cap) {
+                return ProbeOutcome::ClockNotApplied {
+                    requested_mhz: gpu.family.gpc_ndiv_to_mhz(ndiv),
+                    observed_mhz: Some(gpu.family.gpc_ndiv_to_mhz(cap) as u32),
+                };
+            }
             let ceiling = self.max_good_gpc.get(&gpu.bdf).copied().unwrap_or(172);
             if ndiv <= ceiling {
                 ProbeOutcome::Passed {
@@ -3103,6 +3139,44 @@ mod tests {
         let prof2 = store.profiles.get("dsn:0000000000006666").unwrap();
         assert_eq!(prof2.status, ProfileStatus::Unprofiled);
         assert_eq!(prof2.hbm_min_bad_ndiv, 0);
+    }
+
+    #[test]
+    fn capped_gpc_clock_steps_down_to_the_rung_the_driver_applies() {
+        let mut backend = MockBackend::with_v100("0000:81:00.0", 0x6667, 82, 190);
+        backend.gpc_applied_cap = Some(172);
+        let mut store = ProfileStore::new();
+        let rep = calibrate_gpus(&mut backend, &mut store, None, None, false).unwrap();
+        assert_eq!(rep.calibrated_gpus, 1);
+        let prof = store.profiles.get("dsn:0000000000006667").unwrap();
+        assert_eq!(prof.gpc_ndiv, 172);
+        assert_eq!(prof.gpc_min_bad_ndiv, 0);
+        assert_eq!(prof.pending_restore_gpc, None);
+        assert_eq!(
+            backend.maps["v100_p0_gpc_ndiv_map"].exact_value("0000:81:00.0"),
+            Some(172)
+        );
+    }
+
+    #[test]
+    fn gpc_clock_between_rungs_is_neither_certified_nor_failed() {
+        let mut backend = MockBackend::with_v100("0000:81:00.0", 0x6668, 82, 190);
+        backend.gpc_applied_cap = Some(182);
+        let mut store = ProfileStore::new();
+        let rep = calibrate_gpus(&mut backend, &mut store, None, None, false).unwrap();
+        assert_eq!(rep.calibrated_gpus, 0);
+        let prof = store.profiles.get("dsn:0000000000006668").unwrap();
+        assert_eq!(prof.status, ProfileStatus::Unprofiled);
+        assert_eq!(prof.gpc_ndiv, 0);
+        assert_eq!(prof.gpc_min_bad_ndiv, 0);
+        assert_eq!(prof.pending_restore_gpc, None);
+        assert_eq!(
+            backend
+                .maps
+                .get("v100_p0_gpc_ndiv_map")
+                .and_then(|m| m.exact_value("0000:81:00.0")),
+            None
+        );
     }
 
     #[test]

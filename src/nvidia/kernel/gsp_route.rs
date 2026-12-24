@@ -3682,12 +3682,21 @@ pub(crate) fn pre(
             wr(top, 28, st);
             return Some(0);
         }
-        0x2080_3d03 | 0x2080_3d07 => {
+        0x2080_3d03 => {
             wr(top, 28, 0);
             return Some(0);
         }
-        0x2080_3d08 if !params.is_empty() => {
+        // NV2080_CTRL_CMD_OS_UNIX_VIDMEM_PERSISTENCE_STATUS (`0x2080_3d07`, 1 B): stock
+        // `_nv058352rm` zeroes the status byte and returns OK (like `zero_and_return(1)`).
+        0x2080_3d07 if !params.is_empty() => {
             params[0] = 0;
+            wr(top, 28, 0);
+            return Some(0);
+        }
+        // OS_UNIX sibling `0x2080_3d08` (1 B): the ported CPU-RM handler
+        // (`ctrl_ext2::CMD_HSHUB_3D08`) is in the `status::OK` dispatch list and leaves
+        // the parameter byte unchanged (mock vector `0xaa` -> `0xaa`).
+        0x2080_3d08 if !params.is_empty() => {
             wr(top, 28, 0);
             return Some(0);
         }
@@ -4513,6 +4522,10 @@ pub(crate) fn pre(
         }
     } else if cmd == 0x0080_1307 && params.len() >= 3 {
         patch_fb_caps_gsp(params);
+    } else if copied_back && cmd == nv_rs_core::rmapi::gpu::CMD_NVLINK_STATUS && m.class == 0x2080 {
+        if let Some(facts) = node.gpus.facts_mut(m.gpu) {
+            nv_rs_core::rmapi::gpu::complete_nvlink_status(facts, m.gpu, params);
+        }
     } else if copied_back
         && cmd == nv_rs_core::gpu::mig_partitions::CMD_GPU_DESCRIBE_PARTITIONS
         && m.class == 0x2080
@@ -4657,7 +4670,7 @@ fn forward_r620_resized_gsp(
             }
             start = end;
         }
-        r620::gpu_info_v2_fill_r620_only(&plan, params);
+        r620::gpu_info_v2_fill_r620_only(&plan, params, g.uptime_s());
         answer_cpu_rm_entries(g, cmd, params);
         wr(top, 28, 0);
         return Some(0);
@@ -4949,7 +4962,10 @@ fn dev_get_caps_v1_gsp(
     };
     let req_len = rd(params, 0) as usize;
     let ptr = u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32);
-    if ptr == 0 || req_len == 0 || nested.len() < req_len {
+    // The stock v1 converters (`ctrlparamAcquire` / `legacy_caps_table`) require the exact
+    // caps table size for GR (23), FB (3) and FIFO (2) GET_CAPS before touching the pointer.
+    let exact_table = matches!(cmd, 0x0080_1102 | 0x0080_1301 | 0x0080_1701) && req_len != tbl_len;
+    if ptr == 0 || req_len == 0 || nested.len() < req_len || exact_table {
         wr(top, 28, ST_INVALID_ARGUMENT);
         return Some(0);
     }
@@ -23029,6 +23045,163 @@ mod tests {
         }
     }
 
+    /// Builds a `GSP_RM_CONTROL` reply payload with the 40-byte `rpc_gsp_rm_control_v03_00`
+    /// header and `params` as its copyback body.
+    fn gsp_control_reply(cmd: u32, params: &[u8]) -> std::vec::Vec<u8> {
+        let h = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        let mut reply = std::vec![0u8; h + params.len()];
+        fw::wr32(&mut reply, 8, cmd).unwrap();
+        fw::wr32(&mut reply, 12, 0).unwrap();
+        fw::wr32(&mut reply, 16, params.len() as u32).unwrap();
+        reply[h..].copy_from_slice(params);
+        reply
+    }
+
+    /// The deprecated v1 `NV0080_CTRL_CMD_{GR,FB,FIFO}_GET_CAPS` (`0x0080_1102`, `0x0080_1301`,
+    /// `0x0080_1701`) converters require the exact caps table size for the command (23, 3, 2 bytes:
+    /// stock `ctrlparamAcquire` / `legacy_caps_table`), returning `NV_ERR_INVALID_ARGUMENT` before
+    /// any GSP-RM RPC otherwise. The GSP translation must preserve that contract for userspace on
+    /// Turing/Ampere/Ada GSP-RM GPUs.
+    #[test]
+    fn v1_get_caps_translation_rejects_noncanonical_caps_table_sizes() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let gpu = 0x0007_0010u32;
+        let owner = 0x7710u64;
+        let client = 0xc1e0_0010u32;
+        let dev = 0x0080_0010u32;
+
+        for (cmd, wrong_sizes) in [
+            (0x0080_1102u32, &[0u32, 1, 22, 24][..]),
+            (0x0080_1301, &[0u32, 1, 2, 4][..]),
+            (0x0080_1701, &[0u32, 1, 3][..]),
+        ] {
+            for &req_len in wrong_sizes {
+                let mut node = Node::new();
+                let mut top = [0u8; 32];
+                wr(&mut top, 0, client);
+                wr(&mut top, 4, dev);
+                wr(&mut top, 8, cmd);
+                wr(&mut top, 24, 16);
+                wr(&mut top, 28, ST_BUSY_RETRY);
+                let mut params = [0u8; 16];
+                wr(&mut params, 0, req_len);
+                wr(&mut params, 8, 0x1000);
+                let mut nested = std::vec![0xa5u8; req_len as usize];
+                let (res, writes) = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+                    let res = ga10x::with_test_control_gpu(gpu, gsp, || {
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            object: client,
+                            class: CLASS_ROOT,
+                            ..EMPTY
+                        }));
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            parent: client,
+                            object: dev,
+                            class: 0x0080,
+                            ..EMPTY
+                        }));
+                        let r = pre(
+                            &mut node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            0x2a,
+                            &mut top,
+                            &mut params,
+                            &mut nested,
+                        );
+                        drop_client(gpu, client);
+                        r
+                    });
+                    (res, gsp.test_cmdq_writes())
+                });
+                assert_eq!(res, Some(0), "{cmd:#x} size {req_len}");
+                assert_eq!(writes, 0, "{cmd:#x} size {req_len} must send no RPC");
+                assert_eq!(
+                    rd(&top, 28),
+                    ST_INVALID_ARGUMENT,
+                    "{cmd:#x} size {req_len} must be rejected without an RPC"
+                );
+                assert_eq!(
+                    nested,
+                    std::vec![0xa5u8; req_len as usize],
+                    "{cmd:#x} size {req_len} nested untouched"
+                );
+            }
+        }
+
+        // Canonical sizes still translate to the inline V2 counterpart and copy its table.
+        let cases: [(u32, u32, &[u8], &[u8]); 3] = [
+            (
+                0x0080_1102,
+                0x0080_1109,
+                &[0x5a; 48],
+                &[0x5a; 23],
+            ),
+            (0x0080_1301, 0x0080_1307, &[0x0b, 0x01, 0x10], &[0x0b, 0x01, 0x12]),
+            (0x0080_1701, 0x0080_1713, &[6, 32], &[6, 32]),
+        ];
+        for (cmd, v2_cmd, reply_params, expected) in cases {
+            let mut node = Node::new();
+            let mut top = [0u8; 32];
+            wr(&mut top, 0, client);
+            wr(&mut top, 4, dev);
+            wr(&mut top, 8, cmd);
+            wr(&mut top, 24, 16);
+            let mut params = [0u8; 16];
+            wr(&mut params, 0, expected.len() as u32);
+            wr(&mut params, 8, 0x1000);
+            let mut nested = std::vec![0xa5u8; expected.len()];
+            let reply = gsp_control_reply(v2_cmd, reply_params);
+            let res = crate::ga10x_gsp::with_test_rm_replies(
+                &[(fw::function::GSP_RM_CONTROL, &reply)],
+                |gsp| {
+                    ga10x::with_test_control_gpu(gpu, gsp, || {
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            object: client,
+                            class: CLASS_ROOT,
+                            ..EMPTY
+                        }));
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            parent: client,
+                            object: dev,
+                            class: 0x0080,
+                            ..EMPTY
+                        }));
+                        let r = pre(
+                            &mut node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            0x2a,
+                            &mut top,
+                            &mut params,
+                            &mut nested,
+                        );
+                        drop_client(gpu, client);
+                        r
+                    })
+                },
+            );
+            assert_eq!(res, Some(0), "{cmd:#x} canonical size");
+            assert_eq!(rd(&top, 28), 0, "{cmd:#x} canonical size status");
+            assert_eq!(&nested[..], expected, "{cmd:#x} caps table");
+        }
+    }
+
     #[test]
     fn mig_describe_partitions_populates_memory_size_and_caches() {
         use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
@@ -23386,6 +23559,67 @@ mod tests {
                 expected_ga100.bytes[0],
             ]
         );
+    }
+
+    /// Host-side `NV2080_CTRL_CMD_OS_UNIX_VIDMEM_PERSISTENCE_STATUS` sibling `0x2080_3d08`:
+    /// the ported CPU-RM handler (`ctrl_ext2::CMD_HSHUB_3D08`, `status::OK`) is OK-only and
+    /// leaves the parameter byte unchanged (mock vector `0xaa` -> `0xaa`). The GSP-RM route
+    /// answers this OS_UNIX control on the host and must leave the reply byte as sent.
+    #[test]
+    fn os_unix_3d08_keeps_caller_byte() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let gpu = 0x0007_0013u32;
+        let owner = KERNEL_MODESET_OWNER;
+        let client = 0xc1e0_0013u32;
+        let subdev = 0x2080_0013u32;
+        let mut node = Node::new();
+        let mut top = [0u8; 32];
+        wr(&mut top, 0, client);
+        wr(&mut top, 4, subdev);
+        wr(&mut top, 8, 0x2080_3d08);
+        wr(&mut top, 24, 1);
+        for byte in [0xffu8, 0xaa] {
+        // Not a status `pre` writes here, so the zero below is the handler's own write.
+        wr(&mut top, 28, ST_BUSY_RETRY);
+        let mut params = [byte];
+        let res = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    object: client,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    parent: client,
+                    object: subdev,
+                    class: 0x2080,
+                    ..EMPTY
+                }));
+                let r = pre(
+                    &mut node,
+                    &mut NoEngine,
+                    owner,
+                    true,
+                    0x2a,
+                    &mut top,
+                    &mut params,
+                    &mut [],
+                );
+                drop_client(gpu, client);
+                r
+            })
+        });
+        assert_eq!(res, Some(0));
+        assert_eq!(rd(&top, 28), 0);
+        assert_eq!(params, [byte], "3d08 must not overwrite the caller's byte");
+        }
     }
 
     /// `_gpuEngineEventNotificationListNotify` (`event_notification.c:279-443`) on a
@@ -24095,5 +24329,612 @@ mod tests {
             resolve_userd_pa(&node, gpu_a, false, 0x1000, client, mem_a, mem_a, 0x200),
             Ok((0x20_0200, true))
         );
+    }
+
+    /// Host-side `NV2080_CTRL_CMD_OS_UNIX_VIDMEM_PERSISTENCE_STATUS` (`0x2080_3d07`, 1 B):
+    /// stock's CPU-RM handler `_nv058352rm` zeroes the reply byte and returns OK
+    /// (`ctrl_ext7::CMD_SUBDEV_3D07` -> `zero_and_return(params, 1, OK)`). The GSP-RM route
+    /// answers this OS_UNIX control on the host (GSP-RM never handles it) and must publish
+    /// the same 0 status instead of leaving the caller's byte untouched.
+    #[test]
+    fn os_unix_vidmem_persistence_status_zeroes_reply_byte() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let gpu = 0x0007_0011u32;
+        let owner = 0x7711u64;
+        let client = 0xc1e0_0011u32;
+        let subdev = 0x2080_0011u32;
+        let mut node = Node::new();
+        let mut top = [0u8; 32];
+        wr(&mut top, 0, client);
+        wr(&mut top, 4, subdev);
+        wr(&mut top, 8, 0x2080_3d07);
+        wr(&mut top, 24, 1);
+        wr(&mut top, 28, ST_BUSY_RETRY);
+        let mut params = [0xffu8; 1];
+        let res = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    object: client,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    parent: client,
+                    object: subdev,
+                    class: 0x2080,
+                    ..EMPTY
+                }));
+                let r = pre(
+                    &mut node,
+                    &mut NoEngine,
+                    owner,
+                    true,
+                    0x2a,
+                    &mut top,
+                    &mut params,
+                    &mut [],
+                );
+                drop_client(gpu, client);
+                r
+            })
+        });
+        assert_eq!(res, Some(0));
+        assert_eq!(rd(&top, 28), 0);
+        assert_eq!(params, [0], "persistence status reply byte must be zeroed");
+    }
+
+    /// `0x2080_3d03` is an OK-only host-side control (no output): its caller byte stays as sent.
+    #[test]
+    fn os_unix_3d03_keeps_caller_byte() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let gpu = 0x0007_0012u32;
+        let owner = KERNEL_MODESET_OWNER;
+        let client = 0xc1e0_0012u32;
+        let subdev = 0x2080_0012u32;
+        let mut node = Node::new();
+        let mut top = [0u8; 32];
+        wr(&mut top, 0, client);
+        wr(&mut top, 4, subdev);
+        wr(&mut top, 8, 0x2080_3d03);
+        wr(&mut top, 24, 1);
+        let mut params = [0xffu8; 1];
+        let res = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    object: client,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    parent: client,
+                    object: subdev,
+                    class: 0x2080,
+                    ..EMPTY
+                }));
+                let r = pre(
+                    &mut node,
+                    &mut NoEngine,
+                    owner,
+                    true,
+                    0x2a,
+                    &mut top,
+                    &mut params,
+                    &mut [],
+                );
+                drop_client(gpu, client);
+                r
+            })
+        });
+        assert_eq!(res, Some(0));
+        assert_eq!(rd(&top, 28), 0);
+        assert_eq!(params, [0xff]);
+    }
+
+    #[test]
+    fn clock_offset_controls_pre_keep_gsp_rm_status() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
+        use nv_rs_core::rmapi::channel::NoEngine;
+        use nv_rs_core::rmapi::status::NOT_SUPPORTED as GSP_NOT_SUPPORTED;
+
+        let gpu = 0x0007_0d01u32;
+        // 0x2080_9029 GET_INFO / 0x2080_9030 GET_CONTROL are non-privileged;
+        // 0x2080_d031 SET_CONTROL is privileged and only a kernel caller passes here.
+        let cases: [(u32, usize, u64); 3] = [
+            (0x2080_9029, 904, 0x777b),
+            (0x2080_9030, 1544, 0x777b),
+            (0x2080_d031, 1544, KERNEL_MODESET_OWNER),
+        ];
+        for (idx, (cmd, size, owner)) in cases.into_iter().enumerate() {
+            let client = 0xc1e0_0d01u32 + ((idx as u32) << 16);
+            let subdev = 0x2080_0d01u32 + ((idx as u32) << 16);
+            let mut params = std::vec![0u8; size];
+            for (i, b) in params.iter_mut().enumerate() {
+                *b = (i % 241) as u8;
+            }
+            let want_params = params.clone();
+            let mut reply = std::vec![0u8; H];
+            wr(&mut reply, 8, cmd);
+            wr(&mut reply, 12, GSP_NOT_SUPPORTED.0);
+            let mut top = [0u8; 32];
+            wr(&mut top, 0, client);
+            wr(&mut top, 4, subdev);
+            wr(&mut top, 8, cmd);
+            wr(&mut top, 24, size as u32);
+            wr(&mut top, 28, ST_BUSY_RETRY);
+            let mut nested = [0u8; 0];
+            let mut node = Node::new();
+            let (res, sent) = crate::ga10x_gsp::with_test_rm_replies(
+                &[(fw::function::GSP_RM_CONTROL, &reply)],
+                |gsp| {
+                    let res = ga10x::with_test_control_gpu(gpu, gsp, || {
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            object: client,
+                            ..EMPTY
+                        }));
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            parent: client,
+                            object: subdev,
+                            class: 0x2080,
+                            ..EMPTY
+                        }));
+                        let r = pre(
+                            &mut node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            0x2a,
+                            &mut top,
+                            &mut params,
+                            &mut nested,
+                        );
+                        drop_client(gpu, client);
+                        r
+                    });
+                    (res, gsp.test_cmdq_payload(0, H + size))
+                },
+            );
+            assert_eq!(res, Some(0), "cmd {cmd:#x}");
+            // A pre-GSP fallback answered INVALID_STATE (0x40) for these controls.
+            assert_eq!(
+                rd(&top, 28),
+                GSP_NOT_SUPPORTED.0,
+                "GSP-RM NOT_SUPPORTED must stay final for {cmd:#x}"
+            );
+            assert_eq!(
+                &params[..],
+                &want_params[..],
+                "refused request left untouched for {cmd:#x}"
+            );
+            assert_eq!(
+                [rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)],
+                [client, subdev, cmd]
+            );
+            assert_eq!(rd(&sent, 16), size as u32);
+            assert_eq!(
+                &sent[H..],
+                &want_params[..],
+                "request forwarded flat and unchanged for {cmd:#x}"
+            );
+        }
+
+        // Non-admin caller of the privileged 0x2080_d031 is refused before any GSP-RM RPC.
+        let cmd = 0x2080_d031u32;
+        let size = 1544usize;
+        let owner = 0x777bu64;
+        let client = 0xd1e0_0d01u32;
+        let subdev = 0x2081_0d01u32;
+        let mut params = std::vec![0x5au8; size];
+        let want_params = params.clone();
+        let mut top = [0u8; 32];
+        wr(&mut top, 0, client);
+        wr(&mut top, 4, subdev);
+        wr(&mut top, 8, cmd);
+        wr(&mut top, 24, size as u32);
+        wr(&mut top, 28, ST_BUSY_RETRY);
+        let mut nested = [0u8; 0];
+        let mut node = Node::new();
+        let (res, sent) = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            let res = ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    object: client,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    parent: client,
+                    object: subdev,
+                    class: 0x2080,
+                    ..EMPTY
+                }));
+                let r = pre(
+                    &mut node,
+                    &mut NoEngine,
+                    owner,
+                    true,
+                    0x2a,
+                    &mut top,
+                    &mut params,
+                    &mut nested,
+                );
+                drop_client(gpu, client);
+                r
+            });
+            (res, gsp.test_cmdq_payload(0, 16))
+        });
+        assert_eq!(res, Some(0));
+        assert_eq!(rd(&top, 28), ST_INSUFFICIENT_PERMISSIONS);
+        assert_eq!(&params[..], &want_params[..]);
+        assert!(
+            sent.iter().all(|&b| b == 0),
+            "no GSP-RM RPC for a refused privileged control"
+        );
+    }
+
+    #[test]
+    fn clock_lock_e0af_pre_keeps_gsp_rm_ok_copyback_and_invalidates_cache() {
+        use nv_rs_core::gpu::gsp_rpc::{func::CONTINUATION_RECORD, GspAbiVersion, RM_CONTROL_HEADER_BYTES as H};
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        const SIZE: usize = 80_904;
+        let gpu = 0x0007_0d02u32;
+        let client = 0xc1e0_0d02u32;
+        let subdev = 0x2080_0d02u32;
+        let owner = KERNEL_MODESET_OWNER;
+        let cmd = 0x2080_e0afu32;
+
+        let want_params: std::vec::Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+        let mut reply_buf = std::vec![0u8; H + SIZE];
+        wr(&mut reply_buf, 8, cmd);
+        wr(&mut reply_buf, 12, 0);
+        for (i, b) in reply_buf[H..].iter_mut().enumerate() {
+            *b = 0xa5u8 ^ (i % 37) as u8;
+        }
+        let reply_params = reply_buf[H..].to_vec();
+        let max_payload = fw::max_rpc_payload(GspAbiVersion::R580);
+        let total = H + SIZE;
+        assert!(total > max_payload && total - max_payload > 0);
+        let rest = total - max_payload;
+        let reply0: &[u8] = &reply_buf[..max_payload];
+        let reply1: &[u8] = &reply_buf[max_payload..];
+
+        let mut top = [0u8; 32];
+        wr(&mut top, 0, client);
+        wr(&mut top, 4, subdev);
+        wr(&mut top, 8, cmd);
+        wr(&mut top, 24, SIZE as u32);
+        wr(&mut top, 28, ST_BUSY_RETRY);
+        let mut nested = [0u8; 0];
+        let mut node = Node::new();
+        let (out, sent0, sent1) = crate::ga10x_gsp::with_test_rm_replies(
+            &[
+                (fw::function::GSP_RM_CONTROL, reply0),
+                (CONTINUATION_RECORD, reply1),
+            ],
+            |gsp| {
+                let out = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        object: client,
+                        ..EMPTY
+                    }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    {
+                        let g = ga10x::get(gpu).expect("test gpu");
+                        let mut vp = [0u8; 532];
+                        wr(&mut vp, 0, 3);
+                        let key = g.rm_ctrl_cache.pre_key(0x2080, 0x2080_a026, &vp);
+                        assert!(key.is_some());
+                        wr(&mut vp, 8, 2_100_000);
+                        g.rm_ctrl_cache.store(0x2080, 0x2080_a026, key, &vp);
+                    }
+                    let mut params = want_params.clone();
+                    let r = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut top,
+                        &mut params,
+                        &mut nested,
+                    );
+                    let cache_kept = {
+                        let g = ga10x::get(gpu).expect("test gpu");
+                        let mut req = [0u8; 532];
+                        wr(&mut req, 0, 3);
+                        g.rm_ctrl_cache.try_get(0x2080, 0x2080_a026, &mut req)
+                    };
+                    drop_client(gpu, client);
+                    (r, params, cache_kept)
+                });
+                let s0 = gsp.test_cmdq_payload(0, max_payload);
+                let s1 = gsp.test_cmdq_payload(fw::MAX_ELEMENT_BYTES as u32 / fw::GSP_PAGE as u32, rest);
+                (out, s0, s1)
+            },
+        );
+        let (res, got_params, cache_kept) = out;
+        assert_eq!(res, Some(0));
+        assert_eq!(rd(&top, 28), 0, "GSP-RM OK status reaches caller");
+        assert_eq!(&got_params[..], &reply_params[..], "GSP-RM copyback reaches caller");
+        assert!(!cache_kept, "successful 0x2080_e0af invalidates cached 0x2080_a026");
+        let mut sent = sent0;
+        sent.extend_from_slice(&sent1);
+        assert_eq!(sent.len(), H + SIZE);
+        assert_eq!([rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)], [client, subdev, cmd]);
+        assert_eq!(rd(&sent, 16), SIZE as u32);
+        assert_eq!(&sent[H..], &want_params[..], "two request records forward caller bytes unchanged");
+    }
+
+    #[test]
+    fn clock_lock_e0af_pre_keeps_gsp_rm_not_supported_and_preserves_cache() {
+        use nv_rs_core::gpu::gsp_rpc::{func::CONTINUATION_RECORD, GspAbiVersion, RM_CONTROL_HEADER_BYTES as H};
+        use nv_rs_core::rmapi::channel::NoEngine;
+        use nv_rs_core::rmapi::status::NOT_SUPPORTED as GSP_NOT_SUPPORTED;
+
+        const SIZE: usize = 80_904;
+        let gpu = 0x0007_0d03u32;
+        let client = 0xc1e0_0d03u32;
+        let subdev = 0x2080_0d03u32;
+        let owner = KERNEL_MODESET_OWNER;
+        let cmd = 0x2080_e0afu32;
+        let want_params: std::vec::Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+        // Complete error reply: header plus a request-sized body. `rm_control_reply()` only
+        // copies bytes back once the reply covers the full parameter buffer, so a short error
+        // body would leave the untouched-parameters assertion below passing even if the
+        // no-copyback-on-error policy allowed this command. The header-only reply shape
+        // remains covered by the clock-offset control cases above.
+        let mut reply = std::vec![0u8; H + SIZE];
+        wr(&mut reply, 8, cmd);
+        wr(&mut reply, 12, GSP_NOT_SUPPORTED.0);
+        reply[H..].fill(0x3c);
+        let max_payload = fw::max_rpc_payload(GspAbiVersion::R580);
+        let reply0: &[u8] = &reply[..max_payload];
+        let reply1: &[u8] = &reply[max_payload..];
+
+        let mut top = [0u8; 32];
+        wr(&mut top, 0, client);
+        wr(&mut top, 4, subdev);
+        wr(&mut top, 8, cmd);
+        wr(&mut top, 24, SIZE as u32);
+        wr(&mut top, 28, ST_BUSY_RETRY);
+        let mut nested = [0u8; 0];
+        let mut node = Node::new();
+        let (out, sent0, sent1) = crate::ga10x_gsp::with_test_rm_replies(
+            &[
+                (fw::function::GSP_RM_CONTROL, reply0),
+                (CONTINUATION_RECORD, reply1),
+            ],
+            |gsp| {
+                let out = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        object: client,
+                        ..EMPTY
+                    }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    {
+                        let g = ga10x::get(gpu).expect("test gpu");
+                        let mut vp = [0u8; 532];
+                        wr(&mut vp, 0, 3);
+                        let key = g.rm_ctrl_cache.pre_key(0x2080, 0x2080_a026, &vp);
+                        assert!(key.is_some());
+                        wr(&mut vp, 8, 2_100_000);
+                        g.rm_ctrl_cache.store(0x2080, 0x2080_a026, key, &vp);
+                    }
+                    let mut params = want_params.clone();
+                    let r = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut top,
+                        &mut params,
+                        &mut nested,
+                    );
+                    let cache_kept = {
+                        let g = ga10x::get(gpu).expect("test gpu");
+                        let mut req = [0u8; 532];
+                        wr(&mut req, 0, 3);
+                        g.rm_ctrl_cache.try_get(0x2080, 0x2080_a026, &mut req)
+                    };
+                    drop_client(gpu, client);
+                    (r, params, cache_kept)
+                });
+                let rest = H + SIZE - max_payload;
+                let s0 = gsp.test_cmdq_payload(0, max_payload);
+                let s1 = gsp.test_cmdq_payload(
+                    fw::MAX_ELEMENT_BYTES as u32 / fw::GSP_PAGE as u32,
+                    rest,
+                );
+                (out, s0, s1)
+            },
+        );
+        let (res, got_params, cache_kept) = out;
+        assert_eq!(res, Some(0));
+        assert_eq!(
+            rd(&top, 28),
+            GSP_NOT_SUPPORTED.0,
+            "GSP-RM NOT_SUPPORTED must not be replaced by the pre-GSP INVALID_STATE"
+        );
+        assert_eq!(
+            got_params, want_params,
+            "refused request left untouched (complete error body must not be copied back)"
+        );
+        assert!(cache_kept, "a definite rejection leaves cached 0x2080_a026 in place");
+        let mut sent = sent0;
+        sent.extend_from_slice(&sent1);
+        assert_eq!(sent.len(), H + SIZE);
+        assert_eq!([rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)], [client, subdev, cmd]);
+        assert_eq!(rd(&sent, 16), SIZE as u32);
+        assert_eq!(&sent[H..], &want_params[..]);
+    }
+
+    #[test]
+    fn clock_lock_206f_pre_edge_statuses_and_cache() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
+        use nv_rs_core::rmapi::channel::NoEngine;
+        use nv_rs_core::rmapi::status::{INVALID_ARGUMENT as GSP_INVALID_ARGUMENT, NOT_SUPPORTED as GSP_NOT_SUPPORTED};
+
+        let gpu = 0x0007_0d04u32;
+        let owner = 0x777bu64;
+        let cmd = 0x2080_206fu32;
+
+        // The 12-byte request is client (`u32@0`, valid `1..=4`), mode (`u32@4`), flags
+        // (`u32@8`); see `ctrl_ext6::perf_206f`. Every case supplies a complete 12-byte reply
+        // body: a reply shorter than the parameters is never copied back, so only a full
+        // error body lets the untouched-params assertion exercise the copyback policy.
+        // 1) GSP-RM NOT_SUPPORTED (client=2, flags=7): the reply is ignored (the pre-GSP
+        //    handler would clear flags 7 to 0 and return OK), and cached a026 stays.
+        // 2) GSP-RM INVALID_ARGUMENT: returned unchanged, params and cache untouched.
+        // 3) GSP-RM OK: copies its reply body back and invalidates cached a026.
+        let error_body = [0x3cu8; 12];
+        let cases: [(u32, [u8; 12], [u8; 12], Option<[u8; 12]>, bool); 3] = [
+            (
+                GSP_NOT_SUPPORTED.0,
+                [2, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0],
+                error_body,
+                None,
+                true,
+            ),
+            (
+                GSP_INVALID_ARGUMENT.0,
+                [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                error_body,
+                None,
+                true,
+            ),
+            (
+                0,
+                [2, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0],
+                [0xa5u8; 12],
+                Some([0xa5u8; 12]),
+                false,
+            ),
+        ];
+        for (idx, (gsp_status, req_params, reply_body, want_reply_params, expect_cache_kept)) in
+            cases.into_iter().enumerate()
+        {
+            let client = 0xc1e0_0d04u32 + ((idx as u32) << 16);
+            let subdev = 0x2080_0d04u32 + ((idx as u32) << 16);
+            let mut reply = std::vec![0u8; H + 12];
+            wr(&mut reply, 8, cmd);
+            wr(&mut reply, 12, gsp_status);
+            reply[H..H + 12].copy_from_slice(&reply_body);
+            let mut top = [0u8; 32];
+            wr(&mut top, 0, client);
+            wr(&mut top, 4, subdev);
+            wr(&mut top, 8, cmd);
+            wr(&mut top, 24, 12);
+            wr(&mut top, 28, ST_BUSY_RETRY);
+            let mut nested = [0u8; 0];
+            let mut node = Node::new();
+            let (out, sent) = crate::ga10x_gsp::with_test_rm_replies(
+                &[(fw::function::GSP_RM_CONTROL, &reply)],
+                |gsp| {
+                    let out = ga10x::with_test_control_gpu(gpu, gsp, || {
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            object: client,
+                            ..EMPTY
+                        }));
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            parent: client,
+                            object: subdev,
+                            class: 0x2080,
+                            ..EMPTY
+                        }));
+                        {
+                            let g = ga10x::get(gpu).expect("test gpu");
+                            let mut vp = [0u8; 532];
+                            wr(&mut vp, 0, 3);
+                            let key = g.rm_ctrl_cache.pre_key(0x2080, 0x2080_a026, &vp);
+                            assert!(key.is_some());
+                            wr(&mut vp, 8, 2_100_000);
+                            g.rm_ctrl_cache.store(0x2080, 0x2080_a026, key, &vp);
+                        }
+                        let mut params = req_params;
+                        let r = pre(
+                            &mut node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            0x2a,
+                            &mut top,
+                            &mut params,
+                            &mut nested,
+                        );
+                        let cache_kept = {
+                            let g = ga10x::get(gpu).expect("test gpu");
+                            let mut req = [0u8; 532];
+                            wr(&mut req, 0, 3);
+                            g.rm_ctrl_cache.try_get(0x2080, 0x2080_a026, &mut req)
+                        };
+                        drop_client(gpu, client);
+                        (r, params, cache_kept)
+                    });
+                    (out, gsp.test_cmdq_payload(0, H + 12))
+                },
+            );
+            let (res, got_params, cache_kept) = out;
+            assert_eq!(res, Some(0), "case {idx}");
+            assert_eq!(rd(&top, 28), gsp_status, "case {idx}");
+            let want_params = want_reply_params.unwrap_or(req_params);
+            assert_eq!(got_params, want_params, "case {idx}");
+            assert_eq!(cache_kept, expect_cache_kept, "case {idx}: cache");
+            assert_eq!([rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)], [client, subdev, cmd]);
+            assert_eq!(rd(&sent, 16), 12);
+            assert_eq!(&sent[H..H + 12], &req_params[..], "case {idx}: request bytes unchanged");
+        }
     }
 }

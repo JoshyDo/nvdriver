@@ -1693,18 +1693,20 @@ pub unsafe extern "C" fn nv_rs_modeset_query_rm_mem(
 /// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` -> `nv_rs_rmapi_alloc_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
+pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages_v2(
     h_client: u32,
     h_memory: u32,
     out_pages: *mut *mut core::ffi::c_void,
     out_page_count: *mut u32,
     out_size: *mut u64,
+    out_cache: *mut u32,
     out_pin_token: *mut u64,
 ) -> i32 {
     unsafe {
         if out_pages.is_null()
             || out_page_count.is_null()
             || out_size.is_null()
+            || out_cache.is_null()
             || out_pin_token.is_null()
         {
             return -22;
@@ -1719,6 +1721,7 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
                 out_pages,
                 out_page_count,
                 out_size,
+                out_cache,
                 out_pin_token,
             )
         }
@@ -1728,6 +1731,7 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
             *out_pages = ptr::null_mut();
             *out_page_count = 0;
             *out_size = 0;
+            *out_cache = 0;
             *out_pin_token = 0;
             -19
         }

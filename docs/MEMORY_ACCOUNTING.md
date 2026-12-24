@@ -89,9 +89,11 @@ kernel-side pool was ~11 MiB (llama.cpp-class workload).
 applies to Maxwell and Pascal boards and reserves, for boards
 >= 512 MiB:
 
-- `min(total / 8, 512 MiB)` at the top, **including** a 48 MiB top
-  guard inside that window, hosting the downward internal allocator
-  (page tables, dummy page, runlists);
+- `min(total / 8, 512 MiB)` at the top (the observed stock `0x04bf_0000`
+  reserve on a 6 GiB GP106 P106-090), hosting the downward internal
+  allocator (page tables, dummy page, runlists, GR group contexts) below a
+  top guard that is capped at 48 MiB and shrinks inside the reserve when
+  needed so the internal window stays at least 48 MiB wide;
 - the RM user video heap ends at `video_last` (below the reserved
   region); NVML reports the reserved window size correspondingly.
 

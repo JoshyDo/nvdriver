@@ -51,7 +51,10 @@ unload. The render nodes matter because a compositor or a compute process can ho
   # Example (Volta GV100; use --family gm20x|gp100|gp10x|all for Maxwell/Pascal):
   sudo python3 tools/extract_gv100_firmware.py --family gv100 --out /lib/firmware/nvidia-rs/580.178.04/gv100.fw
   ```
-- **GSP-RM (Turing / Ampere / Hopper / Ada / Blackwell):** Stage the matching `580.178.04` `gsp_*.bin` under `/lib/firmware/nvidia/580.178.04/` (and extract RISC-V boot ucode if needed via `python3 tools/extract_gsp_boot_ucode.py --help`), then boot with `gsp_abi=580`.
+- **GSP-RM (Turing / Ampere / Hopper / Ada / Blackwell):** Stage the matching `gsp_tu10x.bin` (Turing, GA100) or `gsp_ga10x.bin` under `/lib/firmware/nvidia/<release>/` for the release you boot. See [GSP_FIRMWARE.md](GSP_FIRMWARE.md) and [DRIVER_PROFILES.md](DRIVER_PROFILES.md).
+  - **Default path (`ga10x_gsp=1`):** boots `580.178.04`, or the release set with `driver_version`: `580.196.07` (not on GA100) or `580.173.02` (Ada, Hopper and Blackwell only, for example GB20B). Where a release is not listed for a chip, it boots `580.178.04`. With `driver_version=auto` (the default), a missing `580.178.04` image makes it try `580.196.07` next, except on GA100. With an explicit `driver_version` there is no fallback, and a missing image fails the boot. This path does not read `gsp_abi`. A driver profile selected with `ga10x_gsp_rm` (Ada only) replaces the R580 release and needs both `gsp_ga10x.bin` and `ucodes_ga10x.bin` of the profile's release. Turing booters for `580.178.04` and `580.196.07` are bundled in the module, but Ada, Hopper and Blackwell also load boot ucode from files (`python3 tools/extract_gsp_boot_ucode.py --help`; it covers Ada with `--chip ad102` and GB202–GB207 with `--chip gb202`).
+  - **`gsp_bringup` path (`ga10x_gsp=0`):** `gsp_abi` defaults to `620`, which loads only R620 releases; set `gsp_abi=580` to load an R580 image. Ada, Hopper and Blackwell also need the external GSP bootloader (`nvidia/<chip>/gsp/bootloader-580.bin`) here; without it the load fails with `ENOENT`. This path tries the release named by `driver_version` first when it belongs to the selected ABI, then the other releases of that ABI in a fixed order.
+  - **GA10x R620 diagnostic (GA102–GA107 with `ga10x_gsp=0`, `gsp_abi=620`, bring-up levels 1 to 8):** tries the R620 release named by `driver_version` first. Levels 0 and 9 are refused with `-95` (`EOPNOTSUPP`); with `bringup` unset the level is 9, so set it explicitly. It needs `gsp_ga10x.bin` and `ucodes_ga10x.bin` of the same release, and a boot pack such as `nvidia/nvdriver/ga102_boot.fw` (`python3 tools/extract_gsp_boot_firmware.py --help`).
 
 ---
 
@@ -117,7 +120,7 @@ sudo python3 tools/vm/run_vfio_guest.py \
 # for Ampere/Ada/Blackwell, compile and pass a cubin targeting your GPU's compute capability, e.g. sm_86/sm_89)
 sudo python3 tools/vm/run_vfio_guest.py \
   --bdf 0000:01:00.0 \
-  --modparams 'gsp_abi=580' \
+  --modparams 'ga10x_gsp=1 driver_version=580.178.04 uvm_sysfs_compat=1' \
   --cmd 'timeout 15 nvidia-smi && timeout 15 /repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"'
 ```
 
@@ -243,6 +246,15 @@ dmesg_since_start
 echo "$BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null
 sudo rmmod nvidia_rs
 ```
+
+> [!WARNING]
+> Unbind before `rmmod`. While the card is bound, the driver can hold module references, and
+> `sudo rmmod nvidia_rs` then fails with `Module nvidia_rs is in use` without calling
+> `nv_rs_remove`. The card stays bound, so run the `unbind` above and retry `rmmod`.
+>
+> On GV100, `rmmod` can still fail after `unbind`: the driver keeps its module reference while the
+> card's P0 clock or PMU VOLT state has not been restored. Check `dmesg` and do not force the
+> unload. A host reboot clears this state.
 
 ### Stage 3b — Persistent Runtime Engines (Only After `bringup=0..9` All Succeed)
 

@@ -461,6 +461,32 @@ fn gp104_halt_checks_post_before_requesting_a_stop() {
 }
 
 #[test]
+fn acr_stop_requires_usable_halt_after_confirmed_reset() {
+    use ResetStep::{Confirmed, Unconfirmed};
+    for (hold, release, word, expected) in [
+        (Confirmed, Confirmed, 0x10, true),
+        (Unconfirmed, Confirmed, 0x10, false),
+        (Confirmed, Unconfirmed, 0x10, false),
+        (Confirmed, Confirmed, 0xbad0_0010, false),
+        (Confirmed, Confirmed, u32::MAX, false),
+    ] {
+        let mut io = gp104_cold_pmu();
+        io.reads.insert(0x10a100, vec![word]);
+        assert_eq!(
+            wait_acr_stop(&mut io, &pmu(), hold, release),
+            Ok((NvStatus::OK, expected))
+        );
+    }
+    let mut io = gp104_cold_pmu();
+    io.reads.insert(0x10a100, vec![0]);
+    io.checks.push(flcn::TIMEOUT.0);
+    assert_eq!(
+        wait_acr_stop(&mut io, &pmu(), Confirmed, Confirmed),
+        Ok((flcn::TIMEOUT, false))
+    );
+}
+
+#[test]
 fn gv100_reset_fallback_requires_hardware_evidence_to_release_dma() {
     use crate::gpu::level_guard::{dma_release, Reach, Release};
 

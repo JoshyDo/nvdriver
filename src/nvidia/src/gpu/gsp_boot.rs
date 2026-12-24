@@ -200,6 +200,17 @@ pub struct Tu102WprInputs {
     pub boost_clocks: bool,
 }
 
+/// Registry key that turns [`boots_with_boost_clocks`] off with the value 0
+/// (`NV_REG_STR_RM_BOOT_GSPRM_WITH_BOOST_CLOCKS`, `nvrm_registry.h`).
+pub const BOOST_CLOCKS_REGKEY: &[u8] = b"RmBootGspRmWithBoostClocks";
+
+/// `bBootGspRmWithBoostClocks` for a Booter boot (`kgspPopulateWprMeta_TU102`, the same in 580, 615 and 620):
+/// on for every Turing, Ampere and Ada chip, unless the registry key is 0 or the board is 10de:20bb with
+/// subsystem 10de:14a1. IDs are `device << 16 | vendor`. FMC boots (Hopper and later) never set the flag.
+pub fn boots_with_boost_clocks(regkey: Option<u32>, pci_id: u32, pci_subsystem_id: u32) -> bool {
+    regkey != Some(0) && (pci_id, pci_subsystem_id) != (0x20bb_10de, 0x14a1_10de)
+}
+
 /// Exact Turing/Ampere/Ada top-down WPR2 layout calculation matching `_nv041392rm`.
 pub fn init_wpr_meta_tu102(inp: &Tu102WprInputs) -> Option<GspFwWprMeta> {
     let mut m = GspFwWprMeta::zeroed();
@@ -1118,6 +1129,12 @@ mod tests {
         assert_eq!(m.gsp_fw_rsvd_start, m.gsp_fw_wpr_start - 0x20_0000);
         assert_eq!(m.flags, GSP_FW_WPR_META_FLAG_BOOST_CLOCKS);
         assert!(!m.is_verified());
+
+        assert!(boots_with_boost_clocks(None, 0x1e87_10de, 0x12a4_10de));
+        assert!(boots_with_boost_clocks(Some(1), 0x1e87_10de, 0x12a4_10de));
+        assert!(!boots_with_boost_clocks(Some(0), 0x1e87_10de, 0x12a4_10de));
+        assert!(!boots_with_boost_clocks(None, 0x20bb_10de, 0x14a1_10de));
+        assert!(boots_with_boost_clocks(None, 0x20bb_10de, 0x1450_10de));
 
         // VGA workspace offset past fb_size must be rejected instead of placing WPR2 outside VRAM.
         let mut oob = inp;

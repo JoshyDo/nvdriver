@@ -401,9 +401,13 @@ A numeric percentage is the match rate over the payload bytes actually
 compared; it does **not** measure coverage of all successful stock steps.
 The comparator skips a successful stock step whose `pout` field is empty or
 missing, and it compares only the shorter of the two retained payloads.  The
-capture shim caps each nested parameter buffer at 64 KiB (`1 << 16` bytes),
-and `safe_read` can stop at a failed page read and retain a shorter nonempty
-prefix.  If both recordings retain the same prefix, the comparator can report
+capture shim caps each nested parameter buffer at 16 MiB (`16 << 20` bytes),
+and marks any record that exceeds the cap, fails allocation, or reads short
+with `"param_truncated": true` (`param_size`, `param_kept_in`,
+`param_kept_out`); `replay_diff.py` reports those records as incomplete rather
+than matching or skipping them.  Older unflagged captures may still carry a
+shorter nonempty prefix from an earlier cap or a failed `safe_read`.  If both
+recordings retain the same prefix, the comparator can report
 `payload 1/1 (100% bytes)` while leaving the remaining bytes unchecked.
 
 Treat every payload result as **partial** until the expected captured length
@@ -447,8 +451,9 @@ The following check mirrors the capture shim's control/allocation decoding and
 requests on control/GPU nodes before decoding the RM offsets, rejects an empty
 or truncated payload, applies `CMD_BUILD_VERSION`'s 40-byte effective size,
 distinguishes optional null allocation parameters from required ones, reports a
-non-null zero-`paramsSize` buffer outside that event exception as unverified, and reports an
-expected length above the shim's 64 KiB limit:
+non-null zero-`paramsSize` buffer outside that event exception as unverified, and reports a
+record marked `param_truncated` or an expected length above the shim's
+16 MiB limit:
 
 ```sh
 if [ -z "${NV_CAPTURE_ALLOC_CLASS_SIZES:-}" ] || \
@@ -470,7 +475,7 @@ import re
 import sys
 from pathlib import Path
 
-capture_limit = 1 << 16
+capture_limit = 16 << 20
 path = sys.argv[1]
 policy_path = Path(sys.argv[2])
 issues = 0
@@ -540,10 +545,11 @@ for line_no, line in enumerate(open(path), 1):
     if nr == 0x2A:
         command = int.from_bytes(top_in[8:12], "little")
         if command == 0x101:  # CMD_BUILD_VERSION has a fixed 40-byte structure.
-            if expected != 40 or captured != 40:
+            if rec.get("param_truncated") or expected != 40 or captured != 40:
                 print(f"{path}:{line_no}: CMD_BUILD_VERSION declares "
                       f"paramsSize={expected} and retained {captured} payload "
-                      "bytes; the effective size is 40, so payload coverage is "
+                      f"bytes (param_truncated={bool(rec.get('param_truncated'))}); "
+                      "the effective size is 40, so payload coverage is "
                       "unverified", file=sys.stderr)
                 issues += 1
                 continue
@@ -599,7 +605,13 @@ for line_no, line in enumerate(open(path), 1):
             issues += 1
         continue
     checked += 1
-    if expected > capture_limit:
+    if rec.get("param_truncated"):
+        print(f"{path}:{line_no}: capture record is marked param_truncated "
+              f"(param_size={rec.get('param_size')}, "
+              f"kept_in={rec.get('param_kept_in')}, "
+              f"kept_out={rec.get('param_kept_out')})", file=sys.stderr)
+        issues += 1
+    elif expected > capture_limit:
         print(f"{path}:{line_no}: expected {expected} payload bytes exceeds "
               f"the {capture_limit}-byte capture limit", file=sys.stderr)
         issues += 1

@@ -2180,16 +2180,24 @@ unsafe fn retire_channel_hw(iface: &mut UvmInterfaceRegistry, channel: u64) -> u
     unsafe {
         if let Some((gpu_id, runlist, hw_tsg_id, hw_chid)) = iface.channel_hw_info(channel) {
             let lifetime = iface.channel_hw_lifetime(channel);
+            let scratch = &mut *ptr::addr_of_mut!(UVM_RUNLIST_SCRATCH);
+            // Not `channel` itself: it is marked retiring and disabled by the engine. Every other
+            // hardware-bound channel of the runlist is disabled for the preempt, retiring ones
+            // too; only those that stay are enabled again afterwards.
+            let (n, staying) =
+                iface.collect_runlist_stop_channels(gpu_id, lifetime, runlist, channel, scratch);
             let st = crate::rmapi_node::uvm_hw_disable_preempt_ce_channel(
                 gpu_id,
                 lifetime,
                 u32::from(hw_tsg_id),
                 u32::from(hw_chid),
+                &scratch[..n],
+                staying,
             );
             if st != NvStatus::OK {
                 return st.0;
             }
-            let scratch = &mut *ptr::addr_of_mut!(UVM_RUNLIST_SCRATCH);
+            // The next runlist image: the channels that stay.
             let n = iface.collect_runlist_channels(gpu_id, lifetime, runlist, scratch);
             let st = crate::rmapi_node::uvm_hw_submit_ce_runlist(gpu_id, lifetime, runlist, &scratch[..n]);
             if st != NvStatus::OK {

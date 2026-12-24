@@ -1055,6 +1055,12 @@ const RUNLIST_BASE_REG: u64 = 0x2270;
 const RUNLIST_SUBMIT_REG: u64 = 0x2274;
 const SCHED_DISABLE_REG: u64 = 0x2630;
 const TSG_PREEMPT_REG: u64 = 0x2634;
+/// Default GV100 group preempt limit (stock divergence SD-96). Not stock's 4 s (OBJGPU+0x1e0c):
+/// stock services the pending interrupts in every iteration of its wait (`_nv028339rm` ->
+/// `_nv037739rm`). This wait only reads, and its RM node lock holds off the fault and RC workers, so
+/// a hung group must reach the caller's recovery soon. A teardown waits once or more per channel;
+/// the total has to stay under the hardware's context-switch timeout (0x2a0c, 4.19 s).
+const PREEMPT_LIMIT_US: u32 = 100_000;
 const RUNLIST_PREEMPT_REG: u64 = 0x2638;
 const MAX_RUNLISTS: usize = 16;
 const RUNLIST_BYTES: u64 = 0x2_0000;
@@ -5455,36 +5461,43 @@ impl LiveEngine {
     }
 
     /// Phase 1 of `_nv028267rm` UVM CE channel teardown: disable channel, preempt TSG, bus flush.
+    /// nvidia-uvm gives a CE pool two channels in one TSG, so every other hardware-bound channel of
+    /// the runlist in that TSG is off for the preempt as well. `live[..staying]` are the ones that
+    /// stay on the runlist and are enabled again afterwards; `live[staying..]` are retiring and
+    /// stay off (their teardown owns them). A failed disable or enable is returned instead of the
+    /// preempt's own status, and the teardown, which is tried again, repeats both.
     #[inline(never)]
-    pub fn uvm_disable_preempt_ce_channel(&mut self, hw_tsg_id: u32, hw_chid: u32) -> NvStatus {
+    pub fn uvm_disable_preempt_ce_channel(
+        &mut self,
+        hw_tsg_id: u32,
+        hw_chid: u32,
+        live: &[(u16, u16, u64, u64)],
+        staying: usize,
+    ) -> NvStatus {
         if !self.active || self.pci.is_null() {
             return status::INVALID_STATE;
         }
-        let retire = (|| {
-            let reg = CCSR_BASE + 4 + 8 * u64::from(hw_chid);
-            let cur = self.read_uvm_ccsr_status(reg)?;
-            if self.arch_mode.is_legacy_8b_runlist() {
-                self.exec_legacy_mmio_checked(legacy_fifo::ccsr_disable_mmio(hw_chid, cur))?;
-            } else {
-                self.pci_write32_checked(reg, cur | 0x800)?;
-            }
-            self.pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (hw_tsg_id & 0xfff))?;
-            let mut drained = false;
-            for _ in 0..50_000 {
-                let value = self.pci_read32_checked(TSG_PREEMPT_REG)?;
-                if value == u32::MAX || (value >> 20) == 0xbad {
-                    return Err(status::INVALID_STATE);
-                }
-                if value & (1 << 20) == 0 {
-                    drained = true;
-                    break;
-                }
-                unsafe { nv_rs_os_busy_us(1) };
-            }
-            self.flush_bus_checked()?;
-            Ok(if drained { status::OK } else { status::TIMEOUT })
-        })();
-        retire.unwrap_or_else(|st| st)
+        fn of_tsg<'a>(
+            entries: &'a [(u16, u16, u64, u64)],
+            tsg: u32,
+        ) -> impl Iterator<Item = u32> + 'a {
+            entries
+                .iter()
+                .filter(move |e| u32::from(e.0) == tsg)
+                .map(|e| u32::from(e.1))
+        }
+        use nv_rs_core::rmapi::channel::group_status;
+        let gpu = self.gpu_id;
+        // Checked on every chip, as its bind is.
+        let own = self.ccsr_set_checked(hw_chid, false);
+        let (stopped, enabled) = nv_rs_core::rmapi::channel::with_channels_disabled(
+            self,
+            gpu,
+            of_tsg(live, hw_tsg_id),
+            of_tsg(live.get(..staying).unwrap_or(live), hw_tsg_id),
+            |engine| engine.preempt_group_checked(gpu, hw_tsg_id),
+        );
+        group_status(group_status(stopped, own), enabled)
     }
 
     /// Phase 2 of `_nv028267rm` UVM CE channel teardown (after runlist removal): flush runlist,
@@ -6127,21 +6140,16 @@ impl LiveEngine {
         .then_some(rl_u8)
     }
 
-    /// [`Engine::disable`] with checked register access: a CCSR word that cannot be read (or
-    /// reads as a PRI error) or a write that fails is reported instead of OK.
-    fn disable_checked(&self, channel: u32) -> NvStatus {
+    /// Enables (GV100 command bit) or disables `channel` in CCSR. A word that cannot be read (or
+    /// reads as a PRI error) or a write that fails is INVALID_STATE instead of OK, whatever status
+    /// the transport gave.
+    fn ccsr_set_checked(&self, channel: u32, enable: bool) -> NvStatus {
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
         let Some(cur) = self.read_pri_register(reg as u32) else {
             return status::INVALID_STATE;
         };
-        let written = if self.arch_mode.is_legacy_8b_runlist() {
-            self.exec_legacy_mmio_checked(legacy_fifo::ccsr_disable_mmio(channel, cur))
-                .map(|_| ())
-        } else {
-            self.pci_write32_checked(reg, cur | 0x800)
-        };
-        // A failed access, whatever status the transport gave (a flush can time out too).
-        written.map_or(status::INVALID_STATE, |()| status::OK)
+        self.pci_write32_checked(reg, cur | if enable { 0x400 } else { 0x800 })
+            .map_or(status::INVALID_STATE, |()| status::OK)
     }
 
     /// The scheduling cycle [`Engine::preempt_group`] uses on a runlist that skips
@@ -6184,6 +6192,35 @@ impl LiveEngine {
             || (runlist == 0 && is_gr_reset_in_flight(self.pci))
     }
 
+    /// Waits until `group` is off the GPU ([`nv_rs_core::fifo::preempt::gv100_group_on_gpu`]):
+    /// TIMEOUT (0x65) after `timeout_us`, by default [`PREEMPT_LIMIT_US`], on the clock;
+    /// INVALID_STATE when a status word cannot be read. Its channels must be disabled, or the host
+    /// may load it again. Sleeps after the first millisecond (the callers hold mutexes only).
+    fn gv100_wait_group_off(&self, group: u32, timeout_us: Option<u32>) -> NvStatus {
+        let start = crate::clock::LinuxClock.monotonic_ns();
+        let budget = u64::from(timeout_us.unwrap_or(PREEMPT_LIMIT_US));
+        loop {
+            match nv_rs_core::fifo::preempt::gv100_group_on_gpu(group, |reg| self.read_pri_register(reg)) {
+                None => return status::INVALID_STATE,
+                Some(false) => return status::OK,
+                Some(true) => {}
+            }
+            let waited = crate::clock::LinuxClock.monotonic_ns().saturating_sub(start) / 1_000;
+            if waited >= budget {
+                return NvStatus(0x65);
+            }
+            // SAFETY: both only delay the calling thread. It may sleep: the live engines are used
+            // under the RM node lock, a mutex, never in atomic context.
+            unsafe {
+                if waited < 1_000 {
+                    nv_rs_os_busy_us(1);
+                } else {
+                    nv_rs_os_schedule_tick();
+                }
+            }
+        }
+    }
+
     /// [`Engine::preempt_group`] with a checked `TSG_PREEMPT` write, polled with checked reads,
     /// so a preempt that never started is not taken for one that completed. TIMEOUT (0x65) when
     /// the TSG did not leave the engine within the budget; INVALID_STATE when a register access
@@ -6199,6 +6236,10 @@ impl LiveEngine {
             .is_err()
         {
             return status::INVALID_STATE;
+        }
+        if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
+            let st = self.gv100_wait_group_off(group & 0xfff, None);
+            return if self.flush_bus_checked().is_ok() { st } else { status::INVALID_STATE };
         }
         let lost = core::cell::Cell::new(false);
         let st = preempt_wait_loop(
@@ -6238,7 +6279,7 @@ impl LiveEngine {
         // Disable channel and preempt its TSG BEFORE clearing NV_RAMIN_ENGINE_WFI_PTR
         // (instance + 0x210/0x214), so FECS cleanly saves/unloads any resident GR context
         // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
-        let disabled = self.disable_checked(channel);
+        let disabled = self.ccsr_set_checked(channel, false);
         let mut preempted = self.preempt_group_checked(gpu, group);
         if disabled == status::OK && preempted == status::OK {
             // Every access checked: a WFI pointer write or flush that failed is no stop.
@@ -6256,14 +6297,14 @@ impl LiveEngine {
     /// MMU fault (`0x100e60`/`0x259c`) interrupt bits so subsequent runlists and unload
     /// see a clean PFIFO state.
     ///
-    /// On Pascal the MMU fault units are not cleared here: they are first queued for RC
+    /// On Maxwell and Pascal the MMU fault units are not cleared here: they are first queued for RC
     /// ([`Self::queue_pascal_mmu_faults`], which W1C-clears exactly the units it queued), and
     /// `0x2100` bit 28 is not acknowledged (it follows `0x259c`; stock 580.178.04 never writes it
     /// [A]). A unit the RC ring has no room for, one that faults meanwhile, or all of them when
     /// the bitmap read fails, stay pending for the next poll instead of being dropped unreported.
     #[inline(never)]
     fn clear_pfifo_pbdma_intrs(&self) {
-        self.clear_pfifo_pbdma_intrs_inner(self.arch_mode.is_pascal());
+        self.clear_pfifo_pbdma_intrs_inner(self.arch_mode.is_pascal() || self.arch_mode.is_maxwell());
     }
 
     /// `NV_PFB_PRI_MMU_FAULT_STATUS` (`0x100e60`), or `None` when a Maxwell chip reads a
@@ -9105,7 +9146,7 @@ impl LiveEngine {
 
     /// Step 3 of [`Self::rc_clear_engine_faults`]: trigger an MMU fault on the engine
     /// (`NV_PFIFO_TRIGGER_MMU_FAULT` at `eng_reg`: ENABLE with fault id 0) and W1C it once it shows
-    /// in `0x259c`. On Pascal, real faults still pending are queued for RC first and only the
+    /// in `0x259c`. On Maxwell and Pascal, real faults still pending are queued for RC first and only the
     /// triggered unit is cleared, so a unit the RC ring has no room for, one that faults meanwhile,
     /// and every unit when the bitmap cannot be read stay pending for the RC poll. The triggered
     /// unit (fault id 0, GRAPHICS) is cleared only when its record names a channel of the TSG under
@@ -9115,11 +9156,11 @@ impl LiveEngine {
     fn rc_trigger_engine_mmu_fault(&self, eng_reg: u64, is_recovering: &dyn Fn(u64) -> bool) {
         const TRIGGER: u32 = 0x100;
         let triggered_unit = 1u32 << (TRIGGER & 0x1f);
-        let pascal = self.arch_mode.is_pascal();
-        let uncaptured = if pascal { self.queue_pascal_mmu_faults() } else { 0 };
+        let capture = self.arch_mode.is_pascal() || self.arch_mode.is_maxwell();
+        let uncaptured = if capture { self.queue_pascal_mmu_faults() } else { 0 };
         self.wr32(eng_reg, TRIGGER);
         for _ in 0..10_000 {
-            if pascal {
+            if capture {
                 if let Some(fault_id) = self.read_pri_register(0x259c)
                     && fault_id & triggered_unit != 0
                 {
@@ -9382,18 +9423,20 @@ impl LiveEngine {
         }
     }
 
-    /// Pascal MMU faults: `NV_PFIFO_INTR_0` bit 28 with the faulting units in `0x259c` and each unit's
-    /// record at `0x2800 + unit * 0x10` (INST: pointer `27:0` in 4 KiB units, VA_LO, VA_HI, INFO).
-    /// Stock 580.178.04 `_nv027958rm` [A] reads `0x2100`, tests bit 28, then walks the 32 unit bits of
-    /// `0x259c`: each record is filled through a HAL read (`+0x570`), logged, `0x259c` is W1C-cleared and
-    /// the record goes to the fault service (`+0x138`, the RC path). Here each faulting unit is queued
+    /// Maxwell and Pascal MMU faults: `NV_PFIFO_INTR_0` bit 28 with the faulting units in `0x259c` and
+    /// each unit's record at `0x2800 + unit * 0x10` (INST: pointer `27:0` in 4 KiB units, VA_LO, VA_HI,
+    /// INFO). Stock 580.178.04 `_nv027958rm` [A] reads `0x2100`, tests bit 28, then walks the 32 unit
+    /// bits of `0x259c`: each record is filled through a HAL read (`+0x570`), logged, `0x259c` is
+    /// W1C-cleared and the record goes to the fault service (`+0x138`, the RC path). GM107-GM206 and
+    /// GP100-GP108 use this function [E]; they differ in the decode of INFO, which is passed on raw
+    /// here. Each faulting unit is queued
     /// for the deferred RC worker as Xid 31 (`rc_recover_by_instance`: error notifier, channel/TSG
     /// disable), with the faulting VA as `ex_mask:detail` and INFO as `warp_esr`. No MMU cancel: these
     /// faults are not replayable, and in a stock trace the W1C of `0x259c` is followed by the engine
     /// reset (`NV_PMC_ENABLE`), not by an invalidate with cancel (that is UVM's, for replayable ones). A
     /// unit the RC ring has no room for stays pending (returned, as all bits when the bitmap cannot
-    /// be read; no other Pascal path clears an uncaptured unit); the reservation then marks a retry
-    /// poll, so the worker queues it again.
+    /// be read; no other Maxwell or Pascal path clears an uncaptured unit); the reservation then
+    /// marks a retry poll, so the worker queues it again.
     #[inline(never)]
     fn queue_pascal_mmu_faults(&self) -> u32 {
         let Some(units) = self.read_pri_register(0x259c) else {
@@ -10556,17 +10599,32 @@ impl Engine for LiveEngine {
     fn enable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
         self.record_channel(channel);
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
-        let cur = self.rd32(reg);
-        if self.arch_mode.is_legacy_8b_runlist() && !self.arch_mode.is_pascal() {
-            self.exec_legacy_mmio(legacy_fifo::ccsr_enable_mmio(channel, cur));
+        // Only GV100 reports a failed access. The other chips go on, as before: a schedule that
+        // failed here would be new on boards whose CCSR reads were never recorded.
+        let enabled = if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
+            self.ccsr_set_checked(channel, true)
         } else {
-            self.wr32(reg, cur | 0x400);
-        }
+            let cur = self.rd32(reg);
+            if self.arch_mode.is_legacy_8b_runlist() && !self.arch_mode.is_pascal() {
+                self.exec_legacy_mmio(legacy_fifo::ccsr_enable_mmio(channel, cur));
+            } else {
+                self.wr32(reg, cur | 0x400);
+            }
+            status::OK
+        };
         let _ = self.rd32(reg);
-        status::OK
+        enabled
+    }
+
+    fn enable_owed(&mut self, _gpu: u32) {
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::uvm_node::queue_rc_sched_restore_reclaim();
     }
 
     fn disable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
+        if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
+            return self.ccsr_set_checked(channel, false);
+        }
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
         let cur = self.rd32(reg);
         if self.arch_mode.is_legacy_8b_runlist() {
@@ -10827,6 +10885,11 @@ impl Engine for LiveEngine {
         }
         self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff));
         if wait {
+            if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
+                let st = self.gv100_wait_group_off(group & 0xfff, timeout_us);
+                self.flush_bus();
+                return st;
+            }
             let st = preempt_wait_loop(
                 timeout_us,
                 || self.rd32(TSG_PREEMPT_REG),
@@ -10836,6 +10899,12 @@ impl Engine for LiveEngine {
             return st;
         }
         status::OK
+    }
+
+    fn group_on_gpu(&mut self, _gpu: u32, group: u32) -> bool {
+        matches!(self.arch_mode, EngineArchMode::VoltaGv100)
+            && nv_rs_core::fifo::preempt::gv100_group_on_gpu(group, |reg| self.read_pri_register(reg))
+                .unwrap_or(true)
     }
 
     fn rc_recover_preempt_timeout(
@@ -13240,6 +13309,12 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    fn enable_owed(&mut self, gpu: u32) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.enable_owed(gpu);
+        }
+    }
+
     fn disable(&mut self, gpu: u32, channel: u32) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.disable(gpu, channel),
@@ -13355,6 +13430,10 @@ impl Engine for LiveEnginePool {
             Some(e) => e.preempt_group(gpu, group, wait, timeout_us),
             None => status::INVALID_STATE,
         }
+    }
+
+    fn group_on_gpu(&mut self, gpu: u32, group: u32) -> bool {
+        self.by_gpu_mut(gpu).is_none_or(|e| e.group_on_gpu(gpu, group))
     }
 
     fn rc_recover_preempt_timeout(
@@ -14226,11 +14305,39 @@ mod tests {
         -19
     }
 
-    #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_os_busy_us(_microseconds: u32) {}
+    unsafe extern "C" {
+        fn fixture_clock_advance(ns: u64);
+        fn fixture_clock_stop_host_time(stop: bool);
+    }
+
+    /// While it lives, only the waits of the code under test move the test clock.
+    struct HostTimeStopped;
+    impl HostTimeStopped {
+        fn new() -> Self {
+            // SAFETY: host-test clock in `tests/kernel-unit/ffi.c`; the tests run on one thread.
+            unsafe { fixture_clock_stop_host_time(true) };
+            Self
+        }
+    }
+    impl Drop for HostTimeStopped {
+        fn drop(&mut self) {
+            // SAFETY: as in `new`.
+            unsafe { fixture_clock_stop_host_time(false) };
+        }
+    }
 
     #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_os_schedule_tick() {}
+    extern "C" fn nv_rs_os_busy_us(microseconds: u32) {
+        // SAFETY: host-test clock in `tests/kernel-unit/ffi.c`; the tests run on one thread.
+        unsafe { fixture_clock_advance(u64::from(microseconds) * 1_000) };
+    }
+
+    /// One 250 Hz jiffy.
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_os_schedule_tick() {
+        // SAFETY: as in `nv_rs_os_busy_us`.
+        unsafe { fixture_clock_advance(4_000_000) };
+    }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_pascal_tlb_ack() -> u32 {
@@ -14245,9 +14352,13 @@ mod tests {
         plain_regs: BTreeMap<u64, u32>,
         /// Values a register returns on its next reads, before `plain_regs`.
         read_seq: BTreeMap<u64, std::collections::VecDeque<u32>>,
+        /// Registers that read as the value until the test clock reaches the time.
+        busy_until: BTreeMap<u64, (u64, u32)>,
         reg_writes: Vec<(u64, u32)>,
         /// Register offsets whose writes fail.
         fail_reg_writes: Vec<u64>,
+        /// CCSR status word and command bit (0x400 enable, 0x800 disable) whose writes fail.
+        fail_ccsr_command: Option<(u64, u32)>,
         /// Plain registers that keep what is written to them (a write updates `plain_regs`).
         latching_regs: Vec<u64>,
         bar1_bytes: Option<u64>,
@@ -14305,7 +14416,7 @@ mod tests {
         runlist_status_reads: usize,
         runlist_preempt_val: u32,
         fail_runlist_preempt_write: bool,
-        tsg_preempt_read: Result<u32, NvStatus>,
+        engine_status_read: Result<u32, NvStatus>,
         fail_tsg_preempt_write: bool,
         clear_runlist_preempt_on_ce_reset: bool,
         hub_fault_status: u32,
@@ -14323,8 +14434,10 @@ mod tests {
                 vram: BTreeMap::new(),
                 plain_regs: BTreeMap::new(),
                 read_seq: BTreeMap::new(),
+                busy_until: BTreeMap::new(),
                 reg_writes: Vec::new(),
                 fail_reg_writes: Vec::new(),
+                fail_ccsr_command: None,
                 latching_regs: Vec::new(),
                 bar1_bytes: None,
                 bar1_bytes_queries: 0,
@@ -14381,7 +14494,7 @@ mod tests {
                 runlist_status_reads: 0,
                 runlist_preempt_val: 0,
                 fail_runlist_preempt_write: false,
-                tsg_preempt_read: Ok(0),
+                engine_status_read: Ok(0),
                 fail_tsg_preempt_write: false,
                 clear_runlist_preempt_on_ce_reset: false,
                 hub_fault_status: 0,
@@ -14405,6 +14518,11 @@ mod tests {
 
         fn pci_read32(&mut self, offset: u64) -> Result<u32, NvStatus> {
             if let Some(v) = self.read_seq.get_mut(&offset).and_then(|q| q.pop_front()) {
+                return Ok(v);
+            }
+            if let Some(&(until_ns, v)) = self.busy_until.get(&offset)
+                && crate::clock::LinuxClock.monotonic_ns() < until_ns
+            {
                 return Ok(v);
             }
             if let Some(&v) = self.plain_regs.get(&offset) {
@@ -14460,8 +14578,8 @@ mod tests {
             if offset == RUNLIST_PREEMPT_REG {
                 return Ok(self.runlist_preempt_val);
             }
-            if offset == TSG_PREEMPT_REG {
-                return self.tsg_preempt_read;
+            if offset == GR_ENGINE_STATUS {
+                return self.engine_status_read;
             }
             if offset == 0x10_0e60 {
                 return Ok(self.hub_fault_status);
@@ -14540,7 +14658,9 @@ mod tests {
         fn pci_write32(&mut self, offset: u64, val: u32) -> Result<(), NvStatus> {
             use nv_rs_core::gpu::gr_golden as gg;
             self.reg_writes.push((offset, val));
-            if self.fail_reg_writes.contains(&offset) {
+            if self.fail_reg_writes.contains(&offset)
+                || self.fail_ccsr_command.is_some_and(|(reg, bit)| reg == offset && val & bit != 0)
+            {
                 return Err(status::INVALID_STATE);
             }
             if self.latching_regs.contains(&offset) {
@@ -15905,6 +16025,493 @@ mod tests {
         eng.clear_and_free();
     }
 
+    type RmTable = nv_rs_core::rmapi::channel::Table<crate::rmapi_node::kernel_alloc::KernelAlloc>;
+    const TSG_GPU: u32 = 0x0b00;
+
+    /// Every object a channel constructor asks for: a UVM-owned space and one video USERD block.
+    struct TsgResolver;
+    impl nv_rs_core::rmapi::channel::Resolver for TsgResolver {
+        fn space(&self, _: u32, handle: u32) -> Result<nv_rs_core::rmapi::channel::SpaceInfo, NvStatus> {
+            Ok(nv_rs_core::rmapi::channel::SpaceInfo {
+                handle,
+                space: nv_rs_core::rmapi::vaspace::VaSpace {
+                    externally_owned: true,
+                    ..nv_rs_core::rmapi::vaspace::VaSpace::DEVICE_DEFAULT
+                },
+                directory: Some(nv_rs_core::rmapi::channel::PageDir {
+                    address: 0x1_0000_0000,
+                    entries: 4,
+                    sysmem: false,
+                }),
+            })
+        }
+        fn memory(&self, _: u32, handle: u32) -> Option<nv_rs_core::rmapi::channel::MemoryInfo> {
+            Some(nv_rs_core::rmapi::channel::MemoryInfo {
+                handle,
+                size: 0x1_0000,
+                backing: nv_rs_core::rmapi::memory::Backing::Video {
+                    offset: 0x1_1000_0000,
+                    bytes: 0x1_0000,
+                    page: 0x1000,
+                    pte_kind: 0,
+                    scatter_id: 0,
+                },
+                gpu: TSG_GPU,
+                window: (0, 0x1_0000),
+            })
+        }
+    }
+
+    fn activate_gv100(pool: &mut LiveEnginePool, mock: &MockPraminGuard, table: &RmTable) {
+        mock.with(|m| m.fecs_golden_ok = true);
+        let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+        let plan = test_gv100_bar2_plan();
+        assert_eq!(
+            pool.activate(TSG_GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, table),
+            Ok(())
+        );
+    }
+
+    /// Allocates and schedules group `handle` with `channels` channels (`handle + 1..`) through the
+    /// RM constructors, on runlist 0 of the pool's GPU. Returns its hardware TSG id.
+    fn open_tsg(
+        table: &mut RmTable,
+        pool: &mut LiveEnginePool,
+        handle: u32,
+        channels: u32,
+    ) -> u32 {
+        use nv_rs_core::rmapi::channel as ch;
+        let next = Cell::new(0xcaf0_0000 + (handle << 8));
+        let internal = |_: u32, _: u32| {
+            next.set(next.get() + 1);
+            Some(next.get())
+        };
+        let mut params = [0u8; ch::GROUP_PARAMS];
+        params[12] = 1; // NV2080_ENGINE_TYPE_GR0
+        let request = ch::GroupRequest {
+            client: 1,
+            handle,
+            gpu: TSG_GPU,
+            va_mode: 0,
+            params: &params,
+            internal: &internal,
+        };
+        assert_eq!(table.group_alloc(pool, &TsgResolver, &request), status::OK);
+        for i in 1..=channels {
+            let mut params = [0u8; ch::CHANNEL_PARAMS];
+            params[0x10..0x14].copy_from_slice(&0x400u32.to_le_bytes());
+            params[0x20] = 9;
+            params[0x40..0x48].copy_from_slice(&u64::from(handle * 8 + i * 0x200).to_le_bytes());
+            let mut request = ch::ChannelRequest {
+                class: ch::CLASS_CHANNEL,
+                client: 1,
+                handle: handle + i,
+                parent: handle,
+                parent_is_group: true,
+                va_mode: 0,
+                gpu: TSG_GPU,
+                admin: false,
+                allow_sysmem_userd: false,
+                owner: ch::IsolationId(1),
+                userd_owner: ch::UserdFileOwner(1),
+                params: &mut params,
+                internal: &internal,
+            };
+            assert_eq!(
+                table.channel_alloc(
+                    pool,
+                    &mut nv_rs_core::rmapi::memory::NoOs,
+                    &TsgResolver,
+                    &|_| Some(1),
+                    &mut request
+                ),
+                status::OK
+            );
+            assert!(table.set_context_bound(1, handle + i, true));
+        }
+        assert_eq!(table.schedule(pool, &TsgResolver, 1, handle, &[1, 0, 0]), status::OK);
+        table.group(1, handle).unwrap().id
+    }
+
+    fn set_reg(reg: u64, value: u32) {
+        MOCK_PRAMIN.with(|m| {
+            m.borrow_mut().as_mut().unwrap().plain_regs.insert(reg, value);
+        });
+    }
+
+    /// `op`, and the test-clock microseconds it waited.
+    fn waited_us<T>(op: impl FnOnce() -> T) -> (T, u64) {
+        let start = crate::clock::LinuxClock.monotonic_ns();
+        let result = op();
+        (result, (crate::clock::LinuxClock.monotonic_ns() - start) / 1_000)
+    }
+
+    const GR_ENGINE_STATUS: u64 = 0x2640;
+    /// CTX_STATUS SAVE (6) and VALID (1), ID_TYPE TSG.
+    const SAVING: u32 = 6 << 13 | 1 << 12;
+    const LOADED: u32 = 1 << 13 | 1 << 12;
+
+    /// GV100 stock (`_nv028339rm`) waits on the PBDMA and engine status of the group itself. The
+    /// pending bit of 0x2634 is one bit for all groups, so another group's preempt clears it.
+    /// The group is not in `tracked_tsgs`: no answer may depend on its runlist being known.
+    #[test]
+    fn gv100_preempt_completes_on_the_groups_own_status() {
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let table = RmTable::new_in();
+        activate_gv100(&mut pool, &mock, &table);
+        assert!(pool.engines[0].tsg_runlist_of(6).is_none());
+        // First and last engine (0x2640 + 8 e, 15) and PBDMA (0x3080 + 4 p, 14) word; id 0 is a group.
+        for reg in [0x2640u64, 0x26b0, 0x3080, 0x30b4] {
+            for group in [6u32, 0] {
+                for state in [LOADED, SAVING] {
+                    set_reg(reg, state | group);
+                    set_reg(TSG_PREEMPT_REG, 0);
+                    assert_eq!(pool.preempt_group(TSG_GPU, group, true, None), NvStatus(0x65), "{reg:x} {group}");
+                    assert_eq!(pool.engines[0].preempt_group_checked(TSG_GPU, group), NvStatus(0x65));
+                    assert_eq!(pool.engines[0].uvm_disable_preempt_ce_channel(group, 3, &[], 0), NvStatus(0x65));
+                    // Another group's preempt still pending says nothing about group 7.
+                    set_reg(TSG_PREEMPT_REG, 1 << 20);
+                    assert_eq!(pool.preempt_group(TSG_GPU, 7, true, None), status::OK);
+                    assert_eq!(pool.engines[0].uvm_disable_preempt_ce_channel(7, 3, &[], 0), status::OK);
+                }
+            }
+            // A loading context is named by NEXT_ID (27:16), a word with a bare channel id by no
+            // group: neither proves group 6 gone.
+            set_reg(reg, 5 << 13 | 1 << 12 | 1 << 28 | 6 << 16 | 9);
+            assert_eq!(pool.preempt_group(TSG_GPU, 6, true, None), NvStatus(0x65), "{reg:x}");
+            set_reg(reg, 1 << 13 | 3);
+            assert_eq!(pool.preempt_group(TSG_GPU, 6, true, None), NvStatus(0x65), "{reg:x}");
+            // A word that cannot be read is no answer.
+            for lost in [u32::MAX, 0xbadf_5040] {
+                set_reg(reg, lost);
+                assert_eq!(pool.preempt_group(TSG_GPU, 6, true, None), status::INVALID_STATE, "{reg:x}");
+                assert_eq!(pool.engines[0].preempt_group_checked(TSG_GPU, 6), status::INVALID_STATE);
+            }
+            // Stale ids of an idle unit (CTX_STATUS 0), as captured on a V100.
+            set_reg(reg, 0x1006_1006);
+            assert_eq!(pool.preempt_group(TSG_GPU, 6, true, None), status::OK, "{reg:x}");
+        }
+        assert_eq!(pool.preempt_group(TSG_GPU + 1, 6, true, None), status::INVALID_STATE);
+        pool.clear_and_free();
+    }
+
+    /// The limit is time on the clock, not a number of reads. A teardown waits several times for a
+    /// group that never leaves; all of it stays under the hardware's 4.19 s context-switch timeout.
+    #[test]
+    fn gv100_preempt_wait_ends_on_the_clock() {
+        let _host_time = HostTimeStopped::new();
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let table = RmTable::new_in();
+        activate_gv100(&mut pool, &mock, &table);
+        let saved = crate::clock::LinuxClock.monotonic_ns() + 90_000_000;
+        mock.with(|m| m.busy_until.insert(GR_ENGINE_STATUS, (saved, SAVING | 6)));
+        let (st, us) = waited_us(|| pool.preempt_group(TSG_GPU, 6, true, None));
+        assert_eq!(st, status::OK);
+        assert!((80_000..100_000).contains(&us), "{us}");
+
+        set_reg(GR_ENGINE_STATUS, SAVING | 6);
+        let ((), us) = waited_us(|| {
+            for _ in 0..8 {
+                assert_eq!(pool.engines[0].preempt_group_checked(TSG_GPU, 6), NvStatus(0x65));
+            }
+        });
+        assert!((800_000..1_500_000).contains(&us), "{us}");
+        // 0xa06c0105 can bring its own limit, shorter or longer.
+        for limit in [100u32, 1_000_000] {
+            let (st, us) = waited_us(|| pool.preempt_group(TSG_GPU, 6, true, Some(limit)));
+            assert_eq!(st, NvStatus(0x65));
+            let limit = u64::from(limit);
+            assert!((limit..limit + 50_000).contains(&us), "{us}");
+        }
+        pool.clear_and_free();
+    }
+
+    /// UVM's channel stop and EVICT_CTX with a sibling whose CCSR write fails. A disable that did not
+    /// happen makes the stop unconfirmed, also when the preempt times out, which UVM takes for a
+    /// stop. An enable that did not happen leaves this channel's stop as it is, and the reclaim
+    /// worker enables the sibling once the register can be written.
+    #[test]
+    fn channel_stop_accounts_for_a_failed_sibling_write() {
+        use crate::uvm_interface_ffi::TEST_BACKING_RECLAIM_QUEUE_COUNT;
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        for control in [false, true] {
+            let mock = MockPraminGuard::install();
+            let node = crate::rmapi_node::test_rmapi_node();
+            // SAFETY: the test holds the pool lock and owns the node. The borrows are not used
+            // while `retry_pending_restores` runs.
+            let (pool, table) = unsafe {
+                (&mut *crate::rmapi_node::test_engine_pool(), &mut (*node.node).classes.channels)
+            };
+            activate_gv100(pool, &mock, table);
+            let stop = |pool: &mut LiveEnginePool, table: &mut RmTable, handle: u32| {
+                if control {
+                    let mut params = [0u8; 20];
+                    params[12] = 1;
+                    params[16..20].copy_from_slice(&handle.to_le_bytes());
+                    table.evict_ctx(pool, 1, &params)
+                } else {
+                    crate::rmapi_node::stop_live_channel(table, pool, 1, handle).unwrap()
+                }
+            };
+            let hung = open_tsg(table, pool, 0x100, 2);
+            let _ = open_tsg(table, pool, 0x200, 2);
+            let ccsr = |table: &RmTable, handle| {
+                CCSR_BASE + 4 + 8 * u64::from(table.channel(1, handle).unwrap().id)
+            };
+
+            mock.with(|m| m.fail_ccsr_command = Some((ccsr(table, 0x102), 0x800)));
+            assert_eq!(stop(pool, table, 0x101), status::INVALID_STATE, "{control}");
+            set_reg(GR_ENGINE_STATUS, LOADED | hung);
+            assert_eq!(stop(pool, table, 0x101), status::INVALID_STATE, "{control}");
+            set_reg(GR_ENGINE_STATUS, 0);
+
+            let (stopped, sibling) = (ccsr(table, 0x201), ccsr(table, 0x202));
+            mock.with(|m| m.fail_ccsr_command = Some((sibling, 0x400)));
+            let queued = TEST_BACKING_RECLAIM_QUEUE_COUNT.get();
+            let expected = if control { status::INVALID_STATE } else { status::OK };
+            assert_eq!(stop(pool, table, 0x201), expected);
+            assert_eq!(TEST_BACKING_RECLAIM_QUEUE_COUNT.get(), queued + 1);
+            // SAFETY: as above; the test is the only user of the node and the pool.
+            let retry = || unsafe { crate::rmapi_node::retry_pending_restores() };
+            assert!(retry(), "still owed");
+            mock.with(|m| {
+                m.fail_ccsr_command = None;
+                m.reg_writes.clear();
+            });
+            assert!(!retry());
+            mock.with(|m| {
+                assert!(m.reg_writes.contains(&(sibling, 0x400)), "{:x?}", m.reg_writes);
+                assert!(!m.reg_writes.iter().any(|w| w.0 == stopped), "{:x?}", m.reg_writes);
+            });
+            // SAFETY: as above.
+            unsafe { (*crate::rmapi_node::test_engine_pool()).clear_test_engine() };
+        }
+    }
+
+    /// Only GV100 reports a CCSR word that cannot be read. The other chips write the command and
+    /// answer OK, as they did before, so no schedule fails there that worked.
+    #[test]
+    fn only_gv100_reports_a_failed_channel_enable_or_disable() {
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let table = RmTable::new_in();
+        activate_gv100(&mut pool, &mock, &table);
+        let reg = CCSR_BASE + 4 + 8 * 3;
+        let modes = [ChipId::Gm107, ChipId::Gm200].map(EngineArchMode::Maxwell).into_iter().chain(
+            [ChipId::Gp100, ChipId::Gp102, ChipId::Gp104, ChipId::Gp107].map(EngineArchMode::Pascal),
+        );
+        for mode in modes.chain([EngineArchMode::VoltaGv100]) {
+            pool.engines[0].arch_mode = mode;
+            let gv100 = mode == EngineArchMode::VoltaGv100;
+            for unreadable in [u32::MAX, 0xbad0_0200] {
+                // The Maxwell enable command of this driver is bit 8, not bit 10.
+                let enable = if mode.is_maxwell() { 0x100u32 } else { 0x400 };
+                for bit in [enable, 0x800] {
+                    mock.with(|m| {
+                        m.reg_writes.clear();
+                        m.read_seq.insert(reg, [unreadable].into());
+                    });
+                    let st = if bit == enable {
+                        pool.enable(TSG_GPU, 3)
+                    } else {
+                        pool.disable(TSG_GPU, 3)
+                    };
+                    let expected = if gv100 { status::INVALID_STATE } else { status::OK };
+                    assert_eq!(st, expected, "{mode:?} {unreadable:x} {bit:x}");
+                    let written = mock.with(|m| m.reg_writes.contains(&(reg, unreadable | bit)));
+                    assert_eq!(written, !gv100, "{mode:?} {unreadable:x} {bit:x}");
+                }
+            }
+        }
+        pool.clear_and_free();
+    }
+
+    /// The sibling enable after the preempt is checked: a CCSR word that cannot be read fails the
+    /// stop instead of leaving the sibling off while reporting the preempt's own status. So does a
+    /// sibling disable that failed.
+    #[test]
+    fn uvm_ce_teardown_reports_a_failed_sibling_restore() {
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let table = RmTable::new_in();
+        activate_gv100(&mut pool, &mock, &table);
+        let sibling = 3u32;
+        let reg = CCSR_BASE + 4 + 8 * u64::from(sibling);
+        mock.with(|m| {
+            // The disable's read, then a PRI error for the enable's.
+            m.read_seq.entry(reg).or_default().extend([0x400, u32::MAX]);
+        });
+        let live = [(6u16, sibling as u16, 0u64, 0u64)];
+        assert_eq!(
+            pool.engines[0].uvm_disable_preempt_ce_channel(6, 9, &live, 1),
+            status::INVALID_STATE
+        );
+        mock.with(|m| {
+            assert!(m.reg_writes.iter().any(|w| w.0 == reg && w.1 & 0x800 != 0), "sibling not disabled");
+            assert!(m.reg_writes.iter().any(|w| w.0 == TSG_PREEMPT_REG), "no preempt");
+        });
+        for command in [0x800, 0x400] {
+            mock.with(|m| m.fail_ccsr_command = Some((reg, command)));
+            assert_eq!(
+                pool.engines[0].uvm_disable_preempt_ce_channel(6, 9, &live, 1),
+                status::INVALID_STATE,
+                "{command:x}"
+            );
+        }
+        pool.clear_and_free();
+    }
+
+    /// RM channel free on the live pool: while the status words name the group, neither its own free
+    /// nor another client's schedule or free on the runlist returns the instance block to the VRAM
+    /// pool, and neither its channel id nor its group id is given out again.
+    #[test]
+    fn gv100_channel_memory_is_kept_until_its_group_is_off_the_gpu() {
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let mut table = RmTable::new_in();
+        activate_gv100(&mut pool, &mock, &table);
+        let hung = open_tsg(&mut table, &mut pool, 0x100, 1);
+        let other = open_tsg(&mut table, &mut pool, 0x200, 1);
+        assert_eq!((hung, other), (0, 1));
+        let (id, block) = {
+            let ch = table.channel(1, 0x101).unwrap();
+            (ch.id, ch.instance.address)
+        };
+        let released = |pool: &LiveEnginePool| pool.engines[0].free_blocks.as_slice().contains(&block);
+
+        set_reg(GR_ENGINE_STATUS, SAVING | hung);
+        table.channel_free(&mut pool, 1, 0x101);
+        table.group_free(&mut pool, 1, 0x100);
+        assert!(!released(&pool));
+        assert_eq!(table.set_timeslice(&mut pool, 1, 0x200, &[0; 8]), status::OK);
+        assert!(!released(&pool), "released by another client's schedule");
+        table.channel_free(&mut pool, 1, 0x201);
+        table.group_free(&mut pool, 1, 0x200);
+        assert!(!released(&pool), "released by another client's channel free");
+        let next = open_tsg(&mut table, &mut pool, 0x300, 1);
+        assert_ne!(next, hung);
+        assert_ne!(table.channel(1, 0x301).unwrap().id, id);
+
+        // An unreadable word keeps it as well; the last status word going idle releases it.
+        set_reg(GR_ENGINE_STATUS, 0xbadf_5040);
+        table.recover_retired_channels(&mut pool, TSG_GPU);
+        assert!(!released(&pool), "released on an unreadable status word");
+        set_reg(GR_ENGINE_STATUS, LOADED | next);
+        table.recover_retired_channels(&mut pool, TSG_GPU);
+        assert!(released(&pool));
+        pool.clear_and_free();
+    }
+
+    /// EVICT_CTX answers OK and marks the group's channels unbound even when its preempt timed out. A
+    /// later free that can't confirm the stop either must still keep the memory, and unbind the
+    /// channel before it goes.
+    #[test]
+    fn gv100_evicted_channel_is_kept_until_its_group_is_off_the_gpu() {
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let mut table = RmTable::new_in();
+        activate_gv100(&mut pool, &mock, &table);
+        let hung = open_tsg(&mut table, &mut pool, 0x100, 1);
+        let ch = table.channel(1, 0x101).unwrap();
+        let released = |pool: &LiveEnginePool| {
+            pool.engines[0].free_blocks.as_slice().contains(&ch.instance.address)
+        };
+        set_reg(GR_ENGINE_STATUS, SAVING | hung);
+        let mut params = [0u8; 20];
+        params[12] = 1;
+        params[16..20].copy_from_slice(&0x101u32.to_le_bytes());
+        assert_eq!(table.evict_ctx(&mut pool, 1, &params), status::OK);
+        table.channel_free(&mut pool, 1, 0x101);
+        assert!(!released(&pool));
+        mock.with(|m| m.ccsr_unbinds.clear());
+        set_reg(GR_ENGINE_STATUS, 0);
+        table.recover_retired_channels(&mut pool, TSG_GPU);
+        assert!(released(&pool));
+        assert_eq!(mock.with(|m| m.ccsr_unbinds.clone()), [CCSR_BASE + 8 * u64::from(ch.id)]);
+        pool.clear_and_free();
+    }
+
+    /// A channel whose stop was not confirmed when its GPU went must not be released into the VRAM
+    /// pool of the GPU's next runtime, where the same address belongs to someone else.
+    #[test]
+    fn retired_channel_does_not_outlive_its_gpu_runtime() {
+        use nv_rs_core::rmapi::memory::NoOs;
+        for freed_after_deactivate in [false, true] {
+            let mock = MockPraminGuard::install();
+            let mut pool = LiveEnginePool::new();
+            let mut node = Box::new(crate::rmapi_node::Node::new());
+            activate_gv100(&mut pool, &mock, &node.classes.channels);
+            let hung = open_tsg(&mut node.classes.channels, &mut pool, 0x100, 1);
+            let old = node.classes.channels.channel(1, 0x101).unwrap().instance.address;
+            set_reg(GR_ENGINE_STATUS, SAVING | hung);
+            if !freed_after_deactivate {
+                node.classes.channels.channel_free(&mut pool, 1, 0x101);
+                node.classes.channels.group_free(&mut pool, 1, 0x100);
+            }
+            assert!(pool.deactivate_gpu(TSG_GPU));
+            if freed_after_deactivate {
+                node.classes.channels.channel_free(&mut pool, 1, 0x101);
+                node.classes.channels.group_free(&mut pool, 1, 0x100);
+            }
+
+            // The GPU comes back at the same address.
+            set_reg(GR_ENGINE_STATUS, 0);
+            assert_eq!(
+                crate::rmapi_node::prepare_runtime_start(Some(&mut node), &mut NoOs, &mut pool, TSG_GPU, mock.pci(), 1),
+                Ok(false)
+            );
+            activate_gv100(&mut pool, &mock, &node.classes.channels);
+            let _ = open_tsg(&mut node.classes.channels, &mut pool, 0x200, 1);
+            assert_eq!(node.classes.channels.channel(1, 0x201).unwrap().instance.address, old);
+            node.classes.channels.recover_retired_channels(&mut pool, TSG_GPU);
+            assert!(
+                !pool.engines[0].free_blocks.as_slice().contains(&old),
+                "the new runtime's channel lost its instance block"
+            );
+            pool.clear_and_free();
+        }
+    }
+
+    /// UVM's channel stop and EVICT_CTX take the whole group off the GPU: with a sibling left enabled
+    /// the host loads the group again and the wait cannot end. Siblings run again afterwards.
+    #[test]
+    fn channel_stop_disables_the_whole_group_for_the_preempt() {
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let mut table = RmTable::new_in();
+        activate_gv100(&mut pool, &mock, &table);
+        for (control, first) in [(false, 0x101u32), (true, 0x201)] {
+            open_tsg(&mut table, &mut pool, first - 1, 2);
+            mock.with(|m| m.reg_writes.clear());
+            let st = if control {
+                let mut params = [0u8; 20];
+                params[12] = 1;
+                params[16..20].copy_from_slice(&first.to_le_bytes());
+                table.evict_ctx(&mut pool, 1, &params)
+            } else {
+                crate::rmapi_node::stop_live_channel(&mut table, &mut pool, 1, first).unwrap()
+            };
+            assert_eq!(st, status::OK);
+            let ccsr = |handle| CCSR_BASE + 4 + 8 * u64::from(table.channel(1, handle).unwrap().id);
+            let (stopped, sibling) = (ccsr(first), ccsr(first + 1));
+            let writes: Vec<(u64, u32)> = mock.with(|m| {
+                m.reg_writes
+                    .iter()
+                    .copied()
+                    .filter(|(reg, _)| [stopped, sibling, TSG_PREEMPT_REG].contains(reg))
+                    .collect()
+            });
+            let preempt = writes.iter().position(|w| w.0 == TSG_PREEMPT_REG).unwrap();
+            let (before, after) = writes.split_at(preempt);
+            assert!(before.contains(&(stopped, 0x800)) && before.contains(&(sibling, 0x800)), "{writes:x?}");
+            assert!(after.contains(&(sibling, 0x400)), "{writes:x?}");
+            assert!(!after.contains(&(stopped, 0x400)), "{writes:x?}");
+        }
+        pool.clear_and_free();
+    }
+
     fn pascal_engine_with_mmu_fault(mock: &MockPraminGuard, overrides: &[(u64, u32)]) -> LiveEngine {
         MOCK_PRAMIN.with(|m| {
             let mut b = m.borrow_mut();
@@ -16063,20 +16670,62 @@ mod tests {
         eng.clear_and_free();
     }
 
+    /// A Maxwell chip reports an MMU fault as Pascal does; before, the bulk PFIFO clear dropped it
+    /// unreported and the channel stayed bound. The record is the one a GTX 750 Ti (GM107) kept for
+    /// a channel whose GPFIFO was not mapped [O]: unit 7, VA `0x2_0000_0000`. `0x100e60` does not
+    /// exist there.
+    #[test]
+    fn maxwell_mmu_fault_is_queued_for_rc_before_the_pfifo_clear() {
+        for chip in [ChipId::Gm107, ChipId::Gm204] {
+            for ring_full in [false, true] {
+                let mock = MockPraminGuard::install();
+                RC_RING_FULL.with(|f| f.set(ring_full));
+                let record = [(0x2870, 0x0007_cbe1), (0x2874, 0), (0x2878, 2), (0x287c, 0x640)];
+                let mut eng = pascal_engine_with_mmu_fault(&mock, &record);
+                eng.arch_mode = EngineArchMode::Maxwell(chip);
+                MOCK_PRAMIN.with(|m| {
+                    let mut b = m.borrow_mut();
+                    let p = b.as_mut().unwrap();
+                    p.plain_regs.insert(0x259c, 1 << 7);
+                    p.plain_regs.insert(0x10_0e60, 0xbadf_1100);
+                });
+                eng.service_interrupts();
+                RC_RING_FULL.with(|f| f.set(false));
+                let queued = SCHEDULED_RC.with(|v| v.borrow().clone());
+                if ring_full {
+                    assert!(queued.is_empty(), "{chip:?}");
+                    assert!(mock_writes_to(0x259c).is_empty(), "{chip:?}");
+                } else {
+                    let xid = nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT;
+                    assert_eq!(queued, [(0x7cbe_1000, xid, 2, 0, 0x640)], "{chip:?}");
+                    assert_eq!(mock_writes_to(0x259c), [1 << 7], "{chip:?}");
+                }
+                assert!(mock_writes_to(0x2100).iter().all(|&w| w & (1 << 28) == 0), "{chip:?}");
+                eng.clear_and_free();
+            }
+        }
+    }
+
     /// The instance the RC isolate tests recover; the trigger's record (unit 0) names it.
     const RECOVERING_INST: u64 = 0x7_7918_000;
 
-    /// Runs the RC isolate step on a mock GP10x whose `0x259c` reads return `reads` in turn
+    /// Runs the RC isolate step on a mock `arch` chip whose `0x259c` reads return `reads` in turn
     /// (then 0), with the unit-3 record and a unit-0 record naming `unit0_inst`, while
     /// recovering [`RECOVERING_INST`]; returns the `0x259c` writes.
-    fn trigger_engine_mmu_fault_writes(reads: &[u32], ring_full: bool, unit0_inst: u64) -> Vec<u32> {
+    fn trigger_engine_mmu_fault_writes(
+        arch: EngineArchMode,
+        reads: &[u32],
+        ring_full: bool,
+        unit0_inst: u64,
+    ) -> Vec<u32> {
         let mock = MockPraminGuard::install();
         RC_RING_FULL.with(|f| f.set(ring_full));
         let unit0 = 0x1000_0000 | (unit0_inst >> 12) as u32;
-        let eng = pascal_engine_with_mmu_fault(
+        let mut eng = pascal_engine_with_mmu_fault(
             &mock,
             &[(0x259c, 0), (0x2800, unit0), (0x2804, 0x4000), (0x280c, 0x10100)],
         );
+        eng.arch_mode = arch;
         MOCK_PRAMIN.with(|m| {
             let mut b = m.borrow_mut();
             let p = b.as_mut().unwrap();
@@ -16085,32 +16734,34 @@ mod tests {
         eng.rc_trigger_engine_mmu_fault(0x2a30, &|inst| inst == RECOVERING_INST);
         RC_RING_FULL.with(|f| f.set(false));
         let writes = mock_writes_to(0x259c);
-        let mut eng = eng;
         eng.clear_and_free();
         writes
     }
+
+    const RC_ISOLATE_ARCHS: [EngineArchMode; 2] =
+        [EngineArchMode::Pascal(ChipId::Gp100), EngineArchMode::Maxwell(ChipId::Gm107)];
 
     /// The isolate step clears only the unit its trigger raised (fault id 0): not a unit the RC
     /// ring had no room for, and not a real fault that arrived after the snapshot.
     #[test]
     fn rc_isolate_step_clears_only_the_triggered_unit() {
         // Unit 3 pending and the ring full; the trigger raises unit 0; unit 5 faults meanwhile.
-        assert_eq!(
-            trigger_engine_mmu_fault_writes(&[1 << 3, (1 << 3) | (1 << 5) | 1], true, RECOVERING_INST),
-            [1]
-        );
-        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        let reads = [1 << 3, (1 << 3) | (1 << 5) | 1];
+        for arch in RC_ISOLATE_ARCHS {
+            assert_eq!(trigger_engine_mmu_fault_writes(arch, &reads, true, RECOVERING_INST), [1]);
+            assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        }
     }
 
     /// A failed bitmap read before the trigger leaves every unit pending, even when the read
     /// after the trigger succeeds: nothing was captured, so nothing is cleared.
     #[test]
     fn rc_isolate_step_clears_nothing_after_a_failed_bitmap_read() {
-        assert!(
-            trigger_engine_mmu_fault_writes(&[0xbadf_5040, (1 << 3) | 1], false, RECOVERING_INST)
-                .is_empty()
-        );
-        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        let reads = [0xbadf_5040, (1 << 3) | 1];
+        for arch in RC_ISOLATE_ARCHS {
+            assert!(trigger_engine_mmu_fault_writes(arch, &reads, false, RECOVERING_INST).is_empty());
+            assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        }
     }
 
     /// A real GR fault of another channel that lands on unit 0 while the isolate step waits is not
@@ -16118,12 +16769,14 @@ mod tests {
     #[test]
     fn rc_isolate_step_queues_a_real_unit0_fault_of_another_channel() {
         let other = 0x5_0000_000;
-        // Nothing pending at the snapshot; unit 0 shows up; the capture reads it again.
-        trigger_engine_mmu_fault_writes(&[0, 1, 1], false, other);
-        assert_eq!(
-            SCHEDULED_RC.with(|v| v.borrow().clone()),
-            vec![(other, nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT, 0, 0x4000, 0x10100)]
-        );
+        for arch in RC_ISOLATE_ARCHS {
+            // Nothing pending at the snapshot; unit 0 shows up; the capture reads it again.
+            trigger_engine_mmu_fault_writes(arch, &[0, 1, 1], false, other);
+            assert_eq!(
+                SCHEDULED_RC.with(|v| v.borrow().clone()),
+                vec![(other, nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT, 0, 0x4000, 0x10100)]
+            );
+        }
     }
 
     #[test]
@@ -21706,17 +22359,18 @@ mod tests {
             (Err(status::INVALID_STATE), false, status::INVALID_STATE),
             (Ok(u32::MAX), false, status::INVALID_STATE),
             (Ok(0xbad0_0000), false, status::INVALID_STATE),
-            (Ok(1 << 20), false, status::TIMEOUT),
+            // The engine is loaded, and not known to be with another group.
+            (Ok(1 << 13), false, status::TIMEOUT),
         ] {
             mock.with(|m| {
-                m.tsg_preempt_read = read;
+                m.engine_status_read = read;
                 m.fail_tsg_preempt_write = fail_write;
             });
             assert_eq!(unsafe { nv_rs_uvm_iface_channel_destroy(channel) }, expected.0);
             assert_eq!(live_channels(), [0, 2, 1]);
             assert!(mock.with(|m| m.runlist_writes.is_empty()));
         }
-        mock.with(|m| m.tsg_preempt_read = Ok(0));
+        mock.with(|m| m.engine_status_read = Ok(0));
 
         mock.with(|m| m.fail_runlist_write = Some(RUNLIST_SUBMIT_REG));
         assert_eq!(unsafe { nv_rs_uvm_iface_channel_destroy(channel) }, status::INVALID_STATE.0);
@@ -21941,6 +22595,122 @@ mod tests {
         }
     }
 
+    /// nvidia-uvm (580) destroys the two channels of a CE pool one after the other, in one TSG. The
+    /// one that stays is off while the other's preempt waits, then on again.
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn uvm_channel_destroy_disables_the_pool_sibling_for_the_preempt() {
+        use crate::uvm_interface_ffi::{
+            nv_rs_uvm_iface_channel_allocate, nv_rs_uvm_iface_channel_destroy, test_iface_registry,
+        };
+        use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
+
+        let mock = MockPraminGuard::install();
+        let fixture = UvmFfiFixture::new();
+        let vas = fixture.create_volta_channel_vas(&mock);
+        let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
+        // Two channels of the pool, then one of another TSG on the same runlist.
+        let mut tsg = 0;
+        let channels: [(u64, u64); 3] = core::array::from_fn(|i| {
+            if i != 1 {
+                // SAFETY: host test, one thread; the fixture owns the registry.
+                tsg = unsafe { test_iface_registry() }
+                    .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
+                    .unwrap();
+            }
+            let (mut channel, mut runlist, mut chid, mut bar0) = (0, 0, 0, 0);
+            let phys = 0x8000 + i as u64 * 0x3000;
+            // SAFETY: as above; every pointer is to a live local.
+            let st = unsafe {
+                nv_rs_uvm_iface_channel_allocate(
+                    tsg, &params, phys, phys + 0x1000, 0x2000,
+                    &mut channel, &mut runlist, &mut chid, &mut bar0,
+                )
+            };
+            assert_eq!(st, status::OK.0);
+            (channel, CCSR_BASE + 4 + 8 * u64::from(chid))
+        });
+        let destroy = |i: usize| {
+            mock.with(|m| m.reg_writes.clear());
+            // SAFETY: as above.
+            assert_eq!(unsafe { nv_rs_uvm_iface_channel_destroy(channels[i].0) }, status::OK.0);
+            mock.with(|m| {
+                let preempt = m.reg_writes.iter().position(|w| w.0 == TSG_PREEMPT_REG).unwrap();
+                let (before, after) = m.reg_writes.split_at(preempt);
+                (before.to_vec(), after.to_vec())
+            })
+        };
+        let (stopped, sibling, other) = (channels[1].1, channels[0].1, channels[2].1);
+        let (before, after) = destroy(1);
+        for reg in [stopped, sibling] {
+            assert!(before.iter().any(|w| w.0 == reg && w.1 & 0x800 != 0), "{before:x?}");
+        }
+        assert!(after.iter().any(|w| w.0 == sibling && w.1 & 0x400 != 0), "{after:x?}");
+        assert!(!after.iter().any(|w| w.0 == stopped && w.1 & 0x400 != 0), "{after:x?}");
+        assert!(!before.iter().chain(&after).any(|w| w.0 == other), "another TSG's channel");
+        // Alone in its TSG now: the destroyed channel is not touched again.
+        let (before, after) = destroy(0);
+        assert!(!before.iter().chain(&after).any(|w| w.0 == stopped), "{before:x?} {after:x?}");
+    }
+
+    /// A TSG teardown marks every channel of the TSG retiring before the first hardware stop.
+    /// The first stop must still disable its sibling for the preempt (it can run until its own
+    /// teardown unbinds it), and must not enable it again afterwards.
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn uvm_channel_scope_destroy_disables_retiring_siblings_without_restoring_them() {
+        use crate::uvm_interface_ffi::{
+            nv_rs_uvm_iface_channel_allocate, nv_rs_uvm_iface_channel_destroy, test_iface_registry,
+        };
+        use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
+        use nv_rs_core::uvm::interface_dispatch::UvmChannelScope;
+
+        let mock = MockPraminGuard::install();
+        let fixture = UvmFfiFixture::new();
+        let vas = fixture.create_volta_channel_vas(&mock);
+        let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
+        // SAFETY: host test, one thread; the fixture owns the registry.
+        let tsg = unsafe { test_iface_registry() }
+            .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
+            .unwrap();
+        let channels: [(u64, u64); 2] = core::array::from_fn(|i| {
+            let (mut channel, mut runlist, mut chid, mut bar0) = (0, 0, 0, 0);
+            let phys = 0x8000 + i as u64 * 0x3000;
+            // SAFETY: as above; every pointer is to a live local.
+            let st = unsafe {
+                nv_rs_uvm_iface_channel_allocate(
+                    tsg, &params, phys, phys + 0x1000, 0x2000,
+                    &mut channel, &mut runlist, &mut chid, &mut bar0,
+                )
+            };
+            assert_eq!(st, status::OK.0);
+            (channel, CCSR_BASE + 4 + 8 * u64::from(chid))
+        });
+        // The TSG goes: both channels are retiring before the first hardware stop.
+        // SAFETY: as above.
+        assert!(unsafe { test_iface_registry() }
+            .begin_channel_scope_destroy(UvmChannelScope::Tsg(tsg))
+            .is_ok());
+        mock.with(|m| m.reg_writes.clear());
+        // SAFETY: as above.
+        assert_eq!(unsafe { nv_rs_uvm_iface_channel_destroy(channels[0].0) }, status::OK.0);
+        let (before, after) = mock.with(|m| {
+            let preempt = m.reg_writes.iter().position(|w| w.0 == TSG_PREEMPT_REG).unwrap();
+            let (before, after) = m.reg_writes.split_at(preempt);
+            (before.to_vec(), after.to_vec())
+        });
+        for (_, reg) in channels {
+            assert!(before.iter().any(|w| w.0 == reg && w.1 & 0x800 != 0), "{before:x?}");
+        }
+        let sibling = channels[1].1;
+        assert!(!after.iter().any(|w| w.0 == sibling && w.1 & 0x400 != 0), "{after:x?}");
+        // Both channels are going, so the runlist that this stop submitted lists neither.
+        let submitted = mock.with(|m| m.runlist_writes.last().copied()).unwrap();
+        assert_eq!((submitted.0, submitted.1 & 0xfffff), (RUNLIST_SUBMIT_REG, 0), "{submitted:x?}");
+        // SAFETY: as above.
+        assert_eq!(unsafe { nv_rs_uvm_iface_channel_destroy(channels[1].0) }, status::OK.0);
+    }
+
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
     #[test]
     fn uvm_channel_ffi_rejects_unavailable_map_and_failed_runlist_submission() {
@@ -22069,12 +22839,12 @@ mod tests {
         assert_eq!(TEST_BACKING_RECLAIM_QUEUE_COUNT.get(), queued_before + 1);
         assert!(take_freed().is_empty());
 
-        mock.with(|m| m.tsg_preempt_read = Err(status::INVALID_STATE));
+        mock.with(|m| m.engine_status_read = Err(status::INVALID_STATE));
         unsafe { nv_rs_uvm_reclaim_backings() };
         assert!(matches!(channel_state(), UvmChannelState::Retiring));
         assert!(take_freed().is_empty());
 
-        mock.with(|m| m.tsg_preempt_read = Ok(0));
+        mock.with(|m| m.engine_status_read = Ok(0));
         unsafe { nv_rs_uvm_reclaim_backings() };
         assert!(matches!(channel_state(), UvmChannelState::Missing));
         assert_eq!(take_freed(), [(0x4000, 0x1000), (0x8000, 0x2000)]);
@@ -22135,14 +22905,36 @@ mod tests {
                 }, status::OK.0);
                 (channel, CCSR_BASE + 4 + 8 * u64::from(chid))
             });
+            // The first channel disabled after each preempt is the one the batch attempted; the
+            // ones after it are that target's TSG siblings, disabled for its preempt.
+            let attempted = |writes: &[(u64, u32)]| -> Vec<u64> {
+                let mut out = Vec::new();
+                let mut start = true;
+                for &(reg, val) in writes {
+                    if reg == TSG_PREEMPT_REG {
+                        start = true;
+                    } else if start
+                        && (CCSR_BASE..CCSR_BASE + 8 * 4096).contains(&reg)
+                        && reg % 8 == 4
+                        && val & 0x800 != 0
+                    {
+                        out.push(reg);
+                        start = false;
+                    }
+                }
+                out
+            };
             let assert_attempted = |indices: &[usize]| {
                 let expected: Vec<_> = indices.iter().map(|&i| channels[i].1).collect();
-                assert_eq!(mock.with(|m| core::mem::take(&mut m.ccsr_disables)), expected);
+                assert_eq!(
+                    mock.with(|m| attempted(&core::mem::take(&mut m.reg_writes))),
+                    expected
+                );
             };
 
             mock.with(|m| {
-                m.ccsr_disables.clear();
-                m.tsg_preempt_read = Err(status::INVALID_STATE);
+                let _ = core::mem::take(&mut m.reg_writes);
+                m.engine_status_read = Err(status::INVALID_STATE);
             });
             unsafe {
                 match scopes[scope_index] {
@@ -22179,13 +22971,18 @@ mod tests {
                     }, status::OK.0);
                     extra_ccsr[i] = CCSR_BASE + 4 + 8 * u64::from(chid);
                 }
-                mock.with(|m| m.ccsr_disables.clear());
+                mock.with(|m| {
+                    let _ = core::mem::take(&mut m.reg_writes);
+                });
                 assert_eq!(unsafe { nv_rs_uvm_iface_tsg_destroy(extra_tsg) }, status::INVALID_STATE.0);
-                assert_eq!(mock.with(|m| core::mem::take(&mut m.ccsr_disables)), extra_ccsr[..2]);
-                mock.with(|m| m.tsg_preempt_read = Ok(0));
+                assert_eq!(
+                    mock.with(|m| attempted(&core::mem::take(&mut m.reg_writes))),
+                    extra_ccsr[..2]
+                );
+                mock.with(|m| m.engine_status_read = Ok(0));
                 unsafe { nv_rs_uvm_reclaim_backings() };
                 assert_eq!(
-                    mock.with(|m| core::mem::take(&mut m.ccsr_disables)),
+                    mock.with(|m| attempted(&core::mem::take(&mut m.reg_writes))),
                     vec![channels[4].1, extra_ccsr[0]]
                 );
                 for _ in 0..5 {
@@ -22197,7 +22994,7 @@ mod tests {
                 assert!(unsafe { test_iface_registry() }.vas_hw_roots(vas).is_some());
                 continue;
             }
-            mock.with(|m| m.tsg_preempt_read = Ok(0));
+            mock.with(|m| m.engine_status_read = Ok(0));
             for indices in [&[4, 0][..], &[1, 2], &[3]] {
                 unsafe { nv_rs_uvm_reclaim_backings() };
                 assert_attempted(indices);
@@ -23213,12 +24010,12 @@ mod tests {
             calls: Vec::new(),
         }));
         TEST_RETIREMENT_RETRY_COUNT.with(|c| c.set(0));
-        mock.with(|m| m.tsg_preempt_read = Err(status::INVALID_STATE));
+        mock.with(|m| m.engine_status_read = Err(status::INVALID_STATE));
         assert_eq!(
             unsafe { nv_rs_uvm_iface_session_destroy(sess1) },
             status::INVALID_STATE.0
         );
-        mock.with(|m| m.tsg_preempt_read = Ok(0));
+        mock.with(|m| m.engine_status_read = Ok(0));
         TEST_RETIREMENT_RETRY_COUNT.with(|c| c.set(0));
         unsafe { nv_rs_uvm_reclaim_backings() };
         assert_eq!(take_test_access_bits_calls(), [(UvmFfiFixture::GPU_ID, 101, ab1)]);
@@ -23270,12 +24067,12 @@ mod tests {
             free_status: status::TIMEOUT,
             calls: Vec::new(),
         }));
-        mock.with(|m| m.tsg_preempt_read = Err(status::INVALID_STATE));
+        mock.with(|m| m.engine_status_read = Err(status::INVALID_STATE));
         assert_eq!(
             unsafe { nv_rs_uvm_iface_session_destroy(sess2) },
             status::INVALID_STATE.0
         );
-        mock.with(|m| m.tsg_preempt_read = Ok(0));
+        mock.with(|m| m.engine_status_read = Ok(0));
         unsafe { nv_rs_uvm_reclaim_backings() };
         assert_eq!(take_test_access_bits_calls(), [(UvmFfiFixture::GPU_ID, 202, ab2)]);
 

@@ -411,6 +411,25 @@ pub fn for_each_device_dword<F: FnMut(&[u8], u32)>(
     for_each_matching_per_device_dword(per_device, device, visit);
 }
 
+/// The value the user options give `key` (no spaces) on `device`, or `None` (`osReadRegistryDword`).
+pub fn device_dword(
+    global: &[u8],
+    per_device: &[u8],
+    device: PciAddress,
+    key: &[u8],
+) -> Option<u32> {
+    let mut found = None;
+    for_each_device_dword(global, per_device, device, |name, value| {
+        if strip_spaces(name)
+            .map(|byte| byte.to_ascii_lowercase())
+            .eq(key.iter().map(u8::to_ascii_lowercase))
+        {
+            found = Some(value);
+        }
+    });
+    found
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -443,6 +462,19 @@ mod tests {
         assert_eq!(parse_pci_address(b"1a:00.8"), None);
         assert_eq!(parse_pci_address(b"1a:00.00"), None);
         assert_eq!(parse_pci_address(b"0000:1a:"), None);
+    }
+
+    #[test]
+    fn device_dword_takes_the_last_matching_assignment() {
+        let get = |global: &[u8], per_device: &[u8]| {
+            device_dword(global, per_device, DEV, b"RmBootGspRmWithBoostClocks")
+        };
+        assert_eq!(get(b"", b""), None);
+        assert_eq!(get(b"RmBootGspRmWithBoostClocks2=0; RmBoot=0", b""), None);
+        assert_eq!(get(b" rmbootgsprmwithboostclocks = 0x0", b""), Some(0));
+        let per_device =
+            b"pci=1a:0; RmBootGspRmWithBoostClocks=1; pci=1b:0; RmBootGspRmWithBoostClocks=2";
+        assert_eq!(get(b"RmBootGspRmWithBoostClocks=0", per_device), Some(1));
     }
 
     #[test]

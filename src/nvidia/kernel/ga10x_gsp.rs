@@ -279,6 +279,17 @@ pub(crate) struct PciInfo {
     pub pad3: u32,
     pub pcie_atomics_op_mask: u64,
 }
+
+impl PciInfo {
+    fn address(&self) -> nv_rs_core::gpu::gv100::load::access::PciAddress {
+        nv_rs_core::gpu::gv100::load::access::PciAddress {
+            domain: self.domain,
+            bus: ((self.dev_id >> 8) & 0xff) as u8,
+            slot: ((self.dev_id >> 3) & 0x1f) as u8,
+            function: (self.dev_id & 0x7) as u8,
+        }
+    }
+}
 const _: () = assert!(core::mem::size_of::<PciInfo>() == 200);
 
 // ---- logging: a static message and up to four values ----
@@ -1119,6 +1130,30 @@ pub(crate) struct Ga10xGsp {
     rc_notify_head: usize,
     /// How long the Xid lines have waited for a busy head of `rc_notify`.
     rc_xid_hold: RcXidHold,
+}
+
+/// Whether Booter is told to start GSP-RM of the GPU behind `pci` with boost clocks
+/// (`gsp_boot::boots_with_boost_clocks`).
+#[inline(never)]
+pub(crate) fn boost_clocks(pci: *mut c_void) -> Result<bool, i32> {
+    use nv_rs_core::gpu::{gsp_boot, registry_options::device_dword};
+
+    let mut info = PciInfo::default();
+    // SAFETY: `pci` is the live adapter handle of the GPU being booted; `info` is written during the call only.
+    if unsafe { nv_rs_ga10x_pci_info(pci, &mut info) } != 0 {
+        return Err(ENODEV);
+    }
+    let (_, global, per_device) = crate::irq::module_registry_options();
+    Ok(gsp_boot::boots_with_boost_clocks(
+        device_dword(
+            global,
+            per_device,
+            info.address(),
+            gsp_boot::BOOST_CLOCKS_REGKEY,
+        ),
+        u32::from(info.device) << 16 | u32::from(info.vendor),
+        u32::from(info.subsystem_device) << 16 | u32::from(info.subsystem_vendor),
+    ))
 }
 
 impl Ga10xGsp {
@@ -4717,7 +4752,6 @@ impl Ga10xGsp {
         boot_opts: Option<&fw::BootRegistryOptions>,
         gmc_relaxed_ordering: bool,
     ) -> Result<Heap<nv_rs_core::gpu::registry_options::MergedDwordTable>, i32> {
-        use nv_rs_core::gpu::gv100::load::access::PciAddress;
         use nv_rs_core::gpu::registry_options::MergedDwordTable;
 
         // SAFETY: `MergedDwordTable` consists solely of integer primitives and byte arrays,
@@ -4730,13 +4764,9 @@ impl Ga10xGsp {
         }
         let (_, global, per_device) = crate::irq::module_registry_options();
         if !global.is_empty() || !per_device.is_empty() {
-            let device = PciAddress {
-                domain: info.domain,
-                bus: ((info.dev_id >> 8) & 0xff) as u8,
-                slot: ((info.dev_id >> 3) & 0x1f) as u8,
-                function: (info.dev_id & 0x7) as u8,
-            };
-            table.get().apply_user_options(global, per_device, device);
+            table
+                .get()
+                .apply_user_options(global, per_device, info.address());
             if boot_opts.is_some_and(|opts| opts.disable_ecc) {
                 if let Some(requested) = table.get().enforce_builtin(b"RMEnableEcc\0", 0) {
                     self.note(
@@ -4767,6 +4797,7 @@ impl Ga10xGsp {
         }
         Ok(table)
     }
+
     #[inline]
     fn is_fmc_boot(&self) -> bool {
         self.fw_family.boot_mode() == Some(nv_rs_core::gpu::gsp_boot::GspBootMode::Fmc)
@@ -5114,6 +5145,7 @@ impl Ga10xGsp {
                 init_wpr_meta_gh100(&inp)
             };
         } else {
+            let boost_clocks = boost_clocks(self.pci)?;
             let layout = &self.layout;
             layout.fill_wpr_meta(
                 &mut self.wpr,
@@ -5126,6 +5158,7 @@ impl Ga10xGsp {
                 manifest,
                 sig,
                 sig_len,
+                boost_clocks,
             );
         }
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };

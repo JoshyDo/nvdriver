@@ -3340,6 +3340,22 @@ impl GpuFacts {
     pub fn default_space(&self) -> VaSpace {
         VaSpace::device_default(self.mmu_format(), self.default_big_page())
     }
+    /// RM memory-allocation page geometry for this chip (`memmgrDeterminePageSize_IMPL`,
+    /// `memmgrAllocDetermineAlignment_GM107`, `kgmmuIsHugePageSupported`).
+    ///
+    /// MMU version 1 chips (Kepler/Maxwell) have no 2 MiB huge pages and use the chip's
+    /// big page size ([`Self::default_big_page`]: 128 KiB on GM10x, 64 KiB on GM20x).
+    /// MMU version 2/3 chips (Pascal+) use 64 KiB big pages and 2 MiB huge pages.
+    pub fn page_geometry(&self) -> memory::PageGeometry {
+        if self.mmu_format() == MmuFormat::Ver1 {
+            memory::PageGeometry {
+                big_page: u64::from(self.default_big_page()),
+                huge_page: false,
+            }
+        } else {
+            memory::PageGeometry::V2_DEFAULT
+        }
+    }
     /// The stock chip index (`_nv005860rm` and the other property initializers) of a Maxwell or
     /// Pascal GPU, from its PMC_BOOT_0 architecture and implementation through the chip profiles.
     /// `None` for every other GPU, Tegra parts and GV100 included.
@@ -3720,6 +3736,23 @@ fn physical_pre_gsp_without_kernel_nvlink(gpu: &GpuFacts) -> bool {
         && !gpu.props.is_virtual
         && crate::gpu::nvlink::pre_gsp_kernel_nvlink_present(architecture, implementation)
             == Some(false)
+}
+
+/// A physical TU102 (Turing implementation 2), the Turing chip whose NVLink replies are recorded.
+fn is_tu102(gpu: &GpuFacts) -> bool {
+    let [architecture, implementation, _] = gpu.arch();
+    !gpu.props.is_virtual && architecture == 0x160 && implementation == 2
+}
+
+/// Completes GSP-RM's reply to `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` on a TU102. GSP-RM says OK and names no
+/// link (Quadro RTX 6000, 580.178.04); stock's CPU-RM reports links 0 and 1. A reply that names a link is kept.
+pub fn complete_nvlink_status(gpu: &GpuFacts, gpu_id: u32, params: &mut [u8]) {
+    if is_tu102(gpu)
+        && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580
+        && get(params, 0) == 0
+    {
+        crate::gpu::nvlink::encode_status_tu102(gpu_id, gpu.pci_device_id, params);
+    }
 }
 
 /// A physical (not virtual) GPU whose stock chip HAL index is between `first` and `last`
@@ -4494,6 +4527,20 @@ pub fn fb_info_v2_with_usable(
     fb_info_v2_with_heap(bars, usable_vram_bytes, None, allocated_vram_bytes, params)
 }
 
+/// `(usable_vram_bytes, explicit_heap_bytes)` for `FB_GET_INFO_V2`: when the total VRAM is
+/// known and a video region is published, the client heap is exactly that published region
+/// (`last - base + 1`), which is what the memory allocator hands out.
+pub fn fb_info_usable_and_heap(gpu: &GpuFacts) -> (u64, Option<u64>) {
+    let usable = gpu.usable_vram_bytes();
+    let heap = if gpu.vram_total_bytes != 0 {
+        gpu.video
+            .map(|v| v.last.saturating_sub(v.base).saturating_add(1))
+    } else {
+        None
+    };
+    (usable, heap)
+}
+
 fn fb_topology_from_geometry(geo: FbGeometry) -> FbTopology {
     let ltc_mask = if geo.ltc_count < 32 {
         (1u32 << geo.ltc_count) - 1
@@ -4529,15 +4576,7 @@ fn dispatch_fb_info<A: RmAlloc>(
     let Some(bars) = &gpu.bars else {
         return status::NOT_SUPPORTED;
     };
-    let (usable_vram, explicit_heap) = if gpu.vram_total_bytes != 0 {
-        (
-            gpu.usable_vram_bytes(),
-            gpu.video
-                .map(|v| v.last.saturating_sub(v.base).saturating_add(1)),
-        )
-    } else {
-        (gpu.usable_vram_bytes(), None)
-    };
+    let (usable_vram, explicit_heap) = fb_info_usable_and_heap(gpu);
     let stats = match gpu.video {
         Some(v) => memory_table
             .video_heap_stats_with_base_and_engine(
@@ -4666,6 +4705,29 @@ pub fn fb_info_v2_for_gpu_with_heap(
         None,
         allocated_vram_bytes,
         heap_stats,
+        None,
+        params,
+    )
+}
+
+/// Architecture-aware `0x20801303` handler with an explicit client heap size, for callers
+/// that already know the published video region and need `HEAP_SIZE` to agree with it.
+pub fn fb_info_v2_for_gpu_with_explicit_heap(
+    gpu: &GpuFacts,
+    bars: &PciBars,
+    usable_vram_bytes: u64,
+    explicit_heap_bytes: Option<u64>,
+    allocated_vram_bytes: u64,
+    params: &mut [u8],
+) -> NvStatus {
+    fb_info_v2_for_gpu_with_explicit_heap_and_stats(
+        gpu,
+        bars,
+        gpu.fb_geo,
+        usable_vram_bytes,
+        explicit_heap_bytes,
+        allocated_vram_bytes,
+        None,
         None,
         params,
     )
@@ -7346,6 +7408,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         gsp_reserved: Option<memory::Extent>,
         kernel_ctx_reserved: Option<memory::Extent>,
         turing_plus: bool,
+        geom: memory::PageGeometry,
         gpu_id: u32,
         target_explicit_new: bool,
         target_space_pdb: u64,
@@ -7365,12 +7428,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             dma_maps_nosid_pdb_live,
             ..
         } = self;
-        memory.virtual_alloc_reserved_indexed(
+        memory.virtual_alloc_reserved_indexed_for_geom(
             reply,
             heap,
             gsp_reserved,
             kernel_ctx_reserved,
             turing_plus,
+            geom,
             gpu_id,
             target_explicit_new,
             target_space_pdb,
@@ -7411,6 +7475,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         gsp_reserved: Option<memory::Extent>,
         kernel_ctx_reserved: Option<memory::Extent>,
         turing_plus: bool,
+        geom: memory::PageGeometry,
         target_explicit_new: bool,
         target_space_pdb: u64,
         target_space_id: u64,
@@ -7436,12 +7501,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             dma_maps_nosid_pdb_live,
             ..
         } = self;
-        memory.virtual_alloc_reserved_matching_with_pending(
+        memory.virtual_alloc_reserved_matching_with_pending_for_geom(
             reply,
             heap,
             gsp_reserved,
             kernel_ctx_reserved,
             turing_plus,
+            geom,
             target_hw_space,
             |obj_client, obj_handle, obj_gpu, owner| {
                 if obj_client == 0 || (obj_gpu != 0 && obj_gpu != device.gpu_id) {
@@ -9747,14 +9813,16 @@ pub struct Bound<'a, const N: usize, A: RmAlloc = DefaultAlloc> {
 /// [`channel::RECOVERY_ZERO_BYTES`] of pending spans per call and holds the gpu until
 /// the last one, then re-arms; this call still returns the alloc error (stock step 17).
 /// An unclean client holds the gpu and returns `INSUFFICIENT_RESOURCES`.
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
-pub fn grant_client_video<A: RmAlloc>(
+pub fn grant_client_video_for_geom<A: RmAlloc>(
     memory: &mut memory::Table<A>,
     engine: &mut dyn Engine,
     gpu_id: u32,
     block: &mut [u8],
     region: &memory::VideoRegion,
     turing_plus: bool,
+    geom: memory::PageGeometry,
 ) -> Result<memory::ScrubGrant, NvStatus> {
     // Dynamic BAR1 (#1272): retire what the hardware now allows, free the spans whose
     // pin is gone, then keep every placement below off the VRAM still pinned.
@@ -9770,25 +9838,52 @@ pub fn grant_client_video<A: RmAlloc>(
         return Err(status::INSUFFICIENT_RESOURCES);
     }
     if !engine.video_scrub_active(gpu_id) {
-        let video = memory.video_alloc_for_arch(gpu_id, block, region, turing_plus)?;
+        let video = memory.video_alloc_for_geom(gpu_id, block, region, turing_plus, geom)?;
         return Ok(memory::ScrubGrant::Fallback(video));
     }
-    match memory.alloc_video_scrubbed(gpu_id, block, region, turing_plus, &mut |wait| match wait {
-        None => match engine.video_scrub_sample(gpu_id) {
-            Some(seq) => Some(seq),
-            None => {
-                engine.video_scrub_retire(gpu_id);
-                None
-            }
+    match memory.alloc_video_scrubbed_for_geom(
+        gpu_id,
+        block,
+        region,
+        turing_plus,
+        geom,
+        &mut |wait| match wait {
+            None => match engine.video_scrub_sample(gpu_id) {
+                Some(seq) => Some(seq),
+                None => {
+                    engine.video_scrub_retire(gpu_id);
+                    None
+                }
+            },
+            Some(seq) => (engine.video_scrub_wait(gpu_id, seq) == status::OK).then_some(seq),
         },
-        Some(seq) => (engine.video_scrub_wait(gpu_id, seq) == status::OK).then_some(seq),
-    }) {
+    ) {
         Ok(grant) => Ok(grant),
         Err(st) => {
             let _ = channel::settle_scrub_fault(memory, engine, gpu_id);
             Err(st)
         }
     }
+}
+
+#[inline(never)]
+pub fn grant_client_video<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu_id: u32,
+    block: &mut [u8],
+    region: &memory::VideoRegion,
+    turing_plus: bool,
+) -> Result<memory::ScrubGrant, NvStatus> {
+    grant_client_video_for_geom(
+        memory,
+        engine,
+        gpu_id,
+        block,
+        region,
+        turing_plus,
+        memory::PageGeometry::V2_DEFAULT,
+    )
 }
 
 impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
@@ -10223,11 +10318,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(device) = self.device_above(object) else {
             return status::INVALID_OBJECT_PARENT;
         };
-        let (region, turing_plus) = match self.gpus.facts_mut(device.gpu_id) {
-            Some(facts) if facts.boot0 != 0 => {
-                (facts.video, !facts.is_gv100() && facts.arch()[0] >= 0x160)
-            }
-            _ => (None, false),
+        let (region, turing_plus, geom) = match self.gpus.facts_mut(device.gpu_id) {
+            Some(facts) if facts.boot0 != 0 => (
+                facts.video,
+                !facts.is_gv100() && facts.arch()[0] >= 0x160,
+                facts.page_geometry(),
+            ),
+            _ => (None, false, memory::PageGeometry::V2_DEFAULT),
         };
         let Some(region) = region else {
             // No memory manager heap for this GPU (the first open has not built one).
@@ -10240,13 +10337,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         copy_block(&mut reply, &params[..memory::PARAMS]);
         let compr_req = (get(params, 24) >> 12) & 3;
         let gpu_id = device.gpu_id;
-        let (granted, skip_vram_scrub) = match grant_client_video(
+        let (granted, skip_vram_scrub) = match grant_client_video_for_geom(
             &mut self.classes.memory,
             self.engine,
             gpu_id,
             &mut reply,
             &region,
             turing_plus,
+            geom,
         ) {
             Ok(memory::ScrubGrant::Clean(video)) => (video, true),
             Ok(memory::ScrubGrant::Fallback(video)) => (video, false),
@@ -10343,13 +10441,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
-        let turing_plus = self
+        let (turing_plus, geom) = self
             .gpus
             .facts_mut(device.gpu_id)
-            .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
+            .map_or((false, memory::PageGeometry::V2_DEFAULT), |f| {
+                (!f.is_gv100() && f.arch()[0] >= 0x160, f.page_geometry())
+            });
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let request = match memory::system_for_arch(&mut reply, turing_plus) {
+        let request = match memory::system_for_geom(&mut reply, turing_plus, geom) {
             Ok(request) => request,
             Err(status) => return status,
         };
@@ -10554,10 +10654,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let reserves = memory::virtual_reserves(params);
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let turing_plus = self
+        let (turing_plus, geom) = self
             .gpus
             .facts_mut(device.gpu_id)
-            .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
+            .map_or((false, memory::PageGeometry::V2_DEFAULT), |f| {
+                (!f.is_gv100() && f.arch()[0] >= 0x160, f.page_geometry())
+            });
         let gsp_reserved = if is_gsp_rm {
             Some(memory::Extent {
                 base: 0x1_0000_0000,
@@ -10604,6 +10706,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 gsp_reserved,
                 kernel_ctx_reserved,
                 turing_plus,
+                geom,
                 device.gpu_id,
                 target_explicit_new,
                 target_space_pdb,
@@ -10622,6 +10725,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 gsp_reserved,
                 kernel_ctx_reserved,
                 turing_plus,
+                geom,
                 target_explicit_new,
                 target_space_pdb,
                 target_space_id,
@@ -10640,8 +10744,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let mut virt_kind = get(&reply, 32) as u8;
         let virt_page = match (get(&reply, 24) >> 23) & 3 {
             1 => memory::PAGE_4K,
-            2 => memory::PAGE_64K,
-            3 => memory::PAGE_2M,
+            2 => geom.big_page_bytes(),
+            3 if geom.huge_page => memory::PAGE_2M,
             _ => memory::PAGE_4K,
         };
         if let (true, Some(range)) = (reserves, range) {
@@ -13841,10 +13945,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 crate::gpu::nvlink::encode_status_no_enabled_links(params)
             }
+            // Stock answers both NVLink controls on the CPU side; a GSP-RM GPU reaches this core when
+            // GSP-RM says NOT_SUPPORTED. TU102: links 0 and 1. Other Turing chips keep the GV100 shape.
+            CMD_NVLINK_STATUS
+                if is_tu102(gpu) && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580 =>
+            {
+                crate::gpu::nvlink::encode_status_tu102(entry.gpu_id, gpu.pci_device_id, params)
+            }
             CMD_NVLINK_CAPS => {
-                let profile = crate::gpu::nvlink::NvlinkProfile::for_family(
-                    crate::gpu::chip_arch::ArchFamily::Volta,
-                );
+                use crate::gpu::chip_arch::ArchFamily;
+                let profile = crate::gpu::nvlink::NvlinkProfile::for_family(if is_tu102(gpu) {
+                    ArchFamily::Turing
+                } else {
+                    ArchFamily::Volta
+                });
                 let link_mask = (1u64 << profile.max_links) - 1;
                 crate::gpu::nvlink::encode_caps(profile, link_mask, link_mask, params)
             }

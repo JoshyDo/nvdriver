@@ -76,12 +76,22 @@ void nv_rs_gpu_registry_unlock(size_t flags)
         abort();
 }
 
-u64 nv_rs_clock_monotonic_ns(void)
+/* The waits of the code under test do not sleep; the clock counts them as if they had. */
+static u64 fixture_waited_ns;
+void fixture_clock_advance(u64 ns) { fixture_waited_ns += ns; }
+static u64 fixture_host_ns(void)
 {
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now))
         abort();
     return (u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec;
+}
+/* For a test that measures its waits: while host time is stopped, a pause of the host does not count. */
+static u64 fixture_host_stopped_at;
+void fixture_clock_stop_host_time(bool stop) { fixture_host_stopped_at = stop ? fixture_host_ns() : 0; }
+u64 nv_rs_clock_monotonic_ns(void)
+{
+    return (fixture_host_stopped_at ? fixture_host_stopped_at : fixture_host_ns()) + fixture_waited_ns;
 }
 /* Host stand-in for clock_adapter.c: one 4 ms tick (HZ=250), the same order as a kernel jiffy. */
 u64 nv_rs_clock_tick_resolution_ns(void) { return 4000000; }
@@ -314,11 +324,84 @@ int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
 void nv_rs_rmapi_engine_events_later(void) {}
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
-int nv_rs_rom_acpi_read(void *pci, u32 offset, u32 bytes, void *dst, u32 *status)
+static _Thread_local struct {
+    int rc;
+    u32 status;
+    uint8_t fill;
+    const uint8_t *image;
+    size_t image_len;
+    u32 calls;
+    u32 last_offset;
+    u32 last_bytes;
+    void *last_pci;
+} test_rom_acpi = {
+    .status = 0x56, /* NV_ERR_NOT_SUPPORTED */
+};
+
+void nv_rs_test_rom_acpi_set(int rc, u32 status, uint8_t fill)
 {
-    (void)pci; (void)offset; (void)bytes; (void)dst;
-    if (status) *status = 0xffff;
-    return -1;
+    test_rom_acpi.rc = rc;
+    test_rom_acpi.status = status;
+    test_rom_acpi.fill = fill;
+    test_rom_acpi.image = NULL;
+    test_rom_acpi.image_len = 0;
+    test_rom_acpi.calls = 0;
+    test_rom_acpi.last_offset = 0;
+    test_rom_acpi.last_bytes = 0;
+    test_rom_acpi.last_pci = NULL;
+}
+
+void nv_rs_test_rom_acpi_set_image(const uint8_t *image, size_t image_len)
+{
+    nv_rs_test_rom_acpi_set(0, 0, 0);
+    test_rom_acpi.image = image;
+    test_rom_acpi.image_len = image_len;
+}
+
+void nv_rs_test_rom_acpi_reset(void)
+{
+    nv_rs_test_rom_acpi_set(0, 0x56, 0);
+}
+
+void nv_rs_test_rom_acpi_stats(u32 *calls, u32 *last_offset, u32 *last_bytes, void **last_pci)
+{
+    if (calls)
+        *calls = test_rom_acpi.calls;
+    if (last_offset)
+        *last_offset = test_rom_acpi.last_offset;
+    if (last_bytes)
+        *last_bytes = test_rom_acpi.last_bytes;
+    if (last_pci)
+        *last_pci = test_rom_acpi.last_pci;
+}
+
+int nv_rs_rom_acpi_read(void *pci, u32 offset, u32 bytes, void *destination, u32 *nv_status)
+{
+    test_rom_acpi.calls++;
+    test_rom_acpi.last_pci = pci;
+    test_rom_acpi.last_offset = offset;
+    test_rom_acpi.last_bytes = bytes;
+    if (!nv_status)
+        return -EINVAL;
+    *nv_status = test_rom_acpi.status;
+    if (test_rom_acpi.rc != 0)
+        return test_rom_acpi.rc;
+    if (test_rom_acpi.status == 0 && destination) {
+        unsigned char *out = (unsigned char *)destination;
+        if (test_rom_acpi.image) {
+            if ((size_t)offset > test_rom_acpi.image_len ||
+                (size_t)bytes > test_rom_acpi.image_len - (size_t)offset) {
+                *nv_status = 0xffff; /* NV_ERR_GENERIC */
+                return 0;
+            }
+            for (u32 i = 0; i < bytes; i++)
+                out[i] = test_rom_acpi.image[(size_t)offset + i];
+        } else {
+            for (u32 i = 0; i < bytes; i++)
+                out[i] = (unsigned char)(test_rom_acpi.fill + (i & 0xff));
+        }
+    }
+    return 0;
 }
 void nv_rs_hwmon_set_limits(u32 gpu_id, u32 power_cap_mw, u32 temp_max_c, u32 temp_crit_c)
 {
@@ -803,7 +886,7 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_bar1_static_ready, u32, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_bar1_static_clear, u32)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_dyn_bar1_is_live, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_drop_revoked_dmabuf_pins, u32)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_rmapi_os_acquire_kms_pages, u64, u64, void **, u32 *, u64 *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_rmapi_os_acquire_kms_pages, u64, u64, void **, u32 *, u32 *, u64 *)
 static _Thread_local bool test_page_dma_batch;
 void nv_rs_test_page_dma_batch(bool on) { test_page_dma_batch = on; }
 u32 nv_rs_rmapi_os_page_dma_batch(u32, u64 token, u64 start, u64 count, u64 *out)
@@ -830,8 +913,6 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_mem_pin_atomic, u32, u64, u64, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_mem_unpin_atomic, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_release_cap, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_release_retained, u64)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_set_power_cap_mw, u32, u32)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_hwmon_set_limits, u32, u32, u32, u32)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_retain_pages, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unlock_user_pages, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unmap_pascal_userd, u64)

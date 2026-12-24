@@ -515,9 +515,47 @@ pub const fn gv100_vram_window_with_reserve(vram_usable: u64, reserve_mb: u32) -
     (cursor, floor, floor.saturating_sub(1))
 }
 
+/// Top-of-VRAM reservation stock 580.196.11 takes on a 6 GiB GP106 P106-090: stock CUDA
+/// `total_mem` / RM `FB_GET_INFO_V2` `HEAP_SIZE` is 6,362,824,704 B = 6 GiB - 0x04bf_0000 [O].
+pub const STOCK_GP106_6G_RESERVED_BYTES: u64 = 0x04bf_0000;
+
+/// Legacy top guard: the topmost bytes below `vram_bytes` that the internal downward
+/// allocator never uses (placement/PMU/WPR surfaces).
+pub const LEGACY_TOP_GUARD_BYTES: u64 = 48 * 1024 * 1024;
+
+/// Minimum internal allocator window (`vram_cursor - vram_floor`) the legacy runtime needs
+/// below the top guard so activation and channel-group creation do not run out of VRAM:
+/// - 4 MiB: 16 runlist pairs at 128 KiB (`RUNLIST_BYTES = 0x2_0000`),
+/// - 24 MiB: golden GR context plus 15 distinct per-group contexts at the 1.5 MiB
+///   (`0x18_0000`) fallback image size,
+/// - 16 MiB: explicit-PDB page-table headroom (`PT_RESERVE_BYTES`),
+/// - 4 MiB: channel instance blocks, scratch pages and other internal allocations.
+pub const LEGACY_INTERNAL_WINDOW_MIN_BYTES: u64 = 48 * 1024 * 1024;
+
+/// Top-of-VRAM internal reserve for [`legacy_vram_window`] on boards at or above 512 MiB.
+///
+/// A 6 GiB framebuffer uses the stock-observed GP106 reserve ([`STOCK_GP106_6G_RESERVED_BYTES`])
+/// so `total_mem` matches stock instead of losing the 512 MiB heuristic cap. Other sizes keep
+/// the `min(total / 8, 512 MiB)` heuristic until stock measurements exist for them.
+#[inline]
+pub const fn legacy_internal_reserve_bytes(vram_bytes: u64) -> u64 {
+    if vram_bytes == 6 * 1024 * 1024 * 1024 {
+        STOCK_GP106_6G_RESERVED_BYTES
+    } else if vram_bytes / 8 < 512 * 1024 * 1024 {
+        (vram_bytes / 8) & !0xfff
+    } else {
+        512 * 1024 * 1024
+    }
+}
+
 /// Computes `(vram_cursor, vram_floor, video_last)` for Maxwell/Pascal legacy pre-GSP GPUs:
 /// - `vram_bytes == 0` (unprobed fallback): assumes 16 GiB (`0x4_0000_0000`).
-/// - `vram_bytes >= 512 MiB`: reserves `min(total / 8, 512 MiB)` at top with a 48 MiB top guard.
+/// - `vram_bytes >= 512 MiB`: reserves [`legacy_internal_reserve_bytes`] at top (the stock
+///   `0x04bf_0000` on 6 GiB GP106, otherwise `min(total / 8, 512 MiB)`), with a top guard
+///   capped at [`LEGACY_TOP_GUARD_BYTES`] so `[vram_floor, vram_cursor)` is at least
+///   [`LEGACY_INTERNAL_WINDOW_MIN_BYTES`] wide. The stock 6 GiB reserve is smaller than a
+///   48 MiB guard plus that window, so the guard shrinks inside the published reserve instead
+///   of starving internal allocations; `vram_floor` (the reported heap end) is unchanged.
 /// - `0 < vram_bytes < 512 MiB` (small `vram_limit_mb` / `vram_limit_map` clamp): scales the
 ///   reserved region (`total / 8`) and top guard (`reserved / 4`) strictly inside `[0, vram_bytes)`
 ///   so `video_last < vram_floor <= vram_cursor <= vram_bytes` always holds.
@@ -526,17 +564,17 @@ pub const fn legacy_vram_window(vram_bytes: u64) -> (u64, u64, u64) {
     if vram_bytes == 0 {
         let top = 16 * 1024 * 1024 * 1024u64;
         let floor = top - 512 * 1024 * 1024;
-        let cursor = top - 48 * 1024 * 1024;
+        let cursor = top - LEGACY_TOP_GUARD_BYTES;
         return (cursor, floor, floor - 1);
     }
     if vram_bytes >= 512 * 1024 * 1024 {
-        let reserved = if vram_bytes / 8 < 512 * 1024 * 1024 {
-            (vram_bytes / 8) & !0xfff
-        } else {
-            512 * 1024 * 1024
-        };
+        let reserved = legacy_internal_reserve_bytes(vram_bytes);
         let floor = vram_bytes.saturating_sub(reserved);
-        let cursor = vram_bytes.saturating_sub(48 * 1024 * 1024);
+        let mut guard = reserved.saturating_sub(LEGACY_INTERNAL_WINDOW_MIN_BYTES);
+        if guard > LEGACY_TOP_GUARD_BYTES {
+            guard = LEGACY_TOP_GUARD_BYTES;
+        }
+        let cursor = vram_bytes.saturating_sub(guard & !0xfff);
         return (cursor, floor, floor.saturating_sub(1));
     }
     let top = vram_bytes & !0xfff;
@@ -1033,6 +1071,7 @@ mod tests {
             0u64,
             256 * M,
             1 << 30,
+            6 << 30,
             16 << 30,
             32 << 30,
             (32 << 30) - 300 * M,
@@ -1075,7 +1114,7 @@ mod tests {
     #[test]
     fn uvm_pma_window_off_keeps_the_full_rm_heap_and_no_pma_frames() {
         const M: u64 = 1 << 20;
-        for vram in [0u64, 256 * M, 1 << 30, 16 << 30, 32 << 30] {
+        for vram in [0u64, 256 * M, 1 << 30, 6 << 30, 16 << 30, 32 << 30] {
             for (name, (_, floor, last)) in [
                 ("gv100", gv100_vram_window(vram)),
                 ("legacy", legacy_vram_window(vram)),
@@ -1441,13 +1480,83 @@ mod tests {
                 (16u64 << 30) - (512 << 20) - 1,
             )
         );
-        for mb in [16u64, 64, 128, 256, 512, 4096] {
+        for mb in [16u64, 64, 128, 256, 512, 4096, 6144] {
             let limit = mb << 20;
             let (cursor, floor, video_last) = legacy_vram_window(limit);
             assert!(video_last < floor, "legacy mb={mb}");
             assert!(floor < cursor, "legacy mb={mb}");
             assert!(cursor < limit, "legacy mb={mb}");
+            if limit >= 512 << 20 {
+                assert!(
+                    cursor - floor >= LEGACY_INTERNAL_WINDOW_MIN_BYTES,
+                    "legacy mb={mb}: internal window {} below minimum",
+                    cursor - floor
+                );
+            }
         }
+    }
+
+    #[test]
+    fn legacy_window_matches_stock_p106_090_total_mem() {
+        let (cursor, floor, video_last) = legacy_vram_window(6u64 << 30);
+        // Stock 580.196.11 on 10de:1c09: total_mem = 6,362,824,704 B = 6 GiB - 0x04bf_0000.
+        assert_eq!(floor, 6_362_824_704);
+        assert_eq!(video_last, 0x1_7b40_ffff);
+        assert_eq!(video_last + 1, floor);
+        assert!(video_last < floor && floor < cursor && cursor < 6u64 << 30);
+        // P106-090 FB_GET_INFO_HEAP_SIZE = floor >> 10 = 6,213,696 KiB.
+        assert_eq!(floor >> 10, 6_213_696);
+        assert_eq!(floor, (6u64 << 30) - STOCK_GP106_6G_RESERVED_BYTES);
+        // The 75.9375 MiB stock reserve cannot hold a 48 MiB guard plus the minimum internal
+        // window, so the guard shrinks to 0x01bf_0000 and the window keeps 48 MiB for runlists
+        // and GR group contexts while the reported heap (`floor`) stays at the stock figure.
+        assert_eq!(cursor, floor + LEGACY_INTERNAL_WINDOW_MIN_BYTES);
+        assert_eq!(cursor, 6_413_156_352);
+        assert_eq!(6u64 << 30, cursor + 0x01bf_0000);
+        // Only the 6 GiB board uses the stock GP106 reserve; other sizes keep the old heuristic.
+        assert_eq!(legacy_internal_reserve_bytes(6u64 << 30), 0x04bf_0000);
+        for (bytes, expected) in [
+            (512u64 << 20, 64 << 20),
+            (2u64 << 30, 256 << 20),
+            (4u64 << 30, 512 << 20),
+            (8u64 << 30, 512 << 20),
+            (16u64 << 30, 512 << 20),
+        ] {
+            assert_eq!(legacy_internal_reserve_bytes(bytes), expected, "{bytes:#x}");
+        }
+    }
+
+    #[test]
+    fn legacy_6g_internal_window_fits_runlists_and_fifteen_gr_group_contexts() {
+        // Model the engine's downward internal bump allocator (`alloc_vram`): it returns
+        // `None` (caller maps it to NV_ERR_NO_MEMORY) once the cursor would pass `vram_floor`.
+        fn try_alloc(cursor: &mut u64, floor: u64, bytes: u64) -> bool {
+            match cursor.checked_sub(bytes).map(|next| next & !0xfff) {
+                Some(next) if next >= floor => {
+                    *cursor = next;
+                    true
+                }
+                _ => false,
+            }
+        }
+        let (mut cursor, floor, _) = legacy_vram_window(6u64 << 30);
+        // Activation: dummy page, 16 runlist pairs, golden context at the 1.5 MiB fallback size.
+        assert!(try_alloc(&mut cursor, floor, 0x1000));
+        for _ in 0..32 {
+            assert!(try_alloc(&mut cursor, floor, 0x2_0000));
+        }
+        assert!(try_alloc(&mut cursor, floor, 0x18_0000));
+        // Fifteen distinct GR group contexts at the fallback size must all fit.
+        for group in 0..15 {
+            assert!(
+                try_alloc(&mut cursor, floor, 0x18_0000),
+                "GR group context {group} did not fit"
+            );
+        }
+        // Genuine exhaustion still fails (the 16 MiB explicit-PDB reserve stays untouched).
+        let remaining = cursor - floor;
+        assert!(!try_alloc(&mut cursor, floor, remaining + 1));
+        assert!(remaining >= 0x100_0000);
     }
 
     /// Register file of a GM20x/GM10x board for the Maxwell FB-size tests. Unlisted offsets

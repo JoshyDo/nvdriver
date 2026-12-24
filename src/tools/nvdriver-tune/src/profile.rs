@@ -294,6 +294,8 @@ impl GpuProfile {
                         Some(next) if self.is_gpc_allowed(next) => {
                             self.gpc_ndiv = next;
                             self.pending_sync_gpc = true;
+                            // A restore left by an earlier rung must not replace the recovered one.
+                            self.pending_restore_gpc = None;
                         }
                         _ => {
                             self.gpc_ndiv = 0;
@@ -1338,6 +1340,18 @@ mod tests {
             pci_device: 0x1db5,
             family: GpuFamily::Gv100,
         }
+    }
+
+    #[test]
+    fn crash_recovery_drops_the_restore_target_of_an_earlier_gpc_rung() {
+        let mut prof = GpuProfile::new_for_gpu(&sample_gpu());
+        prof.pending_restore_gpc = Some(RestoreTarget::Remove);
+        prof.testing_domain = ClockDomain::Gpc;
+        prof.testing_ndiv = 184;
+        assert!(prof.reconcile_crash_breadcrumb(false));
+        assert_eq!(prof.gpc_ndiv, 172);
+        assert!(prof.pending_sync_gpc);
+        assert_eq!(prof.pending_restore_gpc, None);
     }
 
     #[test]

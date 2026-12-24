@@ -908,6 +908,8 @@ pub struct GspBootConfig {
     pub ring_pages: u32,
     pub max_poll_iters: u32,
     pub confidential_compute: bool,
+    /// `gsp_boot::boots_with_boost_clocks`; an FMC boot (Hopper and later) does not use it.
+    pub boost_clocks: bool,
 }
 
 /// Signature sysmem alignment: `_kgspCreateSignatureMemdesc` aligns the buffer to 256 bytes
@@ -1173,7 +1175,7 @@ pub fn prepare_gsp_boot(
                 sysmem_addr_of_crash_report: cfg.crash_report_dma,
                 size_of_crash_report: cfg.crash_report_size,
                 vf_partition_count: 0,
-                boost_clocks: false,
+                boost_clocks: cfg.boost_clocks,
             };
             init_wpr_meta_tu102(&inp).ok_or(NvStatus(0x25))?
         }
@@ -1711,9 +1713,21 @@ mod tests {
             ring_pages: RING_PAGES,
             max_poll_iters: 16,
             confidential_compute: false,
+            boost_clocks: true,
         };
         let plan = prepare_gsp_boot(&elf, &cfg, &mut wpr_meta, GspAbiVersion::R580)
             .expect("split-queue plan");
+        assert_eq!(
+            wpr_meta.flags,
+            crate::gpu::gsp_boot::GSP_FW_WPR_META_FLAG_BOOST_CLOCKS
+        );
+        let mut without = GspFwWprMeta::zeroed();
+        let off = GspBootConfig {
+            boost_clocks: false,
+            ..cfg
+        };
+        prepare_gsp_boot(&elf, &off, &mut without, GspAbiVersion::R580).expect("plan");
+        assert_eq!(without.flags, 0);
         let outcome = match execute_gsp_boot(
             &mut host,
             plan,
@@ -2265,6 +2279,7 @@ mod tests {
             ring_pages: RING_PAGES,
             max_poll_iters: 16,
             confidential_compute: false,
+            boost_clocks: true,
         };
 
         let mut outcome = boot_gsp_rm(
@@ -2428,6 +2443,7 @@ mod tests {
             ring_pages: 4,
             max_poll_iters: 4,
             confidential_compute: false,
+            boost_clocks: true,
         };
         assert_eq!(
             boot_gsp_rm(
@@ -2607,6 +2623,7 @@ mod tests {
             ring_pages: RING_PAGES,
             max_poll_iters: 8,
             confidential_compute: false,
+            boost_clocks: true,
         };
 
         let outcome = boot_gsp_rm(

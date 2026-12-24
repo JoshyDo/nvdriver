@@ -73,6 +73,23 @@ pub const GPU_INFO_INDEX_MAX_580: u32 = 0x45;
 /// The three new indices (`0x46` CPU coherent caching, `0x47` GPU coherent caching,
 /// `0x48` CXL device) all report `0` (`NO`) on discrete PCIe GPUs running R580 GSP-RM.
 pub const GPU_INFO_INDEX_MAX_620: u32 = 0x48;
+/// `NV2080_CTRL_GPU_INFO_INDEX_GPU_UPTIME` (620.85.02 `ctrl2080gpu.h:79`): seconds since the GPU's
+/// `gpuStatePreInit`, answered by CPU-RM (`subdevice_ctrl_gpu_kernel.c` 603-608). Not in 580.
+pub const GPU_INFO_INDEX_GPU_UPTIME: u32 = 0x1c;
+/// `NV2080_CTRL_GPU_INFO_INDEX_GPU_FLA_SYSMEM_CAPABILITY` (620.85.02 `ctrl2080gpu.h`): CPU-RM's
+/// `memmgrIsFlaSysmemSupported_HAL`, `_NO` (0) except on Blackwell with FLA sysmem forced on by a registry key or
+/// off silicon (`mem_mgr_gb100.c` 31-36). Not in 580.
+pub const GPU_INFO_INDEX_GPU_FLA_SYSMEM_CAPABILITY: u32 = 0x43;
+
+/// Whether an R620 `GPU_GET_INFO_V2` index goes to R580 GSP-RM: one 580 defines. 580 leaves `0x1c` and `0x43`
+/// unassigned, and GSP-RM rejects the whole list with INVALID_ARGUMENT for either (observed with `nvidia-smi -q`'s
+/// lone `0x1c` query); 620's CPU-RM answers both itself.
+#[inline]
+pub fn gpu_info_index_in_580(index: u32) -> bool {
+    index <= GPU_INFO_INDEX_MAX_580
+        && index != GPU_INFO_INDEX_GPU_UPTIME
+        && index != GPU_INFO_INDEX_GPU_FLA_SYSMEM_CAPABILITY
+}
 
 pub const SIZE_580_GPU_GET_NAME: usize = 132;
 pub const SIZE_620_GPU_GET_NAME: usize = 68;
@@ -192,6 +209,16 @@ const THERMAL_DEVICE_HDR_610: usize = 0x34;
 const THERMAL_DEVICE_COUNT: usize = 32;
 const THERMAL_DEVICE_ENTRY_580: usize = 0x38;
 const THERMAL_DEVICE_ENTRY_610: usize = 0x64;
+/// 620.85.02 (`nvidia-smi -q`, stock, RTX 3090): the 610 header (`0x34`) and 255 entries of `0x60` B,
+/// `0x34 + 255*0x60 = 24,532`. Each 580 entry is the first `0x38` B of the 620 one and the 580 header the first
+/// `0x14` B of the 620 header: GSP-RM 580's reply and stock 620's on the same card are byte-equal under that
+/// mapping (header, the four devices, zeros elsewhere).
+pub const SIZE_620_THERMAL_DEVICE_INFO: usize = 24_532;
+const THERMAL_DEVICE_ENTRY_620: usize = 0x60;
+/// `0x2080_a0f1` grew from 9,212 B (580.178.04 table) to 9,216 B in 620.85.02; stock 620 answers it
+/// NOT_SUPPORTED on an RTX 3090 (`nvidia-smi -q`), as nvdriver's own table does for 580.
+pub const CMD_PERF_A0F1: u32 = 0x2080_a0f1;
+pub const SIZE_620_PERF_A0F1: usize = 9_216;
 pub const CMD_THERMAL_CHANNEL_GET_INFO: u32 = 0x2080_853a;
 pub const SIZE_580_THERMAL_CHANNEL_INFO: usize = 1_456;
 pub const SIZE_610_THERMAL_CHANNEL_INFO: usize = 15_352;
@@ -216,7 +243,8 @@ pub const SIZE_620_NVLINK_PLATFORM_INFO: usize = 40;
 /// Returns `true` when an R595/R620 userspace caller passes an oversized control
 /// parameter block that has no R580 translation and would otherwise fail with `0x1f`.
 pub fn is_unsupported_r620_control_on_580(cmd: u32, caller_size: usize) -> bool {
-    cmd == CMD_FB_GET_REMAPPED_BANKS && caller_size == SIZE_620_FB_REMAPPED_BANKS
+    (cmd == CMD_FB_GET_REMAPPED_BANKS && caller_size == SIZE_620_FB_REMAPPED_BANKS)
+        || (cmd == CMD_PERF_A0F1 && caller_size == SIZE_620_PERF_A0F1)
 }
 
 pub const SIZE_580_NVLINK_STATUS: usize = 13_344;
@@ -402,9 +430,10 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
         (CMD_PERF_PSTATES_GET_STATUS, SIZE_610_PERF_PSTATES_GET_STATUS) => {
             Some(SIZE_580_PERF_PSTATES_GET_STATUS)
         }
-        (CMD_THERMAL_DEVICE_GET_INFO, SIZE_610_THERMAL_DEVICE_INFO) => {
-            Some(SIZE_580_THERMAL_DEVICE_INFO)
-        }
+        (
+            CMD_THERMAL_DEVICE_GET_INFO,
+            SIZE_610_THERMAL_DEVICE_INFO | SIZE_620_THERMAL_DEVICE_INFO,
+        ) => Some(SIZE_580_THERMAL_DEVICE_INFO),
         (CMD_THERMAL_CHANNEL_GET_INFO, SIZE_610_THERMAL_CHANNEL_INFO) => {
             Some(SIZE_580_THERMAL_CHANNEL_INFO)
         }
@@ -414,6 +443,15 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
 }
 
 use crate::le::idx::put_u32_opaque as wr32;
+
+/// The entry stride of a 610 or 620 `THERMAL_DEVICE_GET_INFO` block of `len` bytes (both have the `0x34` header).
+const fn thermal_device_entry(len: usize) -> Option<usize> {
+    match len {
+        SIZE_610_THERMAL_DEVICE_INFO => Some(THERMAL_DEVICE_ENTRY_610),
+        SIZE_620_THERMAL_DEVICE_INFO => Some(THERMAL_DEVICE_ENTRY_620),
+        _ => None,
+    }
+}
 
 /// Bytes of the ECC unit array for a 620 or 595 `0x2080_012f` buffer of `len` bytes.
 const fn ecc_units_bytes(len: usize) -> Option<usize> {
@@ -624,7 +662,7 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             Ok(())
         }
         CMD_THERMAL_DEVICE_GET_INFO
-            if r620_in.len() == SIZE_610_THERMAL_DEVICE_INFO
+            if thermal_device_entry(r620_in.len()).is_some()
                 && v580_out.len() == SIZE_580_THERMAL_DEVICE_INFO =>
         {
             // Output-only control.
@@ -1102,8 +1140,9 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
         }
         CMD_THERMAL_DEVICE_GET_INFO
             if v580_in.len() == SIZE_580_THERMAL_DEVICE_INFO
-                && r620_out.len() == SIZE_610_THERMAL_DEVICE_INFO =>
+                && thermal_device_entry(r620_out.len()).is_some() =>
         {
+            let entry = thermal_device_entry(r620_out.len()).unwrap_or(THERMAL_DEVICE_ENTRY_610);
             zero(r620_out);
             copy(
                 &mut r620_out[..THERMAL_DEVICE_HDR_580],
@@ -1112,7 +1151,7 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             let mut i = 0usize;
             while i < THERMAL_DEVICE_COUNT {
                 let s = THERMAL_DEVICE_HDR_580 + i * THERMAL_DEVICE_ENTRY_580;
-                let d = THERMAL_DEVICE_HDR_610 + i * THERMAL_DEVICE_ENTRY_610;
+                let d = THERMAL_DEVICE_HDR_610 + i * entry;
                 copy(
                     &mut r620_out[d..d + THERMAL_DEVICE_ENTRY_580],
                     &v580_in[s..s + THERMAL_DEVICE_ENTRY_580],
@@ -1196,9 +1235,9 @@ impl GpuInfoV2Plan {
 /// Validates a 588-byte R620 or 580-byte R610 `0x2080_0102` request and builds a [`GpuInfoV2Plan`].
 #[inline(never)]
 pub fn gpu_info_v2_plan(r620_in: &[u8]) -> Result<GpuInfoV2Plan, u32> {
-    let (max_count, max_index) = match r620_in.len() {
-        SIZE_620_GPU_GET_INFO_V2 => (GPU_INFO_V2_MAX_620, GPU_INFO_INDEX_MAX_620),
-        SIZE_610_GPU_GET_INFO_V2 => (GPU_INFO_V2_MAX_610, GPU_INFO_INDEX_MAX_610),
+    let (max_count, max_index, is_620) = match r620_in.len() {
+        SIZE_620_GPU_GET_INFO_V2 => (GPU_INFO_V2_MAX_620, GPU_INFO_INDEX_MAX_620, true),
+        SIZE_610_GPU_GET_INFO_V2 => (GPU_INFO_V2_MAX_610, GPU_INFO_INDEX_MAX_610, false),
         _ => return Err(status::INVALID_ARGUMENT.0),
     };
     let count = idx::u32(r620_in, 0) as usize;
@@ -1217,7 +1256,12 @@ pub fn gpu_info_v2_plan(r620_in: &[u8]) -> Result<GpuInfoV2Plan, u32> {
         if idx > max_index {
             return Err(status::INVALID_ARGUMENT.0);
         }
-        if idx <= GPU_INFO_INDEX_MAX_580 {
+        let forwarded = if is_620 {
+            gpu_info_index_in_580(idx)
+        } else {
+            idx <= GPU_INFO_INDEX_MAX_580
+        };
+        if forwarded {
             plan.mark_forwarded(i);
             plan.forwarded_len += 1;
         }
@@ -1281,15 +1325,21 @@ pub fn gpu_info_v2_decode_batch(
     }
 }
 
-/// Fills `data = 0` (`NO`) for any R620-only indices (`0x46..=0x48`) present in `r620_out`.
+/// Answers the entries [`gpu_info_v2_plan`] did not forward, as 620's CPU-RM does: `GPU_UPTIME` is
+/// `uptime_s`, every other (`0x43`, `0x46..=0x48`) `0` (`NO` on a discrete PCIe GPU running R580 GSP-RM).
 #[inline(never)]
-pub fn gpu_info_v2_fill_r620_only(plan: &GpuInfoV2Plan, r620_out: &mut [u8]) {
+pub fn gpu_info_v2_fill_r620_only(plan: &GpuInfoV2Plan, r620_out: &mut [u8], uptime_s: u32) {
     let count = plan.total_count as usize;
     let mut i = 0usize;
     while i < count {
-        let idx = idx::u32(r620_out, 4 + i * 8);
-        if idx > GPU_INFO_INDEX_MAX_580 && idx <= GPU_INFO_INDEX_MAX_620 {
-            wr32(r620_out, 4 + i * 8 + 4, 0);
+        if !plan.is_forwarded(i) {
+            let idx = idx::u32(r620_out, 4 + i * 8);
+            let data = if idx == GPU_INFO_INDEX_GPU_UPTIME {
+                uptime_s
+            } else {
+                0
+            };
+            wr32(r620_out, 4 + i * 8 + 4, data);
         }
         i += 1;
     }
@@ -1975,25 +2025,83 @@ mod tests {
 
         let plan = gpu_info_v2_plan(&r620).unwrap();
         assert_eq!(plan.total_count, 73);
-        // Indices 0x00..=0x45 (70) forwarded; 0x46, 0x47, 0x48 answered locally as 0.
-        assert_eq!(plan.forwarded_len, 70);
+        // The 68 indices 580 defines (0x00..=0x45 but 0x1c and 0x43) are forwarded; GPU_UPTIME (0x1c),
+        // FLA_SYSMEM (0x43) and 0x46..=0x48 are answered locally.
+        assert_eq!(plan.forwarded_len, 68);
+        let sent: std::vec::Vec<u32> = (0..0x46u32).filter(|&i| gpu_info_index_in_580(i)).collect();
+        assert_eq!(sent.len(), 68);
 
         let mut v580 = vec![0u8; SIZE_580_GPU_GET_INFO_V2];
-        gpu_info_v2_encode_batch(&plan, 0, 70, &r620, &mut v580);
-        assert_eq!(idx::u32(&v580, 0), 70);
-        for j in 0..70u32 {
-            assert_eq!(idx::u32(&v580, 4 + j as usize * 8), j);
-            wr32(&mut v580, 4 + j as usize * 8 + 4, 0x1000 + j);
+        gpu_info_v2_encode_batch(&plan, 0, 68, &r620, &mut v580);
+        assert_eq!(idx::u32(&v580, 0), 68);
+        for (j, &index) in sent.iter().enumerate() {
+            assert_eq!(idx::u32(&v580, 4 + j * 8), index);
+            wr32(&mut v580, 4 + j * 8 + 4, 0x1000 + index);
         }
-        gpu_info_v2_decode_batch(&plan, 0, 70, &v580, &mut r620);
-        gpu_info_v2_fill_r620_only(&plan, &mut r620);
+        gpu_info_v2_decode_batch(&plan, 0, 68, &v580, &mut r620);
+        gpu_info_v2_fill_r620_only(&plan, &mut r620, 7);
 
-        for i in 0..70u32 {
-            assert_eq!(idx::u32(&r620, 4 + i as usize * 8 + 4), 0x1000 + i);
+        for i in 0..73u32 {
+            let want = match i {
+                GPU_INFO_INDEX_GPU_UPTIME => 7,
+                GPU_INFO_INDEX_GPU_FLA_SYSMEM_CAPABILITY | 0x46..=0x48 => 0,
+                _ => 0x1000 + i,
+            };
+            assert_eq!(
+                idx::u32(&r620, 4 + i as usize * 8 + 4),
+                want,
+                "index {i:#x}"
+            );
         }
-        for i in 70..73u32 {
-            assert_eq!(idx::u32(&r620, 4 + i as usize * 8 + 4), 0);
+    }
+
+    /// GSP-RM 580's `THERMAL_DEVICE_GET_INFO` reply on an RTX 3090 (header deviceMask `0xf`, device types 1, 4, 3,
+    /// 5) becomes the block stock 620.85.02 returned on the same card, byte for byte.
+    #[test]
+    fn thermal_device_info_580_reply_is_stock_620_on_an_rtx_3090() {
+        let mut v580 = vec![0u8; SIZE_580_THERMAL_DEVICE_INFO];
+        let mut stock = vec![0u8; SIZE_620_THERMAL_DEVICE_INFO];
+        for (buf, hdr, entry) in [(&mut v580, 0x14, 0x38), (&mut stock, 0x34, 0x60)] {
+            wr32(buf, 0, 1);
+            wr32(buf, 4, 0xf);
+            for (i, dev_type) in [1u32, 4, 3, 5].into_iter().enumerate() {
+                wr32(buf, hdr + i * entry, dev_type);
+            }
         }
+        assert_eq!(
+            target_580_size(CMD_THERMAL_DEVICE_GET_INFO, SIZE_620_THERMAL_DEVICE_INFO),
+            Some(SIZE_580_THERMAL_DEVICE_INFO)
+        );
+        let mut out = vec![0xffu8; SIZE_620_THERMAL_DEVICE_INFO];
+        let mut req = vec![0u8; SIZE_580_THERMAL_DEVICE_INFO];
+        assert_eq!(
+            encode_single_req(CMD_THERMAL_DEVICE_GET_INFO, &out, &mut req),
+            Ok(())
+        );
+        assert_eq!(
+            decode_single_reply(CMD_THERMAL_DEVICE_GET_INFO, &v580, &mut out),
+            Ok(())
+        );
+        assert!(out == stock);
+        // 620's 9,216-byte 0x2080_a0f1 is answered NOT_SUPPORTED, as stock 620 answers it
+        assert!(is_unsupported_r620_control_on_580(
+            CMD_PERF_A0F1,
+            SIZE_620_PERF_A0F1
+        ));
+        assert!(!is_unsupported_r620_control_on_580(CMD_PERF_A0F1, 9_212));
+    }
+
+    /// `nvidia-smi -q` asks for GPU_UPTIME alone (620.85.02 on an RTX 3090): nothing goes to GSP-RM 580, which
+    /// rejected the list with INVALID_ARGUMENT, and the answer is the uptime given.
+    #[test]
+    fn gpu_info_v2_answers_a_lone_uptime_query_without_gsp_rm() {
+        let mut r620 = vec![0u8; SIZE_620_GPU_GET_INFO_V2];
+        wr32(&mut r620, 0, 1);
+        wr32(&mut r620, 4, GPU_INFO_INDEX_GPU_UPTIME);
+        let plan = gpu_info_v2_plan(&r620).unwrap();
+        assert_eq!(plan.forwarded_len, 0);
+        gpu_info_v2_fill_r620_only(&plan, &mut r620, 42);
+        assert_eq!(idx::u32(&r620, 8), 42);
     }
 
     #[test]
@@ -2414,7 +2522,7 @@ mod tests {
         assert_eq!(rd32(&v580, 4 + 69 * 8), 0x45);
         wr32(&mut v580, 4 + 69 * 8 + 4, 0x1234);
         gpu_info_v2_decode_batch(&plan, 0, 70, &v580, &mut r610);
-        gpu_info_v2_fill_r620_only(&plan, &mut r610);
+        gpu_info_v2_fill_r620_only(&plan, &mut r610, 7);
         assert_eq!(rd32(&r610, 4 + 69 * 8 + 4), 0x1234);
         assert_eq!(rd32(&r610, 4 + 70 * 8 + 4), 0);
         assert_eq!(rd32(&r610, 4 + 71 * 8 + 4), 0);

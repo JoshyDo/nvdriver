@@ -4473,14 +4473,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(bars) = gpu.bars else {
             return status::NOT_SUPPORTED;
         };
-        let usable_vram = gpu.usable_vram_bytes();
+        // The reported heap follows the published video region (`[base, last]`, already
+        // PMA-adjusted when the window is on), so the LOCAL_USER limit agrees with
+        // `FB_GET_INFO_V2` instead of a fixed `0x4_4780` KiB deduction.
+        let (usable_vram, explicit_heap) = crate::rmapi::gpu::fb_info_usable_and_heap(gpu);
         let mut fb_params = [0u8; 12];
         set_word(&mut fb_params, 0, 1);
         set_word(&mut fb_params, 4, 0x09); // heap size in KiB
-        let st = crate::rmapi::gpu::fb_info_v2_for_gpu(
+        let st = crate::rmapi::gpu::fb_info_v2_for_gpu_with_explicit_heap(
             gpu,
             &bars,
             usable_vram,
+            explicit_heap,
             alloc_bytes,
             &mut fb_params,
         );

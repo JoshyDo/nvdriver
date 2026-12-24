@@ -4,6 +4,7 @@
   status                 record every NVIDIA display function and its driver
   release <bdf>          unbind an idle GPU from the original `nvidia` driver
   restore <bdf>          rebind to `nvidia`, unloading nvidia_rs only if no peers use it
+  restore <bdf> <bdf>..  rebind GPUs that share nvidia_rs: unbind all, unload once, rebind each
   cycle <bdf>            release then restore, as a recovery rehearsal
 
 `release` refuses a GPU that has compute processes or allocated memory, and
@@ -146,9 +147,55 @@ def release(bdf, report):
         raise SystemExit(f"unexpected bindings after release: {after}")
 
 
+def restore_group(bdfs, report):
+    """Restore several GPUs that share nvidia_rs: unbind all of them, unload once, rebind each.
+
+    Refuses, before touching anything, when a GPU outside the list still uses nvidia_rs."""
+    check_no_d_state()
+    before = functions()
+    for bdf in bdfs:
+        if before.get(bdf, "missing") not in (None, "nvidia", "nvidia_rs"):
+            raise SystemExit(f"{bdf} is bound to {before.get(bdf, 'missing')}; nothing was changed")
+    replacement = ORIGINAL.parent / "nvidia_rs"
+    if REPLACEMENT.exists():
+        try:
+            bound = sorted(dev.name for dev in replacement.iterdir() if BDF_RE.fullmatch(dev.name))
+        except OSError as error:
+            raise SystemExit(f"cannot inspect nvidia_rs bindings: {error}") from error
+        peers = [name for name in bound if name not in bdfs]
+        if peers:
+            raise SystemExit(f"cannot unload nvidia_rs; also bound to {', '.join(peers)}")
+        # Leave the last one bound: restore() unbinds it, unloads the module and rebinds it.
+        report["group_unbound"] = []
+        for name in bound[:-1]:
+            try:
+                write(replacement / "unbind", name)
+            except OSError as error:
+                raise SystemExit(f"could not unbind {name} from nvidia_rs: {error}") from error
+            report["group_unbound"].append(name)
+        bdfs = bound[-1:] + [name for name in bdfs if name not in bound[-1:]]
+    report["restored_each"] = {}
+    failures = []
+    for bdf in bdfs:
+        part = report["restored_each"][bdf] = {}
+        try:
+            restore(bdf, part)
+        except (OSError, subprocess.TimeoutExpired, SystemExit) as error:
+            part["error"] = str(error)
+            failures.append(f"{bdf}: {error}")
+        if REPLACEMENT.exists():
+            # The first restore() unloads the module. No GPU goes to nvidia while it is still loaded.
+            failures.append("nvidia_rs is still loaded, no further GPU was bound to nvidia; "
+                            "run the same restore again once it can be unloaded")
+            break
+    if failures:
+        raise SystemExit("; ".join(failures))
+
+
 def restore(bdf, report):
     check_no_d_state()
-    steps = []
+    # Shared with the report, so every failure below keeps the steps done so far.
+    steps = report["restore_steps"] = []
     before = functions()
     if bdf not in before:
         raise SystemExit(f"{bdf} is not an inventoried NVIDIA display function")
@@ -173,20 +220,17 @@ def restore(bdf, report):
                 try:
                     write(ORIGINAL.parent / "nvidia_rs" / "unbind", bdf)
                 except OSError as error:
-                    report["restore_steps"] = steps
                     raise SystemExit(f"could not unbind {bdf} from nvidia_rs: {error}") from error
                 steps.append("unbound from nvidia_rs")
             result = subprocess.run(["rmmod", "nvidia_rs"], capture_output=True, text=True, timeout=120)
             steps.append({"rmmod_nvidia_rs": result.returncode, "stderr": result.stderr.strip()})
             if result.returncode != 0:
-                report["restore_steps"] = steps
                 # After the unbind above the GPU is no longer with nvidia_rs: say where it is now.
                 now = functions().get(bdf)
                 where = f"bound to {now}" if now else "unbound"
                 raise SystemExit(f"could not unload nvidia_rs; {bdf} is {where}")
     current_bindings = functions()
     if bdf not in current_bindings or current_bindings[bdf] not in (None, "nvidia"):
-        report["restore_steps"] = steps
         raise SystemExit(f"{bdf} is no longer available for restore: {current_bindings.get(bdf)}")
     override = DEVICES / bdf / "driver_override"
     if override.exists() and override.read_text().strip() not in ("", "(null)"):
@@ -202,6 +246,7 @@ def restore(bdf, report):
             break
         time.sleep(1)
     after = functions()
+    del report["restore_steps"]
     report["restored"] = {"steps": steps, "bindings": after, "device": row,
                           "all_original": all(driver == "nvidia" for driver in after.values())}
     if after.get(bdf) != "nvidia" or row is None:
@@ -211,7 +256,8 @@ def restore(bdf, report):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("action", choices=("status", "release", "restore", "cycle"))
-    parser.add_argument("bdf", nargs="?")
+    parser.add_argument("bdf", nargs="*",
+                        help="one GPU; restore also takes several that share nvidia_rs")
     parser.add_argument("--report")
     arguments = parser.parse_args(argv)
     report = {"action": arguments.action, "kernel": os.uname().release,
@@ -221,18 +267,26 @@ def main(argv=None):
     else:
         if os.geteuid() != 0:
             raise SystemExit("run with sudo")
-        if not arguments.bdf or not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]",
-                                                 arguments.bdf):
+        if not arguments.bdf or not all(
+                re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", bdf)
+                for bdf in arguments.bdf):
             parser.error("a lowercase domain:bus:device.function is required")
-        report["bdf"] = arguments.bdf
+        if len(arguments.bdf) > 1 and arguments.action != "restore":
+            parser.error("only restore takes more than one GPU")
+        if len(set(arguments.bdf)) != len(arguments.bdf):
+            parser.error("each GPU may be given once")
+        bdf = arguments.bdf[0]
+        report["bdf"] = bdf if len(arguments.bdf) == 1 else arguments.bdf
         failure = None
         try:
             if arguments.action in ("release", "cycle"):
-                release(arguments.bdf, report)
-            if arguments.action in ("restore", "cycle"):
-                restore(arguments.bdf, report)
-        except SystemExit as error:
-            failure = str(error)
+                release(bdf, report)
+            if len(arguments.bdf) > 1:
+                restore_group(arguments.bdf, report)
+            elif arguments.action in ("restore", "cycle"):
+                restore(bdf, report)
+        except (SystemExit, OSError, subprocess.TimeoutExpired) as error:
+            failure = str(error) or type(error).__name__
         report["error"] = failure
         report["passed"] = failure is None
         report["bindings_final"] = functions()

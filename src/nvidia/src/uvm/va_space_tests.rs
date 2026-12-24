@@ -72,6 +72,8 @@ struct Mock {
     release_replace_calls: Vec<String>,
     /// Every `flush_pending_external_rollback` call observed.
     rollback_flush_calls: Vec<String>,
+    /// GPU VA space whose `flush_pending_external_rollback` refuses with this status.
+    not_ready: Option<(u64, NvStatus)>,
     /// Every `external_alloc_access` call observed.
     external_access_calls: Vec<String>,
     /// When true, `external_alloc_access` models a `device_read_only` backing (rejecting
@@ -529,9 +531,12 @@ impl Backend for Mock {
     }
     fn bind_channel(
         &mut self,
+        gpu_va_space: u64,
         channel: u64,
         bindings: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable> {
+        // the bind names the GPU VA space that `add_user_channel` entered the channel in
+        assert!(self.instance_table.contains(&(gpu_va_space, channel)));
         let pairs: Vec<String> = bindings
             .iter()
             .map(|(id, va)| format!("{id}@{va:x}"))
@@ -719,7 +724,10 @@ impl Backend for Mock {
     fn flush_pending_external_rollback(&mut self, token: u64) -> Result<NvStatus, Unavailable> {
         self.rollback_flush_calls
             .push(format!("flush_pending_external_rollback {token:x}"));
-        Ok(status::OK)
+        Ok(match self.not_ready {
+            Some((refused, st)) if refused == token => st,
+            _ => status::OK,
+        })
     }
     fn quarantine_uninvalidated_va_space(
         &mut self,
@@ -7245,6 +7253,64 @@ fn failed_map_external_rollback_stops_channels_and_quarantines_va_space() {
     assert!(hold_idx2 < quarantine_positions2[0].0);
 }
 
+/// The pin of a mapping whose removal was not confirmed, by the rollback of a failed map or by an unmap, stays while
+/// the GPU VA space exists and is released with its page tree, not before and not twice.
+#[test]
+fn an_unconfirmed_external_pin_is_released_with_the_page_tree() {
+    let uuid = [7u8; 16];
+    let (base, length) = (0x20_0000, 0x1_0000);
+    let entry = [attributes(&uuid, [1, 1, 0, 0, 0])];
+    for unmap in [false, true] {
+        let mut file = TestFile::open();
+        let mut mock = Mock {
+            known: vec![uuid],
+            defer_destroy: true,
+            ..Mock::default()
+        };
+        assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+        assert_eq!(register_gpu(&mut file, &mut mock, &uuid).0, 0);
+        assert_eq!(register_va_space(&mut file, &mut mock, &uuid), 0);
+        let create = range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            length,
+        );
+        assert_eq!(create, 0);
+        if unmap {
+            assert_eq!(map(&mut file, &mut mock, base, length, &entry, 1), 0);
+            mock.fail = Some(("unmap_external", NvStatus(0x65)));
+            assert_eq!(
+                range(&mut file, &mut mock, ioctl::UVM_FREE, base, length),
+                0
+            );
+        } else {
+            mock.rollback_pending = true;
+            mock.fail = Some(("map_external", NvStatus(0x65)));
+            assert_eq!(map(&mut file, &mut mock, base, length, &entry, 1), 0x65);
+        }
+        mock.fail = None;
+        assert_eq!(mock.pins.len(), 1, "unmap {unmap}");
+        assert_eq!(mock.trees[0].deferred_pins, mock.pins, "unmap {unmap}");
+
+        let token = mock.trees[0].token;
+        assert_eq!(
+            call(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_UNREGISTER_GPU_VASPACE,
+                &[(0, &uuid)]
+            )
+            .0,
+            0
+        );
+        assert_eq!(mock.pins.len(), 1, "the tree is still being retired");
+        mock.complete_deferred_destroy(token);
+        assert!(mock.pins.is_empty(), "unmap {unmap}");
+    }
+}
+
 #[test]
 fn multi_gpu_unconfirmed_unmap_rollback_quarantines_gpu_and_preserves_map_error() {
     let mut file = TestFile::open();
@@ -7534,6 +7600,7 @@ mod policy_tests {
         }
         fn bind_channel(
             &mut self,
+            _gpu_va_space: u64,
             _channel: u64,
             _bindings: &[(u32, u64)],
         ) -> Result<NvStatus, Unavailable> {
@@ -8103,6 +8170,57 @@ fn uvm_discard_unmap_continues_across_remaining_gpus_on_split_failure() {
         RangeKind::Managed { policy, .. } => assert_eq!(policy.last_prefetch, None),
         other => panic!("expected Managed range covering page2, got {other:?}"),
     }
+}
+
+/// A GPU VA space that takes no new mapping (`ensure_ready` refuses it) must refuse a replacement before any old
+/// mapping is removed, on the refusing GPU and on the others of the same call.
+#[test]
+fn external_replace_on_a_gpu_va_space_that_is_not_ready_keeps_all_old_maps() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+    let (base, len) = (0x2_0000_0000u64, 0x20_0000u64);
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            len
+        ),
+        0
+    );
+    let gpus = [attributes(&UUID_A, [0; 5]), attributes(&UUID_B, [0; 5])];
+    assert_eq!(map(&mut file, &mut mock, base, len, &gpus, 2), 0);
+    let old = checked_maps(&file);
+    mock.taken();
+
+    mock.not_ready = Some((0x102, status::INVALID_STATE));
+    for (first, count) in [(1, 1), (0, 2)] {
+        mock.prepare_replace_calls.clear();
+        assert_eq!(
+            map(&mut file, &mut mock, base, len, &gpus[first..], count),
+            status::INVALID_STATE.0
+        );
+        assert_eq!(checked_maps(&file), old);
+        assert_eq!(mock.mapped(0x101), vec![(base, base + len)]);
+        assert_eq!(mock.mapped(0x102), vec![(base, base + len)]);
+        assert!(
+            mock.prepare_replace_calls.is_empty(),
+            "a refused replacement must not prepare any GPU: {:?}",
+            mock.prepare_replace_calls
+        );
+        let log = mock.taken();
+        assert!(
+            !log.iter()
+                .any(|m| m.starts_with("unmap_external") || m.starts_with("map_external")),
+            "a refused replacement must not touch a mapping: {log:?}"
+        );
+    }
+
+    mock.not_ready = None;
+    assert_eq!(map(&mut file, &mut mock, base, len, &gpus, 2), 0);
+    assert_eq!(checked_maps(&file), old);
 }
 
 /// Multi-GPU external replacement must prepare required splits and small tables across ALL

@@ -4870,6 +4870,11 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             ring_pages: GSP_RING_PAGES,
             max_poll_iters: GSP_BOOT_POLL_ITERS,
             confidential_compute: false,
+            #[cfg(not(nv_rs_edu_guest))]
+            boost_clocks: crate::ga10x_gsp::boost_clocks(pci)?,
+            // the guest build has neither `ga10x_gsp` nor a GPU to look up
+            #[cfg(nv_rs_edu_guest)]
+            boost_clocks: false,
         };
         let state = ws.as_mut();
         let plan =

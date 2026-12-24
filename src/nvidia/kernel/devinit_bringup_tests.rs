@@ -179,6 +179,17 @@ impl Fixture {
             result
         }
     }
+    fn capture_prom(&self) -> Result<CapturedRom, i32> {
+        // SAFETY: the test fixture retains the driver's base reference and this call is serialized.
+        unsafe {
+            let lease = gpu::GpuLease::acquire_pinned(self.raw).unwrap();
+            let mut guard = lease.lock_register_io().unwrap();
+            let result = capture_gp104_prom(&mut guard);
+            drop(guard);
+            drop(lease);
+            result
+        }
+    }
     fn finish_gv100_dma(
         &self,
         cpuctl: Result<u32, i32>,
@@ -939,5 +950,65 @@ fn verified_models_ignore_option_for_all_states_and_markers() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn capture_gp104_prom_checks_boot0_only_for_bar0_captures() {
+    use super::rom_capture_tests::{write_minimal_devinit_payload, write_pci_rom_header};
+    use crate::rom_acquire::acpi_chunk_tests::AcpiImageGuard;
+
+    // BAR0 capture succeeds with healthy PMC_BOOT_0.
+    let bar0_ok = Fixture::new(0x1bb3, DevinitProgress::Fresh, 0, false);
+    mmio_set(u64::from(rom::PROM_BASE), 0x0002_aa55);
+    let captured = bar0_ok
+        .capture_prom()
+        .expect("healthy PMC_BOOT_0 must accept BAR0 PROM capture");
+    assert!(!captured.from_acpi());
+    assert_eq!(captured.as_slice().len(), GV100_DEVINIT_PROM_BYTES);
+    drop(bar0_ok);
+
+    // BAR0 capture rejects invalid PMC_BOOT_0 values (`u32::MAX`, `0xbad*`) after the copy.
+    for bad_boot0 in [u32::MAX, 0xbadf_1000] {
+        let bar0_bad = Fixture::new(0x1bb3, DevinitProgress::Fresh, 0, false);
+        mmio_set(u64::from(rom::PROM_BASE), 0x0002_aa55);
+        mmio_set(0, bad_boot0);
+        assert_eq!(
+            bar0_bad.capture_prom().err(),
+            Some(-5),
+            "invalid post-copy PMC_BOOT_0={bad_boot0:#x} must reject BAR0 capture"
+        );
+    }
+
+    // BAR0 capture rejects a failed post-copy PMC_BOOT_0 register read.
+    let bar0_read_fail = Fixture::new(0x1bb3, DevinitProgress::Fresh, 0, false);
+    mmio_set(u64::from(rom::PROM_BASE), 0x0002_aa55);
+    fail_fixture_read(0);
+    assert_eq!(
+        bar0_read_fail.capture_prom().err(),
+        Some(-5),
+        "failed post-copy PMC_BOOT_0 read must reject BAR0 capture"
+    );
+    drop(bar0_read_fail);
+
+    // ACPI capture must NOT perform the BAR0-only post-copy PMC_BOOT_0 check: it succeeds
+    // even when PMC_BOOT_0 returns `u32::MAX`, `0xbad*`, or a failing MMIO read.
+    let mut acpi_rom = std::vec![0u8; 4096];
+    write_pci_rom_header(&mut acpi_rom, 0, 8, 0x00, true);
+    write_minimal_devinit_payload(&mut acpi_rom, 0x100, 0x0900, 0x0900);
+    let _acpi_guard = AcpiImageGuard::install(&acpi_rom);
+
+    for bad_boot0 in [Some(u32::MAX), Some(0xbadf_1000), None] {
+        let acpi_fx = Fixture::new(0x1bb3, DevinitProgress::Fresh, 0, false);
+        mmio_set(u64::from(rom::PROM_BASE), 0);
+        match bad_boot0 {
+            Some(val) => mmio_set(0, val),
+            None => fail_fixture_read(0),
+        }
+        let rom = acpi_fx
+            .capture_prom()
+            .expect("ACPI capture must not depend on post-copy PMC_BOOT_0 read");
+        assert!(rom.from_acpi());
+        assert_eq!(rom.as_slice(), acpi_rom.as_slice());
     }
 }

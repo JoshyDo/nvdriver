@@ -223,27 +223,43 @@ def _as_dict(v: Any) -> dict[str, Any]:
     return v if isinstance(v, dict) else {}
 
 
-def _parse_num_unit(val: Any) -> float | None:
+# The unit belongs to the value: keeping the digits alone made "512 MiB" and "512 GiB" one reading, and let
+# a watts or celsius figure land in a field whose name promises MiB. A bare number is already in that unit
+# (nvidia-smi has printed `8188` for `8188 MiB`), another accepted spelling of the same quantity is
+# converted onto it, and any other unit yields None - the same "missing telemetry" answer "N/A" gets, never
+# a guessed scale.
+_UNIT_FAMILIES: dict[str, dict[str, float]] = {
+    "mib": {"kib": 1 / 1024, "mib": 1.0, "gib": 1024.0, "tib": 1024.0 ** 2},
+    "w": {"mw": 0.001, "w": 1.0, "kw": 1000.0},
+}
+
+
+def _parse_num_unit(val: Any, family: str = "mib") -> float | None:
+    """The number of a "<number>[ unit]" reading, in `family`'s canonical unit; None when the value does not
+    parse or carries a unit the family does not know."""
     if not isinstance(val, str):
         return None
-    m = re.match(r"^\s*(-?\d+(?:\.\d+)?)\s*(?:MiB|GiB|W|C|MHz|%)?\s*$", val)
-    return float(m.group(1)) if m else None
+    m = re.match(r"^\s*(-?\d+(?:\.\d+)?)\s*([A-Za-z]*)\s*$", val)
+    if not m:
+        return None
+    scale = 1.0 if not m.group(2) else _UNIT_FAMILIES[family].get(m.group(2).lower())
+    return round(float(m.group(1)) * scale, 6) if scale is not None else None
 
 
 POWER_KEYS = ("power_draw", "average_power_draw", "instant_power_draw")
 
 def _power_fields(pwr: dict[str, Any]) -> dict[str, float]:
-    """Every numeric power reading by its field name (a delta is taken from one field both arms report)."""
-    return {k: v for k in POWER_KEYS if (v := _parse_num_unit(pwr.get(k))) is not None}
+    """Every power reading in watts by its field name (a delta is taken from one field both arms report)."""
+    return {k: v for k in POWER_KEYS if (v := _parse_num_unit(pwr.get(k), "w")) is not None}
 
 def _power_diff(a: dict[str, float], b: dict[str, float]) -> float | None:
     """Delta of the first field both arms report; None when they share none (never average minus instantaneous)."""
     return next((round(b[k] - a[k], 2) for k in POWER_KEYS if k in a and k in b), None)
 
 def _power_w(pwr: dict[str, Any]) -> float | None:
-    """First numeric power reading; a key that says N/A falls through to the next (older drivers print only `power_draw`)."""
+    """First power reading in watts; a key that says N/A falls through to the next (older drivers print only `power_draw`)."""
     for key in POWER_KEYS:
-        v = _parse_num_unit(pwr.get(key))
+        v = _parse_num_unit(pwr.get(key), "w")
         if v is not None:
             return v
     return None
@@ -473,6 +489,12 @@ def resolve_default_workload_cmd() -> str:
 
 REQUIRED_CONFIG = ("cmd", "kernel_sha256", "ignored_inputs", "host_firmware", "guest_devices")
 
+# The CLI options run_vfio_guest.py records for every arm whatever their value, so an absent name is a report
+# from an older runner rather than an option nobody used: REQUIRED_CONFIG cannot carry them (its empty-is-unknown
+# rule would refuse a legitimate `--modparams ""`), and the equality loop below only sees keys at least one arm
+# wrote, so a name missing from both reports would read as agreement.
+OPTION_CONFIG = ("modparams", "acpi_pr3", "with_companions", "pass_audio", "rombar_off", "home_mount", "extra_blk")
+
 
 def _has_unknown(v: Any) -> bool:
     """True when `v` is None or a dict or list holding a None anywhere below."""
@@ -518,6 +540,11 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
             v = cfg.get(k)
             if v in (None, "", {}, []) or _has_unknown(v):
                 out.append({"field": f"config.{k}.{arm}", "problem": "missing or unknown in the recorded configuration"})
+            elif k == "kernel_sha256" and not (isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v)):  # a digest, not a name
+                out.append({"field": f"config.kernel_sha256.{arm}", "problem": "not a sha256 hex digest"})
+        for k in OPTION_CONFIG:  # "neither arm said" is not "the two arms agreed", and a missing home_mount would
+            if k not in cfg:     # also hide an unhashed host input from the --home-mount/--extra-blk refusal below
+                out.append({"field": f"config.{k}.{arm}", "problem": "the report does not record this option"})
         if not isinstance(cfg.get("cmd"), str) and cfg.get("cmd") is not None:  # the runner writes the command as one string
             out.append({"field": f"config.cmd.{arm}", "problem": "not a string (the runner never writes this)"})
         rom, rom_hash = cfg.get("romfile"), cfg.get("romfile_sha256")

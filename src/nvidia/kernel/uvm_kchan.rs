@@ -205,14 +205,17 @@ pub(crate) fn push_wait(
     if done && !lost {
         return Ok(());
     }
+    let put = s.new_put;
     u.broken = true;
+    // no push is served any more: pageable faults on this GPU are off now, not only when its r620 buffer unlinks
+    crate::uvm_r620::kchan_broken(g);
     ga10x_gsp::error(
         g.pci,
         b"uvm kchan: push not completed (payload, completed, semaphore jump, put)\0",
         payload,
         completed,
         u64::from(lost),
-        u64::from(s.new_put),
+        u64::from(put),
     );
     Err(ETIMEDOUT)
 }

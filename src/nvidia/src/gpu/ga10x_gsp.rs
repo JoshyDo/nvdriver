@@ -1030,6 +1030,15 @@ pub fn merge_hybrid_bar1_extents(
     chunk_idx == dyn_chunks.len() && chunk_off == 0
 }
 
+/// VF BAR1 bind and PRI MMU fault registers (`tu102/dev_vm.h`, base `0xb8_0000`).
+const VF_BAR1_BLOCK: u32 = 0xb8_0f40;
+const VF_BIND_STATUS: u32 = 0xb8_0f50;
+const VF_MMU_FAULT_ADDR_LO: u32 = 0xb8_3080;
+const VF_MMU_FAULT_ADDR_HI: u32 = 0xb8_3084;
+const VF_MMU_FAULT_INST_LO: u32 = 0xb8_3088;
+const VF_MMU_FAULT_INST_HI: u32 = 0xb8_308c;
+const VF_MMU_FAULT_INFO: u32 = 0xb8_3090;
+const VF_MMU_FAULT_STATUS: u32 = 0xb8_3094;
 pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 
 #[derive(Clone, Copy)]
@@ -1167,20 +1176,27 @@ const FB_FLUSH_FAST_READS: u32 = 1000;
 /// (`kmemsysDoCacheOp_GM107`).
 const FB_FLUSH_TIMEOUT_US: u64 = 100_000;
 
+#[inline]
+const fn is_legacy_flush_pri_error(word: u32) -> bool {
+    (word & 0xfff0_0000) == 0xbad0_0000
+}
+
 /// Waits for an FB flush started by writing 1 to [`UFLUSH_FB_FLUSH`]: [`FB_FLUSH_FAST_READS`] reads without the
 /// clock, then up to [`FB_FLUSH_TIMEOUT_US`] with `pause` between reads. The second loop is the kernel's
-/// `poll_busy`, taken here so host tests can drive the clock. Returns `false` if the flush is still busy, or at once
-/// when the register reads all ones: the GPU is off the bus, where stock's poll stops too (`kern_mem_sys_gm107.c:130-137`,
-/// 620.85.02).
+/// `poll_busy`, taken here so host tests can drive the clock. Returns `Ok(())` once idle, `Err(EIO)` if
+/// `NV_UFLUSH_FB_FLUSH` returns a PRI error word (`0xbad0_0000..=0xbadf_ffff`), or `Err(ETIMEDOUT)` if
+/// the flush stays busy past the deadline, or at once when the register reads all ones: the GPU is off the bus,
+/// where stock's poll stops too (`kern_mem_sys_gm107.c:130-137`, 620.85.02).
 pub fn fb_flush_wait(
     mut read: impl FnMut() -> u32,
     mut now_ns: impl FnMut() -> u64,
     mut pause: impl FnMut(),
-) -> bool {
+) -> Bar1Result {
     // The wait's result once a read settles it, `None` while busy.
     let mut settled = || match read() {
-        u32::MAX => Some(false),
-        v if v & FB_FLUSH_BUSY == 0 => Some(true),
+        u32::MAX => Some(Err(ETIMEDOUT)),
+        v if is_legacy_flush_pri_error(v) => Some(Err(EIO)),
+        v if v & FB_FLUSH_BUSY == 0 => Some(Ok(())),
         _ => None,
     };
     for _ in 0..FB_FLUSH_FAST_READS {
@@ -1194,7 +1210,7 @@ pub fn fb_flush_wait(
             return done;
         }
         if now_ns() > end {
-            return settled() == Some(true);
+            return settled().unwrap_or(Err(ETIMEDOUT));
         }
         pause();
     }
@@ -1306,8 +1322,9 @@ pub fn xal_fb_flush_wait(
 ///
 /// Turing uses [`VfTlbInvalidate::TuringBar1`]. GA10x (`ArchFamily::Ampere` with
 /// `implementation != 0`) uses [`VfTlbInvalidate::AmpereBar1`]. GA100 and every other
-/// family stay generic. The root write rebinds only for `Ampere`
-/// (`kbusBar1InstBlkBind_TU102`, 580.178.04: `_nv039291rm`).
+/// family stay generic. Every root write flushes FB before invalidating, and `Turing`
+/// and `Ampere` rebind the BAR1 instance block (`kbusBar1InstBlkVasUpdate_GM107`,
+/// `kbusBar1InstBlkBind_TU102`; 580.178.04: `_nv039291rm`, `gsp_tu10x.bin` 580.196.07).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bar1Invalidate {
@@ -1361,39 +1378,43 @@ impl Bar1Invalidate {
 
     fn update_bar1_root(
         self,
-        io: &impl Bar1RootIo,
+        io: &mut impl Bar1RootIo,
         root: u64,
         entry: u64,
         fb_len: u64,
     ) -> Bar1Result {
         io.write_root(root, entry);
-        // Drain the PRAMIN writes before rebinding or invalidating.
+        // Drain PRAMIN writes and flush FB/L2 before rebinding or invalidating.
         if self == Self::AllPdbs {
             let _ = io.read_fb32(root);
         } else if io.read_root(root) != entry {
             return Err(EIO);
         }
-        if matches!(self, Self::Ampere) {
+        io.flush_fb()?;
+        if matches!(self, Self::Turing | Self::Ampere) {
             rebind_bar1(io, root, fb_len)?;
         }
         self.issue(io, root)
     }
 
     /// Restore the old root if either installation or verification fails.
+    /// Run `on_failure` before rollback so diagnostics observe the failed state.
     /// Return the original error and the rollback result separately.
-    pub fn replace_bar1_root(
+    pub fn replace_bar1_root<I: Bar1RootIo>(
         self,
-        io: &impl Bar1RootIo,
+        io: &mut I,
         root: u64,
         old: u64,
         new: u64,
         fb_len: u64,
-        verify: impl FnOnce() -> Bar1Result,
+        verify: impl FnOnce(&mut I) -> Bar1Result,
+        on_failure: impl FnOnce(&I),
     ) -> core::result::Result<(), (i32, Bar1Result)> {
         if let Err(e) = self
             .update_bar1_root(io, root, new, fb_len)
-            .and_then(|()| verify())
+            .and_then(|()| verify(io))
         {
+            on_failure(io);
             return Err((e, self.update_bar1_root(io, root, old, fb_len)));
         }
         Ok(())
@@ -1407,13 +1428,74 @@ impl Bar1Invalidate {
     /// returns an error because the GPU may still walk them.
     pub fn restore_bar1_root(
         self,
-        io: &impl Bar1RootIo,
+        io: &mut impl Bar1RootIo,
         root: u64,
         old: u64,
         fb_len: u64,
     ) -> Bar1Result {
         self.update_bar1_root(io, root, old, fb_len)
     }
+
+    /// Captures BAR1 bind registers (`0xb80f40`/`0xb80f50`, `0x1704`/`0x1710`) and
+    /// VF PRI MMU fault state (`0xb83080..0xb83094`) when Turing or GA10x setup fails.
+    pub fn read_failure_diag(self, io: &impl Bar1RootIo) -> Option<Bar1FailureDiag> {
+        match self {
+            Self::Turing | Self::Ampere => {
+                use crate::mmu::bar1_setup::{BAR1_BLOCK, BIND_STATUS};
+                let vf_bar1_block = io.read_reg(VF_BAR1_BLOCK);
+                let vf_bind_status = io.read_reg(VF_BIND_STATUS);
+                let pbus_bar1_block = io.read_reg(BAR1_BLOCK);
+                let pbus_bind_status = io.read_reg(BIND_STATUS);
+                let fault_status = io.read_reg(VF_MMU_FAULT_STATUS);
+                let fault_info = io.read_reg(VF_MMU_FAULT_INFO);
+                let fault_lo = u64::from(io.read_reg(VF_MMU_FAULT_ADDR_LO));
+                let fault_hi = u64::from(io.read_reg(VF_MMU_FAULT_ADDR_HI));
+                let inst_lo = u64::from(io.read_reg(VF_MMU_FAULT_INST_LO));
+                let inst_hi = u64::from(io.read_reg(VF_MMU_FAULT_INST_HI));
+                Some(Bar1FailureDiag {
+                    vf_bar1_block,
+                    vf_bind_status,
+                    pbus_bar1_block,
+                    pbus_bind_status,
+                    fault_addr: (fault_hi << 32) | fault_lo,
+                    fault_inst: (inst_hi << 32) | inst_lo,
+                    fault_info,
+                    fault_status,
+                })
+            }
+            Self::AllPdbs => None,
+        }
+    }
+}
+
+/// Runs `activate`; on error, invokes `on_failure` (forwarding any inner snapshot captured
+/// before rollback/unmap) before `recover` so failure diagnostics observe the failed BAR1
+/// state prior to teardown or root/static-fallback restoration.
+#[inline(always)]
+pub fn activate_with_failure_diag<C, E, D>(
+    ctx: &mut C,
+    activate: impl FnOnce(&mut C) -> core::result::Result<(), (E, Option<D>)>,
+    on_failure: impl FnOnce(&C, Option<D>),
+    recover: impl FnOnce(&mut C, E) -> core::result::Result<(), E>,
+) -> core::result::Result<(), E> {
+    if let Err((e, diag)) = activate(ctx) {
+        on_failure(ctx, diag);
+        return recover(ctx, e);
+    }
+    Ok(())
+}
+
+/// Snapshot of BAR1 bind and VF PRI MMU fault registers captured on Turing / GA10x failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bar1FailureDiag {
+    pub vf_bar1_block: u32,
+    pub vf_bind_status: u32,
+    pub pbus_bar1_block: u32,
+    pub pbus_bind_status: u32,
+    pub fault_addr: u64,
+    pub fault_inst: u64,
+    pub fault_info: u32,
+    pub fault_status: u32,
 }
 
 const EIO: i32 = -5;
@@ -1421,8 +1503,7 @@ const ETIMEDOUT: i32 = -110;
 
 /// Re-fetch the enabled video-memory instance block, which must name this PDB.
 fn rebind_bar1(io: &impl Bar1RootIo, root: u64, fb_len: u64) -> Bar1Result {
-    const BLOCK: u32 = 0xb8_0f40;
-    let value = io.read_reg(BLOCK);
+    let value = io.read_reg(VF_BAR1_BLOCK);
     let block = u64::from(value & 0x0fff_ffff) << 12;
     if value >> 31 != 1 || (value >> 28) & 3 != 0 || block + 0x208 > fb_len {
         return Err(EIO);
@@ -1434,16 +1515,15 @@ fn rebind_bar1(io: &impl Bar1RootIo, root: u64, fb_len: u64) -> Bar1Result {
     }
     // A prior timed-out bind may still be pending when rollback gets here.
     wait_bind_idle(io)?;
-    io.write_reg(BLOCK, value);
+    io.write_reg(VF_BAR1_BLOCK, value);
     io.flush_writes();
     wait_bind_idle(io)
 }
 
 fn wait_bind_idle(io: &impl Bar1RootIo) -> Bar1Result {
-    const STATUS: u32 = 0xb8_0f50;
     let mut pri = false;
     let done = io.poll_bind(|| {
-        let status = io.read_reg(STATUS);
+        let status = io.read_reg(VF_BIND_STATUS);
         pri = crate::gpu::gr_golden::is_pri_error(status);
         pri || status & 3 == 0
     });
@@ -1462,11 +1542,61 @@ pub trait Bar1RootIo {
     fn write_reg(&self, reg: u32, value: u32);
     /// `osFlushCpuWriteCombineBuffer` after the instance-block write.
     fn flush_writes(&self);
+    /// Architecture-matched FB / sysmembar flush before rebinding or invalidating.
+    fn flush_fb(&mut self) -> Bar1Result;
     fn read_fb32(&self, addr: u64) -> u32;
     fn read_root(&self, addr: u64) -> u64;
     fn write_root(&self, addr: u64, entry: u64);
     fn poll_bind(&self, done: impl FnMut() -> bool) -> bool;
     fn invalidate_wait(&self) -> Bar1Result;
+}
+
+/// Mockable BAR0 / FB-flush / PCI BAR1 transport for [`bar1_roundtrip_probe_with`].
+pub trait Bar1RoundtripIo {
+    fn bar1_map(&mut self, bar1_va: u64, bytes: u64) -> i32;
+    fn bar1_unmap(&mut self);
+    fn bar1_read32(&mut self, offset: u64, value: &mut u32) -> i32;
+    fn bar1_write32(&mut self, offset: u64, value: u32) -> i32;
+    fn bar0_read32(&mut self, phys: u64) -> u32;
+    fn bar0_write32(&mut self, phys: u64, value: u32);
+    fn flush_fb(&mut self) -> Bar1Result;
+}
+
+/// Runs the BAR0 <-> BAR1 round-trip probe at `(phys, bar1_va)`:
+/// maps a 4 KiB BAR1 window, writes `0x6a10_2b1a` to `phys` and clears `phys + 4` via BAR0
+/// before draining PRAMIN and flushing FB, verifies all three BAR1 ops return `0`, always
+/// unmaps BAR1, and zeroes both words before returning.
+pub fn bar1_roundtrip_probe_with(
+    io: &mut impl Bar1RoundtripIo,
+    phys: u64,
+    bar1_va: u64,
+) -> core::result::Result<(u32, u32), i32> {
+    if io.bar1_map(bar1_va, 0x1000) != 0 {
+        return Err(EIO);
+    }
+    io.bar0_write32(phys, 0x6a10_2b1a);
+    io.bar0_write32(phys + 4, 0);
+    let _ = io.bar0_read32(phys);
+    if let Err(e) = io.flush_fb() {
+        io.bar1_unmap();
+        io.bar0_write32(phys, 0);
+        io.bar0_write32(phys + 4, 0);
+        return Err(e);
+    }
+    let (mut got, mut flush) = (0u32, 0u32);
+    let bar1_ok = io.bar1_read32(0, &mut got) == 0
+        && io.bar1_write32(4, 0x51de_0ba1) == 0
+        && io.bar1_read32(4, &mut flush) == 0;
+    io.bar1_unmap();
+    if !bar1_ok {
+        io.bar0_write32(phys, 0);
+        io.bar0_write32(phys + 4, 0);
+        return Err(EIO);
+    }
+    let back = io.bar0_read32(phys + 4);
+    io.bar0_write32(phys, 0);
+    io.bar0_write32(phys + 4, 0);
+    Ok((got, back))
 }
 
 #[cfg(test)]
@@ -4572,8 +4702,8 @@ mod tests {
     use std::vec::Vec;
 
     /// Runs [`fb_flush_wait`] against a flush that reads `busy` for `busy_reads` reads (`u64::MAX`: never completes),
-    /// with a clock that `pause` advances by 1 us. Returns (completed, reads, elapsed ns).
-    fn run_fb_flush_wait(busy_reads: u64, busy: u32) -> (bool, u64, u64) {
+    /// with a clock that `pause` advances by 1 us. Returns (result, reads, elapsed ns).
+    fn run_fb_flush_wait(busy_reads: u64, busy: u32) -> (Bar1Result, u64, u64) {
         use core::cell::Cell;
         let (reads, now) = (Cell::new(0u64), Cell::new(1_000_000u64));
         let done = fb_flush_wait(
@@ -4630,24 +4760,24 @@ mod tests {
 
     #[test]
     fn fb_flush_wait_idle_completes_on_first_read() {
-        assert_eq!(run_fb_flush_wait(0, 0b01), (true, 1, 0));
+        assert_eq!(run_fb_flush_wait(0, 0b01), (Ok(()), 1, 0));
     }
 
     #[test]
     fn fb_flush_wait_outlasting_the_fast_reads_still_completes() {
         let n = u64::from(FB_FLUSH_FAST_READS);
-        assert_eq!(run_fb_flush_wait(n, 0b01), (true, n + 1, 0));
+        assert_eq!(run_fb_flush_wait(n, 0b01), (Ok(()), n + 1, 0));
         // About 5 ms busy completes inside the time bound.
         assert_eq!(
             run_fb_flush_wait(n + 5000, 0b01),
-            (true, n + 5001, 5_000_000)
+            (Ok(()), n + 5001, 5_000_000)
         );
     }
 
     #[test]
     fn fb_flush_wait_stuck_times_out_after_the_time_bound() {
         let (done, reads, elapsed) = run_fb_flush_wait(u64::MAX, 0b01);
-        assert!(!done);
+        assert_eq!(done, Err(ETIMEDOUT));
         assert!(elapsed > FB_FLUSH_TIMEOUT_US * 1000);
         assert!(elapsed <= FB_FLUSH_TIMEOUT_US * 1000 + 1000);
         assert!(reads > u64::from(FB_FLUSH_FAST_READS) + FB_FLUSH_TIMEOUT_US);
@@ -4655,15 +4785,70 @@ mod tests {
 
     #[test]
     fn fb_flush_wait_treats_bit1_as_busy() {
-        assert_eq!(run_fb_flush_wait(2, 0b10), (true, 3, 0));
+        assert_eq!(run_fb_flush_wait(2, 0b10), (Ok(()), 3, 0));
+    }
+
+    #[test]
+    fn fb_flush_wait_rejects_pri_error_words() {
+        use core::cell::Cell;
+        assert_eq!(run_fb_flush_wait(u64::MAX, 0xbadf_5040), (Err(EIO), 1, 0));
+        assert_eq!(run_fb_flush_wait(u64::MAX, 0xbadf_0000), (Err(EIO), 1, 0));
+        // Timed-loop PRI rejection returns EIO immediately after fast reads.
+        let n = u64::from(FB_FLUSH_FAST_READS);
+        let reads = Cell::new(0u64);
+        let now = Cell::new(1_000_000u64);
+        let timed_pri = fb_flush_wait(
+            || {
+                reads.set(reads.get() + 1);
+                if reads.get() > n {
+                    0xbadf_5040
+                } else {
+                    0b01
+                }
+            },
+            || now.get(),
+            || now.set(now.get() + 1000),
+        );
+        assert_eq!((timed_pri, reads.get()), (Err(EIO), n + 1));
+        // Final post-deadline sample PRI rejection also returns EIO (ordinary timed-loop
+        // reads stay busy; PRI is returned only after `now_ns` observes deadline expiry).
+        let now = Cell::new(1_000_000u64);
+        let reads = Cell::new(0u64);
+        let expired = Cell::new(false);
+        let deadline_pri = fb_flush_wait(
+            || {
+                reads.set(reads.get() + 1);
+                if expired.get() {
+                    0xbadf_5040
+                } else {
+                    0b01
+                }
+            },
+            || {
+                let t = now.get();
+                if t - 1_000_000 > FB_FLUSH_TIMEOUT_US * 1000 {
+                    expired.set(true);
+                }
+                t
+            },
+            || now.set(now.get() + 1000),
+        );
+        assert!(expired.get());
+        assert_eq!(
+            (deadline_pri, reads.get()),
+            (Err(EIO), n + FB_FLUSH_TIMEOUT_US + 3)
+        );
     }
 
     #[test]
     fn fb_flush_wait_stops_at_once_on_bus_loss() {
-        assert_eq!(run_fb_flush_wait(u64::MAX, u32::MAX), (false, 1, 0));
+        assert_eq!(
+            run_fb_flush_wait(u64::MAX, u32::MAX),
+            (Err(ETIMEDOUT), 1, 0)
+        );
         // Lost while the timed wait was already running.
         let mut reads = 0;
-        assert!(!fb_flush_wait(
+        let done = fb_flush_wait(
             || {
                 reads += 1;
                 if reads <= FB_FLUSH_FAST_READS {
@@ -4674,7 +4859,8 @@ mod tests {
             },
             || 0,
             || panic!("paused after bus loss"),
-        ));
+        );
+        assert_eq!(done, Err(ETIMEDOUT));
         assert_eq!(reads, FB_FLUSH_FAST_READS + 1);
     }
 

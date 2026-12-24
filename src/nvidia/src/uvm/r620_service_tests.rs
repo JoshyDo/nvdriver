@@ -531,6 +531,8 @@ struct Gpu {
     /// If present for `(pdb, window)`, only pages set in `live_mask` are managed; a `faulted` mask
     /// not wholly inside `live_mask` returns `BlockServiced::FallbackPerFault`.
     block_live_masks: Vec<(u64, u64, BlockPageMask)>,
+    /// `(pdb, page)`s whose faults the driver defers ([`Serviced::Deferred`]), as HMM does for a pageable address.
+    deferred_pages: BTreeSet<(u64, u64)>,
     /// Recorded calls to `service_fault_block`: `(pdb, window, faulted, access_mask)`.
     block_calls: Vec<(u64, u64, BlockPageMask, u32)>,
     /// Recorded `Event::Serviced` emissions: `(pdb, fault_address)`.
@@ -584,6 +586,7 @@ impl Gpu {
             fail_prefetch_write: false,
             block_coalesce: false,
             block_live_masks: Vec::new(),
+            deferred_pages: BTreeSet::new(),
             block_calls: Vec::new(),
             serviced_events: Vec::new(),
             read_put_calls: 0,
@@ -753,6 +756,12 @@ impl ServiceIo for Gpu {
             self.managed.retain(|(p, _)| *p != gone);
             self.ptes_written.retain(|(p, _)| *p != gone);
             self.mapped.retain(|(p, _)| *p != gone);
+        }
+        if self
+            .deferred_pages
+            .contains(&(pdb, f.fault_address & !(PAGE_SIZE - 1)))
+        {
+            return Serviced::Deferred;
         }
         self.take(Lock::ManagedRead);
         self.take(Lock::Pt);
@@ -1729,6 +1738,44 @@ fn a_fault_in_an_own_managed_block_is_mapped_invalidated_and_replayed() {
     );
     assert!(h.st.stats.serviced >= 2);
     assert!(h.gpu.mapped.contains(&(PDB, BLOCK)));
+}
+
+#[test]
+fn a_deferred_fault_is_replayed_neither_cancelled_nor_mapped() {
+    // HMM H3: the page outside every managed block is resolved outside the pass, and the managed fault in the same
+    // batch is serviced as before
+    const PAGEABLE: u64 = 0x5500_0000_0000;
+    let mut h = harness3(64, vec![entry(KNOWN, PDB)], vec![(PDB, blocks(&[BLOCK]))]);
+    h.gpu.deferred_pages.insert((PDB, PAGEABLE));
+    h.gpu.fault(pending(1, KNOWN, PAGEABLE, WRITE), 0);
+    h.gpu.fault(pending(2, KNOWN, PAGEABLE, READ), 0);
+    h.gpu.fault(pending(3, KNOWN, BLOCK + 0x3000, READ), 0);
+    let p = h.pass();
+    assert!(p.result.is_ok());
+    assert!(h.gpu.cancelled.is_empty(), "{:?}", h.gpu.cancelled);
+    // one batch: the two faults on the page are one entry (`fetch_fault_buffer_merge_entry`), and the pass ended after
+    // the batch's replay
+    assert!(p.deferred);
+    assert_eq!(p.batches, 1);
+    assert_eq!(h.w.num_deferred, 1);
+    assert!(h.st.stats.serviced >= 1);
+    assert!(!h
+        .gpu
+        .mapped
+        .iter()
+        .any(|(_, w)| *w == PAGEABLE & !(WINDOW - 1)));
+    assert!(h.gpu.pushes.contains(&Push::Replay(Replay::Start)));
+    // the replay let the deferred faults retry and fault again; once the driver gave up on the page, those and a new
+    // fault there are cancelled together, in the VA space
+    assert_eq!(h.gpu.pending.len(), 2);
+    h.gpu.deferred_pages.clear();
+    h.gpu.fault(pending(4, KNOWN, PAGEABLE, WRITE), 0);
+    let p = h.pass();
+    assert!(p.result.is_ok());
+    assert!(!p.deferred);
+    assert_eq!(h.gpu.cancelled.len(), 3);
+    assert!(h.gpu.cancelled.iter().all(|(_, c)| *c == Cancel::Va(PDB)));
+    assert!(h.gpu.pending.is_empty());
 }
 
 #[test]

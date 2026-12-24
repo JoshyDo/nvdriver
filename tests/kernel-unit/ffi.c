@@ -675,6 +675,13 @@ void nv_rs_rmapi_os_sleep_us(u32) {}
 bool nv_rs_rmapi_userd_block_available(u32, u32, u64) { return false; }
 void nv_rs_uvm_fault_poll_start(void) {}
 void nv_rs_uvm_fault_poll_r620(bool on) { (void)on; }
+void nv_rs_uvm_fault_poll_r620_abandon(void) { }
+void nv_rs_uvm_hmm_tree_gone(u32 gpu_id, u64 va_space) { (void)gpu_id; (void)va_space; }
+void nv_rs_uvm_hmm_tree_held(u32 gpu_id, u64 va_space) { (void)gpu_id; (void)va_space; }
+bool nv_rs_uvm_hmm_range_taken(u32 gpu_id, u64 va_space, u64 start, u64 end) { (void)gpu_id; (void)va_space; (void)start; (void)end; return true; }
+void nv_rs_uvm_hmm_tree_lost(u32 gpu_id, u64 va_space) { (void)gpu_id; (void)va_space; }
+void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id) { (void)gpu_id; }
+void nv_rs_uvm_gpu_unpublished(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_uvm_schedule_deferred_drain(void) {}
 
 #define UNEXPECTED_KERNEL_CALL(result, name, ...) \
@@ -848,6 +855,15 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
     }
     *value = *gsp_reg(offset);
     return 0;
+}
+/* The VF invalidate lock (pci_adapter.c): the unit tests run one thread on a fake adapter. */
+void nv_rs_pci_mmu_invalidate_lock(void *pci)
+{
+    (void)pci;
+}
+void nv_rs_pci_mmu_invalidate_unlock(void *pci)
+{
+    (void)pci;
 }
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
@@ -1074,3 +1090,6 @@ bool nv_rs_pci_relaxed_ordering_active(void *pci)
     (void)pci;
     return false;
 }
+
+void nv_rs_hmm_lock(void) {}
+void nv_rs_hmm_unlock(void) {}

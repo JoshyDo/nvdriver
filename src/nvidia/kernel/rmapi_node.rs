@@ -10787,10 +10787,13 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                     gpu_access: 0,
                     pinned: false,
                 };
+                // The destination is modeset's own client (`hClient` +0), never the requester's: a CLIENT
+                // policy naming it speaks for modeset, not for the process on whose behalf modeset duplicates,
+                // so no destination client is passed and only the requester's own rights count.
                 if src_is_modeset
                     || !(&*node)
                         .server
-                        .may_dup_from(&user_caller, h_client_src, h_object_src)
+                        .may_dup_from(&user_caller, 0, h_client_src, h_object_src)
                 {
                     nv_rs_core::le::idx::put_u32(
                         top,

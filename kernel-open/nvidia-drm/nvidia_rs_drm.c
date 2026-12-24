@@ -4391,8 +4391,7 @@ static bool nv_rs_async_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
 		    agem->import_sgt->sgl)
 			return (sg_dma_address(agem->import_sgt->sgl) + ps->fb->offsets[0]) != 0;
 		return agem->kms_mem != NULL &&
-		       agem->kms_mem->is_vidmem != 0 &&
-		       (agem->kms_mem->vram_offset + ps->fb->offsets[0]) != 0;
+		       agem->kms_mem->is_vidmem != 0;
 	}
 	return agem->kms_mem != NULL && agem->kms_mem->rm_ctxdma_handle != 0;
 }

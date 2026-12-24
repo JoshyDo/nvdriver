@@ -1864,6 +1864,85 @@ fn a_channel_refused_after_the_legacy_transition_leaves_the_shares_recorded() {
     }
 }
 
+/// A client may free one of a legacy group's shares on its own (`kctxshareapiDestruct_IMPL` leaves
+/// `hLegacykCtxShareSync/Async` and the legacy mode in place). A later channel on that thread then fails as stock's
+/// `clientGetResourceRefByType` of the freed handle does, and no channel is published without its share; the other
+/// thread's share still serves.
+#[test]
+fn a_channel_on_a_freed_legacy_share_is_refused() {
+    let mut world = World::new();
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                COPY_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0xb)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(COPY_TSG, CH0, &ChannelParams::workload(0, 0, 0))
+            .0,
+        0
+    );
+    let shares = world
+        .node
+        .classes
+        .channels
+        .group(world.client, COPY_TSG)
+        .unwrap()
+        .legacy_shares;
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(shares[0]), 0);
+    assert!(world.node.server.object(world.client, shares[0]).is_none());
+    let group = world
+        .node
+        .classes
+        .channels
+        .group(world.client, COPY_TSG)
+        .unwrap();
+    assert!(group.legacy);
+    assert_eq!(
+        world
+            .channel(COPY_TSG, CH0, &ChannelParams::workload(0, 0, 0))
+            .0,
+        status::OBJECT_NOT_FOUND.0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .is_none());
+    assert!(world.node.server.object(world.client, CH0).is_none());
+    // the ASYNC share is still there for thread 1
+    assert_eq!(
+        world
+            .channel(
+                COPY_TSG,
+                CH1,
+                &ChannelParams {
+                    flags: (1 << 28) | (1 << 4),
+                    ..ChannelParams::workload(1, 0, 0)
+                }
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(world.client, CH1)
+            .map(|channel| (channel.veid, channel.share)),
+        Some((1, shares[1]))
+    );
+}
+
 #[test]
 fn legacy_and_subcontext_modes_do_not_mix() {
     let mut world = World::new();

@@ -4183,10 +4183,12 @@ int main(void)
             source, "static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,\n\t\t\t\t\t    u32 head, u32 new_dpy_id)\n{"
         )
         commit_fn = extract_function(source, "static int kms_hw_commit_head(")
+        unresolved_fn = extract_function(source, "static bool kms_scanout_vram_unresolved(")
         harness = f"""
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -4316,6 +4318,9 @@ struct nv_rs_kms_head_commit {{
     u8 audio_eld[NV_RS_KMS_ELD_MAX_BYTES], audio_eld_len, audio_max_freq;
 }};
 
+struct nv_rs_kms_mem_entry {{ u32 pad; struct nv_rs_kms_memory mem; u8 scanout_vram_valid; }};
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+{unresolved_fn}
 static bool mock_make_room_ok = true;
 static bool mock_win_room_ok = true;
 static bool mock_core_room_ok = true;
@@ -4623,7 +4628,12 @@ int main(void) {{
      * on a modeset and on the fast path, through a ContextDma or (C97E+) a surface address. */
     {{
         static const u32 win_class[] = {{ 0xc37eU, 0xc67eU, 0xc97eU, 0xca7eU }};
-        struct nv_rs_kms_memory fb = {{ .is_vidmem = 1U, .vram_offset = 0x100000U, .rm_ctxdma_handle = 0x1234U }};
+        /* offset 0 is a valid video memory address */
+        struct nv_rs_kms_mem_entry fb_entry = {{
+            .mem = {{ .is_vidmem = 1U, .vram_offset = 0U, .rm_ctxdma_handle = 0x1234U }},
+            .scanout_vram_valid = 1U,
+        }};
+        struct nv_rs_kms_memory *fb = &fb_entry.mem;
         u32 i, trained;
 
         for (i = 0; i < sizeof(win_class) / sizeof(win_class[0]); i++) {{
@@ -4642,7 +4652,7 @@ int main(void) {{
             for (step = 0; step < 7U; step++) {{
                 bool shown = (step & 1U) != 0U;
 
-                c.primary_mem = shown ? &fb : NULL;
+                c.primary_mem = shown ? fb : NULL;
                 c.fb_width = shown ? 1920U : 0U;
                 c.fb_height = shown ? 1080U : 0U;
                 c.fb_format = !shown ? 0U : step == 1U ? 8U : 10U;
@@ -4674,6 +4684,21 @@ int main(void) {{
                 assert(win_log_n == 0U && !wait_ctrl);
                 mock_win_room_ok = true;
             }}
+            /* Video memory without a resolved address is refused before anything is sent. */
+            if (addr) {{
+                u32 kicks = kick_log_n = 0U, core_put = dev.core_put;
+
+                c.primary_mem = fb;
+                c.fb_width = 1920U;
+                c.fb_height = 1080U;
+                fb_entry.scanout_vram_valid = 0U;
+                win_log_n = 0U;
+                assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
+                assert(win_log_n == 0U && kick_log_n == kicks && dev.core_put == core_put);
+                fb_entry.scanout_vram_valid = 1U;
+                c.primary_mem = NULL;
+                c.fb_width = c.fb_height = 0U;
+            }}
             /* So does a disable and a modeset without a framebuffer: neither gives the window a surface. */
             c.enable = 0U;
             assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
@@ -4689,7 +4714,7 @@ int main(void) {{
                 armed_until = 0xffffffffU;
                 poll_sleeps = 0U;
                 dev.num_heads = 4U;
-                c.primary_mem = &fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_format = 10U;
+                c.primary_mem = fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_format = 10U;
                 assert(kms_commit_head(&dev, &c) == 0 && poll_sleeps == 0U); /* a flip does not wait */
                 c.primary_mem = NULL; c.fb_width = 0U; c.fb_height = 0U; c.fb_format = 0U;
                 win_log_n = 0U;
@@ -4735,7 +4760,7 @@ int main(void) {{
                 struct nv_rs_kms_head_state *hs = &dev.heads[0];
 
                 core_pb_watch = &dev.core_pb;
-                c.enable = 1U; c.primary_mem = &fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_format = 10U;
+                c.enable = 1U; c.primary_mem = fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_format = 10U;
                 assert(kms_commit_head(&dev, &c) == 0 && !hs->hw_win_off && !hs->hw_win_off_unconfirmed);
                 c.enable = 0U;
                 clear_logs();
@@ -4788,7 +4813,7 @@ int main(void) {{
             /* A modeset that detaches a DSC head first: with a surface the reserved space is enough for the window-off
              * and the flip, without one the window is not turned off twice. */
             for (step = 0; step < 2U; step++) {{
-                c.enable = 1U; c.primary_mem = &fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_format = 10U;
+                c.enable = 1U; c.primary_mem = fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_format = 10U;
                 assert(kms_commit_head(&dev, &c) == 0);
                 dev.heads[0].hw_dsc_enabled = true;
                 dev.heads[0].hw_mode.hdisplay++;
@@ -4810,7 +4835,7 @@ int main(void) {{
                    core_log[NVDISP_CORE_WIN_SET_CTRL_BASE / 4U].d == 0x0fU);
             /* After a mode of this driver its window shows our surface, even if the next link training fails. */
             memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
-            c.enable = 1U; c.primary_mem = &fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_format = 10U;
+            c.enable = 1U; c.primary_mem = fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_format = 10U;
             assert(kms_commit_head(&dev, &c) == 0);
             c.fb_format = 8U;
             mock_link_train_ok = false;
@@ -5860,6 +5885,8 @@ static int kms_validate_output_bpc_locked(struct nv_rs_kms_device *d, u32 dpy, u
 static bool nvdisp_win_resolve_src_rect(const struct nv_rs_kms_head_commit *c, u32 *xy, u32 *wh) {{
     (void)c; (void)xy; (void)wh; return false;
 }}
+/* no test here shows a framebuffer */
+static bool kms_scanout_vram_unresolved(const struct nv_rs_kms_memory *mem) {{ assert(!mem); return false; }}
 static bool nvdisp_fourcc_is_10bpc(u32 f) {{ (void)f; return false; }}
 static u32 nvdisp_fourcc_to_hw_fmt(u32 c, u32 f) {{ (void)c; (void)f; return 0xcfU; }}
 static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 n) {{

@@ -10,14 +10,16 @@
 //! - The area starts with a 128-byte block holding the magic `"JFFS"`, the dword 2
 //!   and the area size in bytes (0x8000 on both cards).
 //! - Every further 128-byte block is a 16-byte header plus up to 112 payload bytes:
-//!   - byte 0: state. 0xff is free; bit 1 set means the block is current (0x02,
-//!     0x06, 0x0e seen); 0x04 and 0x00 are superseded blocks.
+//!   - byte 0: state. 0xff is free; bit 1 set and bit 0 clear means the block is
+//!     current (0x02, 0x06, 0x0e seen); 0x04 and 0x00 are superseded blocks.
 //!   - bytes 1..4: the object tag (`IMG`, `OBD`, `ECC`, ...);
 //!   - bytes 4..6: the offset of the payload in the object (little endian);
 //!   - byte 6: the payload length; byte 7: a sequence number (a newer copy of
 //!     the same chunk has a higher one, modulo 256);
 //!   - byte 8: a checksum. The 128 bytes of a current block sum to 0 modulo 256, but
-//!     with state bit 3 set the checksum may be stale and stock does not check it.
+//!     with state bit 3 set the checksum may be stale and stock does not check it;
+//!   - bytes 9..16: zero. Stock's mount skips a block where one is not, or where state
+//!     bit 0 is set (`_nv013778rm`), so an older copy counts instead.
 //! - Joining the current chunks of a tag gives the object as open-gpu-kernel-modules
 //!   `ifrstruct.h` describes it (`INFOROM_IMG_OBJECT_V1_00`,
 //!   `INFOROM_OBD_OBJECT_V1_XX`), starting with the 8-byte object header (tag,
@@ -222,7 +224,7 @@ impl Header {
     }
 
     fn current(&self) -> bool {
-        self.state != 0xff && self.state & 0x02 != 0
+        self.state & 0x03 == 0x02
     }
 }
 
@@ -274,8 +276,9 @@ impl<F: FnMut(u64) -> Option<u32>> Prom<F> {
     }
 
     /// Reads a block into `self.block`, except for the header words the caller picked it by. Returns
-    /// whether its 128 bytes, those `payload` returns included, sum to 0 modulo 256, or state bit 3
-    /// exempts it from the checksum, as in stock (`_nv013819rm`).
+    /// whether the block counts: header bytes 9..16 are zero (`_nv013778rm`), and its 128 bytes, those
+    /// `payload` returns included, sum to 0 modulo 256 or state bit 3 exempts it from the checksum
+    /// (`_nv013819rm`).
     fn read_block(&mut self, block: u32, words: [u32; 2]) -> Option<bool> {
         put_u32(&mut self.block, 0, words[0]);
         put_u32(&mut self.block, 4, words[1]);
@@ -286,7 +289,8 @@ impl<F: FnMut(u64) -> Option<u32>> Prom<F> {
             at += 4;
         }
         let sum = self.block.iter().fold(0u8, |sum, &b| sum.wrapping_add(b));
-        Some(words[0] & 0x08 != 0 || sum == 0)
+        let reserved_is_zero = self.block[9..16].iter().all(|&b| b == 0);
+        Some(reserved_is_zero && (words[0] & 0x08 != 0 || sum == 0))
     }
 
     /// The payload area of the block that `read_block` read last.
@@ -313,8 +317,8 @@ impl<F: FnMut(u64) -> Option<u32>> Prom<F> {
     }
 }
 
-/// Picks the newest current chunk per offset for `tag`, keeping only blocks whose
-/// checksum holds. `None` on a read error.
+/// Picks the newest current chunk per offset for `tag`, keeping only blocks that
+/// `read_block` accepts. `None` on a read error.
 fn pick_chunks<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
     base: u32,
@@ -325,6 +329,9 @@ fn pick_chunks<F: FnMut(u64) -> Option<u32>>(
     pick_chunks_in_range(prom, base, size, tag, 0, u16::MAX, out)
 }
 
+/// [`pick_chunks`] for the offsets from `min_offset` up to, not including, `max_offset`. Two blocks at
+/// one offset are compared in every object, and overlapping ones at different offsets are both kept
+/// (stock divergence SD-104).
 fn pick_chunks_in_range<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
     base: u32,
@@ -451,8 +458,9 @@ fn collect_versions<F: FnMut(u64) -> Option<u32>>(
     Some(())
 }
 
-/// Picks the newest checksum-valid current chunk of `tag` covering byte offset `pos`.
-/// Returns `None` on PROM read failure, `Some(None)` if no valid chunk covers `pos`.
+/// Picks the newest current chunk of `tag` that covers byte offset `pos` and that `read_block`
+/// accepts. Of blocks at different offsets stock takes the first in flash (stock divergence SD-104).
+/// Returns `None` on PROM read failure, `Some(None)` if no such chunk covers `pos`.
 fn pick_chunk_covering<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
     base: u32,
@@ -764,6 +772,55 @@ mod tests {
         i[5] = 0x50;
         im.block(0x02, b"IMG", 0, 0, &i);
         assert!(!im.read().image_version_into(&mut [0u8; 16]));
+    }
+
+    /// Stock's mount skips a block with state bit 0 set or a non-zero byte in the rest of its header,
+    /// also when its checksum holds or state bit 3 waives it. An older copy then counts. The same goes
+    /// for a superseded block (bit 1 clear) whose checksum state bit 3 waives.
+    #[test]
+    fn a_block_that_the_mount_skips_does_not_count() {
+        let list = |sub| object(b"PBL", 2, sub, 0x70);
+        for (state, reserved) in [0x07, 0x0f, 0x03, 0x0c, 0x08]
+            .into_iter()
+            .map(|s| (s, None))
+            .chain(
+                [0x06, 0x0e]
+                    .into_iter()
+                    .flat_map(|s| (9..16).map(move |at| (s, at)))
+                    .flat_map(|(s, at)| [1, 0x80].map(|value| (s, Some((at, value))))),
+            )
+        {
+            for older in [false, true] {
+                let mut im = Image::new(0x2_0000);
+                if older {
+                    im.block(0x06, b"PBL", 0, 1, &list(1));
+                    im.block(0x02, b"IMG", 0, 1, &img());
+                }
+                let mut newer = img();
+                newer[8] = b'X';
+                for object in [&list(0), &newer] {
+                    let at = im.block(state, object[..3].try_into().unwrap(), 0, 2, object);
+                    if let Some((reserved, value)) = reserved {
+                        im.bytes[at + reserved] = value;
+                        im.bytes[at + 8] = im.bytes[at + 8].wrapping_sub(value);
+                    }
+                }
+                let (ir, mut buf) = (im.read(), [0u8; 1536]);
+                let case = (state, reserved, older);
+                let read = read_pbl_into(|addr| im.dword(addr), &mut buf).map(|_| buf[4]);
+                assert_eq!(read, older.then_some(1), "{case:?}");
+                assert_eq!(
+                    ir.object_version(b"PBL"),
+                    older.then_some((2, 1)),
+                    "{case:?}"
+                );
+                assert_eq!(
+                    ir.img().map(|img| img[8]),
+                    older.then_some(b'T'),
+                    "{case:?}"
+                );
+            }
+        }
     }
 
     #[test]

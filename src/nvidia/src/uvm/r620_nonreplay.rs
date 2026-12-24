@@ -472,7 +472,8 @@ pub fn service_one(
                 (f, NrOutcome::ClearFailed(ch, e, ks))
             }
         },
-        Serviced::NotManaged => {
+        // a deferred address needs a replay, which a non-replayable fault does not get: as one outside any VA range
+        Serviced::NotManaged | Serviced::Deferred => {
             let ks = schedule_kill(io, table, i, &ch, w);
             (f, kill_outcome(ch, ks))
         }

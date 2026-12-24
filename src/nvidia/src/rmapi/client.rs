@@ -1574,12 +1574,58 @@ pub fn build_version_with_version(
     status::OK
 }
 
+/// `RS_SHARE_TYPE_ALL` (rs_access.h).
+pub const SHARE_TYPE_ALL: u16 = 1;
 pub const SHARE_TYPE_CLIENT: u16 = 3;
+/// `RS_SHARE_TYPE_PID` (rs_access.h).
+pub const SHARE_TYPE_PID: u16 = 4;
 pub const SHARE_TYPE_MAX: u16 = 8;
+/// `RS_ACCESS_MASK` bit of `RS_ACCESS_DUP_OBJECT` (0, `rs_access.h`): duplicate the object into another client.
+pub const ACCESS_DUP_OBJECT: u32 = 1 << 0;
+/// `RS_ACCESS_MASK` bit of `RS_ACCESS_DEBUG` (2, `rs_access.h`): open a debugger session on the object
+/// (`ksmdbgssnConstruct_IMPL` checks it, kernel_sm_debugger_session.c).
+pub const ACCESS_DEBUG: u32 = 1 << 2;
 pub const SHARE_ACTION_REVOKE: u8 = 1;
 pub const SHARE_ACTION_REQUIRE: u8 = 2;
 pub const SHARE_ACTION_COMPOSE: u8 = 4;
 pub const SHARE_ENTRIES: usize = 8;
+/// `serverInitGlobalSharePolicies` (sharing.c:346-353): the server's default inherited list, one RS_SHARE_TYPE_PID
+/// policy sharing RS_ACCESS_DUP_OBJECT. It is the active list of an object while neither the object, an ancestor nor
+/// its client has modified one (`rsAccessGetActiveShareList`, rs_access_map.c).
+pub const DEFAULT_SHARE_POLICY: SharePolicy = SharePolicy {
+    target: 0,
+    access_mask: ACCESS_DUP_OBJECT,
+    kind: SHARE_TYPE_PID,
+    action: 0,
+    retired: 0,
+};
+
+/// The rights a share list gives a caller, as `_rsAccessGetSharedRights` (rs_access_map.c) computes them: an allow
+/// policy that `matches` selects grants its rights, and a REQUIRE policy that it does not select withholds its rights
+/// from every grant of the list. The rights of a requirement whose client went away ([`SharePolicy::retired`]) are
+/// withheld from every caller.
+pub fn shared_rights(
+    policies: impl IntoIterator<Item = SharePolicy>,
+    matches: impl Fn(&SharePolicy) -> bool,
+) -> u32 {
+    let mut granted = 0;
+    let mut denied = 0;
+    for policy in policies {
+        let hit = matches(&policy);
+        if policy.action & SHARE_ACTION_REQUIRE == 0 {
+            if hit {
+                granted |= policy.access_mask;
+            }
+        } else {
+            denied |= if hit {
+                policy.retired
+            } else {
+                policy.access_mask
+            };
+        }
+    }
+    granted & !denied
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SharePolicy {
@@ -1587,6 +1633,10 @@ pub struct SharePolicy {
     pub access_mask: u32,
     pub kind: u16,
     pub action: u8,
+    /// Of a CLIENT REQUIRE, the rights it held when its client went away ([`SharePolicy::forget_client`]): no caller
+    /// meets the requirement for them, whoever takes the handle later. The policy keeps its target, so a revoke
+    /// naming that client still finds it; only the rights the owner names again apply to a client with the handle.
+    pub retired: u32,
 }
 
 impl SharePolicy {
@@ -1596,34 +1646,99 @@ impl SharePolicy {
             access_mask: get(params, 4),
             kind: u16::from_le_bytes([params[8], params[9]]),
             action: params[10],
+            retired: 0,
         }
     }
-    fn same_key(&self, other: &Self) -> bool {
+    /// `rsSharePolicyEquals` (rs_access_map.c): the same type and REQUIRE flag; the target counts only for
+    /// RS_SHARE_TYPE_CLIENT.
+    /// `clientFreeAccessBackRefs_IMPL` (rs_client.c) for a client that goes away: whether the policy goes with it.
+    /// Its CLIENT grants are revoked with a plain REVOKE policy, which `rsSharePolicyEquals` never finds equal to a
+    /// REQUIRE policy, so a requirement naming the client stays and keeps withholding its rights. It is marked
+    /// retired, so a client that later takes the handle does not meet it either (stock keeps the bare handle); its
+    /// target stays, so a revoke naming the client still finds and removes it.
+    pub(crate) fn forget_client(&mut self, client: u32) -> bool {
+        if self.kind != SHARE_TYPE_CLIENT || self.target != client {
+            return false;
+        }
+        if self.action & SHARE_ACTION_REQUIRE != 0 {
+            self.retired = self.access_mask;
+            return false;
+        }
+        true
+    }
+    /// `rsShareListInsert` merging `other` into this equal policy: the rights add up. The retired rights the owner
+    /// names again (the target is a live client by then) apply to that client; those it does not stay withheld from
+    /// every caller.
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.access_mask |= other.access_mask;
+        self.retired &= !other.access_mask;
+    }
+    /// `rsShareListRemove` taking `mask` away: whether the policy is left with no right (it is erased then).
+    pub(crate) fn revoke(&mut self, mask: u32) -> bool {
+        self.access_mask &= !mask;
+        self.retired &= !mask;
+        self.access_mask == 0
+    }
+    pub(crate) fn same_key(&self, other: &Self) -> bool {
         self.kind == other.kind
-            && self.target == other.target
+            && (self.kind != SHARE_TYPE_CLIENT || self.target == other.target)
             && (self.action ^ other.action) & SHARE_ACTION_REQUIRE == 0
     }
 }
 
-/// The client's inherited share policies, as the public `clientShareResource_IMPL` and
-/// `rsShareListInsert`/`rsShareListRemove` keep them. Nothing in this slice reads the list
-/// (no object can be duplicated or shared yet); only the status of 0xd04 is checked against
-/// the original.
+/// The share list of the client object itself (`sharePolicyList` and `bSharePolicyListModified` of its resource
+/// reference), as `clientShareResource_IMPL` and `rsShareListInsert`/`rsShareListRemove` keep it: 0xd04 and
+/// `NV_ESC_RM_SHARE` on the client handle change it. It is the active list of every object of the client that has no
+/// modified list on itself or an ancestor; while it is unmodified, the server default is ([`DEFAULT_SHARE_POLICY`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShareList {
     entries: [Option<SharePolicy>; SHARE_ENTRIES],
+    modified: bool,
 }
 
 impl ShareList {
     pub const fn new() -> Self {
         Self {
             entries: [None; SHARE_ENTRIES],
+            modified: false,
         }
     }
     pub fn entries(&self) -> impl Iterator<Item = &SharePolicy> {
         self.entries.iter().flatten()
     }
-    fn apply(&mut self, policy: &SharePolicy) -> NvStatus {
+    /// The policies of the list `rsAccessGetActiveShareList` returns for the client object: its own once modified,
+    /// else the server default.
+    pub fn active(&self) -> impl Iterator<Item = SharePolicy> + '_ {
+        let default = (!self.modified).then_some(DEFAULT_SHARE_POLICY);
+        self.entries
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|_| self.modified)
+            .chain(default)
+    }
+    /// The rights the client object's active list shares with a caller ([`shared_rights`]).
+    pub fn shared_rights(&self, matches: impl Fn(&SharePolicy) -> bool) -> u32 {
+        shared_rights(self.active(), matches)
+    }
+    /// The client `client` goes away ([`SharePolicy::forget_client`]).
+    pub fn remove_client(&mut self, client: u32) {
+        for slot in &mut self.entries {
+            if slot.as_mut().is_some_and(|p| p.forget_client(client)) {
+                *slot = None;
+            }
+        }
+    }
+    /// `clientShareResource_IMPL` (rs_client.c) on the client object, after its checks: the first change starts the
+    /// list from the active one when it composes (the server default: the client object has no parent), else from
+    /// none; a plain share then clears the list, and the policy is removed or inserted.
+    pub(crate) fn apply(&mut self, policy: &SharePolicy) -> NvStatus {
+        if !self.modified {
+            if policy.action & SHARE_ACTION_COMPOSE != 0 {
+                self.entries[0] = Some(DEFAULT_SHARE_POLICY);
+            }
+            self.modified = true;
+        }
         if policy.action & SHARE_ACTION_COMPOSE == 0 {
             for entry in self.entries.iter_mut() {
                 *entry = core::hint::black_box(None);
@@ -1632,16 +1747,21 @@ impl ShareList {
         let found = self
             .entries
             .iter_mut()
-            .flatten()
-            .find(|entry| entry.same_key(policy));
+            .find(|slot| slot.is_some_and(|entry| entry.same_key(policy)));
         if policy.action & SHARE_ACTION_REVOKE != 0 {
-            if let Some(entry) = found {
-                entry.access_mask &= !policy.access_mask;
+            // `rsShareListRemove`: a policy left with no right is erased from the list
+            if let Some(slot) = found {
+                if slot
+                    .as_mut()
+                    .is_some_and(|entry| entry.revoke(policy.access_mask))
+                {
+                    *slot = None;
+                }
             }
             return status::OK;
         }
-        if let Some(entry) = found {
-            entry.access_mask |= policy.access_mask;
+        if let Some(entry) = found.and_then(|slot| slot.as_mut()) {
+            entry.merge(policy);
             return status::OK;
         }
         match self.entries.iter_mut().find(|entry| entry.is_none()) {
@@ -1669,10 +1789,6 @@ impl ShareList {
         if policy.kind >= SHARE_TYPE_MAX {
             return status::INVALID_ARGUMENT;
         }
-        let result = self.apply(&policy);
-        if result != status::OK {
-            return result;
-        }
         if policy.kind == SHARE_TYPE_CLIENT
             && policy.action & SHARE_ACTION_REVOKE == 0
             && policy.target != own
@@ -1680,7 +1796,7 @@ impl ShareList {
         {
             return status::INVALID_OBJECT_HANDLE;
         }
-        status::OK
+        self.apply(&policy)
     }
 }
 
@@ -1820,18 +1936,20 @@ pub(crate) mod tests {
             (53, 0, 0)
         );
     }
+    /// The 12 bytes of `NV0000_CTRL_CLIENT_SET_INHERITED_SHARE_POLICY_PARAMS` (an `RS_SHARE_POLICY`).
+    fn share_block(target: u32, mask: u32, kind: u16, action: u8) -> [u8; 12] {
+        let mut bytes = [0u8; 12];
+        put(&mut bytes, 0, target);
+        put(&mut bytes, 4, mask);
+        bytes[8..10].copy_from_slice(&kind.to_le_bytes());
+        bytes[10] = action;
+        bytes
+    }
     #[test]
     fn share_policy_statuses() {
         let mut list = ShareList::new();
         let own = 0xc1d0_0000;
-        let block = |target: u32, mask: u32, kind: u16, action: u8| {
-            let mut bytes = [0u8; 12];
-            put(&mut bytes, 0, target);
-            put(&mut bytes, 4, mask);
-            bytes[8..10].copy_from_slice(&kind.to_le_bytes());
-            bytes[10] = action;
-            bytes
-        };
+        let block = share_block;
         assert_eq!(
             list.set_inherited(own, &block(own, 1, 4, 0), |_| false),
             status::OK
@@ -1846,6 +1964,7 @@ pub(crate) mod tests {
             list.set_inherited(own, &block(0, 1, 3, 0), |_| false),
             status::INVALID_OBJECT_HANDLE
         );
+        assert_eq!(list.entries().count(), 1);
         assert_eq!(
             list.set_inherited(own, &block(0, 1, 3, 1), |_| false),
             status::OK
@@ -1854,6 +1973,148 @@ pub(crate) mod tests {
             list.set_inherited(own, &block(own, 1, 8, 0), |_| true),
             status::INVALID_ARGUMENT
         );
+    }
+    // `rsShareListRemove` erases a policy a revoke leaves with no right, so a full list takes a new grant again;
+    // `rsSharePolicyEquals` keys a CLIENT policy by its target and every other type without one. The first COMPOSE
+    // copies the server default into the list, which takes one of its entries.
+    #[test]
+    fn a_revoke_that_leaves_no_right_frees_the_entry() {
+        let mut list = ShareList::new();
+        let own = 0xc1d0_0000;
+        let set = |list: &mut ShareList, target: u32, mask: u32, kind: u16, action: u8| {
+            list.set_inherited(own, &share_block(target, mask, kind, action), |_| true)
+        };
+        for target in 1..SHARE_ENTRIES as u32 {
+            assert_eq!(set(&mut list, target, 1, SHARE_TYPE_CLIENT, 4), status::OK);
+        }
+        assert_eq!(
+            set(&mut list, 100, 1, SHARE_TYPE_CLIENT, 4),
+            status::NO_MEMORY
+        );
+        for target in 1..SHARE_ENTRIES as u32 {
+            assert_eq!(set(&mut list, target, 1, SHARE_TYPE_CLIENT, 5), status::OK);
+        }
+        assert_eq!(list.entries().count(), 1);
+        assert_eq!(set(&mut list, 100, 1, SHARE_TYPE_CLIENT, 4), status::OK);
+        // two PID policies with different targets are one policy, and the default's PID policy is that one
+        assert_eq!(set(&mut list, 7, 1, 4, 4), status::OK);
+        assert_eq!(set(&mut list, 8, 4, 4, 4), status::OK);
+        assert_eq!(list.entries().filter(|p| p.kind == 4).count(), 1);
+        assert_eq!(list.entries().count(), 2);
+    }
+    // `rsAccessGetActiveShareList`: an unmodified client object answers with the server default; the first change
+    // starts from it when it composes and from none when it does not (`clientShareResource_IMPL`).
+    #[test]
+    fn the_first_compose_starts_from_the_server_default() {
+        let own = 0xc1d0_0000;
+        let pid = |p: &SharePolicy| p.kind == SHARE_TYPE_PID;
+        let mut list = ShareList::new();
+        assert_eq!(list.entries().count(), 0);
+        assert_eq!(list.shared_rights(pid), ACCESS_DUP_OBJECT);
+        assert_eq!(
+            list.set_inherited(
+                own,
+                &share_block(0, ACCESS_DEBUG, SHARE_TYPE_ALL, 4),
+                |_| true
+            ),
+            status::OK
+        );
+        assert_eq!(list.entries().count(), 2);
+        assert_eq!(list.shared_rights(pid), ACCESS_DUP_OBJECT);
+        let mut list = ShareList::new();
+        assert_eq!(
+            list.set_inherited(
+                own,
+                &share_block(0, ACCESS_DEBUG, SHARE_TYPE_ALL, 0),
+                |_| true
+            ),
+            status::OK
+        );
+        assert_eq!(list.entries().count(), 1);
+        assert_eq!(list.shared_rights(pid), 0);
+    }
+    // `_rsAccessGetSharedRights`: allow policies that match grant, REQUIRE policies that do not match withhold.
+    #[test]
+    fn a_require_that_is_not_met_withholds_its_rights() {
+        let mut list = ShareList::new();
+        let own = 0xc1d0_0000;
+        assert_eq!(
+            list.set_inherited(own, &share_block(0, 5, 1, 0), |_| true),
+            status::OK
+        );
+        assert_eq!(
+            list.set_inherited(own, &share_block(100, 4, SHARE_TYPE_CLIENT, 6), |_| true),
+            status::OK
+        );
+        let to = |dst: u32| {
+            list.shared_rights(|p| p.kind == 1 || (p.kind == SHARE_TYPE_CLIENT && p.target == dst))
+        };
+        assert_eq!(to(100), 5);
+        assert_eq!(to(101), 1);
+        // the client the REQUIRE names goes away: its requirement stays, so the others are still withheld, also
+        // from a client that takes the handle later
+        list.remove_client(100);
+        assert_eq!(list.entries().count(), 2);
+        let to = |list: &ShareList, dst: u32| {
+            list.shared_rights(|p| p.kind == 1 || (p.kind == SHARE_TYPE_CLIENT && p.target == dst))
+        };
+        assert_eq!(to(&list, 101), 1);
+        assert_eq!(to(&list, 100), 1);
+        // a revoke naming the client still finds the requirement
+        assert_eq!(
+            list.set_inherited(own, &share_block(100, 4, SHARE_TYPE_CLIENT, 7), |_| true),
+            status::OK
+        );
+        assert_eq!(list.entries().count(), 1);
+        assert_eq!(to(&list, 101), 5);
+    }
+    // The owner names a retired requirement's handle again for some of its rights: those apply to the client that has
+    // the handle now, the others stay withheld from every caller until they are named or revoked.
+    #[test]
+    fn a_retired_requirement_named_again_applies_only_the_named_rights() {
+        let mut list = ShareList::new();
+        let own = 0xc1d0_0000;
+        let set = |list: &mut ShareList, target: u32, mask: u32, kind: u16, action: u8| {
+            list.set_inherited(own, &share_block(target, mask, kind, action), |_| true)
+        };
+        let to = |list: &ShareList, dst: u32| {
+            list.shared_rights(|p| p.kind == 1 || (p.kind == SHARE_TYPE_CLIENT && p.target == dst))
+        };
+        assert_eq!(set(&mut list, 0, 7, 1, 0), status::OK);
+        assert_eq!(set(&mut list, 100, 6, SHARE_TYPE_CLIENT, 6), status::OK);
+        list.remove_client(100);
+        assert_eq!(to(&list, 100), 1);
+        // a new client 100 meets the requirement for the right named again (4), not for the other one (2)
+        assert_eq!(set(&mut list, 100, 4, SHARE_TYPE_CLIENT, 6), status::OK);
+        assert_eq!(to(&list, 100), 5);
+        assert_eq!(to(&list, 101), 1);
+        // revoking the retired right leaves the named one required
+        assert_eq!(set(&mut list, 100, 2, SHARE_TYPE_CLIENT, 7), status::OK);
+        assert_eq!(list.entries().count(), 2);
+        assert_eq!(to(&list, 100), 7);
+        assert_eq!(to(&list, 101), 3);
+    }
+    // Two requirements of clients that both went away keep their own keys: revoking one leaves the other withholding.
+    #[test]
+    fn retired_requirements_keep_their_own_targets() {
+        let mut list = ShareList::new();
+        let own = 0xc1d0_0000;
+        let set = |list: &mut ShareList, target: u32, mask: u32, kind: u16, action: u8| {
+            list.set_inherited(own, &share_block(target, mask, kind, action), |_| true)
+        };
+        assert_eq!(set(&mut list, 0, 5, 1, 0), status::OK);
+        assert_eq!(set(&mut list, 100, 4, SHARE_TYPE_CLIENT, 6), status::OK);
+        assert_eq!(set(&mut list, 101, 4, SHARE_TYPE_CLIENT, 6), status::OK);
+        list.remove_client(100);
+        list.remove_client(101);
+        assert_eq!(list.entries().count(), 3);
+        let all = |list: &ShareList| list.shared_rights(|p| p.kind == 1);
+        assert_eq!(all(&list), 1);
+        assert_eq!(set(&mut list, 100, 4, SHARE_TYPE_CLIENT, 7), status::OK);
+        assert_eq!(all(&list), 1);
+        assert_eq!(set(&mut list, 101, 4, SHARE_TYPE_CLIENT, 7), status::OK);
+        assert_eq!(all(&list), 5);
+        assert_eq!(list.entries().count(), 1);
     }
     #[test]
     fn p2p_get_caps_v2_matches_nv019707rm_and_stock_v100() {

@@ -3099,7 +3099,16 @@ impl<A: RmAlloc> Table<A> {
                 [sync, asynchronous]
             };
             let thread = usize::from(flags >> CHANNEL_FLAG_THREAD_SHIFT & 3 != SHARE_SYNC);
-            (thread as u32, space, legacy_shares[thread])
+            // `clientGetResourceRefByType(hLegacykCtxShare{Sync,Async})` (kernel_channel.c:704-711): the group stays in
+            // legacy mode after the client freed one of its shares on its own, so the retry finds the handle gone and
+            // the channel fails with the lookup's status. Stock keeps the stale handle and would take a share that
+            // reused it; here a freed share's handle is cleared (`internal_free_internal`), which only refuses more.
+            let share = legacy_shares[thread];
+            if share == 0 || self.share(request.client, share).is_none() {
+                cleanup_rm_group(self, engine);
+                return status::OBJECT_NOT_FOUND;
+            }
+            (thread as u32, space, share)
         };
         let legacy = self
             .group(request.client, group_handle)

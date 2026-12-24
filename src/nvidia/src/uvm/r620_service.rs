@@ -738,6 +738,14 @@ pub enum Serviced {
     /// The block was written but its invalidate did not complete (the errno): the UVM kernel channel failed, so the
     /// pass ends and servicing stops ([`ServiceError::Push`]).
     Failed(i32),
+    /// A pageable (HMM) address the driver resolves outside this pass (nvidia_rs deviation, HMM H3): stock services it
+    /// in the pass (`service_fault_batch_dispatch` -> `uvm_hmm_va_block_find_create` and the block service, under the
+    /// mm's `mmap_lock` taken before the VA-space lock, uvm_gpu_replayable_faults.c:2028-2135), but this pass runs
+    /// under locks that must not be held across `mmap_lock` or `hmm_range_fault`. The fault is neither mapped nor
+    /// cancelled now: the batch's replay lets the GPU fault again, and the driver answers that fault [`Self::Mapped`]
+    /// once the page is resolved or [`Self::NotManaged`] once resolving it failed. A non-replayable fault cannot wait
+    /// for a replay, so the non-replayable servicer handles it as [`Self::NotManaged`].
+    Deferred,
 }
 
 /// What the servicer asks of the driver, beyond the ring ([`FaultHw`]). Every push is ended and waited for before the
@@ -945,12 +953,19 @@ pub struct Work {
     pub has_fatal: bool,
     /// `fatal_va_space`, when `has_fatal`.
     pub fatal_va_space: u64,
+    /// Mode 3: faults of this batch the driver resolves outside the pass ([`Serviced::Deferred`]), duplicates
+    /// included. Kept here, not in [`Stats`], so that [`ServiceState`] keeps its size (a larger all-zero `Stats` is
+    /// written with `memset`, which the kernel object must not call).
+    pub num_deferred: u32,
 }
 
 pub const INVALID_PREFETCH: u8 = 1;
 pub const MARKED_FATAL: u8 = 2;
 /// Mode 3: the fault was serviced into its managed block ([`Serviced::Mapped`]).
 pub const SERVICED: u8 = 4;
+/// Mode 3: the driver resolves the fault outside the pass ([`Serviced::Deferred`]); set together with [`SERVICED`],
+/// which keeps it from being cancelled and lets a duplicate go with it.
+pub const DEFERRED: u8 = 8;
 
 impl Default for Work {
     fn default() -> Self {
@@ -966,6 +981,7 @@ impl Default for Work {
             starts: 0,
             has_fatal: false,
             fatal_va_space: 0,
+            num_deferred: 0,
         }
     }
 }
@@ -978,6 +994,7 @@ impl Work {
         self.num_replays = 0;
         self.has_fatal = false;
         self.fatal_va_space = 0;
+        self.num_deferred = 0;
     }
 
     /// The cached fault at ordered position `k`.
@@ -1067,6 +1084,9 @@ pub struct Pass {
     /// Replay STARTs the pass pushed, whichever path pushed them (an owed release flush, a precise cancel, a batch's
     /// flush, the closing replay), also when the pass ended with an error: as many as `Stats::replays` gained for them.
     pub replays: u32,
+    /// Mode 3: a batch deferred faults to the driver ([`Serviced::Deferred`]); the pass ended after that batch's replay
+    /// so that the driver resolves them before the GPU's next faults on them are fetched.
+    pub deferred: bool,
     pub result: Result<(), ServiceError>,
 }
 
@@ -1419,9 +1439,14 @@ fn try_service(
     let idx = w.at(k);
     let dup = w.is_duplicate(k);
     if dup && w.flags[w.at(k - 1)] & SERVICED != 0 {
-        w.flags[idx] |= SERVICED;
+        let prev = w.flags[w.at(k - 1)] & (SERVICED | DEFERRED);
+        w.flags[idx] |= prev;
         w.count_duplicates(k, true);
-        st.stats.serviced = st.stats.serviced.saturating_add(1);
+        if prev & DEFERRED != 0 {
+            w.num_deferred = w.num_deferred.saturating_add(1);
+        } else {
+            st.stats.serviced = st.stats.serviced.saturating_add(1);
+        }
         return Ok(true);
     }
     let f = w.batch.faults[idx];
@@ -1431,6 +1456,14 @@ fn try_service(
             w.count_duplicates(k, dup);
             st.stats.serviced = st.stats.serviced.saturating_add(1);
             io.event(Event::Serviced(&f, w.pdb[idx]));
+            Ok(true)
+        }
+        // resolved outside the pass: not cancelled, replayed with the batch so the GPU faults again (a duplicate of it
+        // is deferred with it, as a duplicate of a serviced fault is serviced with it)
+        Serviced::Deferred => {
+            w.flags[idx] |= SERVICED | DEFERRED;
+            w.count_duplicates(k, dup);
+            w.num_deferred = w.num_deferred.saturating_add(1);
             Ok(true)
         }
         // a VA space being destroyed: cancelled as before (its channels are stopped by the thread destroying it)
@@ -1621,6 +1654,7 @@ pub fn service_pass(
         batches: 0,
         fetched: 0,
         replays: 0,
+        deferred: false,
         result: Ok(()),
     };
     // `Pass::replays` counts every START pushed from here on; `num_replays` below is stock's own count, which decides
@@ -1679,6 +1713,10 @@ pub fn service_pass(
         if let Err(e) = service_batch(io, st, w) {
             break Err(e);
         }
+        // a deferred fault comes back right after the replay while the driver has not resolved it: no further batch
+        // in this pass (nvidia_rs deviation, see [`Serviced::Deferred`]); the replay below still goes
+        let deferred = w.num_deferred != 0;
+        pass.deferred |= deferred;
         num_replays = num_replays.saturating_add(w.num_replays);
         enable_disable_prefetch_faults(io, st, w);
         st.stats.invalid_prefetch = st
@@ -1707,6 +1745,9 @@ pub fn service_pass(
         }
         num_replays = num_replays.saturating_add(1);
         pass.batches += 1;
+        if deferred {
+            break Ok(());
+        }
     };
     if num_replays == 0 {
         match io.replay(Replay::Start) {

@@ -5673,8 +5673,25 @@ pub(crate) fn post(
                 if rd(top, 24) == 0 && owner == KERNEL_MODESET_OWNER {
                     register_fast_semsurf(node, rd(top, 0), rd(top, 8));
                 }
+            } else {
+                // NVOS55: hClient +0, hClientSrc +12, hObjectSrc +16, status +24
+                trace(
+                    b"dup refused (dst client, src client, src object, status)\0",
+                    rd(top, 0),
+                    rd(top, 12),
+                    rd(top, 16),
+                    rd(top, 24),
+                );
             }
         }
+        // NVOS57: hObject +4, RS_SHARE_POLICY target +8, type (u16) and action (u8) +16, status +20
+        0x35 if top.len() >= 24 => trace(
+            b"share (object, target, type | action << 16, status)\0",
+            rd(top, 4),
+            rd(top, 8),
+            rd(top, 16),
+            rd(top, 20),
+        ),
         // NV_ESC_RM_ALLOC_CONTEXT_DMA2 (`0x54`): 100% host-side in 580.196.07 (`ctxdmaConstruct_IMPL`);
         // display channels reference `0x0002` solely through host-managed `disp_instmem_pa` and
         // `0x2080_0a58` (`kdispSetPushBufferParamsToPhysical_IMPL`), avoiding per-frame GSP RPCs.

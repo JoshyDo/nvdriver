@@ -1731,6 +1731,9 @@ typedef struct { unsigned long pgprot; } pgprot_t;
 #define EAGAIN 11
 #define ENOMEM 12
 #define EBADFD 77
+#define ESRCH 3
+#define EFAULT 14
+#define EBUSY 16
 #define ERESTARTSYS 512
 #define VM_READ       0x0001UL
 #define VM_WRITE      0x0002UL
@@ -1753,9 +1756,12 @@ struct address_space {
     int inited;
 };
 struct inode { struct address_space *i_mapping; };
+struct file_operations { int dummy; };
+static const struct file_operations nv_rs_uvm_fops;
 struct file {
     struct address_space *f_mapping;
     void *private_data;
+    const struct file_operations *f_op;
     int f_count; /* counted only where a test sets it */
 };
 typedef struct { int v; } atomic_t;
@@ -2175,6 +2181,130 @@ static int nv_rs_uvm_file_vma_remap_cpu(void *file, void *vma, u64 start, u64 en
     return g_remap_rc;
 }
 
+/* H3 primitives used by the part of uvm_node.c this harness includes; the tests here
+ * exercise the VMA/mm lifecycle, not the HMM retire or fault-worker paths. */
+struct nv_rs_hmm_pte_slot;
+struct nv_rs_hmm_notifier;
+#ifndef IS_ENABLED
+#define IS_ENABLED(x) 0
+#endif
+typedef struct { int locked; } spinlock_t;
+typedef struct { int dummy; } wait_queue_head_t;
+struct list_head { struct list_head *next, *prev; };
+#define LIST_HEAD(name) struct list_head name = { &(name), &(name) }
+#define list_entry(ptr, type, member) ((type *)((char *)(ptr) - __builtin_offsetof(type, member)))
+static void INIT_LIST_HEAD(struct list_head *l) { l->next = l; l->prev = l; }
+static void list_add(struct list_head *n, struct list_head *head) {
+    n->next = head->next; n->prev = head; head->next->prev = n; head->next = n;
+}
+static void list_add_tail(struct list_head *n, struct list_head *head) {
+    n->prev = head->prev; n->next = head; head->prev->next = n; head->prev = n;
+}
+static void list_del(struct list_head *e) {
+    e->prev->next = e->next; e->next->prev = e->prev; e->next = e->prev = NULL;
+}
+static void list_splice_tail_init(struct list_head *list, struct list_head *head) {
+    struct list_head *first, *last, *at;
+    if (list->next == list)
+        return;
+    first = list->next; last = list->prev; at = head->prev;
+    first->prev = at; at->next = first; last->next = head; head->prev = last;
+    INIT_LIST_HEAD(list);
+}
+#define list_for_each_entry(pos, head, member) \
+    for (pos = list_entry((head)->next, __typeof__(*pos), member); &pos->member != (head); \
+         pos = list_entry(pos->member.next, __typeof__(*pos), member))
+#define list_for_each_entry_safe(pos, n, head, member) \
+    for (pos = list_entry((head)->next, __typeof__(*pos), member), \
+         n = list_entry(pos->member.next, __typeof__(*pos), member); \
+         &pos->member != (head); pos = n, n = list_entry(n->member.next, __typeof__(*n), member))
+#define DECLARE_BITMAP(name, bits) unsigned long name[((bits) + 63) / 64]
+static void bitmap_zero(unsigned long *dst, unsigned int nbits) {
+    memset(dst, 0, ((nbits + 63) / 64) * sizeof(unsigned long));
+}
+static bool bitmap_empty(const unsigned long *src, unsigned int nbits) {
+    unsigned int i;
+    for (i = 0; i < (nbits + 63) / 64; i++)
+        if (src[i])
+            return false;
+    return true;
+}
+static void set_bit(unsigned long nr, unsigned long *addr) { addr[nr / 64] |= 1UL << (nr % 64); }
+static void clear_bit(unsigned long nr, unsigned long *addr) { addr[nr / 64] &= ~(1UL << (nr % 64)); }
+static bool test_bit(unsigned long nr, const unsigned long *addr) {
+    return (addr[nr / 64] & (1UL << (nr % 64))) != 0;
+}
+static int test_and_set_bit(unsigned long nr, unsigned long *addr) {
+    int old = test_bit(nr, addr);
+    set_bit(nr, addr);
+    return old;
+}
+static int test_and_clear_bit(unsigned long nr, unsigned long *addr) {
+    int old = test_bit(nr, addr);
+    clear_bit(nr, addr);
+    return old;
+}
+static void spin_lock_init(spinlock_t *l) { l->locked = 0; }
+static void spin_lock(spinlock_t *l) { assert(!l->locked); l->locked = 1; }
+static void spin_unlock(spinlock_t *l) { assert(l->locked); l->locked = 0; }
+static void init_waitqueue_head(wait_queue_head_t *q) { (void)q; }
+#define wait_event(wq, cond) do { (void)(wq); assert(cond); } while (0)
+static void wake_up(wait_queue_head_t *q) { (void)q; }
+#define WARN_ON(c) ((c) ? (fprintf(stderr, "WARN_ON\n"), 1) : 0)
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define max(a, b) ((a) > (b) ? (a) : (b))
+#define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
+#define pr_err_ratelimited(...) do { } while (0)
+static void *kvzalloc(unsigned long size, int gfp) { (void)gfp; return calloc(1, size); }
+static void mmap_read_lock(struct mm_struct *mm) { (void)mm; }
+static int mmap_read_trylock(struct mm_struct *mm) { (void)mm; return 1; }
+static void mmap_read_unlock(struct mm_struct *mm) { (void)mm; }
+static void cond_resched(void) { }
+static void msleep(unsigned int ms) { (void)ms; }
+static void nv_rs_hmm_lock(void) { }
+static void nv_rs_hmm_unlock(void) { }
+static u64 nv_rs_hmm_dma_map(u32 gpu, u64 pfn, void **dev) { (void)gpu; (void)pfn; (void)dev; return 0; }
+static void nv_rs_hmm_dma_unmap(void *dev, u64 dma) { (void)dev; (void)dma; }
+static void nv_rs_hmm_pfn_get(u64 pfn) { (void)pfn; }
+static void nv_rs_hmm_pfn_put(u64 pfn) { (void)pfn; }
+static bool nv_rs_hmm_pfn_writable(u64 pfn) { (void)pfn; return false; }
+static int nv_rs_hmm_notifier_insert(struct mm_struct *mm, u64 start, u64 size, u64 cookie,
+                                     struct nv_rs_hmm_notifier **out) {
+    (void)mm; (void)start; (void)size; (void)cookie; (void)out; return 0;
+}
+static int nv_rs_hmm_notifier_remove(struct nv_rs_hmm_notifier *n) { (void)n; return 0; }
+static bool nv_rs_hmm_register_mm(struct mm_struct *mm) { (void)mm; return false; }
+static int nv_rs_hmm_register_mm_try(struct mm_struct *mm) { (void)mm; return -16; }
+static int nv_rs_hmm_range_fault(struct nv_rs_hmm_notifier *n, u64 addr, u32 npages, bool write,
+                                 u64 *pfn, unsigned long *seq) {
+    (void)n; (void)addr; (void)npages; (void)write; (void)pfn; (void)seq; return -EFAULT;
+}
+static bool nv_rs_hmm_read_retry(struct nv_rs_hmm_notifier *n, unsigned long seq) {
+    (void)n; (void)seq; return true;
+}
+static int nv_rs_hmm_vma_check(struct mm_struct *mm, u64 addr, u64 *start, u64 *end, bool *writable,
+                               bool *io_pfnmap) {
+    (void)mm; (void)addr; (void)start; (void)end; (void)writable; (void)io_pfnmap; return -EFAULT;
+}
+static int nv_rs_rmapi_node_trylock(void) { if (g_rmapi_lock) return 0; g_rmapi_lock = 1; return 1; }
+bool nv_rs_uvm_hmm_clear_pte(const struct nv_rs_hmm_pte_slot *slot) { (void)slot; return false; }
+bool nv_rs_uvm_hmm_tlb_invalidate(u32 gpu_id) { (void)gpu_id; return false; }
+void nv_rs_uvm_hmm_prepare(u32 gpu_id, u64 va_space, u64 address) {
+    (void)gpu_id; (void)va_space; (void)address;
+}
+void nv_rs_uvm_file_refuse_pageable(void *file) { (void)file; }
+bool nv_rs_uvm_hmm_next(void **state, u32 *gpu_id, u64 *va_space, u64 *address, bool *write) {
+    (void)state; (void)gpu_id; (void)va_space; (void)address; (void)write; return false;
+}
+u32 nv_rs_uvm_hmm_resolved(u32 gpu_id, u64 va_space, u64 address, bool write, u64 dma,
+                           bool writable, bool requeue, struct nv_rs_hmm_pte_slot *slot) {
+    (void)gpu_id; (void)va_space; (void)address; (void)write; (void)dma;
+    (void)writable; (void)requeue; (void)slot; return 0;
+}
+void nv_rs_uvm_hmm_requeue_resolving(void) { }
+bool nv_rs_uvm_hmm_pending(void) { return false; }
 static int vm_insert_page(struct vm_area_struct *vma, unsigned long addr, struct page *page);
 #ifdef NV_RS_HAVE_VM_INSERT_PAGES
 static int vm_insert_pages(struct vm_area_struct *vma, unsigned long addr, struct page **pages,
@@ -2905,7 +3035,7 @@ int main(void) {
             ):
                 exe = Path(tmp) / f"vma_ops_{label}"
                 comp = subprocess.run(
-                    [cc, "-Wall", "-Wextra", "-Werror", f"-DLINUX_VERSION_CODE={ver_hex}", *probes, str(src),
+                    [cc, "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-parameter", f"-DLINUX_VERSION_CODE={ver_hex}", *probes, str(src),
                      "-o", str(exe)],
                     capture_output=True,
                     text=True,

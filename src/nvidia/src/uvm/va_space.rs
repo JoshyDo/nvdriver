@@ -217,6 +217,10 @@ pub struct GpuProperties {
     pub scoped_atomics_supported: bool,
     /// `parent->replayable_faults_supported` (`uvm_pascal.c:89` true; Maxwell false).
     pub replayable_faults_supported: bool,
+    /// nvidia_rs: the driver services faults on pageable addresses on this GPU (HMM H3). Stock answers
+    /// `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` from the VA space alone, since every GPU it serves faults on can; here a GPU
+    /// whose flush is a GSP-RM control cannot, so its answer is false whatever the VA space has.
+    pub pageable_faults: bool,
 }
 
 impl GpuProperties {
@@ -235,6 +239,7 @@ impl GpuProperties {
             page_sizes: 0x1000 | 0x1_0000 | 0x20_0000,
             scoped_atomics_supported: true,
             replayable_faults_supported: true,
+            pageable_faults: true,
         }
     }
 
@@ -464,6 +469,12 @@ pub trait Backend {
     ) -> Result<Result<GpuProperties, NvStatus>, Unavailable>;
     /// `uvm_gpu_release`.
     fn release_gpu(&mut self, gpu: u8, uuid: &[u8; 16]) -> Result<(), Unavailable>;
+    /// Whether the GPU still services faults on pageable addresses now: `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` asks this
+    /// rather than the boolean cached in `GpuProperties` at registration, so a backend can withdraw the capability
+    /// at runtime (HMM H3: a broken UVM kernel channel) without disturbing another GPU's readiness.
+    fn gpu_pageable_faults(&mut self, gpu: &GpuProperties) -> bool {
+        gpu.pageable_faults
+    }
     /// `create_gpu_va_space`: `DupAddressSpace`, the checks of the returned information
     /// and the page tree with its directory.
     fn create_gpu_va_space(
@@ -481,6 +492,16 @@ pub trait Backend {
     /// mapping in it may reach is not freed (`semaphore_pool_free` leaves the pool allocated)
     /// until `keep_gpu_va_space` keeps it whole. Not in stock (see `channel_stop`).
     fn hold_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable>;
+    /// HMM (H3): a VA range is about to hold `[start, end]` of this file's VA space. A page the pageable-fault
+    /// service mapped there gives its GPU PTE up first (cleared and TLB-invalidated), as stock reclaims the HMM blocks
+    /// a new range overlaps before inserting it (`uvm_va_range_initialize_reclaim` -> `uvm_hmm_va_block_reclaim`):
+    /// the range's own mappings are then never undone by a CPU invalidation of the pageable page, and no pageable
+    /// translation outlives the range's creation. An error when that retirement is not confirmed: the range is not
+    /// created. Nothing by default.
+    fn pageable_range_taken(&mut self, start: u64, end: u64) -> Result<(), NvStatus> {
+        let _ = (start, end);
+        Ok(())
+    }
     /// Instead of the teardown of a GPU VA space in which a channel was not confirmed
     /// stopped ([`ChannelStop::Unconfirmed`]): no `UnsetPageDirectory`, unmap or free. The
     /// page tree and every mapping in it stay, nothing finds or reuses the tree again, and
@@ -1072,6 +1093,10 @@ pub struct VaSpace<const R: usize, const C: usize> {
     /// Latched at UVM file open when the calling process unambiguously negotiated R615+ on
     /// `/dev/nvidiactl`: selects the 16-byte `UVM_FREE_PARAMS` layout for this file only (#849).
     r615_uvm_free: bool,
+    /// The kernel side could not register the mm's MMU notifier (`uvm_va_space_mm_register`'s
+    /// `__mmu_notifier_register`, which fails stock's `UVM_INITIALIZE`): no pageable access is advertised or serviced
+    /// for this VA space ([`KernelFile::refuse_pageable`]).
+    pageable_refused: bool,
     /// The `UVM_INIT_FLAGS_MASK` that `UVM_INITIALIZE` checks, latched at UVM file open from the
     /// calling process's negotiated RM major ([`ioctl::init_flags_mask_for_rm_major`]). 0x3
     /// unless that major is R610+; independent of `r615_uvm_free`, which R595 also sets.
@@ -1320,6 +1345,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             user_channel_stops_are_immediate: false,
             unstopped_gpus: 0,
             r615_uvm_free: false,
+            pageable_refused: false,
             init_flags_mask: ioctl::INIT_FLAGS_MASK,
         }
     }
@@ -1421,9 +1447,21 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     /// R610+ can carry that flag ([`ioctl::init_flags_mask_for_rm_major`]); R590/R595 files,
     /// which share the R615+ `UVM_FREE` layout latch, cannot.
     fn pageable_access(&self, environment: &Environment) -> bool {
-        self.mm_enabled(environment)
+        !self.pageable_refused
+            && self.mm_enabled(environment)
             && environment.pageable_memory
             && self.flags & ioctl::INIT_FLAGS_DISABLE_PAGEABLE_ACCESS == 0
+    }
+
+    /// Whether a GPU fault at `address` takes `service_fault_batch_dispatch`'s HMM path ([OGKM 615]
+    /// uvm_gpu_replayable_faults.c:1961-1974): no GMMU-mappable VA range holds it (every range kind nvidia_rs has is
+    /// one; only `UVM_VA_RANGE_TYPE_DEVICE_P2P` is not, uvm_va_range.h:789-792), the VA space has its mm (the block
+    /// context's `mm`, from `uvm_va_space_mm_or_current_retain_lock`), and HMM is enabled for it
+    /// (`uvm_hmm_is_enabled`, checked first by `hmm_va_block_find_create`, uvm_hmm.c): pageable memory access.
+    fn pageable_fault(&self, environment: &Environment, address: u64) -> bool {
+        self.pageable_access(environment)
+            && self.mm_state == MmState::Alive
+            && self.find(address).is_none()
     }
 
     pub fn ranges(&self) -> impl Iterator<Item = &Range> {
@@ -1477,6 +1515,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         {
             return Err(status::UVM_ADDRESS_IN_USE);
         }
+        backend.pageable_range_taken(start, end)?;
         self.insert_range(index, Range { start, end, kind });
         Ok(index)
     }
@@ -4782,6 +4821,25 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         self.kind == 1 && self.va_space.mm_enabled(environment)
     }
 
+    /// A VA space with pageable memory access (`va_space->pageable.access_enabled`): `UVM_INITIALIZE` also registers
+    /// the MMU notifiers on its mm (`uvm_va_space_mm_register`, HMM H3a).
+    pub fn pageable_access(&self, environment: &Environment) -> bool {
+        self.kind == 1 && self.va_space.pageable_access(environment)
+    }
+
+    /// The mm's MMU notifier could not be registered: pageable access is off for this VA space from now on, in what it
+    /// reports (`UVM_PAGEABLE_MEM_ACCESS`, `_ON_GPU`) and in what it services. Stock fails `UVM_INITIALIZE` there;
+    /// here the registration runs after the ioctl, with no lock held.
+    pub fn refuse_pageable(&mut self) {
+        self.va_space.pageable_refused = true;
+    }
+
+    /// [`VaSpace::pageable_fault`]: a GPU fault at `address` in this VA space goes to HMM (H3b). False for a file
+    /// that is not a VA space.
+    pub fn pageable_fault(&self, environment: &Environment, address: u64) -> bool {
+        self.kind == 1 && self.va_space.pageable_fault(environment, address)
+    }
+
     /// The mm file bound to this VA space goes (`uvm_release_mm` -> `uvm_va_space_mm_unregister`):
     /// [`VaSpace::mm_shutdown`]. Nothing for a file that is not a VA space.
     pub fn mm_shutdown(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
@@ -4994,11 +5052,14 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             ioctl::UVM_PAGEABLE_MEM_ACCESS_ON_GPU => {
                 // uvm_api_pageable_mem_access_on_gpu (uvm_gpu.c:3848; 620.73.04 uvm_gpu.c:4241).
-                if self.gpu_by_uuid(&uuid(block, 0)).is_none() {
-                    status::INVALID_DEVICE
-                } else {
-                    block[16] = u8::from(self.pageable_access(environment));
+                if let Some(gpu) = self.gpu_by_uuid(&uuid(block, 0)) {
+                    // the GPU must still service the faults itself now ([`GpuProperties::pageable_faults`] cached at
+                    // registration, re-checked by the backend: HMM H3 readiness can be revoked at runtime)
+                    let gpu_pageable = backend.gpu_pageable_faults(&gpu.properties);
+                    block[16] = u8::from(self.pageable_access(environment) && gpu_pageable);
                     status::OK
+                } else {
+                    status::INVALID_DEVICE
                 }
             }
             ioctl::UVM_ENABLE_SYSTEM_WIDE_ATOMICS | ioctl::UVM_DISABLE_SYSTEM_WIDE_ATOMICS => {

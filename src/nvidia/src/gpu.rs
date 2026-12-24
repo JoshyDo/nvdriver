@@ -87,6 +87,7 @@ pub mod gddr5x_timings;
 pub mod gm107_clock;
 pub mod gm107_p0_boost;
 pub mod gmmu_fault_buffer_size;
+pub mod gp100_acr;
 pub mod gp100_gr_init;
 pub mod gp100_inforom;
 pub mod gp106_acr;

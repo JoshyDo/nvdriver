@@ -650,6 +650,13 @@ fn copy(&self, out: &mut [u32; 64]) -> Result<(), NvStatus> {
             (read + f"if {helper}(st) {{ failed = true; }}", False),
             (read + "if is_pri_fault_word(st) { break; }", False),
             (f"if {helper}(st) {{ break; }} " + read, False),
+            (read + f"last = st; if {helper}(st) {{ failed = true; break; }}", True),
+            (read + f"let st = st & 1; if {helper}(st) {{ break; }}", False),
+            (f"let st = rd32(REG) & 1; if {helper}(st) {{ break; }}", False),
+            (read + f"if {helper}(st) {{ loop {{ break; }} }}", False),
+            (read + f"if {helper}(st) {{ if flag {{ break; }} }}", False),
+            (f"if flag {{ let st = rd32(REG); if {helper}(st) {{ break; }} }}", False),
+            (f'let st = rd32(REG); let _m = "let st = rd32(REG); if {helper}(st) {{ break; }}";', False),
         )
         for body, guarded in cases:
             with self.subTest(body=body):

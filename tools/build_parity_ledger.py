@@ -961,8 +961,19 @@ def _has_canonical_checked_read_exit(loop_header: str, loop_body: str) -> bool:
     )
 
 
-_PRI_FAULT_IF = re.compile(
-    r"\bif\s+(?:\w+::)*bar0_poll::is_pri_fault_word\(\s*(?P<word>\w+)\s*,?\s*\)\s*\{"
+# One certified form: a plain read bound to a name, optionally copied to a status variable, then an
+# `if` whose whole condition is the shared helper on that name and whose body ends in a direct exit.
+_PRI_FAULT_EXIT = re.compile(
+    r"\blet\s+(?:Ok\(\s*(?P<ok>\w+)\s*\)|(?P<raw>\w+))\s*=\s*"
+    r"(?:\w+(?:\.|::))*(?:read32|rd32|bar0_read)\(\s*[\w:]+\s*,?\s*\)\s*"
+    r"(?(ok)else\s*\{[^{}]*\b(?:break|return\b[^;{}]*);\s*\}\s*);\s*"
+    r"(?:\w+\s*=\s*(?:(?P=ok)|(?P=raw));\s*)?"
+    r"if\s+(?:\w+::)*bar0_poll::is_pri_fault_word\(\s*(?:(?P=ok)|(?P=raw))\s*,?\s*\)\s*"
+    r"\{\s*(?:\w+\s*=\s*\w+;\s*)?(?:break|return\b[^;{}]*);\s*\}"
+)
+_PRI_FAULT_HELPER = re.compile(
+    r"\bfn\s+is_pri_fault_word\(v: u32\)\s*->\s*bool\s*\{\s*v == u32::MAX"
+    r"(?:\s*\|\|\s*\(v & 0x[0-9a-f_]+\) == 0x[0-9a-f_]+)?\s*\}"
 )
 
 
@@ -971,28 +982,19 @@ def _shared_pri_fault_helper_ok() -> bool:
     path = ROOT / "src" / "nvidia" / "src" / "gpu" / "bar0_poll.rs"
     if not path.is_file():
         return False
-    clean = strip_rust_comments(path.read_text())
-    return bool(
-        re.search(
-            r"\bfn\s+is_pri_fault_word\(v: u32\)\s*->\s*bool\s*\{\s*v == u32::MAX\s*(?:\|\||\})",
-            clean,
-        )
+    clean = strip_rust_comments(path.read_text(), mask_literals=True)
+    return len(re.findall(r"\bfn\s+is_pri_fault_word\b", clean)) == 1 and bool(
+        _PRI_FAULT_HELPER.search(clean)
     )
 
 
 def _has_pri_fault_word_exit(loop_body: str) -> bool:
-    """An `if` whose whole condition is the shared helper, applied to a word read in this loop,
-    and whose body exits."""
-    for m in _PRI_FAULT_IF.finditer(loop_body):
-        read = rf"\blet\s+(?:Ok\(\s*)?{m['word']}\b[^;]*?\b(?:read32|rd32|bar0_read)\("
-        then_body = _extract_balanced_brace_body(loop_body, m.end() - 1)
-        if (
-            then_body
-            and re.search(r"\b(?:return|break)\b", then_body)
-            and re.search(read, loop_body[: m.start()])
-        ):
-            return _shared_pri_fault_helper_ok()
-    return False
+    """The certified form above, directly in this loop's body and not in a block or a literal."""
+    code = strip_rust_comments(loop_body, mask_literals=True)
+    return any(
+        code.count("{", 0, m.start()) == code.count("}", 0, m.start())
+        for m in _PRI_FAULT_EXIT.finditer(code)
+    ) and _shared_pri_fault_helper_ok()
 
 
 def _has_verified_bus_loss_exit(loop_body: str, pri_helper_ok: bool) -> bool:

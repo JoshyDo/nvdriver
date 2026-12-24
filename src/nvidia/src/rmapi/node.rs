@@ -1724,6 +1724,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         match object.backing {
             Backing::System { pages, spilled, .. } => {
+                // The client sees a spilled object as video memory, where REFLECTED is accepted: it maps DIRECT.
+                let flags = if spilled { flags & !(3 << 15) } else { flags };
                 let flags = match memory::map_direct(flags) {
                     Ok(flags) => flags,
                     Err(status) => return status,

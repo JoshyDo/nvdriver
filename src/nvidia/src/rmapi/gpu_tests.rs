@@ -18788,6 +18788,23 @@ mod pr10_tests {
             0
         );
         assert_eq!(os.user_maps[0].0, 0x1000_0001);
+        // Video memory accepts a REFLECTED mapping (16:15 = 2), so a spilled object does too.
+        let mut reflected = cpu;
+        reflected[32..40].fill(0);
+        reflected[44..48].copy_from_slice(&(2u32 << 15).to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_MAP_MEMORY,
+                &mut reflected,
+                &mut []
+            ),
+            0
+        );
+        assert_eq!(os.user_maps[1].0, 0x1000_0001);
 
         let mut va = [0u8; 24];
         va[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());

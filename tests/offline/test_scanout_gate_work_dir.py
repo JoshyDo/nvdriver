@@ -39,6 +39,21 @@ class TestWorkDir(unittest.TestCase):
             self.assertEqual(proc.returncode, 2, proc.stderr)
             self.assertIn("must be empty", proc.stderr)
 
+    @unittest.skipIf(os.geteuid() == 0, "root can list any directory")
+    def test_rejects_unlistable_work_dir_and_leaves_it_alone(self):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td) / "work"
+            work.mkdir()
+            (work / "verdict.txt").write_text("x")
+            work.chmod(0o300)
+            proc = self.run_gate("--work", str(work))
+            mode = work.stat().st_mode & 0o777
+            work.chmod(0o700)
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn("cannot list", proc.stderr)
+            self.assertEqual(mode, 0o300)
+            self.assertEqual((work / "verdict.txt").read_text(), "x")
+
     def test_rejects_relative_work_dir(self):
         proc = self.run_gate("--work", "relative-work")
         self.assertEqual(proc.returncode, 2, proc.stderr)

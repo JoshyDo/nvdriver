@@ -192,7 +192,7 @@ check_work_path() {
 }
 
 prepare_work_dir() {
-  local dir=$1 owner mode base
+  local dir=$1 owner mode base entries
 
   if [ "$WORK_EXPLICIT" -eq 1 ]; then
     check_work_path "$dir" 0
@@ -204,7 +204,8 @@ prepare_work_dir() {
       owner=$(stat -c %u -- "$dir") || die 2 "cannot stat $dir"
       [ "$owner" = "$(id -u)" ] ||
         die 2 "$dir is owned by uid $owner, not by $(id -u); refusing to use it"
-      [ -z "$(ls -A -- "$dir")" ] || die 2 "--work must be empty: $dir"
+      entries=$(ls -A -- "$dir") || die 2 "cannot list $dir; refusing to use it"
+      [ -z "$entries" ] || die 2 "--work must be empty: $dir"
       chmod 700 -- "$dir" || die 2 "cannot make $dir private"
     else
       mkdir -m 700 -- "$dir" || die 2 "cannot create work directory: $dir"
@@ -367,7 +368,8 @@ health_problem() {
   tasks=$(ps -eLo stat,comm,wchan:32 2>/dev/null) && [ -n "$tasks" ] ||
     { echo "cannot list tasks"; return 0; }
   stuck=$(awk '$1 ~ /^D/ && $2 ~ /nv_open_q|nvidia/ &&
-    !($2 ~ /^nvidia_rs_rt/ && $3 == "nv_rs_runtime_park_wait") { print $2; exit }' <<<"$tasks")
+    !($2 ~ /^nvidia_rs_rt/ && $3 == "nv_rs_runtime_park_wait") { print $2; exit }' <<<"$tasks") ||
+    { echo "cannot check the task states"; return 0; }
   [ -z "$stuck" ] || echo "task $stuck is stuck in D state"
 }
 

@@ -418,7 +418,7 @@ Read the verdict narrowly:
 | `pass-virtual-only` | same, but the tested connector is classed virtual: the driver fabricated it because it found no physical output, so the KMS path works but no display engine was exercised |
 | `pass-connector-unknown` | same, but the tested connector is not provably physical: it has no EDID and is not typed virtual. The driver's headless fallback is typed as DP, so this is not scanout evidence; the gate prints this named verdict and exits nonzero |
 | `pass-with-log-*` | the flips completed but the log window is `unavailable` (no `dmesg` permission) or `incomplete` (ring-buffer wrap), so nothing can exclude a silently rejected commit; treated as not green |
-| `fail*` | a stage failed; `<work>/stage1.log` and the log window name the reason |
+| `fail*` | a stage failed. Connector probe: see `<work>/probe.log`. Modeset or flips: see `<work>/stage1.log`, and the log window if the run got that far (a timeout does not). `fail-health`: the verdict text names the reason, and no log may exist |
 
 A pass is not a claim about pixels. A commit the driver rejects while still
 delivering the flip event is only logged as a rate-limited warning

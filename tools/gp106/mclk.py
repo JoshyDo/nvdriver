@@ -73,7 +73,9 @@ DEFAULT_BINARY = ROOT / "target/reference-580.196.07-nvidia.ko"
 BASES = {".text": 0x10000000, ".data": 0x20000000, ".rodata": 0x30000000, ".bss": 0x38000000}
 EXT, HEAP, OBJ, STACK, STOP = 0x08000000, 0x40000000, 0x48000000, 0x4c000000, 0x4d000000
 HEAP_SIZE, OBJ_SIZE = 0x200000, 0x200000
-BSS_LIMIT = HEAP - BASES[".bss"]  # .bss is mapped below the heap
+# Each section must end below the next mapping.
+SECTION_LIMIT = {name: min(other for other in (*BASES.values(), HEAP) if other > base) - base
+                 for name, base in BASES.items()}
 MASK64 = (1 << 64) - 1
 
 
@@ -129,8 +131,8 @@ def load_elf(path):
                 sec = elf.get_section_by_name(name)
                 if sec is None:
                     raise MissingPrerequisite(f"{path}: missing ELF section {name}")
-                if name == ".bss" and sec["sh_size"] > BSS_LIMIT:
-                    raise MissingPrerequisite(f"{path}: .bss of {sec['sh_size']:#x} bytes does not fit its mapping")
+                if sec["sh_size"] > SECTION_LIMIT[name]:
+                    raise MissingPrerequisite(f"{path}: {name} of {sec['sh_size']:#x} bytes does not fit its mapping")
                 data = bytearray(sec.data()) if name != ".bss" else bytearray(sec["sh_size"])
                 if not data:
                     raise MissingPrerequisite(f"{path}: empty ELF section {name}")

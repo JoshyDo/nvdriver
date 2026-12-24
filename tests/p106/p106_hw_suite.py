@@ -43,7 +43,8 @@ NATIVE_PTX = HERE / "native_hello.sm61.ptx"
 PARITY_SUITE_SRC = ROOT / "tools/cuda_parity_suite.c"
 PARITY_SUITE_BIN = ROOT / "target/hardware-hello/cuda-parity-suite"
 PROBE_MANIFEST = ROOT / "src/tools/nv-rs-rmapi-probe/Cargo.toml"
-PROBE_BIN = ROOT / "target/debug/nv-rs-rmapi-probe"
+# cargo writes to CARGO_TARGET_DIR if it is set (relative to its working directory, ROOT)
+PROBE_BIN = ROOT / (os.environ.get("CARGO_TARGET_DIR") or "target") / "debug/nv-rs-rmapi-probe"
 REPORT_ROOT = ROOT / "target/p106-hw"
 
 # Linux taint flags (kernel.h). OOT/UNSIGNED are expected while nvidia modules
@@ -358,7 +359,7 @@ def _decode_output(value) -> str:
 
 
 def run_cmd(cmd: list[str], timeout: int, cwd: Path = ROOT, env: dict | None = None) -> dict:
-    started = time.time()
+    started = time.monotonic()
     proc = None
     try:
         # Own process group: on timeout the whole group must die, not just the
@@ -368,7 +369,7 @@ def run_cmd(cmd: list[str], timeout: int, cwd: Path = ROOT, env: dict | None = N
                                     text=True, env=env, start_new_session=True)
     except OSError as exc:
         return {"command": cmd, "rc": None, "stdout": "", "stderr": f"{type(exc).__name__}: {exc}",
-                "timed_out": False, "seconds": round(time.time() - started, 1)}
+                "timed_out": False, "seconds": round(time.monotonic() - started, 1)}
     except BaseException as exc:
         # A pending signal surfaced right after Popen: reap the session child, then
         # report Ctrl-C like one during the run (rc=130) and propagate any other exit.
@@ -383,13 +384,13 @@ def run_cmd(cmd: list[str], timeout: int, cwd: Path = ROOT, env: dict | None = N
                 proc.kill()
         if isinstance(exc, KeyboardInterrupt):
             return {"command": cmd, "rc": 130, "stdout": "", "stderr": "", "timed_out": False,
-                    "interrupted": True, "seconds": round(time.time() - started, 1)}
+                    "interrupted": True, "seconds": round(time.monotonic() - started, 1)}
         raise
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
         return {"command": cmd, "rc": proc.returncode, "stdout": stdout or "",
                 "stderr": stderr or "", "timed_out": False,
-                "seconds": round(time.time() - started, 1)}
+                "seconds": round(time.monotonic() - started, 1)}
     except subprocess.TimeoutExpired as exc:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -403,7 +404,7 @@ def run_cmd(cmd: list[str], timeout: int, cwd: Path = ROOT, env: dict | None = N
         return {"command": cmd, "rc": None,
                 "stdout": _decode_output(stdout if stdout is not None else exc.stdout),
                 "stderr": _decode_output(stderr if stderr is not None else exc.stderr),
-                "timed_out": True, "seconds": round(time.time() - started, 1)}
+                "timed_out": True, "seconds": round(time.monotonic() - started, 1)}
     except KeyboardInterrupt:
         # Terminal interrupt: the child runs in its own session (outside the
         # terminal's foreground group), so the runner must kill the whole group
@@ -420,7 +421,7 @@ def run_cmd(cmd: list[str], timeout: int, cwd: Path = ROOT, env: dict | None = N
             stdout, stderr = None, None
         return {"command": cmd, "rc": 130, "stdout": _decode_output(stdout),
                 "stderr": _decode_output(stderr), "timed_out": False, "interrupted": True,
-                "seconds": round(time.time() - started, 1)}
+                "seconds": round(time.monotonic() - started, 1)}
     except BaseException:
         # Any other abort (SystemExit): never leave the session-isolated child
         # group running unsupervised.
@@ -901,7 +902,7 @@ def cmd_three_card(args) -> int:
                    "--ready-file", str(ready), "--release-file", str(release),
                    "--release-timeout", str(release_timeout)]
             log = log_path.open("w", encoding="utf-8")
-            started = time.time()
+            started = time.monotonic()
             try:
                 # Register the child in `procs` before a deferred signal can
                 # exit: the finally cleanup must see every spawned pid.
@@ -921,7 +922,7 @@ def cmd_three_card(args) -> int:
             except SystemExit:
                 raise
             open_deadline = started + args.open_timeout
-            while not ready.exists() and time.time() < open_deadline:
+            while not ready.exists() and time.monotonic() < open_deadline:
                 failed = None
                 for pbdf, pproc, _ in procs:
                     rc = pproc.poll()
@@ -972,7 +973,7 @@ def cmd_three_card(args) -> int:
                 except OSError as exc:
                     stop_reason = f"cannot write release handshake: {exc}"
                     launched_all = False
-            run_deadline = time.time() + args.timeout
+            run_deadline = time.monotonic() + args.timeout
         all_rc_ok = launched_all
         for bdf, proc, _ in procs:
             entry = report["cards"][bdf]
@@ -988,7 +989,7 @@ def cmd_three_card(args) -> int:
                 continue
             # One fixed deadline for all launchers: an earlier wait must not
             # grant a later launcher a fresh full timeout.
-            remaining = max(0.0, (run_deadline or time.time()) - time.time())
+            remaining = max(0.0, (run_deadline or time.monotonic()) - time.monotonic())
             try:
                 rc = proc.wait(timeout=remaining)
             except subprocess.TimeoutExpired:

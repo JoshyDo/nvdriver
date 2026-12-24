@@ -86,9 +86,10 @@ The sequence is pure GSP-RM RPCs (no BAR0 writes):
 The failure and partial-domain paths differ and are logged separately:
 - If the `0x2080_9029` RPC itself fails (non-zero status or no copyback), or its reply does not parse
   (`domains` is `None`), the block is skipped: no bounds log is emitted, no GET_CONTROL/SET_CONTROL is
-  sent, and `completed` stays `false` so `sync_clock_overrides_locked` reports failure, leaves
-  `clk_overrides_initialized` unset, and schedules a bounded delayed retry (`ga10x.rs`;
-  retry work in `gpu_owner.c`).
+  sent, and `completed` stays `false` so `sync_clock_overrides_locked` reports failure and schedules a
+  bounded delayed retry (`ga10x.rs`; retry work in `gpu_owner.c`). If this was the first sync,
+  `clk_overrides_initialized` stays unset. After an earlier successful sync it stays set, so the retry that
+  succeeds does not log the VBIOS bounds again.
 - If `0x2080_9029` succeeds, `ga10x.rs` records the discovered domain slots and, on the first
   successful sync (`!clk_overrides_initialized`), logs `GSP clock VBIOS bounds gpc (min_khz, max_khz,
   index)` or `... mclk ...` for each domain present with valid bounds (`min_khz <= max_khz`). A missing
@@ -224,7 +225,9 @@ the mask was not written by that sync, whatever its kHz field shows.
 
 Since #2340 (`4fe2d137`), `master` also logs `GSP clock offset gpc|mclk limited by the VBIOS (asked, clamped,
 min, max kHz)` after a successful GET_CONTROL when the VBIOS range cuts a request short. For a request on a
-`[0, 0]` domain, that line with `clamped` = 0 confirms the clamp. The rest of this section applies to older
+`[0, 0]` domain, that line with `clamped` = 0 confirms that GET_CONTROL succeeded and nothing was requested
+from the GPU. It does not prove that the driver selected the domain for clamping: the line also appears when
+GET_CONTROL leaves out the domain's bit. The rest of this section applies to older
 builds, like the one used for the probe below, and to a run where that line is missing.
 
 Two cases log no offsets line: clearing a domain that sysfs holds no offset on (none applied earlier, or
@@ -255,9 +258,9 @@ userspace/GSP-RM, fan 100 %, `-pm 1` + `-pl 220` read back as 220 W, abort at >=
 
 | Arm (loaded module parameters) | Read GB/s | Copy GB/s | fp32 GFLOPS | P-state / mem | Temp max | GSP clock log |
 |---|---:|---:|---:|---|---:|---|
-| 0: `disable_cuda_p2=1` | 659.0 | 546.3 | 15771.0 | P0 / 7000 | 75 °C | none (no offsets requested) |
-| 1: + `mem_clk_offset_mhz=500` | 659.1 | 545.4 | 15923.6 | P0 / 7000 | 69 °C | `bounds gpc 0 0 0 0`, `bounds mclk 0 0 1 0`; no offsets line |
-| 2: + `gpc_clk_offset_mhz=100` | 659.1 | 545.5 | 15896.2 | P0 / 7000 | 71 °C | same zero bounds; no offsets line |
+| 1: `disable_cuda_p2=1` | 659.0 | 546.3 | 15771.0 | P0 / 7000 | 75 °C | none (no offsets requested) |
+| 2: + `mem_clk_offset_mhz=500` | 659.1 | 545.4 | 15923.6 | P0 / 7000 | 69 °C | `bounds gpc 0 0 0 0`, `bounds mclk 0 0 1 0`; no offsets line |
+| 4: + `gpc_clk_offset_mhz=100` | 659.1 | 545.5 | 15896.2 | P0 / 7000 | 71 °C | same zero bounds; no offsets line |
 
 - `0x2080_9029` returns both programmable domains (GPCCLK index 0, MCLK index 1), but their
   `freq_delta_min_khz..freq_delta_max_khz` bounds are **0..0 kHz** on this TU102 card/VBIOS/GFW.

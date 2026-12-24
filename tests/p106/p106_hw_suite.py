@@ -43,8 +43,7 @@ NATIVE_PTX = HERE / "native_hello.sm61.ptx"
 PARITY_SUITE_SRC = ROOT / "tools/cuda_parity_suite.c"
 PARITY_SUITE_BIN = ROOT / "target/hardware-hello/cuda-parity-suite"
 PROBE_MANIFEST = ROOT / "src/tools/nv-rs-rmapi-probe/Cargo.toml"
-# cargo writes to CARGO_TARGET_DIR if it is set (relative to its working directory, ROOT)
-PROBE_BIN = ROOT / (os.environ.get("CARGO_TARGET_DIR") or "target") / "debug/nv-rs-rmapi-probe"
+PROBE_BIN = ROOT / "target/debug/nv-rs-rmapi-probe"
 REPORT_ROOT = ROOT / "target/p106-hw"
 
 # Linux taint flags (kernel.h). OOT/UNSIGNED are expected while nvidia modules
@@ -552,7 +551,10 @@ def cmd_offline(args) -> int:
 
     probe = {"manifest": str(PROBE_MANIFEST), "ok": None}
     if PROBE_MANIFEST.is_file():
-        build = run_cmd(["cargo", "build", "-p", "nv-rs-rmapi-probe"], timeout=args.probe_timeout)
+        # Always build to PROBE_BIN, the path the bring-up plan and the README name.
+        env = {k: v for k, v in os.environ.items() if k != "CARGO_BUILD_TARGET"}
+        build = run_cmd(["cargo", "build", "--target-dir", "target", "-p", "nv-rs-rmapi-probe"],
+                        timeout=args.probe_timeout, env=env)
         probe.update({"rc": build["rc"], "timed_out": build["timed_out"],
                       "stderr": build["stderr"][-2000:], "binary": str(PROBE_BIN),
                       "ok": build["rc"] == 0 and PROBE_BIN.is_file()})

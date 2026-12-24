@@ -225,8 +225,9 @@ the mask was not written by that sync, whatever its kHz field shows.
 
 Since #2340 (`4fe2d137`), `master` also logs `GSP clock offset gpc|mclk limited by the VBIOS (asked, clamped,
 min, max kHz)` after a successful GET_CONTROL when the VBIOS range cuts a request short. For a request on a
-`[0, 0]` domain, that line with `clamped` = 0 confirms that GET_CONTROL succeeded and nothing was requested
-from the GPU. It does not prove that the driver selected the domain for clamping: the line also appears when
+`[0, 0]` domain, that line with `clamped` = 0 confirms that GET_CONTROL succeeded and that this
+domain's offset was cut to zero. It does not say whether a SET_CONTROL was sent: a request on the other domain
+can still send one. It also does not prove that the driver selected the domain for clamping: the line also appears when
 GET_CONTROL leaves out the domain's bit. The rest of this section applies to older
 builds, like the one used for the probe below, and to a run where that line is missing.
 

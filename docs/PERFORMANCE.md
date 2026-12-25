@@ -28,7 +28,7 @@ Measured on identical physical Tesla V100-SXM2 hardware inside disposable VFIO V
 
 The default rates above imply about 233 µs extra per generated token. To check
 the [Round 3 graph submission finding](../reports/perf-optimization-log.md),
-use `tools/perf_bench.py --graph-breakdown` on both drivers under matched conditions.
+use `python3 tools/perf_bench.py --graph-breakdown` on both drivers under matched conditions.
 For `cuda_graph_1op` and `cuda_graph_50ops`, `_submit_us` measures host time
 through the last replay call (including any backpressure), `_us` includes the
 final synchronization, and `_event_us` times a separate batch on the CUDA stream.

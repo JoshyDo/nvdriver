@@ -9,6 +9,7 @@
  * devices). Bounce (-b, needs -f): O_DIRECT reads of the file into pinned host memory, uploaded with
  * cuMemcpyHtoDAsync, double-buffered (read batch n+1 while batch n is copied). Broker (-s, needs -f): the P2P path
  * without root, through p2p-broker (src/tools/p2p-broker); give its socket in place of the block device.
+ * The broker reads the file only if it is immutable (chattr +i) or the broker runs with --allow-mutable.
  *
  *   1. cuMemAlloc <mib> MiB, fill it with 0xA5 (so a read that never landed shows)
  *   2. move <mib> MiB from <offset> into it, -q reads of 4 MiB in flight; print GB/s and CPU seconds

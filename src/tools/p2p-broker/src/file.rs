@@ -77,6 +77,8 @@ impl Device {
 pub(crate) struct LeasedFile {
     file: File,
     pub(crate) size: u64,
+    /// The whole file system is, so nothing on it can be written or freed.
+    pub(crate) read_only_fs: bool,
 }
 
 impl LeasedFile {
@@ -97,7 +99,10 @@ impl LeasedFile {
         if mount.read_only && !read_only_fs {
             return Err(Refusal::new(sys::EROFS, "file is on a read-only mount"));
         }
-        Self::lease(&client)
+        Ok(Self {
+            read_only_fs,
+            ..Self::lease(&client)?
+        })
     }
 
     fn lease(client: &File) -> Result<Self, Refusal> {
@@ -121,7 +126,11 @@ impl LeasedFile {
             ));
         }
         let size = file.metadata().map_err(Refusal::call("fstat"))?.len();
-        Ok(Self { file, size })
+        Ok(Self {
+            file,
+            size,
+            read_only_fs: false,
+        })
     }
 
     pub(crate) fn file(&self) -> &File {
@@ -273,9 +282,9 @@ mod tests {
         let open = |name| {
             let file = File::open(std::env::var_os(name).unwrap()).unwrap();
             let device = Device::new(file.metadata().unwrap().dev())?;
-            LeasedFile::open(file.into(), &device).map(drop)
+            LeasedFile::open(file.into(), &device).map(|leased| leased.read_only_fs)
         };
-        open("TEST_RO_FS").unwrap();
+        assert!(open("TEST_RO_FS").unwrap());
         assert_eq!(open("TEST_RO_MOUNT").unwrap_err().errno, sys::EROFS);
     }
 }

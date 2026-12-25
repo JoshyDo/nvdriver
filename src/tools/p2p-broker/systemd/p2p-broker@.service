@@ -8,8 +8,9 @@ OnFailure=p2p-broker-cleanup.service
 
 [Service]
 # P2P_BROKER_DEVICE=/dev/disk/by-uuid/<uuid> (names such as nvme0n1p1 can change at boot), the partition whose ext4 file system holds the files
+# P2P_BROKER_OPTIONS=--allow-mutable to serve files without chattr +i as well (main.rs has the risk)
 EnvironmentFile=/etc/default/p2p-broker
-ExecStart=/usr/local/sbin/p2p-broker ${P2P_BROKER_DEVICE}
+ExecStart=/usr/local/sbin/p2p-broker $P2P_BROKER_OPTIONS ${P2P_BROKER_DEVICE}
 StandardInput=socket
 StandardOutput=journal
 StandardError=journal

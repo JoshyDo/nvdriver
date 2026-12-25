@@ -8,7 +8,8 @@
 //!
 //! One process serves one connection, which is its stdin (systemd `Accept=yes`, see `systemd/`).
 //! To install: the binary to /usr/local/sbin, the units to /etc/systemd/system, `P2P_BROKER_DEVICE=/dev/disk/by-uuid/<uuid>`
-//! to /etc/default/p2p-broker, then `systemctl enable --now p2p-broker.socket`.
+//! to /etc/default/p2p-broker, then `systemctl enable --now p2p-broker.socket`. Mark the files to serve with
+//! `chattr +i`; others are refused, unless `P2P_BROKER_OPTIONS=--allow-mutable` is in /etc/default/p2p-broker as well.
 //! To remove it, or to serve another device: `systemctl disable --now p2p-broker.socket`, stop `p2p-broker@*.service`,
 //! then `systemctl start p2p-broker-cleanup.service`: once that succeeds, every file with a marker is cleared. Only
 //! then remove or change the files. A power cut while a drive hung can have lost a marker: the journal names each inode
@@ -17,7 +18,11 @@
 //! What keeps a client from reading someone else's blocks:
 //! - its fd must be open for reading, on the file system that lives directly on our block device;
 //! - a read lease is held from before the FIEMAP until the last read has landed. A writer or a truncate has to wait
-//!   for it or fails, so the blocks cannot be freed and reused meanwhile (`stuck.rs` deals with a drive that hangs);
+//!   for it or fails, so the blocks cannot be freed and reused meanwhile;
+//! - the kernel drops a contested lease after a while, but a read that hangs in the drive cannot be cancelled. So the
+//!   file must be one that nobody can change, lease or not: the administrator has made it immutable, or the whole file
+//!   system is read-only. `--allow-mutable` serves other files too and accepts that, with a drive that hangs, a client
+//!   may in rare cases get blocks that belong to another file by then (`stuck.rs` has the cases);
 //! - the lease is on our own open of the file. A lease belongs to the open file description, which a passed fd shares
 //!   with the client: the client could drop a lease taken on that one;
 //! - extents and files whose on-disk bytes are not the file's data are refused.
@@ -42,6 +47,7 @@ use extents::BLOCK;
 use file::{Device, LeasedFile};
 use ring::Ring;
 use socket::{Op, Request};
+use stuck::ImmutableBy;
 
 /// A failed request: the errno the client gets and the reason for the journal.
 #[derive(Debug)]
@@ -68,7 +74,27 @@ impl Refusal {
 /// milliseconds; the kernel drops the lease after `MIN_LEASE_BREAK_SECONDS` at the earliest.
 const PATIENCE: Duration = Duration::from_secs(10);
 
+/// Refuses a file that may change, and so free its blocks, while a read of it hangs.
+fn check_fixed(
+    immutable: ImmutableBy,
+    read_only_fs: bool,
+    allow_mutable: bool,
+) -> Result<(), Refusal> {
+    match immutable {
+        ImmutableBy::Broker => Err(Refusal::new(
+            sys::EAGAIN,
+            "the drive hangs on other reads of the file",
+        )),
+        ImmutableBy::Nobody if !read_only_fs && !allow_mutable => Err(Refusal::new(
+            sys::EOPNOTSUPP,
+            "file is not immutable (chattr +i), and --allow-mutable is not set",
+        )),
+        ImmutableBy::Nobody | ImmutableBy::Administrator => Ok(()),
+    }
+}
+
 struct Broker {
+    allow_mutable: bool,
     device: Device,
     ring: Ring,
     /// Size of the registered dma-buf, which bounds a request. The kernel refuses more than 4 GiB.
@@ -76,7 +102,7 @@ struct Broker {
 }
 
 impl Broker {
-    fn open(path: &str) -> Result<Self, Refusal> {
+    fn open(path: &str, allow_mutable: bool) -> Result<Self, Refusal> {
         let raw = OpenOptions::new()
             .read(true)
             .custom_flags(sys::O_DIRECT)
@@ -91,6 +117,7 @@ impl Broker {
         }
         let ring = Ring::new(raw).map_err(Refusal::call("io_uring setup"))?;
         Ok(Self {
+            allow_mutable,
             device: Device::new(meta.rdev())?,
             ring,
             buffer: None,
@@ -162,12 +189,9 @@ impl Broker {
         buf_off: u64,
         len: u64,
     ) -> Result<(), Refusal> {
-        if stuck::is_protected(file.file()).map_err(Refusal::call("immutable flag"))? {
-            return Err(Refusal::new(
-                sys::EAGAIN,
-                "the drive hangs on other reads of the file",
-            ));
-        }
+        // Under the lease: whoever opened the file for writing before it became immutable is gone.
+        let immutable = ImmutableBy::of(file.file()).map_err(Refusal::call("immutable flag"))?;
+        check_fixed(immutable, file.read_only_fs, self.allow_mutable)?;
         let segments = file.segments(file_off, buf_off, len)?;
         let mut last_error = None;
         self.ring.read_all(
@@ -194,10 +218,10 @@ impl Broker {
     }
 }
 
-fn serve(device: &str) -> Result<(), Refusal> {
+fn serve(device: &str, allow_mutable: bool) -> Result<(), Refusal> {
     file::check_lease_break_time()?;
     sys::ignore_lease_signal();
-    let mut broker = Broker::open(device)?;
+    let mut broker = Broker::open(device, allow_mutable)?;
     let connection = socket::Connection::from_stdin().map_err(Refusal::call("stdin"))?;
     while let Some(message) = connection.receive().map_err(Refusal::call("recvmsg"))? {
         let result = message.and_then(|(request, fd)| broker.handle(request, fd));
@@ -231,10 +255,11 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
         ["--cleanup", device] => cleanup(device),
-        [device] => serve(device),
+        ["--allow-mutable", device] => serve(device, true),
+        [device] => serve(device, false),
         _ => {
             eprintln!(
-                "usage: p2p-broker <block device>   (stdin: a connected SOCK_SEQPACKET socket)"
+                "usage: p2p-broker [--allow-mutable] <block device>   (stdin: a connected SOCK_SEQPACKET socket)"
             );
             eprintln!("       p2p-broker --cleanup <block device>");
             return ExitCode::from(2);
@@ -245,6 +270,30 @@ fn main() -> ExitCode {
         Err(refusal) => {
             eprintln!("p2p-broker: {}", refusal.why);
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_files_that_cannot_change_are_read_unless_allowed() {
+        use ImmutableBy::{Administrator, Broker, Nobody};
+        // immutable by, read-only file system, --allow-mutable: errno
+        for (immutable, read_only_fs, allow_mutable, errno) in [
+            (Nobody, false, false, Some(sys::EOPNOTSUPP)),
+            (Nobody, false, true, None),
+            (Nobody, true, false, None),
+            (Administrator, false, false, None),
+            (Administrator, false, true, None),
+            // This one ends as soon as the stuck reads are over.
+            (Broker, false, false, Some(sys::EAGAIN)),
+            (Broker, false, true, Some(sys::EAGAIN)),
+        ] {
+            let result = check_fixed(immutable, read_only_fs, allow_mutable);
+            assert_eq!(result.err().map(|e| e.errno), errno, "{immutable:?}");
         }
     }
 }

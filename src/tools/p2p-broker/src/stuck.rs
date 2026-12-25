@@ -2,13 +2,18 @@
 //!
 //! The kernel takes a contested lease away after a while (`MIN_LEASE_BREAK_SECONDS`), and a read that the drive
 //! already has cannot be cancelled. If the writer then freed the file's blocks, the read could bring in what they hold
-//! next. So before the lease goes, the file is made immutable, which has no timeout, until the reads are over.
+//! next. A file that the administrator has made immutable is safe from that, whatever happens to the broker or the
+//! journal, so by default only such files are read (`ImmutableBy`), and those of a read-only file system. The rest of
+//! this module is for `--allow-mutable`: before the lease goes, the file is made immutable, which has no timeout, until
+//! the reads are over.
 //!
-//! Not covered: a broker killed, or held up for longer than the kernel waits, while its reads are stuck and before it
-//! has set the flag; a drive so stuck that ext4 cannot set the flag either (a truncate needs the same journal); a
-//! writer whose open has outwaited the lease and that then swaps the blocks into another file (`EXT4_IOC_MOVE_EXT`
-//! checks the flag only on the other file); and a read-only file system that the administrator makes writable while
-//! reads of it are stuck, if the client's own mount stays read-only: the flag cannot be set through that one.
+//! What `--allow-mutable` does not cover: a broker killed, or held up for longer than the kernel waits, while its
+//! reads are stuck and before it has set the flag; a drive so stuck that ext4 cannot set the flag either (a truncate
+//! needs the same journal); a writer whose open has outwaited the lease and that then swaps the blocks into another
+//! file (`EXT4_IOC_MOVE_EXT` checks the flag only on the other file).
+//!
+//! Not covered either way: an administrator who, while reads are stuck, clears the flag they set and the broker is no
+//! longer there to set it again, or makes a read-only file system writable.
 //!
 //! The flag is on disk and outlives us. Each file we flag therefore has a marker in the state directory, and
 //! `cleanup` clears what a killed broker or a reboot left behind. A flag without a marker is the administrator's, or
@@ -125,9 +130,26 @@ pub(crate) fn announce(file: &File, device: &File) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether a broker made `file` immutable. New reads would only prolong that.
-pub(crate) fn is_protected(file: &File) -> io::Result<bool> {
-    Ok(sys::inode_flags(file)? & IMMUTABLE != 0 && marker_of(file)?.try_exists()?)
+/// Who made a file immutable, if it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImmutableBy {
+    Nobody,
+    /// Until its stuck reads are over. New reads would only prolong that.
+    Broker,
+    /// No broker clears this one: nobody can open the file for writing, truncate or delete it.
+    Administrator,
+}
+
+impl ImmutableBy {
+    pub(crate) fn of(file: &File) -> io::Result<Self> {
+        Ok(if sys::inode_flags(file)? & IMMUTABLE == 0 {
+            Self::Nobody
+        } else if marker_of(file)?.try_exists()? {
+            Self::Broker
+        } else {
+            Self::Administrator
+        })
+    }
 }
 
 /// Makes `file` immutable until `release`. To be repeated while reads are stuck: the flag may be the administrator's,
@@ -480,7 +502,7 @@ mod tests {
         // What a dead broker left behind is undone by the next request too, which is refused itself.
         protect(&file).unwrap();
         announce(&file, &b).unwrap();
-        assert!(is_protected(&file).unwrap());
+        assert_eq!(ImmutableBy::of(&file).unwrap(), ImmutableBy::Broker);
         release(&file, &b).unwrap();
         assert!(!immutable());
 
@@ -510,13 +532,13 @@ mod tests {
         protect(&file).unwrap();
         release(&file, &b).unwrap();
         assert!(cleanup(&b, dev).unwrap() && immutable());
-        assert!(!is_protected(&file).unwrap());
+        assert_eq!(ImmutableBy::of(&file).unwrap(), ImmutableBy::Administrator);
         // If he clears it while reads are stuck, the next `protect` sets ours.
         announce(&file, &b).unwrap();
         protect(&file).unwrap();
         sys::set_inode_flags(&file, sys::inode_flags(&file).unwrap() & !IMMUTABLE).unwrap();
         protect(&file).unwrap();
-        assert!(immutable() && is_protected(&file).unwrap());
+        assert_eq!(ImmutableBy::of(&file).unwrap(), ImmutableBy::Broker);
         release(&file, &b).unwrap();
         assert!(!immutable());
         sys::set_inode_flags(&file, sys::inode_flags(&file).unwrap() & !IMMUTABLE).unwrap();
@@ -547,6 +569,25 @@ mod tests {
             .open(&path)
             .unwrap();
         drop(FileLock::new(dev, inode).unwrap());
+
+        // What reads without --allow-mutable rely on: nobody gets to change the file, or even to contest the lease.
+        sys::set_inode_flags(&file, sys::inode_flags(&file).unwrap() | IMMUTABLE).unwrap();
+        let leased = File::open(&path).unwrap();
+        sys::set_read_delegation(&leased).unwrap();
+        for result in [
+            OpenOptions::new().write(true).open(&path).map(drop),
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(sys::O_TRUNC)
+                .open(&path)
+                .map(drop),
+            fs::remove_file(&path),
+        ] {
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(sys::EPERM));
+        }
+        assert!(sys::read_delegation_held(&leased));
+        drop(leased);
+        sys::set_inode_flags(&file, sys::inode_flags(&file).unwrap() & !IMMUTABLE).unwrap();
         fs::remove_file(&path).unwrap();
     }
 }

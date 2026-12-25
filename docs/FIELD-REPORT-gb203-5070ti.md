@@ -222,8 +222,10 @@ metal with NVIDIA 590.48.01. These scores describe the stock driver only.
 
 The [scrubbed capture](../benchmarks/results/blackwell/nvidia-geforce-rtx-5070-ti-20261225-a29d3474.json)
 records an initialized GPU with persistence disabled on Nobara 43, kernel
-`7.0.5-200.nobara.fc43.x86_64`. To reproduce the driver measurements, run
-the following at `6acbb5c2ead9faeccfb00e8ccb300c233430a66c`:
+`7.0.5-200.nobara.fc43.x86_64`. The capture records the local integration
+commit `6acbb5c2ead9faeccfb00e8ccb300c233430a66c`. To reproduce it, run
+the following at [43ede84b6](https://github.com/nvdriver/nvdriver/commit/43ede84b635844b19fecf1a5f124ad22c3cd04fa).
+Both commits have Git tree `ea4398953c35492a2a4cb65ab1c3f2ea885340fb`.
 
 ```sh
 python3 tools/driver_bench.py run --reps 10 --llm --llm-backend both --gpu-state initialized

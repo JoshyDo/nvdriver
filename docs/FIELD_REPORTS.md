@@ -51,8 +51,9 @@ along the way. Host identifiers redacted.
 
 ## GeForce RTX 5070 Ti (GB203, `10de:2c05`, 16 GiB), Nobara — [full report](FIELD-REPORT-gb203-5070ti.md)
 
-The December 10 bring-up reached GSP-RM boot, NVML queries and a CUDA
-allocation. The [December 25 benchmark](FIELD-REPORT-gb203-5070ti.md#benchmark)
+GSP-RM booted on December 10. A later clean-state run completed NVML queries
+and a 1 MiB CUDA allocation and free.
+The [December 25 benchmark](FIELD-REPORT-gb203-5070ti.md#benchmark)
 includes the stock NVIDIA 590.48.01 baseline on the same card.
 
 ## NVIDIA P106-090 (GP106, `10de:1c09`, 6 GiB), CachyOS kernel 7.3.9, `#1483` stack (`2e7cbd78`) — [full report](FIELD-REPORT-p106-090-strata.md)

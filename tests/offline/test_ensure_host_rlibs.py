@@ -16,6 +16,15 @@ import threading
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+SUBPROCESS_TIMEOUT = 120
+
+
+def _run(
+    cmd: list[str], *, check: bool = False, **kwargs: object
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, check=check, timeout=SUBPROCESS_TIMEOUT, **kwargs)
+
+
 SPEC = importlib.util.spec_from_file_location(
     "ensure_host_rlibs", ROOT / "tools/ensure_host_rlibs.py"
 )
@@ -77,7 +86,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
                     src.write_text("pub fn probe() -> u32 { 1 }\n", encoding="utf-8")
                     out = d / "libprobe.rlib"
                     dep = d / "libprobe.d"
-                    subprocess.run(
+                    _run(
                         [
                             str(rustc),
                             "--edition=2024",
@@ -277,7 +286,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
                 "--rustc",
                 str(rustc),
             ]
-            first = subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True)
+            first = _run(cmd, cwd=root, capture_output=True, text=True, check=True)
             artifact_dir = Path(first.stdout.strip())
             self.assertTrue(artifact_dir.is_dir())
 
@@ -291,7 +300,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
                 str(rustc),
             ]
             self.assertEqual(
-                subprocess.run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
+                _run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
                 0,
             )
 
@@ -301,10 +310,10 @@ class EnsureHostRlibsTests(unittest.TestCase):
             shadow.parent.mkdir()
             shadow.write_text("pub const COMPUTE_VAL: u32 = 3;\n", encoding="utf-8")
             self.assertNotEqual(
-                subprocess.run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
+                _run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
                 0,
             )
-            failed = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+            failed = _run(cmd, cwd=root, capture_output=True, text=True)
             self.assertNotEqual(failed.returncode, 0)
             self.assertIn("E0761", failed.stderr)
 
@@ -312,10 +321,10 @@ class EnsureHostRlibsTests(unittest.TestCase):
             shadow.unlink()
             shadow.mkdir()
             self.assertNotEqual(
-                subprocess.run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
+                _run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
                 0,
             )
-            failed_dir = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+            failed_dir = _run(cmd, cwd=root, capture_output=True, text=True)
             self.assertNotEqual(failed_dir.returncode, 0)
             self.assertIn("E0761", failed_dir.stderr)
             shadow.rmdir()
@@ -327,38 +336,38 @@ class EnsureHostRlibsTests(unittest.TestCase):
             (ext_dir / "mod.rs").write_text("pub const COMPUTE_VAL: u32 = 4;\n", encoding="utf-8")
             shadow.parent.symlink_to(ext_dir)
             self.assertNotEqual(
-                subprocess.run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
+                _run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
                 0,
             )
-            failed_sym = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+            failed_sym = _run(cmd, cwd=root, capture_output=True, text=True)
             self.assertNotEqual(failed_sym.returncode, 0)
             self.assertIn("E0761", failed_sym.stderr)
 
             # A valid symlinked module directory (without compute.rs) builds and caches cleanly.
             saved_compute = compute.read_text(encoding="utf-8")
             compute.unlink()
-            sym_ok = subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True)
+            sym_ok = _run(cmd, cwd=root, capture_output=True, text=True, check=True)
             sym_artifact = Path(sym_ok.stdout.strip())
             self.assertNotEqual(sym_artifact, artifact_dir)
             self.assertEqual(
-                subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True).stdout.strip(),
+                _run(cmd, cwd=root, capture_output=True, text=True, check=True).stdout.strip(),
                 str(sym_artifact),
             )
             shadow.parent.unlink()
             compute.write_text(saved_compute, encoding="utf-8")
 
             # Removing the shadowing entry restores cache hit on the original artifact dir.
-            reused = subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True)
+            reused = _run(cmd, cwd=root, capture_output=True, text=True, check=True)
             self.assertEqual(Path(reused.stdout.strip()), artifact_dir)
 
             # A broken .rs symlink fails closed even when rustc itself ignores it.
             broken = root / "src/nvidia/src/unused_broken.rs"
             broken.symlink_to(Path(td) / "does_not_exist.rs")
             self.assertNotEqual(
-                subprocess.run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
+                _run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
                 0,
             )
-            broken_build = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+            broken_build = _run(cmd, cwd=root, capture_output=True, text=True)
             self.assertNotEqual(broken_build.returncode, 0)
             self.assertIn("cannot snapshot source manifest", broken_build.stderr)
             broken.unlink()
@@ -367,10 +376,10 @@ class EnsureHostRlibsTests(unittest.TestCase):
             up_cycle = root / "src/nvidia/src/up_cycle"
             up_cycle.symlink_to(root)
             self.assertNotEqual(
-                subprocess.run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
+                _run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
                 0,
             )
-            cycle_build = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+            cycle_build = _run(cmd, cwd=root, capture_output=True, text=True)
             self.assertNotEqual(cycle_build.returncode, 0)
             self.assertIn("symlink cycle", cycle_build.stderr)
             up_cycle.unlink()
@@ -421,7 +430,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
                 "--rustc",
                 str(rustc),
             ]
-            first = subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True)
+            first = _run(cmd, cwd=root, capture_output=True, text=True, check=True)
             artifact_a = Path(first.stdout.strip())
             receipt_a = json.loads((artifact_a / "receipt.json").read_text(encoding="utf-8"))
             self.assertIn("src/nvidia/src/blob.bin", receipt_a["inputs"])
@@ -440,12 +449,12 @@ class EnsureHostRlibsTests(unittest.TestCase):
             ]
             # Unchanged symlink targets with unchanged content keep the cache hit.
             self.assertEqual(
-                subprocess.run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
+                _run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
                 0,
             )
             self.assertEqual(
                 Path(
-                    subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True).stdout.strip()
+                    _run(cmd, cwd=root, capture_output=True, text=True, check=True).stdout.strip()
                 ),
                 artifact_a,
             )
@@ -454,11 +463,11 @@ class EnsureHostRlibsTests(unittest.TestCase):
             blob_link.unlink()
             blob_link.symlink_to(blob_b)
             self.assertNotEqual(
-                subprocess.run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
+                _run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
                 0,
             )
             artifact_b = Path(
-                subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True).stdout.strip()
+                _run(cmd, cwd=root, capture_output=True, text=True, check=True).stdout.strip()
             )
             self.assertNotEqual(artifact_b, artifact_a)
 
@@ -467,7 +476,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
             blob_link.symlink_to(blob_a)
             self.assertEqual(
                 Path(
-                    subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True).stdout.strip()
+                    _run(cmd, cwd=root, capture_output=True, text=True, check=True).stdout.strip()
                 ),
                 artifact_a,
             )
@@ -477,11 +486,11 @@ class EnsureHostRlibsTests(unittest.TestCase):
             dir_link.unlink()
             dir_link.symlink_to(ext_b)
             self.assertNotEqual(
-                subprocess.run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
+                _run(verify_cmd, cwd=root, capture_output=True, text=True).returncode,
                 0,
             )
             artifact_c = Path(
-                subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True).stdout.strip()
+                _run(cmd, cwd=root, capture_output=True, text=True, check=True).stdout.strip()
             )
             self.assertNotEqual(artifact_c, artifact_a)
 
@@ -508,7 +517,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
                 json.dumps({"dir": v3_dir.name}), encoding="utf-8"
             )
             self.assertNotEqual(
-                subprocess.run(
+                _run(
                     [
                         sys.executable,
                         str(script),
@@ -525,7 +534,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
                 0,
             )
             upgraded = Path(
-                subprocess.run(
+                _run(
                     [
                         sys.executable,
                         str(script),
@@ -587,7 +596,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
             fake_rustc.chmod(0o755)
 
             cache_root = root / "target/host-rlib"
-            proc = subprocess.run(
+            proc = _run(
                 [
                     sys.executable,
                     str(script),
@@ -632,7 +641,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
             fake_rustc.chmod(0o755)
 
             def run_once() -> str:
-                proc = subprocess.run(
+                proc = _run(
                     [
                         sys.executable,
                         str(ROOT / "tools/ensure_host_rlibs.py"),
@@ -659,7 +668,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
             self.assertTrue((artifact_dir / "libnv_rs_core.rlib").is_file())
 
             # --verify-only accepts the immutable artifact dir and rejects cache root.
-            ok = subprocess.run(
+            ok = _run(
                 [
                     sys.executable,
                     str(ROOT / "tools/ensure_host_rlibs.py"),
@@ -676,7 +685,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertEqual(ok.stdout.strip(), str(artifact_dir))
 
-            bad = subprocess.run(
+            bad = _run(
                 [
                     sys.executable,
                     str(ROOT / "tools/ensure_host_rlibs.py"),
@@ -701,7 +710,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
                 if resolved:
                     os.symlink(resolved, bin_dir / tool)
             # Unset HOME under set -eu reports missing rustc instead of unbound HOME.
-            proc = subprocess.run(
+            proc = _run(
                 ["sh", "-eu", "-c", ". ./tools/host_rlib_env.sh"],
                 cwd=ROOT,
                 env={"PATH": str(bin_dir)},
@@ -717,7 +726,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
             fake_rustc = Path(td) / "rustc"
             fake_rustc.write_text("#!/bin/sh\necho 'rustc fake'\n", encoding="utf-8")
             fake_rustc.chmod(0o755)
-            proc = subprocess.run(
+            proc = _run(
                 ["sh", "-eu", "-c", ". ./tools/host_rlib_env.sh"],
                 cwd=ROOT,
                 env={
@@ -758,7 +767,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
                 + "\nnv_rs_resolve_clippy_driver\n",
                 encoding="utf-8",
             )
-            proc = subprocess.run(
+            proc = _run(
                 ["sh", str(script)],
                 env={
                     "PATH": "/usr/bin:/bin",
@@ -827,7 +836,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
             "tools/test_wpr_shadow_owner.sh",
         ]
         for rel in posix_scripts:
-            proc = subprocess.run(
+            proc = _run(
                 ["sh", "-n", str(ROOT / rel)], capture_output=True, text=True
             )
             self.assertEqual(proc.returncode, 0, f"{rel}: {proc.stderr}")
@@ -835,7 +844,7 @@ class EnsureHostRlibsTests(unittest.TestCase):
             "tools/test_gpu_firmware_owner.sh",
             "tools/test_lsf_image_owner.sh",
         ):
-            proc = subprocess.run(
+            proc = _run(
                 ["bash", "-n", str(ROOT / rel)], capture_output=True, text=True
             )
             self.assertEqual(proc.returncode, 0, f"{rel}: {proc.stderr}")

@@ -269,17 +269,19 @@ def build_tables(data: dict) -> dict:
             seen_ids.add(mid)
             if not 0 < mid < 0xFFFFFFFF:
                 raise GenerationError(f"invalid method id {mid:#x}")
-            if method["access"] > 0xFFFF:
-                raise GenerationError(f"invalid access right {method['access']}")
-            if method["parameter_size"] > 0x100000:
-                raise GenerationError(
-                    f"invalid parameter size {method['parameter_size']}")
+            access = require_u32(method["access"], "method.access")
+            if access > 0xFFFF:
+                raise GenerationError(f"invalid access right {access}")
+            parameter_size = require_u32(
+                method["parameter_size"], "method.parameter_size")
+            if parameter_size > 0x100000:
+                raise GenerationError(f"invalid parameter size {parameter_size}")
             methods.append({
                 "class": cls["internal_class_id"],
                 "id": mid,
                 "flags": method["flags"],
-                "access_right": method["access"],
-                "param_size": method["parameter_size"],
+                "access_right": access,
+                "param_size": parameter_size,
                 "handler": handler_number(method["handler"]),
                 "handler_address": method["handler_address"],
             })

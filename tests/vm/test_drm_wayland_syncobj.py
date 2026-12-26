@@ -2419,6 +2419,7 @@ struct nv_rs_kms_mem_entry {
     bool dma_unconfirmed;
     bool rm_pending;
     bool consumer_held;
+    bool imported_vram;
 };
 static int nv_rs_kms_disowned_lock;
 struct nv_rs_kms_device {
@@ -2432,6 +2433,7 @@ struct nv_rs_kms_device {
     u64 bar1_revoke_epoch;
     struct ida fb_slot_ida;
     struct mutex scanout_bind_lock;
+    struct mutex pm_mem_lock;
 };
 
 static int live_mem_handles = 0;

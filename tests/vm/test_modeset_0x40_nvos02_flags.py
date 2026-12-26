@@ -214,6 +214,7 @@ struct nv_rs_kms_mem_entry {
     bool dma_unconfirmed;
     bool rm_pending;
     bool consumer_held;
+    bool imported_vram;
 };
 static spinlock_t nv_rs_kms_disowned_lock;
 struct nv_rs_kms_gpu_caps { u64 bar1_phys; u32 generic_page_kind; u32 window_channel_class; };
@@ -227,6 +228,7 @@ struct nv_rs_kms_device {
     struct list_head retained_mem_list;
     u64 bar1_revoke_epoch;
     struct ida fb_slot_ida;
+    struct mutex pm_mem_lock;
 };
 
 enum mock_ev {

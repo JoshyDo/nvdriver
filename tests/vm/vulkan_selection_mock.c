@@ -1,5 +1,5 @@
-/* Host fixture for test_vulkan_selection.py. Stop at vkCreateDevice and
- * report the physical handle the real smoke program passed to it. */
+/* Host fixture for test_vulkan_selection.py. Report the chosen device and
+ * queue, then run the smoke program through its graphics decision. */
 #include <stdarg.h>
 #define main smoke_main
 #include "../../tools/vm/vulkan_smoke.c"
@@ -179,8 +179,87 @@ static VkResult create_device(VkPhysicalDevice pd, const VkDeviceCreateInfo *inf
     (void)alloc;
     (void)out;
     printf("CREATE_DEVICE %s\n", pd->name);
-    exit(0);
+    return VK_SUCCESS;
 }
+
+/* Model the transfer and compute results in one shared buffer so the real
+ * smoke program reaches its graphics branch without a Vulkan driver. */
+static uint32_t buffer[256];
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+static void vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties *out) {
+    *out = (VkPhysicalDeviceMemoryProperties){
+        .memoryTypeCount = 1,
+        .memoryTypes = {{.propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT}},
+    };
+}
+
+static void vkGetBufferMemoryRequirements(VkDevice dev, VkBuffer buf, VkMemoryRequirements *out) {
+    *out = (VkMemoryRequirements){.memoryTypeBits = 1, .size = sizeof(buffer)};
+}
+
+static VkResult vkMapMemory(VkDevice dev, VkDeviceMemory mem, VkDeviceSize offset,
+                            VkDeviceSize size, VkFlags flags, void **out) {
+    if (offset != 0 || size != sizeof(buffer)) abort();
+    *out = buffer;
+    return VK_SUCCESS;
+}
+
+static void vkCmdFillBuffer(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize offset,
+                            VkDeviceSize size, uint32_t pattern) {
+    if (offset != 0 || size != sizeof(buffer)) abort();
+    for (size_t i = 0; i < sizeof(buffer) / sizeof(*buffer); i++) buffer[i] = pattern;
+}
+
+static void vkCmdDispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
+    if ((size_t)x * 64 != sizeof(buffer) / sizeof(*buffer) || y != 1 || z != 1) abort();
+    for (size_t i = 0; i < sizeof(buffer) / sizeof(*buffer); i++) buffer[i] = buffer[i] * 3u + 7u;
+}
+
+#define DEVICE_OBJECTS(X) \
+    X(Buffer, VkBuffer, VkBufferCreateInfo, Create, Destroy) \
+    X(Memory, VkDeviceMemory, VkMemoryAllocateInfo, Allocate, Free) \
+    X(CommandPool, VkCommandPool, VkCommandPoolCreateInfo, Create, Destroy) \
+    X(Fence, VkFence, VkFenceCreateInfo, Create, Destroy) \
+    X(ShaderModule, VkShaderModule, VkShaderModuleCreateInfo, Create, Destroy) \
+    X(DescriptorSetLayout, VkDescriptorSetLayout, VkDescriptorSetLayoutCreateInfo, Create, Destroy) \
+    X(PipelineLayout, VkPipelineLayout, VkPipelineLayoutCreateInfo, Create, Destroy) \
+    X(DescriptorPool, VkDescriptorPool, VkDescriptorPoolCreateInfo, Create, Destroy)
+#define MOCK_OBJECT(name, type, info, make, release) \
+    static VkResult vk##make##name(VkDevice dev, const info *ci, const void *alloc, type *out) { \
+        return VK_SUCCESS; \
+    } \
+    static void vk##release##name(VkDevice dev, type object, const void *alloc) {}
+DEVICE_OBJECTS(MOCK_OBJECT)
+#undef MOCK_OBJECT
+
+#define NOOP_CALLS(X) \
+    X(void, vkDestroyInstance, (VkInstance inst, const void *alloc), ) \
+    X(void, vkDestroyDevice, (VkDevice dev, const void *alloc), ) \
+    X(void, vkGetDeviceQueue, (VkDevice dev, uint32_t family, uint32_t index, VkQueue *out), ) \
+    X(VkResult, vkBindBufferMemory, (VkDevice dev, VkBuffer buf, VkDeviceMemory mem, VkDeviceSize offset), VK_SUCCESS) \
+    X(void, vkUnmapMemory, (VkDevice dev, VkDeviceMemory mem), ) \
+    X(VkResult, vkAllocateCommandBuffers, (VkDevice dev, const VkCommandBufferAllocateInfo *info, VkCommandBuffer *out), VK_SUCCESS) \
+    X(VkResult, vkBeginCommandBuffer, (VkCommandBuffer cb, const VkCommandBufferBeginInfo *info), VK_SUCCESS) \
+    X(VkResult, vkEndCommandBuffer, (VkCommandBuffer cb), VK_SUCCESS) \
+    X(void, vkCmdCopyBuffer, (VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_t n, const VkBufferCopy *copies), ) \
+    X(void, vkCmdPipelineBarrier, (VkCommandBuffer cb, VkFlags src, VkFlags dst, VkFlags dep, uint32_t nm, const VkMemoryBarrier *m, uint32_t nb, const void *b, uint32_t ni, const void *i), ) \
+    X(VkResult, vkWaitForFences, (VkDevice dev, uint32_t n, const VkFence *fences, VkBool32 all, uint64_t timeout), VK_SUCCESS) \
+    X(VkResult, vkResetFences, (VkDevice dev, uint32_t n, const VkFence *fences), VK_SUCCESS) \
+    X(VkResult, vkQueueSubmit, (VkQueue q, uint32_t n, const VkSubmitInfo *info, VkFence fence), VK_SUCCESS) \
+    X(VkResult, vkQueueWaitIdle, (VkQueue q), VK_SUCCESS) \
+    X(VkResult, vkCreateComputePipelines, (VkDevice dev, VkPipelineCache cache, uint32_t n, const VkComputePipelineCreateInfo *info, const void *alloc, VkPipeline *out), VK_SUCCESS) \
+    X(void, vkDestroyPipeline, (VkDevice dev, VkPipeline pipeline, const void *alloc), ) \
+    X(VkResult, vkAllocateDescriptorSets, (VkDevice dev, const VkDescriptorSetAllocateInfo *info, VkDescriptorSet *out), VK_SUCCESS) \
+    X(void, vkUpdateDescriptorSets, (VkDevice dev, uint32_t nw, const VkWriteDescriptorSet *writes, uint32_t nc, const void *copies), ) \
+    X(void, vkCmdBindPipeline, (VkCommandBuffer cb, uint32_t point, VkPipeline pipeline), ) \
+    X(void, vkCmdBindDescriptorSets, (VkCommandBuffer cb, uint32_t point, VkPipelineLayout layout, uint32_t first, uint32_t n, const VkDescriptorSet *sets, uint32_t nd, const uint32_t *offsets), )
+#define MOCK_NOOP(result, name, args, value) static result name args { return value; }
+NOOP_CALLS(MOCK_NOOP)
+#undef MOCK_NOOP
+#pragma GCC diagnostic pop
 
 void *__wrap_dlopen(const char *name, int flags) {
     (void)flags;
@@ -198,7 +277,27 @@ void *__wrap_dlsym(void *handle, const char *name) {
     if (!strcmp(name, "vkGetPhysicalDeviceProperties2")) return getenv("NO_PROPERTIES2") ? NULL : properties2;
     if (!strcmp(name, "vkGetPhysicalDeviceQueueFamilyProperties")) return queue_families;
     if (!strcmp(name, "vkCreateDevice")) return create_device;
-    return abort; /* No other Vulkan entry point should run before device creation. */
+    /* This lookup is inside the real graphics branch, after transfer and compute. */
+    if (!strcmp(name, "vkGetPhysicalDeviceFormatProperties")) {
+        puts("GRAPHICS_PATH_ENTERED");
+        exit(0);
+    }
+#define LOOKUP(fn) if (!strcmp(name, #fn)) return fn;
+#define LOOKUP_OBJECT(object, type, info, make, release) \
+    LOOKUP(vk##make##object) \
+    LOOKUP(vk##release##object)
+#define LOOKUP_NOOP(result, fn, args, value) LOOKUP(fn)
+    LOOKUP(vkGetPhysicalDeviceMemoryProperties)
+    LOOKUP(vkGetBufferMemoryRequirements)
+    LOOKUP(vkMapMemory)
+    LOOKUP(vkCmdFillBuffer)
+    LOOKUP(vkCmdDispatch)
+    DEVICE_OBJECTS(LOOKUP_OBJECT)
+    NOOP_CALLS(LOOKUP_NOOP)
+#undef LOOKUP_NOOP
+#undef LOOKUP_OBJECT
+#undef LOOKUP
+    return NULL;
 }
 
 int main(int argc, char **argv) {

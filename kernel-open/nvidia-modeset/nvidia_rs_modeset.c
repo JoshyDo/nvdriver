@@ -1012,6 +1012,7 @@ struct nv_rs_kms_device {
 	u32 perm_rm_inst;
 	bool rm_open;
 	bool pm_suspended;
+	u32 pm_failed_client;
 	/* The removal of the GPU instance this device was opened on has begun: set by kms_set_gpu_removing for a listed
 	 * device, or when the device is listed after a removal that began during its creation (kms_open_device,
 	 * nv_rs_kms_creating). Never cleared: a probe that brings the GPU back gets a new device. Under nv_rs_kms_lock. */
@@ -3721,7 +3722,7 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 
 	{
 		u32 unquiesced_mask = 0U;
-		u32 h_client = dev->h_client;
+		u32 h_client = dev->h_client ?: dev->pm_failed_client;
 		bool root_freed = true;
 
 		if (h_client != 0U) {
@@ -3913,7 +3914,8 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 			list_splice_init(&dev->retained_mem_list, &retained_mem);
 			spin_unlock_irqrestore(&dev->retained_mem_lock, flags);
 
-			has_unconfirmed = (unquiesced_mask != 0U) ||
+			has_unconfirmed = (dev->pm_failed_client != 0U) ||
+					  (unquiesced_mask != 0U) ||
 					  (dev->core_pb.os_handle != NULL) ||
 					  !list_empty(&retained_mem);
 
@@ -3929,7 +3931,7 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 				struct nv_rs_kms_retained_session *ret = dev->session_retention;
 
 				dev->session_retention = NULL;
-				pr_warn("nvidia_rs_modeset: root RM FREE failed for client 0x%x; retaining channel DMA and unquiesced DSC mask 0x%x\n",
+				pr_warn("nvidia_rs_modeset: root RM FREE failed for client 0x%x; retaining session, unquiesced DSC mask 0x%x\n",
 					h_client, unquiesced_mask);
 				if (ret) {
 					INIT_LIST_HEAD(&ret->link);
@@ -15139,9 +15141,7 @@ static int kms_rebind_vram_entry(struct nv_rs_kms_device *dev,
 	u32 prev_page_count;
 	u32 slot, h_mem, h_ctx;
 	int slot_id;
-	bool slot_new = false;
 	bool bar1_ok = false;
-	bool mem_freed = true;
 	u32 st;
 	int q_rc;
 
@@ -15161,7 +15161,6 @@ static int kms_rebind_vram_entry(struct nv_rs_kms_device *dev,
 		if (slot_id < 0)
 			return slot_id;
 		slot = (u32)slot_id;
-		slot_new = true;
 		entry->fb_slot = slot;
 	}
 	h_mem = NV_KMS_H_FB_MEM_BASE + slot;
@@ -15238,17 +15237,8 @@ static int kms_rebind_vram_entry(struct nv_rs_kms_device *dev,
 			    pte_kind, 0) != 0)
 			goto fail;
 		if (!kms_bind_fb_ctxdma(dev, entry, h_mem, h_ctx, &ctx_freed)) {
-			if (!ctx_freed) {
-				/* Keep the handle when the retry free is unconfirmed so
-				 * the shared fail path can still release the ctxdma
-				 * object; clearing it here would orphan the object. */
-				if (kms_rm_free_confirmed(dev->h_client,
-							  NV_KMS_H_DEVICE,
-							  h_ctx))
-					entry->unconfirmed_ctxdma_handle = 0;
-				else
-					entry->unconfirmed_ctxdma_handle = h_ctx;
-			}
+			if (!ctx_freed)
+				entry->unconfirmed_ctxdma_handle = h_ctx;
 			goto fail;
 		}
 	}
@@ -15261,22 +15251,10 @@ fail:
 	entry->mem.bar1_phys = 0;
 	entry->mem.vram_offset = 0;
 	entry->mem.vram_token = 0;
-	entry->mem.rm_ctxdma_handle = 0;
-	/* Leave unconfirmed_ctxdma_handle intact: the ctxdma-bind failure parks it
-	 * here for deferred release, and every other goto-fail path leaves it 0. */
 	entry->scanout_vram_valid = 0;
 	entry->mem.size = prev_size;
 	entry->mem.page_count = prev_page_count;
-	if (entry->mem.rm_mem_handle != 0) {
-		mem_freed = kms_rm_free_confirmed(dev->h_client,
-						  NV_KMS_H_DEVICE,
-						  entry->mem.rm_mem_handle);
-		entry->mem.rm_mem_handle = 0;
-	}
-	if (slot_new && mem_freed) {
-		ida_free(&dev->fb_slot_ida, slot);
-		entry->fb_slot = 0;
-	}
+	(void)kms_release_entry_rm_handles(dev, entry, false);
 	return -EIO;
 }
 
@@ -15666,6 +15644,28 @@ static void kms_pm_suspend_device(struct nv_rs_kms_device *dev)
 		dev->gpu_id, h_client, dev->pm_suspended ? 1U : 0U);
 }
 
+static bool kms_pm_init_display_session(struct nv_rs_kms_device *dev)
+{
+	u32 failed_client = dev->pm_failed_client;
+
+	if (failed_client && !kms_rm_free_confirmed(failed_client, 0, failed_client))
+		return false;
+	dev->pm_failed_client = 0;
+
+	kms_map_disp_bar0(dev);
+	kms_init_rm_display_session(dev);
+	if (dev->rm_disp_ready)
+		return true;
+
+	/* The init paths that reach done before rm_disp_ready precede channel DMA setup. */
+	failed_client = dev->h_client;
+	dev->h_client = 0;
+	if (failed_client && !kms_rm_free_confirmed(failed_client, 0, failed_client))
+		dev->pm_failed_client = failed_client;
+	kms_unmap_disp_bar0(dev);
+	return false;
+}
+
 static void kms_pm_resume_device(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_kms_mem_entry *entry;
@@ -15690,17 +15690,9 @@ static void kms_pm_resume_device(struct nv_rs_kms_device *dev)
 	if (nv_rs_modeset_query_gpu_caps(dev->gpu_id, &dev->caps) != 0)
 		pr_warn("nvidia_rs_modeset: pm resume query caps failed gpu_id=%u\n",
 			dev->gpu_id);
-	kms_map_disp_bar0(dev);
-	kms_init_rm_display_session(dev);
-	/* rm_disp_ready is set only when the full session (root client, device,
-	 * subdevice, display objects and channels) initialized; kms_init_rm_display_session()
-	 * stores h_client before those later steps and leaves it set on a partial
-	 * failure, so h_client alone cannot tell a complete session from a partial
-	 * one. Keep suspended for retry unless the whole session came up. */
-	if (!dev->rm_disp_ready) {
-		pr_err("nvidia_rs_modeset: pm resume init incomplete gpu_id=%u h_client=0x%x, keeping suspended for retry\n",
-		       dev->gpu_id, dev->h_client);
-		dev->h_client = 0;
+	if (!kms_pm_init_display_session(dev)) {
+		pr_err("nvidia_rs_modeset: pm resume init incomplete gpu_id=%u retained root=0x%x, keeping suspended for retry\n",
+		       dev->gpu_id, dev->pm_failed_client);
 		return;
 	}
 

@@ -1028,6 +1028,23 @@ MOCK_HEADERS: dict[str, str] = {
             bool semsurf_cancel_advances_ret;
             int semsurf_advance_calls;
 
+            /* Head commit recording */
+            int commit_head_calls;
+            u32 last_commit_head;
+            u32 last_commit_dpy_id;
+            u8 last_commit_enable;
+            u32 last_commit_hdisplay;
+            u32 last_commit_vdisplay;
+            u32 last_commit_pclk;
+            void *last_commit_primary_mem;
+            u32 last_commit_fb_w;
+            u32 last_commit_fb_h;
+            u32 last_commit_fb_pitch;
+            u32 last_commit_fb_format;
+            void *last_commit_cursor_mem;
+            s32 last_commit_cursor_x;
+            s32 last_commit_cursor_y;
+
             /* Workqueues */
             struct work_struct *last_queued_work;
             struct delayed_work *last_delayed_work;
@@ -1731,14 +1748,22 @@ MOCK_SUPPORT_C = textwrap.dedent(
     struct dma_fence *dma_fence_get_stub(void) { return dma_fence_get(&g_stub_fence); }
     void dma_fence_set_error(struct dma_fence *fence, int error) { fence->error = error; }
     int dma_fence_signal(struct dma_fence *fence) {
-        if (fence->signaled)
+        unsigned long flags = 0;
+        if (fence->lock)
+            spin_lock_irqsave(fence->lock, flags);
+        if (fence->signaled) {
+            if (fence->lock)
+                spin_unlock_irqrestore(fence->lock, flags);
             return -EINVAL;
+        }
         fence->signaled = true;
         struct dma_fence_cb *cb, *tmp;
         list_for_each_entry_safe(cb, tmp, &fence->cb_list, node) {
             list_del_init(&cb->node);
             cb->func(fence, cb);
         }
+        if (fence->lock)
+            spin_unlock_irqrestore(fence->lock, flags);
         return 0;
     }
     int dma_fence_add_callback(struct dma_fence *fence, struct dma_fence_cb *cb, dma_fence_func_t func) {
@@ -2259,6 +2284,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 index, u64 pre, u64 post) {
         (void)ss; (void)index; (void)pre;
+        assert(M.active_spinlocks == 0);
         M.semsurf_advance_calls++;
         M.last_semsurf_signaled_val = post;
         return 0;
@@ -2395,7 +2421,23 @@ MOCK_SUPPORT_C = textwrap.dedent(
         M.disown_mem_calls++;
     }
     static int kms_commit_head(struct nv_rs_kms_device *dev, const struct nv_rs_kms_head_commit *c) {
-        (void)dev; (void)c; return 0;
+        (void)dev;
+        M.commit_head_calls++;
+        M.last_commit_head = c->head;
+        M.last_commit_dpy_id = c->dpy_id;
+        M.last_commit_enable = c->enable;
+        M.last_commit_hdisplay = c->mode.hdisplay;
+        M.last_commit_vdisplay = c->mode.vdisplay;
+        M.last_commit_pclk = c->mode.pixel_clock_khz;
+        M.last_commit_primary_mem = c->primary_mem;
+        M.last_commit_fb_w = c->fb_width;
+        M.last_commit_fb_h = c->fb_height;
+        M.last_commit_fb_pitch = c->fb_pitch;
+        M.last_commit_fb_format = c->fb_format;
+        M.last_commit_cursor_mem = c->cursor_mem;
+        M.last_commit_cursor_x = c->cursor_x;
+        M.last_commit_cursor_y = c->cursor_y;
+        return 0;
     }
     static int kms_move_cursor(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y) {
         (void)dev; (void)head; (void)x; (void)y;
@@ -3203,6 +3245,61 @@ TEST_HARNESS_C = textwrap.dedent(
         M.validate_mode_rc = -EINVAL;
         assert(conn->helper_private->mode_valid(conn, &dm) == MODE_CLOCK_HIGH);
         M.validate_mode_rc = 0;
+
+        /* CRTC atomic_check, active atomic_flush, and atomic_disable */
+        cs.enable = true;
+        cs.active = true;
+        cs.mode_changed = true;
+        cs.adjusted_mode = dm;
+        cs.adjusted_mode.clock = 0;
+        assert(crtc->helper_private->atomic_check(crtc, &st) == -EINVAL);
+        cs.adjusted_mode.clock = 148500;
+        assert(crtc->helper_private->atomic_check(crtc, &st) == 0);
+
+        struct drm_connector_state conn_st;
+        memset(&conn_st, 0, sizeof(conn_st));
+        conn_st.connector = conn;
+        conn_st.crtc = crtc;
+        struct drm_connector_state *saved_conn_st = conn->state;
+        struct drm_crtc_state *saved_crtc_st = crtc->state;
+        struct drm_plane_state *saved_prim_st = primary->state;
+        struct drm_plane_state *saved_cur_st = cursor->state;
+        conn->state = &conn_st;
+        ps.visible = true;
+        ps.crtc_w = fb->width;
+        ps.crtc_h = fb->height;
+        ps.src_w = fb->width << 16;
+        ps.src_h = fb->height << 16;
+        st.planes[0] = primary;
+        st.new_plane_states[0] = &ps;
+        st.planes[1] = cursor;
+        st.new_plane_states[1] = &cps;
+        st.num_planes = 2;
+        crtc->state = &cs;
+        primary->state = &ps;
+        cursor->state = &cps;
+
+        M.commit_head_calls = 0;
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.commit_head_calls == 1);
+        assert(M.last_commit_head == 0);
+        assert(M.last_commit_enable == 1);
+        assert(M.last_commit_hdisplay == 1920 && M.last_commit_vdisplay == 1080);
+        assert(M.last_commit_pclk == 148500);
+        assert(M.last_commit_primary_mem != NULL);
+        assert(M.last_commit_fb_w == fb->width && M.last_commit_fb_h == fb->height);
+        assert(M.last_commit_fb_pitch == fb->pitches[0]);
+        assert(M.last_commit_fb_format == fb->format->format);
+        assert(M.last_commit_cursor_mem != NULL);
+        assert(M.last_commit_cursor_x == 120 && M.last_commit_cursor_y == 240);
+
+        crtc->helper_private->atomic_disable(crtc, &st);
+        assert(M.commit_head_calls == 2);
+        assert(M.last_commit_head == 0 && M.last_commit_enable == 0);
+        conn->state = saved_conn_st;
+        crtc->state = saved_crtc_st;
+        primary->state = saved_prim_st;
+        cursor->state = saved_cur_st;
 
         /* CRTC vblank enable/disable */
         assert(crtc->funcs->enable_vblank(crtc) == 0 && M.enable_vblank_calls == 1);

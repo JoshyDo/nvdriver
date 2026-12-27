@@ -15,6 +15,11 @@ import tempfile
 import threading
 import unittest
 
+if __package__:
+    from ._process_group import run_process_group
+else:
+    from _process_group import run_process_group
+
 ROOT = Path(__file__).resolve().parents[2]
 SUBPROCESS_TIMEOUT = 120
 
@@ -22,7 +27,7 @@ SUBPROCESS_TIMEOUT = 120
 def _run(
     cmd: list[str], *, check: bool = False, **kwargs: object
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, check=check, timeout=SUBPROCESS_TIMEOUT, **kwargs)
+    return run_process_group(cmd, check=check, timeout=SUBPROCESS_TIMEOUT, **kwargs)
 
 
 SPEC = importlib.util.spec_from_file_location(

@@ -4,10 +4,13 @@ import importlib.util
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/offline"))
+from _process_group import run_process_group  # noqa: E402
 SUBPROCESS_TIMEOUT = 30
 spec = importlib.util.spec_from_file_location("kernel_archive", ROOT / "tools/prepare_kernel_archive.py")
 module = importlib.util.module_from_spec(spec)
@@ -118,7 +121,7 @@ class KernelArchiveTest(unittest.TestCase):
         rustc.chmod(0o755)
         make = ["make", "-C", str(build), "-o", str(archive), f"OUT={self.root}", f"RUSTC={rustc}",
                 "LD=ld", str(product)]
-        failed = subprocess.run(
+        failed = run_process_group(
             [*make, "OBJCOPY=false"],
             capture_output=True,
             text=True,
@@ -128,7 +131,7 @@ class KernelArchiveTest(unittest.TestCase):
         self.assertNotEqual(failed.returncode, 0)
         self.assertNotIn("rustc not found", failed.stderr)
         self.assertFalse(product.exists())
-        subprocess.run(
+        run_process_group(
             [*make, "OBJCOPY=objcopy"],
             capture_output=True,
             text=True,

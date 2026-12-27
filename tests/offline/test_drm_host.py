@@ -3139,6 +3139,7 @@ TEST_HARNESS_C = textwrap.dedent(
         /* 2. Framebuffer create validation: compressible mod rejected, unaligned BL pitch rejected, valid linear accepted */
         struct uapi_alloc_nvkms ap = { .memory_size = 64 * 1024 };
         assert(find_ioctl(drv, 0x0b)(dev, &ap, &fp) == 0);
+        void *primary_mem = M.last_alloc_mem;
         struct drm_format_info fmt = { .format = DRM_FORMAT_XRGB8888, .num_planes = 1, .cpp = { 4, 0, 0, 0 }, .hsub = 1, .vsub = 1 };
         struct drm_mode_fb_cmd2 cmd;
         memset(&cmd, 0, sizeof(cmd));
@@ -3163,6 +3164,16 @@ TEST_HARNESS_C = textwrap.dedent(
         cmd.pitches[0] = 256;
         struct drm_framebuffer *fb = dev->mode_config.funcs->fb_create(dev, &fp, &fmt, &cmd);
         assert(!IS_ERR(fb) && M.prepare_scanout_calls == 1);
+
+        /* Distinct second FB for cursor so CRTC commit checks distinguish primary vs cursor memory */
+        struct uapi_alloc_nvkms ap_cur = { .memory_size = 64 * 1024 };
+        assert(find_ioctl(drv, 0x0b)(dev, &ap_cur, &fp) == 0);
+        void *cursor_mem = M.last_alloc_mem;
+        assert(primary_mem != NULL && cursor_mem != NULL && primary_mem != cursor_mem);
+        struct drm_mode_fb_cmd2 cmd_cur = cmd;
+        cmd_cur.handles[0] = ap_cur.handle;
+        struct drm_framebuffer *cur_fb = dev->mode_config.funcs->fb_create(dev, &fp, &fmt, &cmd_cur);
+        assert(!IS_ERR(cur_fb) && M.prepare_scanout_calls == 2);
 
         /* 3. Primary & Cursor plane atomic_check + cursor async check/update */
         struct drm_crtc *crtc = list_first_entry(&dev->mode_config.crtc_list, struct drm_crtc, head);
@@ -3204,7 +3215,7 @@ TEST_HARNESS_C = textwrap.dedent(
         memset(&cps, 0, sizeof(cps));
         cps.plane = cursor;
         cps.crtc = crtc;
-        cps.fb = fb;
+        cps.fb = cur_fb;
         cps.crtc_w = 48;
         cps.crtc_h = 48;
         st.planes[0] = cursor;
@@ -3286,11 +3297,12 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(M.last_commit_enable == 1);
         assert(M.last_commit_hdisplay == 1920 && M.last_commit_vdisplay == 1080);
         assert(M.last_commit_pclk == 148500);
-        assert(M.last_commit_primary_mem != NULL);
+        assert(M.last_commit_primary_mem == primary_mem);
         assert(M.last_commit_fb_w == fb->width && M.last_commit_fb_h == fb->height);
         assert(M.last_commit_fb_pitch == fb->pitches[0]);
         assert(M.last_commit_fb_format == fb->format->format);
-        assert(M.last_commit_cursor_mem != NULL);
+        assert(M.last_commit_cursor_mem == cursor_mem);
+        assert(M.last_commit_primary_mem != M.last_commit_cursor_mem);
         assert(M.last_commit_cursor_x == 120 && M.last_commit_cursor_y == 240);
 
         crtc->helper_private->atomic_disable(crtc, &st);
@@ -3306,7 +3318,9 @@ TEST_HARNESS_C = textwrap.dedent(
         crtc->funcs->disable_vblank(crtc);
         assert(M.disable_vblank_calls == 1);
 
+        cur_fb->funcs->destroy(cur_fb);
         fb->funcs->destroy(fb);
+        close_handle(&fp, ap_cur.handle);
         close_handle(&fp, ap.handle);
         drv->postclose(dev, &fp);
 

@@ -4,21 +4,21 @@
 Compiles the real standalone DRM/KMS/GEM/PRIME/Syncobj driver TU against real
 repo headers (nv_rs_kms_abi.h, nv_rs_trace_emit.h) and mock Linux/DRM headers
 with -Wall -Wextra -Werror -UNDEBUG, and exercises:
-  1. Module init/exit, compat_drm_name/modeset toggles, placeholder->live GPU
+  1. Module init/exit, compat_drm_name toggle, placeholder->live GPU
      replacement, KMS callbacks (suspend/resume/hotplug/vblank/remove).
   2. Core DRM_IOCTL_NVIDIA_* queries (dev_info, client_cap, unique_id, dmabuf/
      fence supported, CRC32/V2, dpy<->connector, grant/revoke permissions),
      DRM master set/drop, and file open/postclose.
-  3. GEM lifecycle (NVKMS vidmem/sysmem, usermemory, DMA-BUF), mmap + BAR1 WC
+  3. GEM lifecycle (NVKMS vidmem/sysmem and usermemory), mmap + BAR1 WC
      fault & revocation, fbdev_ttm revocable BAR1 vmap/vunmap, pin/sg_table,
      and GPU-removal KMS detach (disown sysmem vs free vidmem).
-  4. SEMSURF & PRIME fence contexts, waiter firing, timeout force-complete,
+  4. SEMSURF fence context creation, waiter firing, timeout force-complete,
      fence wait callback & signal, dma_resv attach, syncobj timeline export
-     (SD-14 chain cleanup), syncobj_get_syncfd (SD-14 stub fence).
-  5. Framebuffer validation (modifiers, 64B pitch, overflow, unscannable
-     import), dumb buffer routing (fbdev_ttm dynamic-BAR1 sysmem retry),
-     primary/cursor plane atomic_check, async cursor move, connector detect/
-     EDID/mode_valid (pre-C97D 31-bit pclk limit), and CRTC vblank.
+     (SD-14 chain cleanup), syncobj_get_syncfd (point matching + SD-14 stub).
+  5. Framebuffer validation (modifiers and 64B pitch), dumb buffer routing
+     (fbdev_ttm dynamic-BAR1 sysmem retry), primary/cursor plane atomic_check,
+     async cursor move, connector detect/EDID/mode_valid (pre-C97D 31-bit pclk
+     limit), and CRTC vblank.
 """
 
 from __future__ import annotations
@@ -1056,6 +1056,7 @@ MOCK_HEADERS: dict[str, str] = {
 
         void mock_drm_reset(void);
         void mock_drm_assert_clean(void);
+        void mock_run_delayed_work(struct delayed_work *dwork);
 
         /* Kernel & DRM mock declarations */
         int mock_drm_fbdev_probe(struct drm_fb_helper *fbh, void *sizes);
@@ -1366,6 +1367,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
     static u32 g_next_obj_id = 100;
     static struct work_struct *g_pending_works[32];
     static int g_pending_work_count = 0;
+    static struct delayed_work *g_pending_dworks[16];
+    static int g_pending_dwork_count = 0;
 
     static const char *stub_drv_name(struct dma_fence *f) { (void)f; return "stub"; }
     static const char *stub_tl_name(struct dma_fence *f) { (void)f; return "stub"; }
@@ -1412,6 +1415,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         INIT_LIST_HEAD(&g_stub_fence.cb_list);
         g_next_obj_id = 100;
         g_pending_work_count = 0;
+        g_pending_dwork_count = 0;
     }
 
     void mock_drm_assert_clean(void)
@@ -1432,6 +1436,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         assert(atomic_read(&g_stub_fence.refcount.refs) == 1000);
         assert(M.live_allocs == 0);
         assert(g_pending_work_count == 0);
+        assert(g_pending_dwork_count == 0);
     }
 
     static void drain_pending_works(void) {
@@ -1525,14 +1530,47 @@ MOCK_SUPPORT_C = textwrap.dedent(
         }
         return true;
     }
+    static bool pending_dwork_add(struct delayed_work *dwork) {
+        if (!dwork) return false;
+        for (int i = 0; i < g_pending_dwork_count; i++) {
+            if (g_pending_dworks[i] == dwork)
+                return true;
+        }
+        assert(g_pending_dwork_count < 16);
+        g_pending_dworks[g_pending_dwork_count++] = dwork;
+        return false;
+    }
+    static bool pending_dwork_remove(struct delayed_work *dwork) {
+        for (int i = 0; i < g_pending_dwork_count; i++) {
+            if (g_pending_dworks[i] == dwork) {
+                g_pending_dworks[i] = g_pending_dworks[--g_pending_dwork_count];
+                return true;
+            }
+        }
+        return false;
+    }
+    void mock_run_delayed_work(struct delayed_work *dwork) {
+        assert(dwork != NULL && dwork->work.func != NULL);
+        pending_dwork_remove(dwork);
+        if (M.last_delayed_work == dwork)
+            M.last_delayed_work = g_pending_dwork_count > 0
+                ? g_pending_dworks[g_pending_dwork_count - 1]
+                : NULL;
+        dwork->work.func(&dwork->work);
+    }
     bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay) {
         (void)wq; (void)delay;
+        bool was_pending = pending_dwork_add(dwork);
         M.last_delayed_work = dwork;
-        return true;
+        return !was_pending;
     }
     bool cancel_delayed_work(struct delayed_work *dwork) {
-        if (M.last_delayed_work == dwork) M.last_delayed_work = NULL;
-        return true;
+        bool was_pending = pending_dwork_remove(dwork);
+        if (M.last_delayed_work == dwork)
+            M.last_delayed_work = g_pending_dwork_count > 0
+                ? g_pending_dworks[g_pending_dwork_count - 1]
+                : NULL;
+        return was_pending;
     }
     bool cancel_delayed_work_sync(struct delayed_work *dwork) { return cancel_delayed_work(dwork); }
     bool flush_work(struct work_struct *work) { (void)work; drain_pending_works(); return true; }
@@ -1920,9 +1958,11 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     int drm_syncobj_find_fence(struct drm_file *file_priv, u32 handle, u64 point, u64 flags,
                                struct dma_fence **fence) {
-        (void)file_priv; (void)point; (void)flags;
+        (void)file_priv; (void)flags;
         if (handle == 0 || handle >= MOCK_MAX_SYNCOBJS || !M.syncobjs[handle])
             return -ENOENT;
+        if (point != 0 && M.syncobjs[handle]->point != point)
+            return -EINVAL;
         if (M.syncobj_return_null_fence) {
             *fence = NULL;
             return 0;
@@ -2927,7 +2967,7 @@ TEST_HARNESS_C = textwrap.dedent(
         };
         assert(find_ioctl(drv, 0x15)(dev, &fcp2, &fp) == 0 && fcp2.fd >= 3);
         assert(M.last_delayed_work != NULL);
-        M.last_delayed_work->work.func(&M.last_delayed_work->work);
+        mock_run_delayed_work(M.last_delayed_work);
         sf = M.fds[fcp2.fd]->private_data;
         assert(sf->fence->signaled == true && sf->fence->error == -ETIMEDOUT);
         close_fd(fcp2.fd);
@@ -2988,7 +3028,9 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(find_ioctl(drv, 0x1d)(dev, &esp, &fp) == 0);
         assert(so.point == 7 && so.fence != NULL);
 
-        /* SYNCOBJ_GET_SYNCFD normal + NULL-fence stub path (SD-14) */
+        /* SYNCOBJ_GET_SYNCFD rejects mismatched timeline point, succeeds for point 7 + SD-14 NULL stub */
+        struct uapi_syncobj_syncfd sfp_bad = { .syncobj_handle = 1, .fd = -1, .syncobj_point = 6 };
+        assert(find_ioctl(drv, 0x1e)(dev, &sfp_bad, &fp) == -EINVAL && sfp_bad.fd == -1);
         struct uapi_syncobj_syncfd sfp = { .syncobj_handle = 1, .fd = -1, .syncobj_point = 7 };
         assert(find_ioctl(drv, 0x1e)(dev, &sfp, &fp) == 0 && sfp.fd >= 3);
         close_fd(sfp.fd);

@@ -3207,6 +3207,7 @@ class DrmHostTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._tmpdir = tempfile.TemporaryDirectory(prefix="nv_rs_drm_host_")
+        cls.addClassCleanup(cls._tmpdir.cleanup)
         work = pathlib.Path(cls._tmpdir.name)
         inc = work / "include"
         for rel, content in MOCK_HEADERS.items():
@@ -3244,15 +3245,10 @@ class DrmHostTests(unittest.TestCase):
             timeout=60,
         )
         if res.returncode != 0:
-            cls._tmpdir.cleanup()
             raise AssertionError(
                 f"nvidia_rs_drm.c host compile failed ({res.returncode}):\n"
                 f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
             )
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls._tmpdir.cleanup()
 
     def _run_case(self, name: str) -> None:
         try:

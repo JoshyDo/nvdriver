@@ -117,6 +117,40 @@ class ReplayDiffTests(unittest.TestCase):
             self.assertEqual(rd.main([*args, "--update-baseline"]), 0)
             self.assertTrue(baseline.exists())
 
+    def test_diff_rejects_conflicting_paths_before_writing_either_output(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            capture = root / "capture"
+            capture.write_text(json.dumps(_rm_control_rec(0x20800102, 2, 0, b"\x00\x00")))
+            masks = root / "masks"
+            masks.write_bytes(rd.DEFAULT_MASKS_PATH.read_bytes())
+            mask_alias = root / "mask-alias"
+            mask_alias.hardlink_to(masks)
+            baseline = root / "baseline"
+            baseline.write_text("[]")
+            report_alias = root / "report-alias"
+            report_alias.symlink_to(baseline)
+            report = root / "report"
+            args = ["diff", str(capture), "test", str(capture), "--gold-raw", "--masks", str(masks)]
+            for baseline_path, report_path, update in (
+                (baseline, report_alias, False),
+                (baseline, report_alias, True),
+                (report, report, True),
+                (baseline, mask_alias, True),
+                (mask_alias, report, True),
+            ):
+                with self.subTest(baseline=baseline_path, report=report_path, update=update):
+                    baseline.write_text("[]")
+                    masks.write_bytes(rd.DEFAULT_MASKS_PATH.read_bytes())
+                    report.unlink(missing_ok=True)
+                    options = ["--baseline", str(baseline_path), "--json-report", str(report_path)]
+                    if update:
+                        options.append("--update-baseline")
+                    self.assertEqual(rd.main([*args, *options]), 2)
+                    self.assertEqual(baseline.read_text(), "[]")
+                    self.assertEqual(masks.read_bytes(), rd.DEFAULT_MASKS_PATH.read_bytes())
+                    self.assertFalse(report.exists())
+
     def test_status_and_not_supported_metrics(self) -> None:
         s1 = rd.step_of(_rm_control_rec(0x20800102, 588, 0, b"\x00" * 16), keep_payload=True)
         s2 = rd.step_of(_rm_control_rec(0x20800102, 588, 0x56, b"\x00" * 16), keep_payload=True)

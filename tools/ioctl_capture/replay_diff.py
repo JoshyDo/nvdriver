@@ -421,9 +421,31 @@ def format_rate(rate):
     return "n/a" if rate is None else f"{rate}%"
 
 
+def _paths_alias(first, second):
+    if os.path.realpath(first) == os.path.realpath(second):
+        return True
+    try:
+        return os.path.samefile(first, second)
+    except FileNotFoundError:
+        return False
+
+
 def cmd_diff(a):
     if a.update_baseline and not a.baseline:
         print("error: --update-baseline requires --baseline", file=sys.stderr)
+        return 2
+    # shortcut: preflight protects stable paths; use pinned, atomic publication for concurrent path changes.
+    masks_path = DEFAULT_MASKS_PATH if a.masks is None else a.masks
+    try:
+        for path in (a.json_report, a.baseline):
+            if path and _paths_alias(path, masks_path):
+                print(f"error: refusing path {path} because it aliases masks file {masks_path}", file=sys.stderr)
+                return 2
+        if a.baseline and a.json_report and _paths_alias(a.baseline, a.json_report):
+            print("error: --json-report and --baseline must name different files", file=sys.stderr)
+            return 2
+    except OSError as exc:
+        print(f"error: cannot validate replay paths: {exc}", file=sys.stderr)
         return 2
     if a.require_verdict:
         candidate_path = Path(a.candidate)
@@ -483,18 +505,10 @@ def cmd_diff(a):
     for i in new[: a.limit]:
         print("  NEW", i)
     if a.json_report:
-        mask_target = (DEFAULT_MASKS_PATH if a.masks is None else Path(a.masks)).resolve()
-        if Path(a.json_report).resolve() == mask_target:
-            print(f"error: refusing to overwrite masks file {mask_target} with --json-report", file=sys.stderr)
-            return 2
         report = {"metrics": metrics, "divergences": issues, "new": new, "fixed": sorted(fixed)}
         Path(a.json_report).parent.mkdir(parents=True, exist_ok=True)
         Path(a.json_report).write_text(json.dumps(report, indent=2) + "\n")
     if a.update_baseline:
-        mask_target = (DEFAULT_MASKS_PATH if a.masks is None else Path(a.masks)).resolve()
-        if Path(a.baseline).resolve() == mask_target:
-            print(f"error: refusing to overwrite masks file {mask_target} with --baseline", file=sys.stderr)
-            return 2
         with open(a.baseline, "w") as fh:
             json.dump(sorted(issues), fh, indent=0)
         print("baseline written", a.baseline)

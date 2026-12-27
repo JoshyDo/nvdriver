@@ -70,6 +70,9 @@ class ResultGate(unittest.TestCase):
                 with self.subTest(iommu=iommu, mutation=(field, value)):
                     self.assertTrue(validate_guest_results(modified, serial, iommu))
             mutations = [serial.replace("NV_RS_VM_CLEAN_UNLOAD_4", "missing"),
+                                    serial.replace("NV_RS_VM_CLEAN_UNLOAD_4", "NV_RS_VM_CLEAN_UNLOAD_40"),
+                                    serial + "\n[   10.1][ T10] NV_RS_VM_CLEAN_UNLOAD_4\n",
+                                    serial.replace("NV_RS_VM_RMAPI_PASS", "diagnostic: NV_RS_VM_RMAPI_PASS", 1),
                                     serial + "\nNV_RS_VM_FAIL injected\n",
                                     serial + "\nrefcount_t: underflow\n",
                                     serial + "\nBUG: scheduling while atomic\n",
@@ -112,6 +115,8 @@ class ResultGate(unittest.TestCase):
             self.assertEqual(validate_gp100_result(serial, iommu), [])
             for modified in (
                 "", serial + result, serial.replace(result, ""),
+                serial.replace("] NV_RS_VM_GP100_PASS", "] diagnostic: NV_RS_VM_GP100_PASS"),
+                serial.replace("GP100_CLEAN_UNLOAD", "GP100_CLEAN_UNLOAD_EXTRA"),
                 serial.replace(f":{GP100_CHECKS},", f":{GP100_CHECKS - 1},"),
                 serial.replace(f":{GP100_CHECKS},", f":{GP100_CHECKS}.0,"),
                 serial.replace('"gpu_parity":false', '"gpu_parity":true'),

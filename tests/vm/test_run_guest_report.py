@@ -68,7 +68,7 @@ class GuestReportTests(unittest.TestCase):
         return result["validation_errors"]
 
     def test_malformed_serial_result_writes_a_failed_report(self):
-        outcome = subprocess.CompletedProcess([], 0, '[timestamp] NV_RS_VM_PASS {"checks":wrong}\n', "")
+        outcome = subprocess.CompletedProcess([], 0, '[    3.712786][ T123] NV_RS_VM_PASS {"checks":wrong}\n', "")
         errors = self.run_fixture(lambda *args, outcome=outcome, **kwargs: outcome)
         self.assertIn("unreadable EDU guest result", errors)
 
@@ -123,6 +123,16 @@ class GuestReportTests(unittest.TestCase):
         serial = self.report.with_name("vm-adapter-serial.log").read_text(encoding="utf-8")
         self.assertIn("guest:\ufffd", serial)
         self.assertIn("qemu:\ufffd", serial)
+
+    def test_only_guest_stdout_can_supply_pass_markers(self):
+        serial = (ROOT / "reports/vm-adapter-serial.log").read_text(encoding="utf-8")
+        for stdout, stderr in (("", serial), ("diagnostic: NV_RS_VM_PASS {}\n", "")):
+            with self.subTest(stderr=bool(stderr)):
+                outcome = subprocess.CompletedProcess([], 0, stdout, stderr)
+                self.assertIn("expected one MSI and one INTx result",
+                              self.run_fixture(lambda *args, **kwargs: outcome))
+                self.assertEqual(json.loads(self.report.read_text())["guest_results"], [])
+
 
     def test_missing_build_artifact_writes_a_failed_report(self):
         (self.root / "target/vm/vmlinuz").unlink()

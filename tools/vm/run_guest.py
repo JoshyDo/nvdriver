@@ -5,13 +5,12 @@ import fcntl
 import hashlib
 import json
 import os
-import re
 import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from emulated_qemu import qemu_command
-from guest_results import validate_gp100_result, validate_guest_results
+from guest_results import guest_serial_lines, result_payloads, validate_gp100_result, validate_guest_results
 
 
 def _decode_stream(chunk):
@@ -81,7 +80,7 @@ def run_guest(R, O, options, build_busy=False):
         args += ["-device", "intel-iommu,intremap=off,caching-mode=on"]
     suffix = "-iommu" if options.iommu else ""
     timeout = False
-    stderr = ""
+    serial = stderr = ""
     validation_errors = []
     required_inputs = (kernel, initrd, R / "target/vm-module/nv_rs_edu_test.ko")
     publishing = O / ".edu-publishing"
@@ -93,30 +92,28 @@ def run_guest(R, O, options, build_busy=False):
         required_inputs = ()
     missing = [str(p.relative_to(R)) for p in required_inputs if not p.is_file()]
     if missing or validation_errors:
-        out = ""
         code = None
         for rel in missing:
             validation_errors.append(f"missing EDU guest artifact: {rel}")
     else:
         try:
             p = subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", timeout=90)
-            stderr = p.stderr
-            out = p.stdout + stderr
+            serial, stderr = p.stdout, p.stderr
             code = p.returncode
         except subprocess.TimeoutExpired as e:
             timeout = True
-            out = _decode_stream(e.stdout) + _decode_stream(e.stderr)
+            serial, stderr = _decode_stream(e.stdout), _decode_stream(e.stderr)
             code = None
         except OSError as e:
-            out = ""
             code = None
             validation_errors.append(f"cannot launch EDU guest: {e}")
 
     reports = R / "reports"
     reports.mkdir(exist_ok=True)
-    (reports / f"vm-adapter{suffix}-serial.log").write_text(out, encoding="utf-8")
+    # Keep launcher diagnostics in the saved log; only the guest stream supplies results.
+    (reports / f"vm-adapter{suffix}-serial.log").write_text(serial + stderr, encoding="utf-8")
     results = []
-    for match in re.findall(r"NV_RS_VM_PASS ([^\r\n]*)", out):
+    for match in result_payloads(guest_serial_lines(serial), "NV_RS_VM_PASS"):
         try:
             result = json.loads(match)
         except json.JSONDecodeError:
@@ -130,9 +127,9 @@ def run_guest(R, O, options, build_busy=False):
         detail = stderr.strip()[:1024]
         message = f"EDU guest command exited with status {code} without a valid guest result"
         validation_errors.append(f"{message}: {detail}" if detail else message)
-    validation_errors.extend(validate_guest_results(results, out, options.iommu))
+    validation_errors.extend(validate_guest_results(results, serial, options.iommu))
     if results:  # Without any result the guest never came to its last load.
-        validation_errors.extend(validate_gp100_result(out, options.iommu))
+        validation_errors.extend(validate_gp100_result(serial, options.iommu))
 
     input_hashes = {}
     for artifact in required_inputs:

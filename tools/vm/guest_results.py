@@ -9,6 +9,16 @@ RMAPI_USER_CHECKS = (460, 476)  # No heap (MSI), then GTT spill, mmap grants and
 RMAPI_BATCH_EXTRA_CHECKS = 2
 # Assertions of tests/vm/gp100_profile.c.
 GP100_CHECKS = 89
+_KMSG_PREFIX = re.compile(r"^(?:\[\s*\d+\.\d+\s*\]\s*)?(?:\[\s*[CT]\d+\s*\]\s*)?")
+
+
+def guest_serial_lines(serial):
+    return [_KMSG_PREFIX.sub("", line, count=1) for line in serial.splitlines()]
+
+
+def result_payloads(lines, marker):
+    prefix = marker + " "
+    return [line.removeprefix(prefix) for line in lines if line.startswith(prefix)]
 
 
 def _exact_int(record, field, expected):
@@ -105,7 +115,8 @@ def validate_guest_results(results, serial, iommu):
             "NV_RS_VM_PAGE_BATCH_END", "NV_RS_VM_PAGE_BATCH_PAIR")):
         errors.append("unexpected batch evidence on scalar-only build")
     # RM API control node driven from guest userspace, once per module load.
-    rmapi = re.findall(r"NV_RS_VM_RMAPI_PASS (\{[^\n]*\})", serial)
+    lines = guest_serial_lines(serial)
+    rmapi = result_payloads(lines, "NV_RS_VM_RMAPI_PASS")
     if len(rmapi) != 2:
         errors.append("expected two RM API userspace results")
     for text, checks in zip(rmapi, RMAPI_USER_CHECKS):
@@ -120,8 +131,8 @@ def validate_guest_results(results, serial, iommu):
     if "NV_RS_VM_RMAPI_FAIL" in serial:
         errors.append("RM API userspace test failed")
     for mode in (2, 4):
-        if f"NV_RS_VM_CLEAN_UNLOAD_{mode}" not in serial:
-            errors.append(f"missing clean unload for IRQ mode {mode}")
+        if lines.count(f"NV_RS_VM_CLEAN_UNLOAD_{mode}") != 1:
+            errors.append(f"expected one clean unload for IRQ mode {mode}")
     if "NV_RS_VM_FAIL" in serial or "Kernel panic" in serial:
         errors.append("guest reported a failure")
     # "rmapi memory:" is the node's report of system memory records left at its exit.
@@ -137,9 +148,10 @@ def validate_gp100_result(serial, iommu):
     errors = []
     domain = "true" if iommu else "false"
     expected = f'{{"checks":{GP100_CHECKS},"iommu_dma_domain":{domain},"gpu_parity":false}}'
-    found = re.findall(r"NV_RS_VM_GP100_PASS ([^\r\n]*)", serial)
+    lines = guest_serial_lines(serial)
+    found = result_payloads(lines, "NV_RS_VM_GP100_PASS")
     if found != [expected]:
         errors.append(f"expected one GP100 result {expected}, found {found}")
-    if serial.count("NV_RS_VM_GP100_CLEAN_UNLOAD") != 1:
-        errors.append("missing clean unload after the GP100 profile")
+    if lines.count("NV_RS_VM_GP100_CLEAN_UNLOAD") != 1:
+        errors.append("expected one clean unload after the GP100 profile")
     return errors

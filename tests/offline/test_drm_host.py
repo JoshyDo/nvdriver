@@ -1961,7 +1961,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         (void)file_priv; (void)flags;
         if (handle == 0 || handle >= MOCK_MAX_SYNCOBJS || !M.syncobjs[handle])
             return -ENOENT;
-        if (point != 0 && M.syncobjs[handle]->point != point)
+        if (point != 0 && point > M.syncobjs[handle]->point)
             return -EINVAL;
         if (M.syncobj_return_null_fence) {
             *fence = NULL;
@@ -3028,9 +3028,12 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(find_ioctl(drv, 0x1d)(dev, &esp, &fp) == 0);
         assert(so.point == 7 && so.fence != NULL);
 
-        /* SYNCOBJ_GET_SYNCFD rejects mismatched timeline point, succeeds for point 7 + SD-14 NULL stub */
-        struct uapi_syncobj_syncfd sfp_bad = { .syncobj_handle = 1, .fd = -1, .syncobj_point = 6 };
+        /* SYNCOBJ_GET_SYNCFD rejects future point 8 (> 7), accepts earlier point 6 and exact point 7 */
+        struct uapi_syncobj_syncfd sfp_bad = { .syncobj_handle = 1, .fd = -1, .syncobj_point = 8 };
         assert(find_ioctl(drv, 0x1e)(dev, &sfp_bad, &fp) == -EINVAL && sfp_bad.fd == -1);
+        struct uapi_syncobj_syncfd sfp_earlier = { .syncobj_handle = 1, .fd = -1, .syncobj_point = 6 };
+        assert(find_ioctl(drv, 0x1e)(dev, &sfp_earlier, &fp) == 0 && sfp_earlier.fd >= 3);
+        close_fd(sfp_earlier.fd);
         struct uapi_syncobj_syncfd sfp = { .syncobj_handle = 1, .fd = -1, .syncobj_point = 7 };
         assert(find_ioctl(drv, 0x1e)(dev, &sfp, &fp) == 0 && sfp.fd >= 3);
         close_fd(sfp.fd);

@@ -21,6 +21,23 @@ def _owns_group(proc, error):
     return True
 
 
+def _communicate(proc, input, timeout):
+    wait = proc._wait
+
+    def wait_before_interrupt(timeout):
+        # CPython's wait and communicate both clear this before their SIGINT
+        # grace wait. Even _wait(0) can reap the leader and release the PGID.
+        if proc._sigint_wait_secs == 0:
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        return wait(timeout=timeout)
+
+    proc._wait = wait_before_interrupt
+    try:
+        return proc.communicate(input=input, timeout=timeout)
+    finally:
+        del proc._wait
+
+
 def run_process_group(argv, *, timeout, check=False, capture_output=False, input=None, **kwargs):
     """Run in a private session and clean up its owned group on failure.
 
@@ -40,7 +57,7 @@ def run_process_group(argv, *, timeout, check=False, capture_output=False, input
 
     proc = subprocess.Popen(argv, start_new_session=True, **kwargs)
     try:
-        stdout, stderr = proc.communicate(input=input, timeout=timeout)
+        stdout, stderr = _communicate(proc, input, timeout)
     except BaseException as error:
         # An unreaped leader pins the PGID, even if a descendant alone holds a pipe open.
         # Cleanup errors must not replace the communication failure.

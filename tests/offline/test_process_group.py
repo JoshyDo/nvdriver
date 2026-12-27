@@ -32,10 +32,14 @@ class ProcessGroupTests(unittest.TestCase):
 
     def test_binary_and_empty_input(self):
         argv = [
-            sys.executable, "-c",
-            "import os, stat, sys; assert stat.S_ISFIFO(os.fstat(0).st_mode); "
+            sys.executable, "-O", "-c",
+            "import os, stat, sys\n"
+            "if not stat.S_ISFIFO(os.fstat(0).st_mode): raise SystemExit('expected FIFO')\n"
             "sys.stdout.buffer.write(sys.stdin.buffer.read())",
         ]
+        with tempfile.TemporaryFile() as source:
+            result = run_process_group(argv, stdin=source, capture_output=True, timeout=2)
+            self.assertEqual((result.returncode, result.stderr), (1, b"expected FIFO\n"))
         for data in (b"\x00\xff", b"", ""):
             with self.subTest(data=data):
                 result = run_process_group(
@@ -201,6 +205,66 @@ class ProcessGroupTests(unittest.TestCase):
                 input=b"data", capture_output=True, check=True, timeout=2,
             )
         self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
+
+    def test_interrupt_after_pipe_eof(self):
+        subprocess.run(
+            [sys.executable, "-c", "from test_process_group import ProcessGroupTests; "
+             "ProcessGroupTests()._interrupt_after_pipe_eof()"],
+            cwd=os.path.dirname(os.path.abspath(__file__)), start_new_session=True,
+            check=True, timeout=8,
+        )
+
+    def _interrupt_after_pipe_eof(self):
+        self.assertEqual(os.getsid(0), os.getpid())
+        gate, unlock = os.pipe()
+        release, finish = os.pipe()
+        stopped, writer = os.pipe()
+        child = "import select, sys; select.select([int(sys.argv[1])], [], [], 5)"
+        leader = (
+            "import os, select, subprocess, sys\n"
+            "gate, release, writer = map(int, sys.argv[2:])\n"
+            "subprocess.Popen([sys.executable, '-c', sys.argv[1], str(release)], "
+            "pass_fds=(release, writer), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "os.close(1); os.close(2)\n"
+            "select.select([gate], [], [], 5)\n"
+        )
+        # On Python 3.15 pidfd/kqueue can block before the first _try_wait.
+        wait = subprocess.Popen._wait
+        proc = None
+
+        def interrupt(process, timeout):
+            nonlocal proc, unlock
+            if proc is None:
+                proc = process
+                self.assertTrue(proc.stdout.closed and proc.stderr.closed)
+                signal.raise_signal(signal.SIGINT)
+            # Only a subsequent wait can let the leader exit normally.
+            if unlock is not None:
+                os.close(unlock)
+                unlock = None
+            return wait(process, timeout=timeout)
+
+        try:
+            with mock.patch.object(subprocess.Popen, "_wait", interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    run_process_group(
+                        [sys.executable, "-c", leader, child, str(gate), str(release), str(writer)],
+                        pass_fds=(gate, release, writer), capture_output=True, timeout=3,
+                    )
+            os.close(writer)
+            writer = None
+            readable, _, _ = select.select([stopped], [], [], 1)
+            self.assertEqual(
+                (proc.returncode, bool(readable)), (-signal.SIGKILL, True),
+                f"leader status={proc.returncode}; descendant still holds pipe={not readable}",
+            )
+            self.assertEqual(os.read(stopped, 1), b"")
+        finally:
+            for fd in (unlock, finish, gate, release, writer, stopped):
+                if fd is not None:
+                    os.close(fd)
+            if proc is not None:
+                proc.wait(timeout=1)
 
     def test_wait_timeout_reaps_live_leader_without_capture(self):
         spawned = []

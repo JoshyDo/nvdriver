@@ -1426,6 +1426,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
         assert(M.total_syncobj_refs == 0);
         assert(M.fence_chains_live == 0);
         assert(M.active_iomaps == 0);
+        assert(atomic64_read(&M.current_mm.pinned_vm) == 0);
+        assert(M.current_mm.mm_count == 0);
+        assert(M.current_mm.mmap_read_locks == 0);
+        assert(atomic_read(&g_stub_fence.refcount.refs) == 1000);
         assert(M.live_allocs == 0);
         assert(g_pending_work_count == 0);
     }

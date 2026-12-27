@@ -13,6 +13,11 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest import mock
 
+if __package__:
+    from ._process_group import run_process_group
+else:
+    from _process_group import run_process_group
+
 ROOT = Path(__file__).resolve().parents[2]
 MIB = 1 << 20
 SUBPROCESS_TIMEOUT = 60
@@ -22,18 +27,15 @@ class StrideSweepTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
         cls.dir = Path(cls.tmp.name)
         cls.tool = cls.dir / "cuda-stride-sweep"
         cls.fake = cls.dir / "libcuda-fake.so"
-        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", str(ROOT / "tools/cuda_stride_sweep.c"),
-                        "-ldl", "-lm", "-o", str(cls.tool)], check=True, timeout=SUBPROCESS_TIMEOUT)
-        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-shared", "-fPIC",
-                        str(Path(__file__).with_name("cuda_stride_sweep_fake.c")), "-o", str(cls.fake)],
-                       check=True, timeout=SUBPROCESS_TIMEOUT)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.tmp.cleanup()
+        run_process_group(["cc", "-O2", "-Wall", "-Wextra", "-Werror", str(ROOT / "tools/cuda_stride_sweep.c"),
+                           "-ldl", "-lm", "-o", str(cls.tool)], check=True, timeout=SUBPROCESS_TIMEOUT)
+        run_process_group(["cc", "-O2", "-Wall", "-Wextra", "-shared", "-fPIC",
+                           str(Path(__file__).with_name("cuda_stride_sweep_fake.c")), "-o", str(cls.fake)],
+                          check=True, timeout=SUBPROCESS_TIMEOUT)
 
     def run_tool(self, *args, env=None, fake=True, timeout=300, **kwargs):
         command = [str(self.tool), *args]
@@ -139,7 +141,7 @@ class StrideSweepTests(unittest.TestCase):
         for name in ("cuda_stride_sweep.c", "cuda_ptx_target.h"):
             shutil.copy(ROOT / "tools" / name, checkout / "tools" / name)
         for command in commands:
-            subprocess.run(command.split(), cwd=checkout, check=True, timeout=SUBPROCESS_TIMEOUT)
+            run_process_group(command.split(), cwd=checkout, check=True, timeout=SUBPROCESS_TIMEOUT)
         self.assertTrue(os.access(checkout / "target/hardware-hello/cuda-stride-sweep", os.X_OK))
 
     def test_legacy_section_does_not_claim_the_report_method(self):
@@ -726,6 +728,20 @@ class StrideSweepTests(unittest.TestCase):
         self.assertIn("stopped by --max-seconds", done.stderr)
         self.assertEqual([(row["section"], row["span_bytes"], row["stride_bytes"], row["rep"]) for row in rows],
                          [("sweep", "1048576", "256", str(rep)) for rep in range(3)])
+
+
+class StrideSweepSetupTests(unittest.TestCase):
+    def test_setup_timeout_removes_fixture_directory(self):
+        class FixtureCase(StrideSweepTests):
+            pass
+
+        with mock.patch(f"{__name__}.run_process_group",
+                        side_effect=[None, subprocess.TimeoutExpired(["cc"], SUBPROCESS_TIMEOUT)]):
+            case = FixtureCase("test_documented_build_commands_work_in_a_fresh_checkout")
+            result = unittest.TestSuite([case]).run(unittest.TestResult())
+        self.assertEqual(len(result.errors), 1)
+        self.assertIn("TimeoutExpired", result.errors[0][1])
+        self.assertFalse(FixtureCase.dir.exists())
 
 
 if __name__ == "__main__":

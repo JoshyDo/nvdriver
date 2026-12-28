@@ -26,8 +26,11 @@ a marketing name or assume that equal class IDs mean equal behavior.
 
 For an unfamiliar discrete chip, retain an extracted review-only database
 inside the checkout's ignored target directory. Use exact original-source
-identities; do not infer them from product names. Example (source tree and
-baseline commit must be supplied by the reviewer):
+identities; do not infer them from product names. Replace `EXACT_BASELINE_COMMIT`
+with the full 40-character lowercase commit SHA from this nvdriver repository.
+The commit must be available locally and contain `abi/hardware/chip-tuples.json`,
+`abi/hardware/product-matrix.json`, and `abi/hardware/pci-blacklist.json`.
+Supply the original source tree separately via `--root`:
 
 ```sh
 mkdir -p target/reference-selection

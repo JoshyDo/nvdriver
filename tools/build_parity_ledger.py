@@ -1925,6 +1925,8 @@ def main() -> int:
             print("ERROR: --strict parity ledger checks failed:", file=sys.stderr)
             for err in strict_errors[:25]:
                 print(f"  - {err}", file=sys.stderr)
+            if len(strict_errors) > 25:
+                print(f"  ... {len(strict_errors) - 25} more errors omitted", file=sys.stderr)
             return 3
 
     report = {

@@ -843,6 +843,20 @@ class DriverBenchTest(unittest.TestCase):
         self.assertEqual(metadata, {"runtime": "cuda-source"})
         self.assertEqual(trials, {"llm_cuda_pp512_tps": samples([200])})
 
+    def test_results_summary_distinguishes_same_named_devices_by_pci_id(self):
+        stock = capture("nvidia", {"init_us": samples([40] * 5)})
+        candidate = capture("nvidia_rs", {"init_us": samples([20] * 5)})
+        stock["driver"]["pci_device_id"] = "10de:2206"
+        candidate["driver"]["pci_device_id"] = "10de:2207"
+        bundles = [(Path("pair.json"), [stock, candidate], 5, None)]
+        text = results_table.render(Path("."), bundles)
+        self.assertIn("| Test GPU (10de:2206) |", text)
+        self.assertIn("| Test GPU (10de:2207) |", text)
+        candidate["driver"]["pci_device_id"] = None
+        self.assertIn("| Test GPU |", results_table.render(Path("."), bundles))
+        candidate["driver"]["pci_device_id"] = "0000:03:00.0"
+        self.assertNotIn("0000:03:00.0", results_table.render(Path("."), bundles))
+
     def test_human_units_and_incomplete_sample_count(self):
         for value, unit, expected in (
             (107300, "us", "107 ms"), (1.234e6, "us", "1.23 s"),
@@ -1194,20 +1208,6 @@ class DriverBenchTest(unittest.TestCase):
                 candidate["driver"]["pci_device_id"] = "10de:2207"
                 saved["hardware_mismatch"] = True
                 check(0)
-
-    def test_results_summary_distinguishes_same_named_devices_by_pci_id(self):
-        stock = capture("nvidia", {"init_us": samples([40] * 5)})
-        candidate = capture("nvidia_rs", {"init_us": samples([20] * 5)})
-        stock["driver"]["pci_device_id"] = "10de:2206"
-        candidate["driver"]["pci_device_id"] = "10de:2207"
-        bundles = [(Path("pair.json"), [stock, candidate], 5, None)]
-        text = results_table.render(Path("."), bundles)
-        self.assertIn("| Test GPU (10de:2206) |", text)
-        self.assertIn("| Test GPU (10de:2207) |", text)
-        candidate["driver"]["pci_device_id"] = None
-        self.assertIn("| Test GPU |", results_table.render(Path("."), bundles))
-        candidate["driver"]["pci_device_id"] = "0000:03:00.0"
-        self.assertNotIn("0000:03:00.0", results_table.render(Path("."), bundles))
 
     def test_combined_results_include_paired_gpus_and_unavailable_reasons(self):
         good_stock = capture("nvidia", {

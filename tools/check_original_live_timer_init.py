@@ -90,8 +90,9 @@ def main(argv=None):
     losses = {name: dump.count(name) for name in (
         "PERF_RECORD_LOST", "PERF_RECORD_THROTTLE", "PERF_RECORD_UNTHROTTLE")}
     output = "".join(frame["data"] for frame in capture["frames"])
+    exit_code = capture["exit"]["code"]
     checks = {
-        "original_cuda_passed_64_words_and_destroyed_context": capture["exit"]["code"] == 0
+        "original_cuda_passed_64_words_and_destroyed_context": type(exit_code) is int and exit_code == 0
             and all(s in output for s in ('"passed":true', '"verified_words":64', '"context_destroyed":true')),
         "all_28_samples_parsed": len(events) == 28 and not rejected,
         "function_addresses_match_snapshot": all(

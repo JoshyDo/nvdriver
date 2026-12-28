@@ -119,6 +119,23 @@ class BuildProductAndLiveTimerToolsTest(unittest.TestCase):
             val = json.loads((d / "validation.json").read_text(encoding="utf-8"))
             self.assertFalse(val["checks"]["all_initial_configs_4s_os_timer_and_load_flags_zero"])
 
+            for code, expected in ((0, True), (False, False)):
+                with self.subTest(code=code):
+                    (d / "rea-capture.json").write_text(json.dumps({
+                        "structuredContent": {
+                            "evidence_id": "test",
+                            "limitations": [],
+                            "normalized_result": {
+                                "exit": {"code": code},
+                                "frames": [{"data": '{"passed":true,"verified_words":64,"context_destroyed":true}'}],
+                            },
+                        },
+                    }), encoding="utf-8")
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        mod.main([str(d)])
+                    report = json.loads((d / "validation.json").read_text(encoding="utf-8"))
+                    self.assertIs(report["checks"]["original_cuda_passed_64_words_and_destroyed_context"], expected)
+
     def test_label_live_engines_rejects_bad_sha256_under_O(self):
         mod = _load("gpu_label_live_engines", "tools/gpu_label_live_engines.py")
         with tempfile.TemporaryDirectory() as tmp:

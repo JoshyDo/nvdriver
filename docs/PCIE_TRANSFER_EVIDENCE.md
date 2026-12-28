@@ -19,6 +19,12 @@ in fresh files. Correlation runs only after both captures succeed:
 )
 ```
 
+The link sampler runs in the background while the benchmark runs. Its
+defaults are 120 samples at 0.25-second intervals (about 30 seconds).
+Increase `--samples` if benchmark setup or earlier workloads can delay the
+timed transfers beyond that window. Concurrent starts alone do not ensure
+overlap; check the reported contained sample counts before using the results.
+
 If either capture fails, the block skips correlation. A failed capture may
 leave a new partial file; use fresh output names for the next run.
 

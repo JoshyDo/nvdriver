@@ -507,13 +507,21 @@ When it does not own those nodes, `/sys/module/nvidia` does not exist unless pre
 
 ### `cuInit` returns 999 (CUDA_ERROR_UNKNOWN) in a VFIO guest
 
-If `nvidia-smi` works after a manual load (`AUTOLOAD=0`) and you use stock UVM
-(`BUILD_BRIDGES=1`), check that the UVM bridge was loaded too
-(`lsmod | grep '^nvidia_rs_uvm_bridge '`). If it is missing, load it with
-`sudo modprobe nvidia_rs_uvm_bridge`. For built-in UVM (`BUILD_BRIDGES=0`),
-skip the bridge. In either case, check that
-`/dev/nvidia-uvm` exists and is readable and writable by the account running
-CUDA. In the [CMP 70HX field report](https://github.com/nvdriver/nvdriver/issues/2669),
+If `nvidia-smi` works after a manual load (`AUTOLOAD=0`), follow the checks
+for the UVM implementation CUDA uses. The default standalone install builds
+the bridge (`BUILD_BRIDGES=1`) and binds `/dev/nvidia-uvm` to built-in UVM.
+
+- **Built-in UVM** — skip the bridge check and see the device-node repair below.
+- **Stock UVM** — check that both modules are loaded
+  (`lsmod | grep -E '^nvidia_(rs_uvm_bridge|uvm) '`). If the bridge is missing,
+  run `sudo modprobe nvidia_rs_uvm_bridge`. Loading the bridge does not load
+  stock `nvidia_uvm`. If that module is missing, run `sudo modprobe nvidia_uvm`
+  and verify it appears in `lsmod`. Use `ls -L -l /dev/nvidia-uvm` to check that
+  the node has minor 0 and the major registered by stock `nvidia_uvm` for
+  `nvidia-uvm` in `/proc/devices`.
+
+In either case, check that `/dev/nvidia-uvm` exists and is readable and writable
+by the account running CUDA. In the [CMP 70HX field report](https://github.com/nvdriver/nvdriver/issues/2669),
 the CUDA smoke test passed after the bridge and device access were in place.
 
 Stock `libcuda.so` probes `/sys/module/nvidia_uvm/initstate` during `cuInit`; when the access fails it
@@ -523,7 +531,9 @@ modules unloaded or masked) `cuInit` aborts with 999. When `nvidia_rs.ko` owns t
 `/sys/module/nvidia_uvm` as a link to `/sys/module/nvidia_rs` so the probe sees `live` and uses the
 built-in UVM. This is on by default; load the module with `uvm_sysfs_compat=0` to turn the link off on
 a host where stock `nvidia_uvm` owns that name. Check with `cat /sys/module/nvidia_uvm/initstate`
-(prints `live`). The `/dev/nvidia-uvm` node must also reach nvdriver's UVM device
+(prints `live`).
+
+**Built-in UVM only.** The `/dev/nvidia-uvm` node must also reach nvdriver's UVM device
 (`/dev/nvidia-rs-uvm`, `tools/bind_dev_nodes.sh` / `tools/vm/run_vfio_guest.py` bind it). A stale
 stock `240:0` node left from a previous stock module load makes `cuInit` fail with 999 again even
 with the sysfs link present; replace it with the bind mount or symlink to `/dev/nvidia-rs-uvm`. When

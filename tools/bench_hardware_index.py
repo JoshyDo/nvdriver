@@ -11,8 +11,18 @@ SOURCES=['src/nvidia/src/hardware.rs','src/nvidia/src/hardware/generated.rs']
 FLAGS=['--edition=2024','-C','opt-level=2','-C','overflow-checks=yes','-C','codegen-units=1']
 HARNESS=r'''
 mod hardware;
+#[path = "../PEER/mod.rs"]
+mod peer;
 use std::{hint::black_box,time::Instant};
-fn main(){let mode=std::env::args().nth(1).unwrap();let ids:[(u16,u16,u16);5]=[(0x1340,0x103c,0x2b2b),(0x1db5,0x10de,0x1249),(0x25a2,0x1028,0x0b19),(0x13bd,0x10de,0x1160),(0xffff,0,0)];let n=std::env::args().nth(2).unwrap().parse::<usize>().unwrap();let ops=65536;for sample in 0..12{let start=Instant::now();let mut sum=0;for i in 0..ops{let (d,v,s)=if n<5{ids[n]}else{ids[(i+sample)%5]};let d=black_box(d);let v=black_box(v);let s=black_box(s);sum+=if mode=="product"{hardware::product(d,v,s).map_or(0,|p|black_box(p.name.len()))}else{usize::from(hardware::pci_admitted(3,2,0x10de,d,v,s))};}let ns=start.elapsed().as_nanos();black_box(sum);if sample>0{println!("{}",ns as f64/ops as f64);}}}
+fn main(){let mode=std::env::args().nth(1).unwrap();let ids:[(u16,u16,u16);5]=[(0x1340,0x103c,0x2b2b),(0x1db5,0x10de,0x1249),(0x25a2,0x1028,0x0b19),(0x13bd,0x10de,0x1160),(0xffff,0,0)];let n=std::env::args().nth(2).unwrap().parse::<usize>().unwrap();
+ for (d,v,s) in ids {
+  let local = hardware::product(d,v,s).map(|p| (p.device,p.subvendor,p.subdevice,p.name,format!("{:?}",p.route)));
+  let other = peer::hardware::product(d,v,s).map(|p| (p.device,p.subvendor,p.subdevice,p.name,format!("{:?}",p.route)));
+  assert_eq!(local,other,"product lookup differs for {d:04x}:{v:04x}:{s:04x}");
+  assert_eq!(hardware::pci_admitted(3,2,0x10de,d,v,s),peer::hardware::pci_admitted(3,2,0x10de,d,v,s),
+             "PCI admission differs for {d:04x}:{v:04x}:{s:04x}");
+ }
+ let ops=65536;for sample in 0..12{let start=Instant::now();let mut sum=0;for i in 0..ops{let (d,v,s)=if n<5{ids[n]}else{ids[(i+sample)%5]};let d=black_box(d);let v=black_box(v);let s=black_box(s);sum+=if mode=="product"{hardware::product(d,v,s).map_or(0,|p|black_box(p.name.len()))}else{usize::from(hardware::pci_admitted(3,2,0x10de,d,v,s))};}let ns=start.elapsed().as_nanos();black_box(sum);if sample>0{println!("{}",ns as f64/ops as f64);}}}
 '''
 def sha(x):return hashlib.sha256(x).hexdigest()
 
@@ -39,7 +49,10 @@ def main():
         ["git", "show", f"{base}:{path}"], cwd=ROOT, timeout=GIT_TIMEOUT))
    else:
     stage_sources(d, src, lambda path: (ROOT / path).read_bytes())
-   (d/'bench.rs').write_text(HARNESS);b=d/'bench';run_in_process_group(['rustc',*FLAGS,'-A','dead_code',str(d/'bench.rs'),'-o',str(b)],timeout=COMPILE_TIMEOUT);bins[name]=b
+   (d / "mod.rs").write_text("pub mod hardware;\n")
+  for name, peer in (("baseline", "candidate"), ("candidate", "baseline")):
+   d = Path(tmp) / name
+   (d/'bench.rs').write_text(HARNESS.replace("PEER", peer));b=d/'bench';run_in_process_group(['rustc',*FLAGS,'-A','dead_code',str(d/'bench.rs'),'-o',str(b)],timeout=COMPILE_TIMEOUT);bins[name]=b
   for mode in ['product','admission']:
    for n in range(6):
     pairs=[]

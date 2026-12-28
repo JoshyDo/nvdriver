@@ -19,6 +19,7 @@ class OracleReportTests(unittest.TestCase):
         main = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                     and node.name == "main")
         passing = {"name": "complete", "passed": True}
+        trace_metadata = {"name": "b3_trace_tlb_invalidate", "total_flushes": 2}
         names = {node.id for node in ast.walk(main) if isinstance(node, ast.Name)
                  and node.id.startswith("check_")}
         with tempfile.TemporaryDirectory() as tmp:
@@ -32,6 +33,7 @@ class OracleReportTests(unittest.TestCase):
                             from_trace=lambda _: SimpleNamespace(regs={})),
                         TRACE_BAR0=None, REPORT_OUT=report, json=json, sys=sys, Path=Path,
                         check_rm_multistate_subprocess=lambda: [passing],
+                        check_b3_trace_tlb_invalidate=lambda: trace_metadata,
                         check_uvm_fault_and_access_counter_c_parity=lambda: record,
                     )
                     exec(compile(ast.Module(body=[main], type_ignores=[]), str(SOURCE), "exec"), scope)
@@ -40,6 +42,7 @@ class OracleReportTests(unittest.TestCase):
                         self.assertEqual(scope["main"](), status)
                     result = json.loads(report.read_text())
                     self.assertIn(record, result["checks"])
+                    self.assertIn(trace_metadata, result["checks"])
                     self.assertIs(result["passed"], status == 0)
 
     def test_timeout_keeps_completed_checks_and_writes_report(self):

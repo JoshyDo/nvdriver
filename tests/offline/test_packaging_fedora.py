@@ -153,7 +153,7 @@ class FedoraPackagingTests(unittest.TestCase):
         installed_sources = set()
         for line in install_sec.splitlines():
             if line.lstrip().startswith(("install -m ", "cp -a ")):
-                args = shlex.split(line)
+                args = shlex.split(line, comments=True)
                 if args[-1] in {"$SRC_DEST/", "$SRC_DEST/tools/"}:
                     installed_sources.update(args[3:-1] if args[0] == "install" else args[2:-1])
         for required in (

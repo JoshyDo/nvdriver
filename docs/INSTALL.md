@@ -157,6 +157,13 @@ driver compatibility.
 An explicitly empty `KERNEL_OUTPUT` prevents fallback to another kernel tree.
 Unset it to use the normal fallback, or pass `--kernel-output` to select a
 specific prepared tree.
+
+If you set the build's target and tree on the Make command line, pass the
+same values explicitly to preflight: `--kernel-release` corresponds to
+`KERNEL_UNAME`, and `--kernel-output` to `KERNEL_OUTPUT`. A selected tree
+whose configured release differs from the requested release is reported
+as a build blocker; preflight does not select another tree.
+
 The report does not explicitly collect hostnames, GPU UUIDs or absolute user
 paths. Kernel release strings (`running_kernel`, `target_kernel` and
 `kernel_build.configured_release`) are reported verbatim and may contain a

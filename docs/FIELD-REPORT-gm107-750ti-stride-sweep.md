@@ -219,11 +219,13 @@ since #1350. These measurements used its first commit, `fdf2f99a`.
 ```sh
 mkdir -p target/hardware-hello
 cc -O2 -Wall -Wextra tools/cuda_stride_sweep.c -ldl -lm -o target/hardware-hello/cuda-stride-sweep
-target/hardware-hello/cuda-stride-sweep --label <driver-or-build> --csv sweep-<label>.csv
+label=stock-580.178.04
+target/hardware-hello/cuda-stride-sweep --label "$label" --csv "sweep-${label}.csv"
 ```
 
-One run per driver or build on the same card, about 1 GiB of free GPU memory. Compare the `# sm_mhz` lines of two
-files before comparing their rows.
+Choose a distinct label for each driver or build. Run once per driver or build on the same card, with about 1 GiB
+of free GPU memory. Compare `sm_mhz_before` and `sm_mhz_after` (MHz) in the two CSV files before comparing their
+`mreads_per_s` values (million reads per second).
 
 ## Provenance
 

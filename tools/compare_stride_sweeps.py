@@ -42,6 +42,8 @@ def load(path):
                 if sep:
                     header.setdefault(key, value)
     data = [line for line in lines if line and not line.startswith("#")]
+    repetitions = int(header["reps"]) if "reps" in header else None
+    seen = {}
     for row in csv.DictReader(data):
         if row.get("section") != "sweep":
             continue
@@ -56,9 +58,18 @@ def load(path):
         # A zero stride or rate would divide by zero later; NaN would pass every --expect check.
         if key[0] <= 0 or key[1] <= 0 or not math.isfinite(rate) or rate <= 0:
             raise ValueError(f"{path}: span {key[0]}, stride {key[1]}, rate {row['mreads_per_s']} is not a sweep row")
+        if repetitions is not None:
+            rep = int(row.get("rep") or "")
+            indices = seen.setdefault(key, set())
+            if not 0 <= rep < repetitions or rep in indices:
+                raise ValueError(f"{path}: invalid or duplicate repetition {rep} for pair {key}")
+            indices.add(rep)
         samples.setdefault(key, []).append(rate)
     if not samples:
         raise ValueError(f"{path} has no sweep rows")
+    for key, values in samples.items():
+        if repetitions is not None and len(values) != repetitions:
+            raise ValueError(f"{path}: pair {key} has {len(values)} samples, expected {repetitions}")
     medians = {key: statistics.median(values) for key, values in samples.items()}
     spreads = {key: (max(v) - min(v)) / medians[key] for key, v in samples.items()}
     return header, medians, spreads

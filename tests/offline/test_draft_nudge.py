@@ -53,8 +53,10 @@ class Fake:
 
 
 class Nudge(unittest.TestCase):
-    def test_fresh_draft_skipped(self):
-        f = Fake([pr(1, "2027-01-25T00:00:00Z")])
+    def test_old_draft_with_recent_update_skipped(self):
+        draft = pr(1, "2027-01-25T00:00:00Z")
+        draft["createdAt"] = "2027-01-01T00:00:00Z"
+        f = Fake([draft])
         f.run()
         self.assertEqual(f.posted, [])
 
@@ -83,9 +85,13 @@ class Nudge(unittest.TestCase):
         self.assertEqual(f.posted, [])
 
     def test_exactly_21_days_counts(self):
-        f = Fake([pr(1, "2027-01-11T00:00:00Z"), pr(2, "2027-01-11T00:00:01Z")])
+        f = Fake([
+            pr(1, "2027-01-11T00:00:00Z"),
+            pr(2, "2027-01-11T00:00:01Z"),
+            pr(3, "2027-01-10T23:59:59Z"),
+        ])
         f.run()
-        self.assertEqual(f.posted, [1])
+        self.assertEqual(f.posted, [3, 1])
 
     def test_limit_20_oldest_first(self):
         prs = [pr(i, f"2027-01-{1 + i % 9:02d}T00:00:00Z") for i in range(1, 22)]

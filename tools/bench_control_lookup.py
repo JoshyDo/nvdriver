@@ -5,6 +5,8 @@
 Run: python3 tools/bench_control_lookup.py BASE_REF
 No GPU access or special host configuration is needed. Linux CPU affinity is
 optional. Results measure only the fallback lookup, not complete RM dispatch.
+The report records the candidate HEAD before reading sources and whether the
+two measured inputs match that commit byte for byte.
 """
 import argparse
 import csv
@@ -163,12 +165,25 @@ def main():
     )
     if not linear_baseline(base_server):
         parser.error("baseline does not use the linear fallback under test")
+    candidate_head = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, timeout=GIT_TIMEOUT
+    ).strip()
     table = (ROOT / TABLE).read_bytes()
     if table != subprocess.check_output(
         ["git", "show", f"{base}:{TABLE}"], cwd=ROOT, timeout=GIT_TIMEOUT
     ):
         parser.error("control method tables differ; choose a matching baseline")
     lookup = (ROOT / LOOKUP).read_bytes()
+    try:
+        candidate_matches_head = all(
+            source == subprocess.check_output(
+                ["git", "show", f"{candidate_head}:{path}"],
+                cwd=ROOT, stderr=subprocess.PIPE, timeout=GIT_TIMEOUT,
+            )
+            for path, source in ((TABLE, table), (LOOKUP, lookup))
+        )
+    except subprocess.CalledProcessError:
+        candidate_matches_head = False
     with tempfile.TemporaryDirectory(prefix="nvdriver-control-bench-") as tmp:
         work = Path(tmp)
         (work / "control_table.rs").write_bytes(table)
@@ -204,6 +219,7 @@ def main():
         }
     print(json.dumps({
         "baseline": base, "table_sha256": hashlib.sha256(table).hexdigest(),
+        "candidate_head": candidate_head, "candidate_matches_head": candidate_matches_head,
         "candidate_sha256": hashlib.sha256(lookup).hexdigest(),
         "architecture": platform.machine(), "cpu_model": cpu_model(), "cpu_affinity": args.cpu,
         "kernel_release": platform.release(),

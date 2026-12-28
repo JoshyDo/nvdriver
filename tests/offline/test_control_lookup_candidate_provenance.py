@@ -1,0 +1,72 @@
+import contextlib
+import hashlib
+import io
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "bench_control_lookup.py"
+
+
+class CandidateProvenanceTests(unittest.TestCase):
+    def test_candidate_metadata_describes_the_copied_sources(self):
+        main = runpy.run_path(str(SCRIPT))["main"]
+        bench = main.__globals__
+        check_output = subprocess.check_output
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return check_output(["git", *args], cwd=root, text=True).strip()
+
+            git("init", "-q")
+            for name in ("SERVER", "TABLE", "LOOKUP"):
+                path = root / bench[name]
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(name.encode())
+            git("add", ".")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "commit", "-qm", "Fixture")
+            head = git("rev-parse", "HEAD")
+            lookup = root / bench["LOOKUP"]
+
+            def fake_output(command, **kwargs):
+                if command[0] == "git":
+                    return check_output(command, **kwargs)
+                if command[0] == "rustc":
+                    return "synthetic"
+                cases = "first early_7 early_15 early_31 middle last miss mixed".split()
+                return "".join(f"{case},{pair},10,12,42\n" for case in cases for pair in range(9))
+
+            for source in (b"LOOKUP", b"local edit"):
+                with self.subTest(source=source):
+                    lookup.write_bytes(source)
+
+                    def fake_build(command, **kwargs):
+                        self.assertEqual((Path(command[-1]).parent / "control_lookup.rs").read_bytes(), source)
+                        lookup.write_bytes(b"later edit")
+
+                    out = io.StringIO()
+                    with (
+                        patch.object(sys, "argv", [str(SCRIPT), head, "--no-affinity"]),
+                        patch("subprocess.check_output", side_effect=fake_output),
+                        patch.dict(bench, ROOT=root, linear_baseline=lambda _: True,
+                                   run_in_process_group=fake_build, cpu_model=lambda: "synthetic"),
+                        contextlib.redirect_stdout(out),
+                    ):
+                        main()
+                    report = json.loads(out.getvalue())
+                    self.assertEqual(report["candidate_head"], head)
+                    self.assertEqual(report["candidate_matches_head"], source == b"LOOKUP")
+                    self.assertEqual(report["candidate_sha256"], hashlib.sha256(source).hexdigest())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -24,6 +24,16 @@ def fixture():
 
 
 class CorrelationTest(unittest.TestCase):
+    def test_transfer_duration_matches_monotonic_timestamps(self):
+        transfers, profile = fixture()
+        sample = transfers["transfer_evidence"]["phases"][0]["samples"][0]
+        sample["elapsed_s"] = sample["monotonic_end_s"] - sample["monotonic_start_s"]
+        p.correlate(transfers, profile)
+
+        sample["elapsed_s"] *= 1000  # milliseconds mislabeled as seconds
+        with self.assertRaisesRegex(ValueError, "inconsistent transfer sample duration"):
+            p.correlate(transfers, profile)
+
     def test_overlap_partial_and_complete(self):
         t,l = fixture()
         out = p.correlate(t,l)

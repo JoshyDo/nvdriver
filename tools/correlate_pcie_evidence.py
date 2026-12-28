@@ -72,7 +72,12 @@ def correlate(transfers, profile):
         if name not in ("d2d", "h2d", "d2h") or name in names:
             raise ValueError("unknown or duplicate phase")
         names.add(name)
-        intervals = [interval(row) for row in phase["samples"]]
+        intervals = []
+        for row in phase["samples"]:
+            start, end = interval(row)
+            if "elapsed_s" in row and finite(row["elapsed_s"]) != end - start:
+                raise ValueError("inconsistent transfer sample duration")
+            intervals.append((start, end))
         if not intervals or any(a >= b for a,b in intervals) or any(x[1] > y[0] for x,y in zip(intervals, intervals[1:], strict=False)):
             raise ValueError("invalid transfer intervals")
         if name == "d2d":

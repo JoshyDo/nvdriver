@@ -193,6 +193,13 @@ def main():
             "pair": int(rep), "baseline_ns": float(old),
             "candidate_ns": float(new), "checksum": int(digest),
         })
+    # Match the harness's cases and repetition IDs before aggregating any rows.
+    expected_cases = ("first", "early_7", "early_15", "early_31", "middle", "last", "miss", "mixed")
+    for name in expected_cases:
+        if sorted(p["pair"] for p in groups.get(name, ())) != list(range(9)):
+            raise ValueError(f"{name}: expected pairs 0 through 8 exactly once")
+    if extra_cases := groups.keys() - set(expected_cases):
+        raise ValueError(f"unexpected benchmark cases: {', '.join(sorted(extra_cases))}")
     results = {}
     for name, pairs in groups.items():
         old = statistics.median(p["baseline_ns"] for p in pairs)

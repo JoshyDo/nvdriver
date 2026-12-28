@@ -81,6 +81,13 @@ manifests and redistribution notices. Download the desired versions and
 architecture, verify each archive against its published SHA-256 checksum,
 and extract each archive into a separate directory.
 
+For tag `linux-v<version>`, choose
+`nvidia-linux-<arch>-<version>-firmware.tar.zst` (`<arch>` is `x86_64` or
+`aarch64`) and its matching `.tar.zst.sha256` asset. Pass the extraction
+directory that contains `manifest.json`, `files/firmware/`, and `licenses/`
+to the installer. The separately published `*-firmware.json` is not an
+installer input.
+
 The installer uses the Python 3.9+ standard library. Stage multiple releases
 into a package root:
 

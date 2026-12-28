@@ -19,6 +19,8 @@ mean every model of the series reached it. Evidence column links the report or P
 
 Notes:
 
+- **RTX 5060 Ti (GB206), concurrent CUDA:** In the [#1720 reporter retest](https://github.com/nvdriver/nvdriver/issues/1720#issuecomment-8166935403), `MULTIPROC_2X` passed with both workers in a VFIO guest on `61982d0a`. The original hang occurred on bare metal after a live driver swap; it did not reproduce in the guest, and the original setup was not retested in that run.
+
 - Two boot paths exist. Both request `nvidia/gb202/gsp/bootloader-580.bin` on
   GB20x (`bootloader_load`). The default `ga10x_gsp=1` path also requests
   `fmc-580.bin` in its FSP boot step, boots the 580 `gsp_ga10x.bin` through the

@@ -42,7 +42,7 @@ def load(path):
                 if sep:
                     header.setdefault(key, value)
     data = [line for line in lines if line and not line.startswith("#")]
-    for row in csv.DictReader(data):
+    for row in csv.DictReader(data, strict=True):
         if row.get("section") != "sweep":
             continue
         try:
@@ -133,7 +133,7 @@ def main(argv=None):
             return 2
     try:
         (ha, ma, sa), (hb, mb, sb) = load(args.a), load(args.b)
-    except (OSError, ValueError, KeyError, TypeError) as error:   # unreadable, or not a sweep CSV
+    except (OSError, ValueError, KeyError, TypeError, csv.Error) as error:   # unreadable, or not a sweep CSV
         print(f"error: {error}", file=sys.stderr)
         return 2
     if set(ma) != set(mb):

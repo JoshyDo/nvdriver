@@ -116,6 +116,8 @@ class ResultGate(unittest.TestCase):
                 serial.replace(f":{GP100_CHECKS},", f":{GP100_CHECKS}.0,"),
                 serial.replace('"gpu_parity":false', '"gpu_parity":true'),
                 serial.replace("GP100_CLEAN_UNLOAD", "GP100_LOAD_OR_UNLOAD_FAIL"),
+                serial.replace("GP100_CLEAN_UNLOAD", "GP100_CLEAN_UNLOA"),
+                serial.replace("GP100_CLEAN_UNLOAD", "GP100_CLEAN_UNLOAD_FAILED"),
             ):
                 with self.subTest(iommu=iommu, serial=modified):
                     self.assertTrue(validate_gp100_result(modified, iommu))

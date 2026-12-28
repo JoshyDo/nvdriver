@@ -140,6 +140,6 @@ def validate_gp100_result(serial, iommu):
     found = re.findall(r"NV_RS_VM_GP100_PASS ([^\r\n]*)", serial)
     if found != [expected]:
         errors.append(f"expected one GP100 result {expected}, found {found}")
-    if serial.count("NV_RS_VM_GP100_CLEAN_UNLOAD") != 1:
+    if len(re.findall(r"(?m)(?<!\S)NV_RS_VM_GP100_CLEAN_UNLOAD[ \t]*\r?$", serial)) != 1:
         errors.append("missing clean unload after the GP100 profile")
     return errors

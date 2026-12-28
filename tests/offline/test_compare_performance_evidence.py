@@ -30,6 +30,32 @@ def fixture():
     return {"schema": 1, "required_metrics": ["fps", "fps_1pct_low", "frame_p95_ms", "frame_p99_ms"], "pairs": pairs}
 
 
+class UnitsAndDirectionTests(unittest.TestCase):
+    def test_mixed_units_are_rejected(self):
+        manifest = self.capture_pair()
+        manifest["pairs"][-1]["candidate"]["environment"]["metric_units"] = "latency=us,throughput=ops/s"
+        with self.assertRaisesRegex(ValueError, "unmatched environments"):
+            p.compare(manifest)
+
+    def test_same_numeric_increase_has_opposite_meaning(self):
+        metrics = p.compare(self.capture_pair())["metrics"]
+        self.assertEqual(metrics["latency_ms"]["direction"], "lower")
+        self.assertEqual(metrics["latency_ms"]["median_ratio"], 0.5)
+        self.assertEqual(metrics["throughput"]["direction"], "higher")
+        self.assertEqual(metrics["throughput"]["median_ratio"], 2.0)
+
+    @staticmethod
+    def capture_pair():
+        manifest = fixture()
+        manifest["required_metrics"] = ["latency_ms", "throughput"]
+        for pair in manifest["pairs"]:
+            for driver, value in (("stock", 10), ("candidate", 20)):
+                capture = pair[driver]
+                capture["environment"]["metric_units"] = "latency=ms,throughput=ops/s"
+                capture["metrics"] = {"latency_ms": value, "throughput": value}
+        return manifest
+
+
 def structured_captures(manifest, root):
     manifest["schema"] = max(2, manifest["schema"])
     for pair in manifest["pairs"]:

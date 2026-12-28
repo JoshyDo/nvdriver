@@ -53,7 +53,8 @@ def find_pairs(prs: list[dict], threshold: float = 0.6) -> list[dict]:
 
 def _cell(s: str) -> str:
     # titles are data: no table breaks, and no @-mention that would ping someone
-    return s.replace("|", "\\|").replace("\n", " ").replace("\r", " ").replace("@", "@\u200b")[:80]
+    return (s[:80].replace("\\", "\\\\").replace("|", "\\|").replace("`", "\\`")
+            .replace("\n", " ").replace("\r", " ").replace("@", "@\u200b"))
 
 
 def render(pairs: list[dict], top: int) -> str:

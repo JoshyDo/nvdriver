@@ -51,6 +51,12 @@ class Render(unittest.TestCase):
         self.assertEqual(len(pairs), 10)
         self.assertEqual(pd.render(pairs, 3).count("\n| 100%"), 3)
 
+    def test_title_escapes_backticks_and_keeps_pipe_escape_at_cutoff(self):
+        pair = {"a": 1, "b": 2, "ratio": 1, "shared": 1,
+                "title_a": r"Edit `dir/a b\|c.py`", "title_b": "x" * 79 + "|more"}
+        self.assertEqual(pd.render([pair], 1).splitlines()[-1],
+                         r"| 100% | 1 | #1 Edit \`dir/a b\\\|c.py\` | #2 " + "x" * 79 + r"\| |")
+
 
 if __name__ == "__main__":
     unittest.main()

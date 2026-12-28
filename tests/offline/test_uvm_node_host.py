@@ -559,8 +559,7 @@ MOCK_HEADERS: dict[str, str] = {
             int dma_sync_dev_calls;
             int split_page_calls;
             struct device *gpu_dev_map[8];
-            unsigned int gpu_dma_bits;
-            int negotiate_dma_calls;
+            int default_dma_calls;
             struct mock_dma_entry dma_ledger[MOCK_MAX_DMA_LEDGER];
             int force_dma_insert_rc;
             u64 force_dma_existing;
@@ -1682,11 +1681,11 @@ MOCK_SUPPORT_C = textwrap.dedent(
         M.total_dev_refs++;
         return M.gpu_dev_map[gpu_id];
     }
-    unsigned int nv_rs_rmapi_gpu_dma_bits(u32 gpu_id) { (void)gpu_id; return M.gpu_dma_bits; }
-    void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits)
+    void nv_rs_rmapi_gpu_ensure_default_dma(u32 gpu_id)
     {
-        (void)gpu_id; (void)bits;
-        M.negotiate_dma_calls++;
+        assert(gpu_id < ARRAY_SIZE(M.gpu_dev_map) && M.gpu_dev_map[gpu_id]);
+        assert(M.gpu_dev_map[gpu_id]->refs > 0);
+        M.default_dma_calls++;
     }
     size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap)
     {
@@ -2520,7 +2519,6 @@ TEST_HARNESS_C = textwrap.dedent(
         dev.dma_mask = DMA_BIT_MASK(40);
         dev.is_pci = true;
         M.gpu_dev_map[1] = &dev;
-        M.gpu_dma_bits = 40;
 
         /* Direct DMA checks: mask, bus_dma_limit, swiotlb_force_bounce */
         assert(nv_rs_uvm_dma_maps_directly(&dev, 0x10000000ULL));
@@ -2601,7 +2599,7 @@ TEST_HARNESS_C = textwrap.dedent(
         M.fail_dma_coherent = false;
 
         assert(nv_rs_uvm_alloc_fault_ring(1, 128, &dma, &cpu, &rdev) == 0);
-        assert(rdev == &dev && dev.refs == 1 && M.negotiate_dma_calls >= 1);
+        assert(rdev == &dev && dev.refs == 1 && M.default_dma_calls == 2);
         nv_rs_uvm_free_fault_ring(rdev, cpu, dma, 128);
         assert(dev.refs == 0);
 
@@ -2614,11 +2612,16 @@ TEST_HARNESS_C = textwrap.dedent(
         u64 phys = 0;
         void *p0 = NULL;
         assert(nv_rs_uvm_alloc_pt_page(&phys, &p0) == 0);
+        int checks_before = M.default_dma_calls;
+        assert(nv_rs_uvm_cpu_to_dma(2, p0) == phys);
+        assert(M.default_dma_calls == checks_before);
         u64 d0 = nv_rs_uvm_cpu_to_dma(1, p0);
         assert(d0 != 0 && dev.refs == 1);
+        assert(M.default_dma_calls == checks_before + 1);
         int maps_before = M.dma_map_calls;
         assert(nv_rs_uvm_cpu_to_dma(1, p0) == d0);
         assert(M.dma_map_calls == maps_before); /* cache hit */
+        assert(M.default_dma_calls == checks_before + 1);
 
         /* Race rc==1 returns existing and unmaps duplicate */
         void *p1 = NULL;
@@ -2649,11 +2652,12 @@ TEST_HARNESS_C = textwrap.dedent(
 
         /* Multi-batch retire (>16 entries) */
         void *bulk[20];
+        checks_before = M.default_dma_calls;
         for (int i = 0; i < 20; i++) {
             assert(nv_rs_uvm_alloc_pt_page(&phys, &bulk[i]) == 0);
             assert(nv_rs_uvm_cpu_to_dma(1, bulk[i]) != 0);
         }
-        assert(dev.refs == 20);
+        assert(dev.refs == 20 && M.default_dma_calls == checks_before + 20);
         nv_rs_uvm_retire_pci_dma(&dev);
         assert(M.retire_gpu_page_trees_calls == 1);
         assert(dev.refs == 0);

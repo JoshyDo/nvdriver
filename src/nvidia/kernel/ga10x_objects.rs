@@ -4432,7 +4432,7 @@ pub(crate) fn bind_channel(
 
 /// Controls whose answer NVIDIA's kernel side shapes from GSP-RM's: `NV2080_CTRL_CMD_GPU_GET_ENGINES_V2`
 /// (0x20800170: only the engines it exposes) and `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` (0x20802a0a: the exposed CEs
-/// present, under 580 the first two non-GR CEs given SYSMEM_READ and SYSMEM_WRITE).
+/// and their capabilities).
 #[inline(never)]
 pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
     if g.mem.info.engine_caps[0] == 0 {
@@ -4442,9 +4442,12 @@ pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
         nv_rs_core::gpu::gsp_split_turing::filter_engine_list(g.mem.exposed_engines(), p);
     } else if cmd == 0x2080_2a0a && p.len() >= 0x88 {
         let engines = g.mem.exposed_engines();
-        // Preserve the 580 assignment policy; GMC does not synthesize
-        // SYSMEM_READ/WRITE flags. Existing firmware caps are authoritative.
-        nv_rs_core::gpu::gsp_split_turing::filter_ce_caps(engines, !g.gmc(), p);
+        // R580 kceAssignCeCaps_GP100 needs KernelNvlink, absent on Ada
+        // (NvlinkProfile::for_family). Keep firmware's SYSMEM_READ/WRITE
+        // bits as supplied there and on GMC.
+        let assign_sysmem = !g.gmc()
+            && g.boot_id().arch_family() != Some(nv_rs_core::gpu::chip_arch::ArchFamily::Ada);
+        nv_rs_core::gpu::gsp_split_turing::filter_ce_caps(engines, assign_sysmem, p);
     }
 }
 
@@ -4751,6 +4754,44 @@ pub(crate) fn seed_test_group_channel(g: &mut Ga10xGpu, client: u32, handle: u32
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn r580_ada_ce_caps_keep_firmware_words_for_exposed_engines() {
+        use nv_rs_core::gpu::chip_arch::BootId;
+
+        // AD102 stock 580.178.04 reports 03e3 03e3 03e2 03e2. Use the
+        // same synthetic topology on TU102 and GMC to isolate the policy.
+        for (boot42, gmc, ce2, ce3) in [
+            (0x1920_00a1, false, 0xe2, 0xe2), // AD102
+            (0x1620_00a1, false, 0xe6, 0xea), // TU102 retains R580 assignment
+            (0x1720_00a1, true, 0xe2, 0xe2),  // GA102 on GMC
+        ] {
+            ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                let gpu = 0x0007_2a0a;
+                gsp.boot_id = BootId::from_pmc_boot(0, boot42);
+                gsp.gmc = gmc;
+                crate::ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = crate::ga10x::get(gpu).unwrap();
+                    g.mem.info.engine_caps[0] = 0x1f << 9;
+                    g.mem.ce_class_db = true;
+                    g.mem.ce_stubbed = 1 << 4;
+                    let mut reply = [0u8; 0x88];
+                    reply[..10].copy_from_slice(&[0xe3, 3, 0xe3, 3, 0xe2, 3, 0xe2, 3, 0xe0, 3]);
+                    reply[0x80] = 0x1f;
+                    kernel_view(g, 0x2080_2a0a, &mut reply);
+                    assert_eq!(&reply[..10], &[0xe3, 3, 0xe3, 3, ce2, 3, ce3, 3, 0, 0]);
+                    assert_eq!(&reply[0x80..], &0x0fu64.to_le_bytes());
+
+                    // Existing assignments survive even when reversed.
+                    if boot42 == 0x1920_00a1 {
+                        reply[4..8].copy_from_slice(&[0xea, 3, 0xe6, 3]);
+                        kernel_view(g, 0x2080_2a0a, &mut reply);
+                        assert_eq!(&reply[4..8], &[0xea, 3, 0xe6, 3]);
+                    }
+                });
+            });
+        }
+    }
 
     fn with_zero_fb_replies(replies: &[(u32, &[u8])], test: impl FnOnce(&mut Ga10xGpu)) {
         unsafe extern "C" {

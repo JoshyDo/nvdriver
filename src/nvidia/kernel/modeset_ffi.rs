@@ -1202,20 +1202,29 @@ fn has_live_gsp_display() -> bool {
     }
 }
 
-/// Queries live display, class, BAR, and tiling capabilities for `gpu_id`.
-/// Returns `0` on success, `-19` (`-ENODEV`) if `gpu_id` is unknown, or `-22` (`-EINVAL`).
-#[unsafe(no_mangle)]
+/// Fills `*out` from the live hardware facts of `gpu_id`. With `bound_only`, the registration must also be bound:
+/// neither unknown nor being removed. Caller holds `nv_rs_rm_api_lock`, so the removal check and the caps lookup are
+/// one step.
+///
+/// # Safety
+/// Caller holds `nv_rs_rm_api_lock`; `out` is null or a valid writable `NvRsKmsGpuCaps`.
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
+unsafe fn query_gpu_caps_locked(
     gpu_id: u32,
     out: *mut NvRsKmsGpuCaps,
+    bound_only: bool,
 ) -> i32 {
+    // SAFETY: the caller holds `nv_rs_rm_api_lock`, and `out` is checked non-null before it is written.
     unsafe {
         if out.is_null() {
             return -22;
         }
-        let _guard = LockGuard::acquire();
-        let Some(info) = reg_mut().gpu_info(gpu_id) else {
+        let info = if bound_only {
+            reg_mut().bound_gpu_info(gpu_id)
+        } else {
+            reg_mut().gpu_info(gpu_id)
+        };
+        let Some(info) = info else {
             return -19;
         };
         let hw_facts = {
@@ -1279,6 +1288,39 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
             os_device_ptr: info.os_device_ptr,
         };
         0
+    }
+}
+
+/// Queries live display, class, BAR, and tiling capabilities for `gpu_id`.
+/// Returns `0` on success, `-19` (`-ENODEV`) if `gpu_id` is unknown, or `-22` (`-EINVAL`).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
+    gpu_id: u32,
+    out: *mut NvRsKmsGpuCaps,
+) -> i32 {
+    // SAFETY: the C caller passes null or a pointer to a writable `NvRsKmsGpuCaps`, and this takes the core lock
+    // before reading the registry and hardware facts.
+    unsafe {
+        let _guard = LockGuard::acquire();
+        query_gpu_caps_locked(gpu_id, out, false)
+    }
+}
+
+/// Queries the capabilities of `gpu_id` only if `nvidia_rs` has bound it and its removal has not begun, checking both
+/// under `nv_rs_rm_api_lock` with the caps lookup. Returns `0` on success, or `-19` (`-ENODEV`) when it is not bound
+/// or `-22` (`-EINVAL`) on a null output.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_query_bound_gpu_caps(
+    gpu_id: u32,
+    out: *mut NvRsKmsGpuCaps,
+) -> i32 {
+    // SAFETY: the C caller passes null or a pointer to a writable `NvRsKmsGpuCaps`, and this takes the core lock
+    // before checking the removal flag and reading the hardware facts.
+    unsafe {
+        let _guard = LockGuard::acquire();
+        query_gpu_caps_locked(gpu_id, out, true)
     }
 }
 

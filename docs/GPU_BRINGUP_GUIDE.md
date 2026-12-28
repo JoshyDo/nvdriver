@@ -175,6 +175,23 @@ When testing directly on bare metal (or inside a VM to isolate which boot stage 
 > runtime mode the last stage must also be 1 (`--bringup 0`) or 2 (`--bringup 1`), and a higher
 > level is reported as failed; with it no stage is required.
 
+### Reading GV100 bring-up notes from a saved log
+
+The first word identifies the stage; the second word is specific to that stage.
+For example, the V100 log in [#627](https://github.com/nvdriver/nvdriver/issues/627)
+contains these pairs:
+
+| Note | Value | Meaning |
+|---|---|---|
+| `4e440001` | `00050000` | The NVDEC stage completed. |
+| `46490001` | `ffff0003` | The FIFO stage did not run because level 4 or 5 did not complete. |
+| `41430001` | `ffff0003` | The ACR stage did not run because a lower stage did not complete. |
+| `504d0001` | `ffff0003` | The PMU stage did not run; a lower stage did not complete or the ACR load failed. |
+| `42320001` | `ffff0001` | BAR2 placement was refused. The two preceding `4232002f` notes, if present, give the refusal reason and its detail, in that order. |
+
+These pairs show a BAR2 placement refusal but do not identify its reason on
+their own. They also do not explain the separate RTX 3090 Ti hang in #627.
+
 ### Laptop resets during the first GSP open
 
 On a Dell Precision 7760 with an RTX A5000 Laptop GPU (`10de:24b6`), the

@@ -1453,30 +1453,7 @@ pub fn reset_profiles<B: TuneBackend>(
     let mut removed_bdfs: Vec<PendingReset> = Vec::new();
     let mut reset_gpu_ids: Vec<String> = Vec::new();
     let mut push_unique = |family: GpuFamily, raw_bdf: &str, gpu_id: Option<&str>| {
-        let Some(bdf) = normalize_bdf(raw_bdf) else {
-            return;
-        };
-        let clean_id = gpu_id.and_then(canonicalize_hardware_id);
-        if let Some(existing) = removed_bdfs
-            .iter_mut()
-            .find(|e| e.family == family && e.bdf == bdf)
-        {
-            if let Some(id) = clean_id {
-                if !existing.gpu_ids.iter().any(|x| x == &id) {
-                    existing.gpu_ids.push(id);
-                }
-            }
-            return;
-        }
-        let mut gpu_ids = Vec::new();
-        if let Some(id) = clean_id {
-            gpu_ids.push(id);
-        }
-        removed_bdfs.push(PendingReset {
-            family,
-            bdf,
-            gpu_ids,
-        });
+        ProfileStore::record_reset_target(&mut removed_bdfs, family, raw_bdf, gpu_id);
     };
     let mut push_reset_id = |id: &str| {
         if let Some(canonical) = canonicalize_hardware_id(id) {

@@ -8979,8 +8979,15 @@ mod tests {
             fn read(&mut self, reg: u32) -> u32 {
                 self.0[reg as usize]
             }
-            fn write(&mut self, reg: u32, val: u32) {
+            fn write_checked(
+                &mut self,
+                reg: u32,
+                val: u32,
+                before_write: impl FnOnce(),
+            ) -> core::result::Result<(), i32> {
+                before_write();
                 self.0[reg as usize] = val;
+                Ok(())
             }
         }
         struct SimMem {

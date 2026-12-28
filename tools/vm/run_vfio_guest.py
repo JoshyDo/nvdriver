@@ -612,7 +612,8 @@ def target_gpu_dev_nodes(
     and its DRM nodes from `/sys/bus/pci/devices/<bdf>/drm` and `/dev/dri/by-path/pci-<bdf>-*`,
     avoiding false rejections when another GPU on a multi-GPU host is busy. Shared control nodes
     (`/dev/nvidiactl`, `/dev/nvidia-modeset`, `/dev/nvidia-uvm*`) are included only when `bdf` is
-    the sole NVIDIA GPU under `/proc/driver/nvidia/gpus` (e.g. an Optimus laptop).
+    the sole NVIDIA GPU under `/proc/driver/nvidia/gpus` (e.g. an Optimus laptop). When the minor
+    cannot be resolved, every `/dev/nvidia*` node is included instead.
     """
     nodes: list[str] = []
     seen: set[str] = set()
@@ -653,15 +654,16 @@ def target_gpu_dev_nodes(
         for p in sorted(by_path.glob(f"pci-{bdf}-*")):
             add_node(p)
 
-    # Include shared NVIDIA control/modeset nodes only when this is the sole NVIDIA GPU
-    # (on multi-GPU hosts, another GPU's client legitimately holds /dev/nvidiactl).
-    if len(gpu_dirs) == 1 and target_info is not None:
-        for shared in ("nvidiactl", "nvidia-modeset", "nvidia-uvm", "nvidia-uvm-tools"):
-            add_node(dev_root / shared)
-    elif not minor_found and not gpu_dirs and dev_root.exists():
-        # Procfs unavailable: fall back conservatively to all nvidia* nodes if no minor was resolved.
+    if not minor_found:
+        # Which /dev/nvidia<minor> is the target's is unknown (no procfs, no `information` or no minor in it):
+        # check every nvidia* node, so a client of the target is never missed. Another GPU's client refuses too.
         for p in sorted(dev_root.glob("nvidia*")):
             add_node(p)
+    elif len(gpu_dirs) == 1:
+        # Shared control/modeset nodes only when this is the sole NVIDIA GPU
+        # (on multi-GPU hosts, another GPU's client legitimately holds /dev/nvidiactl).
+        for shared in ("nvidiactl", "nvidia-modeset", "nvidia-uvm", "nvidia-uvm-tools"):
+            add_node(dev_root / shared)
 
     return nodes
 

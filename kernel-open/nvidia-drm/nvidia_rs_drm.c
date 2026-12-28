@@ -5878,11 +5878,23 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 
 	nv_dev->gpu_id = gpu_id;
 	ret = nv_kms.open_device(gpu_id, &nv_dev->kms_dev);
-	if (ret)
-		goto err_free;
-	ret = nv_kms.get_gpu_caps(nv_dev->kms_dev, &nv_dev->caps);
-	if (ret)
-		goto err_close_kms;
+	if (ret) {
+		/* Stock's render node does not depend on NVKMS: with modeset=0 nv_drm_dev_load() returns before it allocates
+		 * the NVKMS device (580.178.04 nvidia-drm-drv.c:684). Any open error, -ENODEV included, can come from a GPU
+		 * that is there, so ask. nv_rs_drm_reg_lock holds off nv_rs_drm_cb_gpu_remove(), and with it the end of a
+		 * removal that starts now, until the device is on the list (stock divergence SD-3841). */
+		if (modeset || nv_kms.query_bound_gpu(gpu_id, &nv_dev->caps))
+			goto err_free;
+		pr_warn("nvidia_rs_drm: no KMS device for gpu_id=0x%x (%d), registering its render node without one\n",
+			gpu_id, ret);
+		nv_dev->kms_dev = NULL;
+		/* no KMS device to detach: the release of a GEM object must not wait for that */
+		complete_all(&nv_dev->kms_detached);
+	} else {
+		ret = nv_kms.get_gpu_caps(nv_dev->kms_dev, &nv_dev->caps);
+		if (ret)
+			goto err_close_kms;
+	}
 	nv_dev->is_placeholder = (nv_dev->caps.os_device_ptr == 0);
 
 	if (nv_dev->caps.os_device_ptr) {
@@ -5962,7 +5974,8 @@ err_parent:
 	if (nv_dev->pdev)
 		pci_dev_put(nv_dev->pdev);
 err_close_kms:
-	nv_kms.close_device(nv_dev->kms_dev);
+	if (nv_dev->kms_dev)
+		nv_kms.close_device(nv_dev->kms_dev);
 err_free:
 	kfree(nv_dev);
 	mutex_unlock(&nv_rs_drm_reg_lock);

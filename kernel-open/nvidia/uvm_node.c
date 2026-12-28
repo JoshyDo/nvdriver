@@ -154,6 +154,11 @@ static bool nv_rs_uvm_proc_reap_pending(void)
     return READ_ONCE(nv_rs_uvm_proc_dying) || READ_ONCE(nv_rs_uvm_proc_dying_root);
 }
 
+/* Every supported kernel exports it, but before Linux 6.4 linux/namei.h declares it only where a distribution
+ * backported that (Ubuntu 22.04 did; RHEL 9 and Debian 12 did not). Repeating the declaration is valid C. */
+int vfs_path_lookup(struct dentry *dentry, struct vfsmount *mnt, const char *name, unsigned int flags,
+                    struct path *path);
+
 /* Whether driver/nvidia-uvm already exists in the global procfs tree (for example from a
  * loaded nvidia-uvm.ko). Every procfs mount shows the same proc_dir_entry tree, so look it
  * up from PID 1's root rather than the caller's, which a chroot or mount namespace can hide.
@@ -616,8 +621,10 @@ static DEFINE_MUTEX(nv_rs_uvm_cpu_dma_lock);
 void *nv_rs_uvm_dev_get(u32 gpu_id)
 {
     struct device *dev = nv_rs_rmapi_gpu_device_get(gpu_id);
+    /* On each CPU page's first DMA map, check the current mask and the GPU's
+     * default width in the same locked lookup. */
     if (dev)
-        nv_rs_rmapi_gpu_negotiate_dma(gpu_id, nv_rs_rmapi_gpu_dma_bits(gpu_id));
+        nv_rs_rmapi_gpu_ensure_default_dma(gpu_id);
     return dev;
 }
 

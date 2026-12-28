@@ -232,6 +232,7 @@ check-maintainer:
 	cd $(ROOT) && NV_RS_PMU_FBQ_ORACLE=$(ROOT)/target/gpu-stage/original-pmu-fbq.txt NV_RS_B3_BAR0_TRANSCRIPT=$(ROOT)/target/trace/b3-bar0.txt $(CARGO) test -p nv-rs-core --lib pmu_fbq -- --include-ignored
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_pmu_sample_rings_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_pmu_vf_curve_binary.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_pmu_clock_notice_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_pmu_service_binary.py
 	cd $(ROOT) && NV_RS_PMU_SERVICE_ORACLE=$(ROOT)/target/gpu-stage/original-pmu-service.txt $(CARGO) test -p nv-rs-core --lib gpu::pmu_events:: -- --include-ignored
 	cd $(ROOT) && NV_RS_PMU_SERVICE_ORACLE=$(ROOT)/target/gpu-stage/original-pmu-service.txt $(CARGO) test -p nv-rs-core --lib gpu::pmu_irq_service:: -- --include-ignored
@@ -260,6 +261,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/check_native_shader.py
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_gr_load_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_gr_netlist_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_tpc_partition_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_fecs_mailbox_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_nbsi_prefix_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_acpi_oracle.py --check

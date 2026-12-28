@@ -65,6 +65,7 @@ extern void nv_rs_modeset_close_gpu(u32 gpu_id, void *sp);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
 extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
+extern int nv_rs_modeset_query_bound_gpu_caps(u32 gpu_id, void *out_caps);
 extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
 					       u32 head_or_dpy_mask,
 					       u32 rg_line_num,
@@ -2018,6 +2019,23 @@ static u32 kms_enumerate_gpus(u32 *gpu_ids, u32 max_gpus)
 		gpu_ids[out_n++] = infos[i].gpu_id;
 	kfree(infos);
 	return out_n;
+}
+
+/* The core checks the start of the removal and reads the caps under its own lock: it still lists a GPU until its
+ * removal is done, and a removal that begins before this module's callback is installed sets no mark here. A removal
+ * that starts after that query calls the DRM gpu_remove callback later (nv_rs_ms_cb_remove). The modeset mark is
+ * checked too: a probe clears it only after the core has listed the GPU again. */
+static int kms_query_bound_gpu(u32 gpu_id, struct nv_rs_kms_gpu_caps *out_caps)
+{
+	bool removing;
+
+	mutex_lock(&nv_rs_kms_lock);
+	removing = kms_gpu_removing_locked(gpu_id);
+	mutex_unlock(&nv_rs_kms_lock);
+	if (removing || nv_rs_modeset_query_bound_gpu_caps(gpu_id, out_caps) != 0 ||
+	    !out_caps->os_device_ptr)
+		return -ENODEV;
+	return 0;
 }
 
 static int kms_set_drm_callbacks(const struct nv_rs_kms_drm_callbacks *cb)
@@ -10026,6 +10044,7 @@ int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 	out_ops->release_issuer_permissions = kms_release_issuer_permissions;
 	out_ops->prepare_scanout         = kms_prepare_scanout;
 	out_ops->set_drm_master          = kms_set_drm_master;
+	out_ops->query_bound_gpu         = kms_query_bound_gpu;
 	return 0;
 }
 EXPORT_SYMBOL(nv_rs_kms_get_ops_v2);

@@ -206,6 +206,24 @@ What `./install.sh` does automatically:
    The boot binder is armed when `nvidia_rs` is expected to load at boot: with `AUTOLOAD=1`, or with `CONFIGURE_MODPROBE=0` (module loading managed outside the installer). Trial mode leaves it installed but disabled, and a rerun with `BIND_DEV_NODES=0` disables a unit an earlier run enabled, because nothing would create the control node at boot and the unit would wait 60 s before failing.
    Autoloading at boot is opt-in (`AUTOLOAD=1`). By default the installer loads the modules for the current boot only and writes no blacklist. Before rebooting into stock `nvidia`, check for manual overrides and a stale initramfs (Step 5).
 
+#### Loading modeset and DRM on headless hosts
+
+`./install.sh` installs `nvidia_rs_modeset.ko` and `nvidia_rs_drm.ko` when their
+build outputs exist (the DRM module requires kernel `CONFIG_DRM`). Loading them
+is a separate choice: `LOAD_DESKTOP_KMS` defaults to `STANDALONE_DESKTOP` (`1`),
+except when the installer sees NVIDIA PCI 3D controllers and no NVIDIA VGA
+controller, as on a headless V100-only host. In that case it defaults to `0`.
+Set `LOAD_DESKTOP_KMS=1` explicitly to have the installer load the available
+modules during the current run.
+
+For boot-time loading, `CONFIGURE_MODPROBE=1` (the default) and `AUTOLOAD=1`
+write `/etc/modules-load.d/nvdriver.conf`. The file lists each of the two modules
+only if `LOAD_DESKTOP_KMS=1` and its `.ko` exists. With `AUTOLOAD=0`, the installer
+removes its boot list but can still load the modules during the current run.
+With `CONFIGURE_MODPROBE=0`, it leaves existing boot policy alone, even if
+`AUTOLOAD=1`. A manual `modprobe` loads modules for the running boot only;
+if you manage loading yourself, check your boot configuration separately.
+
 #### Common `./install.sh` options
 
 | Environment Variable | Example | When to use |
@@ -552,7 +570,16 @@ sudo systemctl restart nvidia-cdi-refresh.service
 
 Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_MODVERSIONS`. Update to the latest `master` (or pass `BUILD_BRIDGES=0 ./install.sh` to use `nvidia_rs.ko`'s built-in UVM).
 
-### Firmware file not found (`gv100.fw` / `gp10x.fw` / `gsp_*.bin`)
+### Firmware file not found (`gm20x.fw` / `gv100.fw` / `gp10x.fw` / `gsp_*.bin`)
+
+On Maxwell 2 cards such as the GTX 980 (GM204), `Direct firmware load for
+nvidia-rs/580.178.04/gm20x.fw failed with error -2` means the file was not found
+when the driver requested it. Check `/lib/firmware/nvidia-rs/580.178.04/gm20x.fw`.
+If the module loads from the initramfs, also check that the booted image contains
+the pack (on Arch, use `lsinitcpio` on that image). A copy on the root filesystem
+may not be available at that point. The log line alone does not explain a
+later CUDA error or missing display output: in [#743](https://github.com/nvdriver/nvdriver/issues/743),
+the DRM device registered after the failed firmware request.
 
 - **Pre-GSP cards (Maxwell / Pascal / Volta):** Extract the signed firmware packs from your installed 580.178.04 driver package. With another version installed, or none, run `sh tools/fetch_580_kernel_object.sh` first and add `--rm-object target/stock-580.178.04/nv-kernel.o_binary` to the first command:
   ```sh

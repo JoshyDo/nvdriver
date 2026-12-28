@@ -1777,6 +1777,24 @@ mod tests {
     }
 
     #[test]
+    fn topology_switch_does_not_write_the_map_without_confirmed_ce_reset() {
+        let pcie = &GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_PCIE_IDX];
+        let target = &GV100_PCE2LCE_TOPOLOGY_TABLE[GV100_TOPO_DEFAULT_NVLINK_IDX];
+        let pmc = PMC_ENABLE_ALL_CE;
+        let mut regs = flaky(pmc, pcie.pce2lce, pcie.grce_config, 0);
+        // The reset write returns success, but readback still reports enabled engines.
+        regs.addr = PMC_ENABLE;
+        regs.value = Some(Ok(pmc));
+
+        assert_eq!(
+            reset_and_configure_gv100_ce_pce2lce(&mut regs, target, |_| {}),
+            Err(crate::rmapi::status::INVALID_STATE)
+        );
+        assert_eq!(&regs.regs.log[..regs.regs.n], &[(PMC_ENABLE, 0, 0)]);
+        assert_eq!(regs.regs.grce, pcie.grce_config);
+    }
+
+    #[test]
     fn prebond_rewrites_once_then_fails_with_the_ce_held() {
         // PCE 8 drops the first write: the rewrite lands and record 0 reads back.
         let mut regs = flaky(0x4200_1120, GV100_NVLINK_PCE2LCE, GV100_NVLINK_GRCE, 1);

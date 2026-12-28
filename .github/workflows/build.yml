@@ -181,17 +181,13 @@ jobs:
         run: actionlint
       # Only syntax errors and undefined names (E9, F63, F7, F82); no style
       # rules and no ruff format. reports/ and analysis/ hold recorded evidence.
-      # The 12 tools/ files below still fail F821 on master (baseline reduced
-      # after fixing hbm_gate.py and perf_bench.py). They are a baseline, not
-      # an endorsement: fix a file, then delete its line here.
+      # The seven tools/ files below are the remaining F821 baseline.
+      # Fix a file, then delete its line here.
       - name: ruff check (error subset)
         run: |
           set -euo pipefail
           ruff check --select E9,F63,F7,F82 \
             --extend-exclude reports --extend-exclude analysis \
-            --extend-exclude tools/check_gpu_acr_construct_binary.py \
-            --extend-exclude tools/check_gpu_acr_load_binary.py \
-            --extend-exclude tools/check_gpu_acr_unload_binary.py \
             --extend-exclude tools/check_gpu_falcon_ls_start_binary.py \
             --extend-exclude tools/check_gpu_falcon_vaspace_binary.py \
             --extend-exclude tools/check_gpu_pmu_fbq_binary.py \

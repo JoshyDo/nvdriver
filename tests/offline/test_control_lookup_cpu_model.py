@@ -19,9 +19,14 @@ class ControlLookupCpuModelTests(unittest.TestCase):
     def test_pinned_model_comes_from_selected_processor(self):
         cpu_model = runpy.run_path(str(SCRIPT))["cpu_model"]
         with patch.object(Path, "read_text", return_value=CPUINFO):
-            self.assertEqual(cpu_model(), "First CPU")
             self.assertEqual(cpu_model(9), "Selected CPU")
             self.assertEqual(cpu_model(17), "unavailable")
+
+    def test_unbound_run_does_not_attribute_the_first_cpu_model(self):
+        cpu_model = runpy.run_path(str(SCRIPT))["cpu_model"]
+        with patch.object(Path, "read_text", return_value=CPUINFO) as read:
+            self.assertEqual(cpu_model(), "unavailable")
+            read.assert_not_called()
 
 
 if __name__ == "__main__":

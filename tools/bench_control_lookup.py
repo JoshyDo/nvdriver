@@ -116,14 +116,15 @@ fn main() {
 '''
 
 def cpu_model(cpu=None):
-    """Best-effort CPU identity without hostnames or hardware serial numbers."""
+    """Best-effort model of the CPU selected for pinning."""
+    if cpu is None:
+        return "unavailable"
     try:
         info = Path("/proc/cpuinfo").read_text()
-        if cpu is not None:
-            info = next((
-                block for block in re.split(r"\n[ \t]*\n", info)
-                if re.search(rf"^processor[ \t]*:[ \t]*{cpu}[ \t]*$", block, re.M)
-            ), "")
+        info = next((
+            block for block in re.split(r"\n[ \t]*\n", info)
+            if re.search(rf"^processor[ \t]*:[ \t]*{cpu}[ \t]*$", block, re.M)
+        ), "")
         for line in info.splitlines():
             key, sep, value = line.partition(":")
             if sep and key.strip().lower() in {"model name", "hardware", "cpu model"}:
@@ -131,9 +132,7 @@ def cpu_model(cpu=None):
                     return value.strip()
     except OSError:
         pass
-    if cpu is not None:
-        return "unavailable"
-    return platform.processor() or "unavailable"
+    return "unavailable"
 
 
 def linear_baseline(source):

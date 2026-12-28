@@ -31,6 +31,18 @@ Notes:
 - Laptop and MX Turing parts may hit open issue [#1252](https://github.com/nvdriver/nvdriver/issues/1252)
   (cold `booter-load` halting with `mbox0 = 0xb`, reported on TU117M/TU116/TU106M); the desktop GTX 1650 in
   the TU117 report boots cold.
+- **Quadro RTX 5000 Mobile** (TU104, `10de:1eb5`, 16 GiB), user report [#2142](https://github.com/nvdriver/nvdriver/issues/2142): on `master`
+  `87e819b4` with `580.178.04` firmware and `620.85.02` userspace, on a bare-metal laptop whose Intel iGPU
+  drives the display. First open, `nvidia-smi -L`, a 64-byte CUDA copy check and `qwen2.5:14b` inference
+  with all 49 layers on the GPU worked. Pinned copy bandwidth was within about 1% of stock `620.85.02`, and
+  cold-start inference was similar (22–24 tok/s). The CUDA parity suite was not run.
+  - **Sustained load:** inference fell from about 22 to 16 tok/s over repeated runs while `SW Power Cap` stayed
+    active. The cause is not established: one laptop fan was dead, and the
+    [planned retest with controlled cooling](https://github.com/nvdriver/nvdriver/issues/2142#issuecomment-7903799187) has not been reported.
+  - **Power controls:** `nvidia-smi` showed power as `ERR!`, `nvidia-smi -pl` was refused as unsupported, and
+    `-lgc` was accepted but did not restore throughput. The report does not say whether stock accepts `-pl` on
+    this laptop, and its userspace did not match the GSP-RM release (see
+    [3.1](#31-match-the-nvidia-userspace-release-to-the-gsp-rm-release)).
 - Display, graphics and full desktop use are **not** covered by this guide; see the [GPU support matrix](GPU_SUPPORT_MATRIX.md) for the
   verified graphics/display state of each Turing row.
 

@@ -382,6 +382,19 @@ class DebianPackagingTests(unittest.TestCase):
             )
             debs = list(build_root.glob("nvdriver-dkms_*.deb"))
             self.assertEqual(len(debs), 1, f"expected one built .deb, got {debs}")
+            host_arch = _run(
+                ["dpkg-architecture", "-qDEB_HOST_ARCH"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            package_arch = _run(
+                ["dpkg-deb", "-f", str(debs[0]), "Architecture"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            self.assertEqual(package_arch, host_arch, f"Architecture of {debs[0].name}")
             contents = _run(
                 ["dpkg-deb", "-c", str(debs[0])],
                 check=True,

@@ -64,6 +64,14 @@ def correlate(transfers, profile):
         complete = len(rates) == len(links)
         if sample.get("known_path_ceiling_GBps") != expected or sample.get("all_path_links_known") is not complete:
             raise ValueError("inconsistent path ceiling")
+        if "known_ceiling_bdfs" in sample:
+            expected_bdfs = [
+                canonical_bdf(link["bdf"]) for link in links
+                if expected is not None and link["current_encoded_ceiling_GBps"] == expected
+            ]
+            bdfs = sample["known_ceiling_bdfs"]
+            if not isinstance(bdfs, list) or [canonical_bdf(value) for value in bdfs] != expected_bdfs:
+                raise ValueError("inconsistent path ceiling device identities")
         link_samples.append((a, b, expected, complete))
     results = []
     names = set()

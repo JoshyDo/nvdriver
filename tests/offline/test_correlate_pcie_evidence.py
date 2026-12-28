@@ -24,6 +24,16 @@ def fixture():
 
 
 class CorrelationTest(unittest.TestCase):
+    def test_ceiling_device_must_match_the_sample_path(self):
+        transfers, profile = fixture()
+        sample = profile["samples"][0]
+        sample["known_ceiling_bdfs"] = ["0000:01:00.0"]
+        p.correlate(transfers, profile)
+
+        sample["known_ceiling_bdfs"] = ["0000:02:00.0"]
+        with self.assertRaisesRegex(ValueError, "inconsistent path ceiling device identities"):
+            p.correlate(transfers, profile)
+
     def test_overlap_partial_and_complete(self):
         t,l = fixture()
         out = p.correlate(t,l)

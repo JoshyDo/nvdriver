@@ -88,7 +88,9 @@ they are those of a completed `add` (the digests its `facts.json` generation rec
 interrupted one the inputs are needed again.
 `add` extracts every fact, runs the oracle tools into the profile's `vectors/`, renders the Rust (where the
 checkout has `src/nvidia/src/profile.rs`; otherwise it says that this step was left out), and writes the report
-`reports/driver-profiles/<release>.md` against the previous profile. A re-`add` whose publication fails part way
+`reports/driver-profiles/<release>.md` and `reports/driver-profiles/<release>.json` when there is a comparison base.
+Both `add` and `report` use the release selected by `--base`, or the previous profile when `--base` is omitted.
+Both write to the same release-named paths regardless of the base. A re-`add` whose publication fails part way
 puts the release's previous files back; concurrent `add` runs publish one at a time (a lock on
 `analysis/driver-profiles`), so a rollback never undoes another run's files. It stops with `MISSING ...` when the
 release changed a structure or a function a profile value is read from: that is code to port first.

@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
-"""Compare the memory layout of the RM structures the GA10x kernel side uses between 580.178.04 and 615.71.09.
+"""Compare RM layouts between NVIDIA's 580.178.04 and 615-series open kernel modules.
 
 For each type below, a probe is compiled against NVIDIA's open kernel modules at both tags (each with its own
 `src/nvidia/Makefile` include paths and defines, `-g`), and `gdb -batch -ex 'ptype /o TYPE'` prints every field's
 offset and size. The two outputs are compared after normalising whitespace. Command and class numbers are compared
 as well. A difference means the 615 path cannot reuse the 580 encoding of that structure.
 
-    OPEN_GPU_ROOT_580=... OPEN_GPU_ROOT_615=... python3 tools/diff_rm_layouts.py [--show]
+From the nvdriver checkout, pass the NVIDIA checkout roots (the directories containing version.mk):
 
-Exit status 0 = every listed layout and number is identical; 1 = differences (listed).
+    python3 tools/diff_rm_layouts.py --root580 "/path/to/open-gpu-580.178.04" --root615 "/path/to/open-gpu-615.71.09"
+
+The roots may also come from OPEN_GPU_ROOT_580 and OPEN_GPU_ROOT_615. The default compares kernel layouts;
+use --set userspace for RM API escape parameter layouts and --show to also print unchanged layouts.
+
+Exit status 0 means every listed layout and number was measured and matched. A completed comparison
+returns 1 for differences or missing measurements and ends with a difference count. Setup and probe
+errors can also return nonzero without that summary; exit status 1 alone does not establish a difference.
 """
 import argparse
 import os

@@ -218,7 +218,9 @@ def rows(data, chip):
     for name, value, kind, index in data["chips"][chip]:
         if kind == "ENG_INVALID" or value == 0xFFFF_FFFF:
             continue
-        variant = KINDS[kind]
+        variant = KINDS.get(kind)
+        if variant is None:
+            raise ValueError(f"{chip}: class {name} ({value:#x}): unknown engine kind {kind!r}")
         if variant in TYPE_NAMES:
             t = types.get(f"NV2080_ENGINE_TYPE_{TYPE_NAMES[variant]}{index}")
             if t is None:

@@ -4608,6 +4608,66 @@ fn p100_pcie_unreadable_pce_fallback_keeps_caps_and_engine_list_in_sync() {
     }
 }
 
+#[test]
+fn ada_engine_class_list_counts_and_copies_r580_gr0_classes() {
+    use super::{channel::NoEngine, ctrl_ext3::CMD_GPU_0124};
+    let mut node = Box::new(Node::new());
+    node.gpus
+        .add(gsp_gpu(0, 0x100, 0x2684, 0x1920_00a1))
+        .unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut query = |engine: u32, capacity: u32, pointer: u64| {
+        let mut params = [0u8; 16];
+        params[..4].copy_from_slice(&engine.to_le_bytes());
+        params[4..8].copy_from_slice(&capacity.to_le_bytes());
+        params[8..].copy_from_slice(&pointer.to_le_bytes());
+        let mut top = [0u8; 32];
+        top[8..12].copy_from_slice(&CMD_GPU_0124.to_le_bytes());
+        let len = Node::nested_plan(&top, &params).map_or(0, |plan| plan.len);
+        let mut nested = std::vec![0xa5u8; len];
+        let rc = capability_control(
+            &mut node,
+            &mut NoEngine,
+            &call,
+            [client, subdevice],
+            CMD_GPU_0124,
+            &mut params,
+            &mut nested,
+        );
+        let list: Vec<u32> = (0..len / 4).map(|i| word(&nested, 4 * i)).collect();
+        (nv_rs_abi::NvStatus(rc), word(&params, 4), list)
+    };
+
+    const LIST: u64 = 0x2000;
+    let classes = std::vec![0xc365, 0xc997, 0xc9c0, 0x902d, 0xa140, 0xc369];
+    assert_eq!(query(1, 0, 0), (status::OK, 6, Vec::new()));
+    assert_eq!(query(1, 6, LIST), (status::OK, 6, classes.clone()));
+    let (rc, count, list) = query(1, 8, LIST);
+    assert_eq!((rc, count), (status::OK, 6));
+    assert_eq!(list[..6], classes);
+    assert_eq!(list[6..], [0xa5a5_a5a5; 2]);
+    assert_eq!(
+        query(1, 1, LIST),
+        (status::INVALID_PARAM_STRUCT, 1, std::vec![classes[0]])
+    );
+    assert_eq!(query(1, 6, 0).0, status::INVALID_ARGUMENT);
+    assert_eq!(query(1, 0, LIST).0, status::INVALID_ARGUMENT);
+    assert_eq!(query(0, 0, 0).0, status::INVALID_ARGUMENT);
+    // The per-instance copy engine depends on FIFO topology.
+    assert_eq!(query(9, 0, 0).0, status::INVALID_POINTER);
+}
+
 /// Stock 580.178.04 `_nv057795rm`, its list functions executed offline on a GM107 and a GP102
 /// GPU object after the load stage. Types 0x40 and up name the copy engines a second time.
 #[test]

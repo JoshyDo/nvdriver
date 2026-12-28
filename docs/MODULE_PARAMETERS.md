@@ -26,7 +26,9 @@ Key module parameters:
   ([#1740](https://github.com/nvdriver/nvdriver/issues/1740)). A passing `nvdriver-tune` GPC probe does not show that a higher clock is stable.
   With `0` at load the driver asks for no boost and leaves the GPC clock as it finds it: for example 555 MHz after a
   cold start, or a raised clock that an earlier stop of the driver could not lower again. Values from `205` to `510`
-  and above `511` count as `0`, also in the map. Writing `0` on a running GPU does not lower a clock that is already raised.
+  and above `511` count as `0`, also in the map. Once the driver has raised
+  the clock, a live `0` requests 555 MHz, or the lower end of a clock lock (`nvidia-smi -lgc`) above that. The power,
+  voltage and thermal limits still apply to that request. An idle GPU follows after it wakes.
 - `v100_pmu_volt=1` *(default)* / `v100_p0_volt_uv=0` *(default)*: Enables automatic PMU VOLT dynamic V/F scaling from VBIOS tables (`0` disables automatic V/F selection, keeping the boot rail and `1290 MHz` cap unless an explicit `v100_p0_volt_uv` target is set). A target outside `[800_000, 1_050_000] µV` is clamped to that range, and the maximum in the card's VBIOS limits it too. A target that is not a multiple of `6_250 µV` is rounded up to the next one, which is the voltage the card applies for it.
 - `v100_pmu_power=0` *(opt-in, read-only `0444`)*: On a GV100, uploads the PMU's power tables from the card's VBIOS even if the driver finds an INA3221 power sensor on the board. Without that sensor it does so by itself, because it then reads the board power through the PMU.
 - `v100_power_balance=0` *(opt-in, read-only `0444`)*: Groundwork for balancing the power inputs of a GV100. After the PMU's power tables (see `v100_pmu_power`), the driver also sends the voltage groups, unless this start already tried to load them to raise the voltage, and then clock groups 1 to 5. Without those power tables this parameter does nothing, so a board on which the driver finds an INA3221 power sensor also needs `v100_pmu_power=1`. Nothing is balanced yet (SD-189, SD-219).

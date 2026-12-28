@@ -6,12 +6,16 @@ These checks do not validate SHA-256 math, firmware application or hardware.
 """
 import hashlib
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
 
 from test_bar_resources import function
+
+_VM_TESTS = str(Path(__file__).resolve().parents[1] / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd  # noqa: E402
 
 TOOL_TIMEOUT = 60
 
@@ -34,16 +38,16 @@ def main():
               root / "kernel-open/nvidia/clock_store_adapter.c",
               root / "kernel-open/nvidia/clock_store_adapter.h",
               root / "tools/test_bar_resources.py"]
-    cc = os.environ.get("CC", "cc")
+    cc = cc_cmd()
     receipt = {"inputs": {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
                           for p in inputs},
                "extracted_sha256": hashlib.sha256(generated.encode()).hexdigest(),
-               "compiler_version": subprocess.check_output([cc, "--version"], text=True, timeout=TOOL_TIMEOUT),
+               "compiler_version": subprocess.check_output([*cc, "--version"], text=True, timeout=TOOL_TIMEOUT),
                "cases": [], "scope": __doc__}
     result = 0
     for enabled in (1, 0):
         executable = out / ("fixture-" + str(enabled))
-        cmd = [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+        cmd = [*cc, "-UNDEBUG", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
                "-DCONFIG_CRYPTO_HASH=" + str(enabled), "-MMD", "-MF", str(executable) + ".d",
                "-I" + str(out), str(fixture), "-o", str(executable)]
         build = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=TOOL_TIMEOUT)

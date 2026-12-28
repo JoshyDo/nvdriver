@@ -9182,7 +9182,10 @@ fn get_pids_and_pid_info_answer_in_the_callers_pid_namespace() {
     for (slot, (owner, pid)) in clients.iter_mut().zip([(0x2000u64, 100u32), (0x4000, 200)]) {
         world.who.pid = pid;
         *slot = world.root(owner);
-        world.populate(*slot);
+    }
+    // Object creation runs opposite to client allocation. GET_PIDS follows the clients.
+    for client in clients.into_iter().rev() {
+        world.populate(client);
     }
     world.client = clients[0];
     world.who.owner = 0x2000;
@@ -9209,8 +9212,7 @@ fn get_pids_and_pid_info_answer_in_the_callers_pid_namespace() {
     let mut pids = vec![0u8; pi::GET_PIDS_PARAMS];
     put(&mut pids, 4, 0x2080);
     let (_, pids) = world.control(SUBDEVICE, pi::CMD_GET_PIDS, &pids);
-    let mut got = [word(&pids, 12), word(&pids, 16)];
-    got.sort();
+    let got = [word(&pids, 12), word(&pids, 16)];
     assert_eq!((word(&pids, 8), got), (2, [100, 200]));
 }
 

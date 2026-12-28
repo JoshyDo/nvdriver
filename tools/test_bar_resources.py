@@ -8,11 +8,15 @@ physical decoding. The actual mapping getter is covered by pci-fixtures.c.
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+
+_VM_TESTS = str(Path(__file__).resolve().parents[1] / "tests/vm")
+if _VM_TESTS not in sys.path:
+    sys.path.insert(0, _VM_TESTS)
+from cc_helper import cc_cmd  # noqa: E402
 
 TOOL_TIMEOUT = 60
 
@@ -49,7 +53,8 @@ def main():
     generated = "".join(structs) + function(pci.read_text(), "nv_rs_pci_bar_index")
     generated += "".join(function(text, name) for name in names)
     (out / "bar_resources_production.inc").write_text(generated)
-    cmd = [os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+    cc = cc_cmd()
+    cmd = [*cc, "-UNDEBUG", "-std=c11", "-Wall", "-Wextra", "-Werror",
            "-MMD", "-MF", str(out / "fixture.d"), "-I" + str(out), str(fixture),
            "-o", str(out / "fixture")]
     inputs = [source, pci, fixture, Path(__file__).resolve()]
@@ -59,7 +64,7 @@ def main():
         "extracted_sha256": hashlib.sha256(generated.encode()).hexdigest(),
         "scope": __doc__}
     version = subprocess.run(
-        [cmd[0], "--version"],
+        [*cc, "--version"],
         capture_output=True,
         text=True,
         check=True,

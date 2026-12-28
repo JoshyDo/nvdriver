@@ -33,7 +33,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/vm"))
+sys.path.insert(0, str(ROOT / "tests/offline"))
 from cc_helper import cc_cmd, run_probe  # noqa: E402
+from pci_driver_param_mocks import MOCK_CTYPE_H, MOCK_KERNEL_H, MOCK_PARAM_CB  # noqa: E402
 
 NVIDIA_DIR = ROOT / "kernel-open/nvidia"
 PCI_DRIVER_C = NVIDIA_DIR / "pci_driver.c"
@@ -127,6 +129,7 @@ MOCK_MODULE_H = r"""
 #define module_param(name, type, perm) \
     static const void *const __mock_param_##name __attribute__((unused)) = &(name)
 #define MODULE_PARM_DESC(name, desc)
+""" + MOCK_PARAM_CB + r"""
 #endif
 """
 
@@ -478,6 +481,7 @@ int pci_read_config_word(const struct pci_dev *dev, int where, u16 *val)
 }
 int pm_runtime_resume_and_get(struct device *dev) { (void)dev; return 0; }
 int pm_runtime_put_noidle(struct device *dev) { (void)dev; return 0; }
+int param_get_int(char *buffer, const struct kernel_param *kp) { (void)buffer; (void)kp; return 0; }
 void dev_info(const struct device *dev, const char *fmt, ...) { assert(dev); (void)fmt; }
 void dev_warn(const struct device *dev, const char *fmt, ...) { assert(dev); (void)fmt; }
 void dev_err(const struct device *dev, const char *fmt, ...) { assert(dev); (void)fmt; }
@@ -1006,6 +1010,8 @@ def _write_mock_headers(inc_dir: Path) -> None:
         "linux/mutex.h": MOCK_MUTEX_H,
         "linux/slab.h": MOCK_SLAB_H,
         "linux/module.h": MOCK_MODULE_H,
+        "linux/ctype.h": MOCK_CTYPE_H,
+        "linux/kernel.h": MOCK_KERNEL_H,
         "linux/wait.h": MOCK_WAIT_H,
         "linux/workqueue.h": MOCK_WORKQUEUE_H,
         "linux/pci.h": MOCK_PCI_H,

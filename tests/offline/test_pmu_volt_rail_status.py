@@ -314,6 +314,12 @@ class VoltRailStatusCallerTests(unittest.TestCase):
             source,
         )
         self.assertEqual(source.count("volt_raised = true;"), 1)
+        # A live 0 asks for the boot clock once the driver has raised the clock, so the power cap keeps a target.
+        self.assertIn(
+            "let raw_new_req_gpc = gpc_lock.live_request( effective_v100_p0_gpc_ndiv(regs.pci_token(), vbios_vf), "
+            "p0_state.restore.is_some(), );",
+            source,
+        )
         # The start-up stores the limits, and the tick gives the governor what they make of the limit.
         self.assertIn("*field!(io, input_limits) = input_limits;", source)
         # The log says which limited input nobody watches.
@@ -328,7 +334,8 @@ class VoltRailStatusCallerTests(unittest.TestCase):
             "inputs_unwatched = board_inputs_unwatched(&mut pio, ina3221_loc.is_some()); "
             "let floor_holds = inputs_unwatched && effective_pl_mw != 0; "
             "// What is asked for now: while the card is idle, `last_req_gpc` is older. "
-            "let req_gpc = if floor_holds { effective_v100_p0_gpc_ndiv(pio.registers.pci_token(), vbios_vf) } "
+            "let req_gpc = if floor_holds { gpc_lock.live_request( "
+            "effective_v100_p0_gpc_ndiv(pio.registers.pci_token(), vbios_vf), p0_state.restore.is_some(), ) } "
             "else { 0 }; "
             "pmu_log_power_floor(&mut pio, floor_holds, req_gpc); "
             "let Some(mw) = reading else { "

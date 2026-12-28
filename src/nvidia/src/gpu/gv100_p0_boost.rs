@@ -269,6 +269,20 @@ impl GpcClockLock {
         }
     }
 
+    /// The Active P0 target of a runtime tick for the parameter value `requested`.
+    ///
+    /// `0` asks for nothing as long as the driver has not raised the clock. After that (`boosted`) it asks for the
+    /// boot clock: a target of 0 would leave the clock up and end the cap of
+    /// [`PowerCapGovernor`](super::thermal_power::PowerCapGovernor).
+    #[inline]
+    pub const fn live_request(self, requested: u16, boosted: bool) -> u16 {
+        self.clamp_active_ndiv(if requested == 0 && boosted {
+            MIN_SAFE_GPC_NDIV
+        } else {
+            requested
+        })
+    }
+
     /// Applies the locked `[min_ndiv, max_ndiv]` envelope to a LowPower P8 idle target NDIV
     /// while respecting the hardware floor (`MIN_IDLE_GPC_NDIV` with V/F, `MIN_SAFE_GPC_NDIV`
     /// on the static boot rail).
@@ -2899,6 +2913,54 @@ mod tests {
                 .retune(204, false, 172, true, never_write)
                 .report_clamp
         );
+    }
+
+    #[test]
+    fn live_zero_lowers_a_raised_clock_and_keeps_the_power_cap() {
+        use crate::gpu::thermal_power::PowerCapGovernor;
+        const LIMIT_MW: u32 = 250_000;
+        let unlocked = GpcClockLock::unpack(0);
+        let locked = GpcClockLock {
+            min_ndiv: 120,
+            max_ndiv: 180,
+        };
+        // Nothing was raised: 0 asks for no clock, also under a clock lock.
+        assert_eq!(unlocked.live_request(0, false), 0);
+        assert_eq!(locked.live_request(0, false), 0);
+        // After a boost it is the boot clock, or the lower end of the lock. Other requests stay as they are.
+        assert_eq!(unlocked.live_request(0, true), MIN_SAFE_GPC_NDIV);
+        assert_eq!(locked.live_request(0, true), 120);
+        for boosted in [false, true] {
+            assert_eq!(unlocked.live_request(160, boosted), 160);
+            assert_eq!(locked.live_request(190, boosted), 180);
+        }
+
+        // 190 under load, held below that by the limit. Then 0: the clock goes down, and the cap stays, also far
+        // above the limit and after a thermal step.
+        let mut gov = PowerCapGovernor::new(LIMIT_MW, MIN_SAFE_GPC_NDIV, 190);
+        let held = gov.tick(LIMIT_MW, 190, Some(300_000));
+        assert!((MIN_SAFE_GPC_NDIV..190).contains(&held));
+        let target = unlocked.live_request(0, true);
+        assert_eq!(
+            request_under_safety_cap(target, true, 172, gov.ceiling(LIMIT_MW)),
+            (MIN_SAFE_GPC_NDIV, None)
+        );
+        let step = P0GpcClampNotice::new().retune_with_cap(target, true, 172, held, true, Some);
+        assert_eq!((step.applied, step.retuned), (MIN_SAFE_GPC_NDIV, true));
+        for power_mw in [Some(400_000), Some(100_000), None] {
+            assert_eq!(gov.tick(LIMIT_MW, target, power_mw), MIN_SAFE_GPC_NDIV);
+            gov.clamp_closed_loop_cap(HOT_GPC_NDIV);
+            assert_eq!(gov.ceiling(LIMIT_MW), MIN_SAFE_GPC_NDIV);
+        }
+
+        // 190 again: no write above the cap, which then climbs in steps.
+        let target = unlocked.live_request(190, true);
+        assert_eq!(
+            request_under_safety_cap(target, true, 172, gov.ceiling(LIMIT_MW)),
+            (MIN_SAFE_GPC_NDIV, Some(190))
+        );
+        let cap = gov.tick(LIMIT_MW, target, Some(100_000));
+        assert!((MIN_SAFE_GPC_NDIV + 1..190).contains(&cap));
     }
 
     #[test]

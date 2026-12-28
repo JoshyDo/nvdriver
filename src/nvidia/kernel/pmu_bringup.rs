@@ -3349,8 +3349,9 @@ fn run_runtime_engines(
                                         // `1290,1530`) preserve the automatic open-loop ceiling.
                                         // All targets remain bounded below by live V/F rail
                                         // voltage, thermal tier, and `-pl`.
-                                        let raw_new_req_gpc = gpc_lock.clamp_active_ndiv(
+                                        let raw_new_req_gpc = gpc_lock.live_request(
                                             effective_v100_p0_gpc_ndiv(regs.pci_token(), vbios_vf),
+                                            p0_state.restore.is_some(),
                                         );
                                         #[cfg(not(nv_rs_edu_guest))]
                                         if is_1hz_tick
@@ -4748,7 +4749,10 @@ fn run_runtime_engines(
                                                 let floor_holds = inputs_unwatched && effective_pl_mw != 0;
                                                 // What is asked for now: while the card is idle, `last_req_gpc` is older.
                                                 let req_gpc = if floor_holds {
-                                                    effective_v100_p0_gpc_ndiv(pio.registers.pci_token(), vbios_vf)
+                                                    gpc_lock.live_request(
+                                                        effective_v100_p0_gpc_ndiv(pio.registers.pci_token(), vbios_vf),
+                                                        p0_state.restore.is_some(),
+                                                    )
                                                 } else {
                                                     0
                                                 };

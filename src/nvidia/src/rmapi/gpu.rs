@@ -4578,6 +4578,19 @@ impl GpuFacts {
             || self.has_virtual_heads()
             || (self.pci_device_id >> 16, self.pci_subsystem_id >> 16) == (0x13bd, 0x1160)
     }
+    /// R580 keeps GR0 unconditionally on AD10x (`gpuCheckEngineWithOrderList_KERNEL`).
+    /// Other engines need the live FIFO or capability masks before filtering the database.
+    fn ada_gr0_db(&self, engine: u32) -> Option<&'static [(u32, crate::gpu::class_list_gmc::Eng)]> {
+        use crate::rmapi::abi::{self, Abi};
+        let [0x190, implementation, _] = self.arch() else {
+            return None;
+        };
+        if engine != channel::ENGINE_GR0 || self.props.is_virtual || abi::current() != Abi::R580 {
+            return None;
+        }
+        crate::gpu::class_list_gmc::ad10x_db_580(implementation)
+    }
+
     /// `gpuGetClassList` of this board: [`class_db::write_class_list`] without the classes that stock deletes for it.
     fn write_classes(
         &self,
@@ -18851,7 +18864,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 super::l2_layout::fs_info(gpu.is_gv100(), gpu.l2_layout.as_ref(), params)
             }
-            // `_nv057795rm`. On later chips GSP-RM owns the engine list, not `class_db`.
+            // R580 subdeviceCtrlCmdGpuGetEngineClasslist_IMPL calls gpuGetClassList for
+            // one descriptor. Use the CPU-RM database and the already staged nested buffer.
+            ctrl_ext3::CMD_GPU_0124 if let Some(db) = gpu.ada_gr0_db(get(params, 0)) => {
+                use crate::gpu::class_list_gmc::Eng;
+                let records = db.iter().filter_map(|&(class, engine)| {
+                    (engine == Eng::Gr(channel::ENGINE_GR0))
+                        .then_some((class, channel::ENGDESC_GR0))
+                });
+                let list = (quad(params, 8) != 0).then_some(&mut *self.nested);
+                match class_db::write_class_list(records, get(params, 4), list) {
+                    Ok(count) => {
+                        put(params, 4, count);
+                        status::OK
+                    }
+                    Err(status) => status,
+                }
+            }
+            // `_nv057795rm` with the pre-Turing class database.
             ctrl_ext3::CMD_GPU_0124 if gpu.arch()[0] < 0x160 => {
                 // A kernel caller can send a count without a list here: the reply is the count.
                 let (capacity, list) = (get(params, 4), quad(params, 8));

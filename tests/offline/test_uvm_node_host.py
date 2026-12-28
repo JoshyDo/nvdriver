@@ -2037,6 +2037,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         *out = n;
         return 0;
     }
+    void nv_rs_hmm_notifier_settle(struct nv_rs_hmm_notifier *notifier) { (void)notifier; }
     void nv_rs_hmm_notifier_remove(struct nv_rs_hmm_notifier *notifier)
     {
         assert(M.hmm_locked == 0);
@@ -2189,6 +2190,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     void nv_rs_uvm_hmm_requeue_resolving(void) {}
     bool nv_rs_uvm_hmm_pending(void) { return M.hmm_pending_ret; }
     bool nv_rs_rmapi_has_ready_cancelled(void) { return false; }
+    bool nv_rs_rmapi_owes_take_backfill(void) { return false; }
     void nv_rs_uvm_hmm_migrated_prepare(void *file, u32 gpu_id, u64 va_space, u64 tree_gen, u64 address)
     {
         (void)file; (void)gpu_id; (void)va_space; (void)tree_gen; (void)address;

@@ -75,6 +75,7 @@ static uint64_t fnv1a_64(const void *data, size_t len) {
     fn_##name##_t p_##name = (fn_##name##_t)dlsym(handle, #name); \
     if (!p_##name) {                                       \
         fprintf(stderr, "missing symbol %s\n", #name);     \
+        dlclose(handle);                                   \
         return 2;                                          \
     }
 
@@ -85,6 +86,10 @@ static CUresult report(CUresult rc, const char *call, int gpu) {
     return rc;
 }
 #define CALL(gpu, name, args) report(p_##name args, #name, gpu)
+
+static void record_teardown(CUresult *first_err, CUresult rc) {
+    if (rc != 0 && *first_err == 0) *first_err = rc;
+}
 
 int main(void) {
     void *lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -119,6 +124,7 @@ int main(void) {
     if (rc == 0) rc = CALL(-1, cuDeviceGetCount, (&ngpus));
     if (rc != 0 || ngpus < 2 || ngpus > MAX_GPUS) {
         printf("{\"passed\":false,\"rc\":%d,\"device_count\":%d}\n", rc, ngpus);
+        dlclose(lib);
         return 1;
     }
 
@@ -139,6 +145,7 @@ int main(void) {
         fprintf(stderr, "malloc(%zu) failed\n", (size_t)BYTES);
         free(h_buf);
         free(h_out);
+        dlclose(lib);
         return 2;
     }
 
@@ -228,26 +235,33 @@ int main(void) {
         }
     }
 
+    CUresult rc_teardown = 0;
     for (int g = 0; g < ngpus; g++) {
         if (peer_enabled[g]) {
-            p_cuCtxSetCurrent(ctxs[g]);
-            p_cuCtxDisablePeerAccess(ctxs[(g + 1) % ngpus]);
+            CUresult cr = CALL(g, cuCtxSetCurrent, (ctxs[g]));
+            record_teardown(&rc_teardown, cr);
+            if (cr == 0) {
+                record_teardown(&rc_teardown, CALL(g, cuCtxDisablePeerAccess, (ctxs[(g + 1) % ngpus])));
+            }
         }
     }
     for (int g = 0; g < ngpus; g++) {
         if (ctxs[g]) {
-            p_cuCtxSetCurrent(ctxs[g]);
-            if (d_src[g]) p_cuMemFree_v2(d_src[g]);
-            if (d_dst[g]) p_cuMemFree_v2(d_dst[g]);
-            if (mods[g]) p_cuModuleUnload(mods[g]);
-            p_cuCtxDestroy_v2(ctxs[g]);
+            CUresult cr = CALL(g, cuCtxSetCurrent, (ctxs[g]));
+            record_teardown(&rc_teardown, cr);
+            if (cr == 0) {
+                if (d_src[g]) record_teardown(&rc_teardown, CALL(g, cuMemFree_v2, (d_src[g])));
+                if (d_dst[g]) record_teardown(&rc_teardown, CALL(g, cuMemFree_v2, (d_dst[g])));
+                if (mods[g]) record_teardown(&rc_teardown, CALL(g, cuModuleUnload, (mods[g])));
+            }
+            record_teardown(&rc_teardown, CALL(g, cuCtxDestroy_v2, (ctxs[g])));
         }
     }
 
-    int passed = (rc == 0 && total_mismatches == 0 && total_ff_timeouts == 0);
-    printf("{\"passed\":%s,\"rc\":%d,\"device_count\":%d,\"bytes_per_gpu\":%zu,\"rounds\":%d,"
+    int passed = (rc == 0 && rc_teardown == 0 && total_mismatches == 0 && total_ff_timeouts == 0);
+    printf("{\"passed\":%s,\"rc\":%d,\"rc_teardown\":%d,\"device_count\":%d,\"bytes_per_gpu\":%zu,\"rounds\":%d,"
            "\"total_mismatches\":%d,\"total_ff_timeouts\":%d,\"per_gpu_mismatches\":[",
-           passed ? "true" : "false", rc, ngpus, (size_t)BYTES, ROUNDS,
+           passed ? "true" : "false", rc, rc_teardown, ngpus, (size_t)BYTES, ROUNDS,
            total_mismatches, total_ff_timeouts);
     for (int g = 0; g < ngpus; g++) {
         if (g > 0) printf(",");
@@ -272,5 +286,6 @@ int main(void) {
 
     free(h_buf);
     free(h_out);
+    dlclose(lib);
     return passed ? 0 : 1;
 }

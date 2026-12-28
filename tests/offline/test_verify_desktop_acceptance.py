@@ -298,10 +298,12 @@ cat() {
             script = (f'PCI_SYSFS_ROOT="{pci}"\n{check_fn}\n{helpers}\nPASS=0\nFAIL=0\nGPU_PROBE_ABORTED=0\n'
                       'check_one_card --gpu "x_probe" true\necho "n=$(nvidia_card_count) fail=${FAIL} pass=${PASS}"\n')
             p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+            self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIn("FAIL: x_probe (2 NVIDIA cards: the tested card is ambiguous)", p.stdout, p.stderr)
             self.assertIn("n=2 fail=1 pass=0", p.stdout)
             (pci / "0000:02:00.0/vendor").write_text("0x1002\n")  # one NVIDIA display function: runs the check
             p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+            self.assertEqual(p.returncode, 0, p.stderr)
             self.assertIn("PASS: x_probe", p.stdout, p.stderr)
             self.assertIn("n=1 fail=0 pass=1", p.stdout)
 

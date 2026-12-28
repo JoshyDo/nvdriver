@@ -85,6 +85,7 @@ void nv_rs_trace_fail(const char *module, const char *func, s64 value, u32 budge
 			pr_warn_ratelimited(module ": %s: no " fmt " within %u ms\n",       \
 					    __func__, ##__VA_ARGS__, __nv_rs_budget);       \
 			nv_rs_trace_fail(module, __func__, -110, __nv_rs_budget);           \
+			(void)__nv_rs_budget;                                               \
 		}                                                                           \
 		__nv_rs_exp;                                                                \
 	})

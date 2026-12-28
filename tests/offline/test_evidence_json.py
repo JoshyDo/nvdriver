@@ -20,8 +20,9 @@ class EvidenceJsonTests(unittest.TestCase):
 
     def test_nonfinite_values_refused_even_in_unused_fields(self):
         for raw in ('NaN','Infinity','-Infinity','1e999','-1e999'):
-            with self.subTest(raw=raw), self.assertRaisesRegex(ValueError,"nonfinite"):
-                loads('{"unused":'+raw+'}')
+            for value in (raw, '[{"samples": [0,' + raw + ']}]'):
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, "nonfinite"):
+                    loads('{"unused":' + value + '}')
 
 
 if __name__ == "__main__":

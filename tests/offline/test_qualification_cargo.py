@@ -22,6 +22,18 @@ def _run(cmd, *, check=False, timeout=SUBPROCESS_TIMEOUT, **kwargs):
     return subprocess.run(cmd, check=check, timeout=timeout, **kwargs)
 
 
+def toolchain_channel(text):
+    # Read the repository's simple [toolchain] table without a TOML dependency.
+    table = re.search(r"^[ \t]*\[[ \t]*toolchain[ \t]*\][ \t]*(?:#[^\n]*)?\n"
+                      r"((?:(?![ \t]*\[)[^\n]*(?:\n|$))*)", text, re.M)
+    if table:
+        channel = re.search(r"""^[ \t]*channel[ \t]*=[ \t]*(?:"([^"\n]+)"|'([^'\n]+)')[ \t]*(?:#[^\n]*)?$""",
+                            table.group(1), re.M)
+        if channel:
+            return channel.group(1) or channel.group(2)
+    raise ValueError("rust-toolchain.toml: expected a channel in [toolchain]")
+
+
 def setUpModule():
     # The fixtures run cargo in temporary checkouts outside the repository, where its
     # rust-toolchain.toml does not apply. On a rustup host without a default toolchain cargo
@@ -30,7 +42,7 @@ def setUpModule():
     _saved_toolchain = os.environ.get("RUSTUP_TOOLCHAIN")
     if _saved_toolchain is None:
         # not tomllib: it needs Python 3.11, and the offline tests support 3.10
-        channel = re.search(r'^channel\s*=\s*"([^"]+)"', (REPO / "rust-toolchain.toml").read_text(), re.M).group(1)
+        channel = toolchain_channel((REPO / "rust-toolchain.toml").read_text())
         os.environ["RUSTUP_TOOLCHAIN"] = channel
 
 

@@ -94,7 +94,9 @@ def compare_records(original, rust):
                 inp[ptr_offset:ptr_offset + 8] = newptr.to_bytes(8, "little")
         if inp != actual_input:
             issues.append("normalized request wrapper differs")
-        if normalize_payload(old.get("input_payload"), command, mapping) != bytearray.fromhex(
+        if (old.get("input_payload") is None) != (new.get("input_payload") is None):
+            issues.append("input payload presence differs")
+        elif normalize_payload(old.get("input_payload"), command, mapping) != bytearray.fromhex(
             new.get("input_payload") or ""
         ):
             issues.append("normalized input payload differs")
@@ -128,7 +130,9 @@ def compare_records(original, rust):
                 out[ptr_offset:ptr_offset + 8] = newptr.to_bytes(8, "little")
         if out != actual_out:
             issues.append("normalized response wrapper differs")
-        if normalize_payload(old.get("payload"), command, mapping, success_reply=old["status"] == 0) != bytearray.fromhex(
+        if (old.get("payload") is None) != (new.get("payload") is None):
+            issues.append("output payload presence differs")
+        elif normalize_payload(old.get("payload"), command, mapping, success_reply=old["status"] == 0) != bytearray.fromhex(
             new.get("payload") or ""
         ):
             issues.append("normalized output payload differs")

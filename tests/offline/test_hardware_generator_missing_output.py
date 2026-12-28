@@ -13,7 +13,13 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class HardwareGeneratorMissingOutputTests(unittest.TestCase):
+    def test_check_reports_existing_output_errors_without_writing(self):
+        self.check_output_cases((("stale", None), ("unreadable", PermissionError("synthetic read denied"))))
+
     def test_check_reports_missing_output_without_creating_it(self):
+        self.check_output_cases((("missing", None),))
+
+    def check_output_cases(self, cases):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             tool = root / "tools/generate_hardware.py"
@@ -44,10 +50,35 @@ class HardwareGeneratorMissingOutputTests(unittest.TestCase):
                 "fixtures": digests,
             }))
 
-            with patch.object(sys, "argv", [str(tool), "--check"]):
-                with self.assertRaisesRegex(SystemExit, "generated hardware tables missing: generated.rs"):
-                    runpy.run_path(str(tool))
-            self.assertFalse((root / "src").exists())
+            dest = root / "src/nvidia/src/hardware/generated.rs"
+            for diagnosis, error in cases:
+                with self.subTest(diagnosis=diagnosis):
+                    if diagnosis != "missing":
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_text("stale fixture output\n")
+                    before = {path: path.read_bytes() if path.is_file() else None for path in root.rglob("*")}
+                    read_text = Path.read_text
+
+                    def read(path, *args, **kwargs):
+                        if path == dest.resolve() and error is not None:
+                            raise error
+                        return read_text(path, *args, **kwargs)
+
+                    message = f"generated hardware tables {diagnosis}: generated.rs"
+                    if error is not None:
+                        message += f": {error}"
+                    try:
+                        with (
+                            patch.object(sys, "argv", [str(tool), "--check"]),
+                            patch.object(Path, "read_text", read),
+                            patch.object(Path, "write_text", side_effect=AssertionError("unexpected write")),
+                            patch("os.replace", side_effect=AssertionError("unexpected replace")),
+                        ):
+                            with self.assertRaisesRegex(SystemExit, message):
+                                runpy.run_path(str(tool))
+                    finally:
+                        after = {path: path.read_bytes() if path.is_file() else None for path in root.rglob("*")}
+                        self.assertEqual(after, before)
 
 
 if __name__ == "__main__":

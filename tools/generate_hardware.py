@@ -40,6 +40,8 @@ if '--check' in sys.argv:
         existing = dest.read_text()
     except FileNotFoundError:
         sys.exit(f"generated hardware tables missing: {dest.name}")
+    except (OSError, UnicodeError) as error:
+        sys.exit(f"generated hardware tables unreadable: {dest.name}: {error}")
     if existing != out:
         sys.exit(f"generated hardware tables stale: {dest.name}")
 else:

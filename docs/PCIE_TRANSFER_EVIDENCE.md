@@ -10,6 +10,12 @@ After both captures are complete:
 python3 tools/correlate_pcie_evidence.py transfer.json link-profile.json
 ```
 
+Pass the benchmark JSON containing `transfer_evidence` first and the
+schema-2 link-profile JSON second. On success, the command emits a JSON
+report on stdout and exits `0`, even when no link observations are usable.
+Invalid arguments or unreadable or incompatible inputs produce a diagnostic
+on stderr and exit `2` without a JSON report.
+
 The tool reports overlapping, fully contained and complete path observations for each host transfer direction. No contained observations means no defensible loaded link estimate. PCIe encoding ceilings are upper bounds, not effective DMA bandwidth. Neither allocation wall time nor synchronized transfer wall time isolates DMA mapping or copy engine hardware costs. D2D is intentionally not attributed to the PCIe link. Compare stock and candidate runs using matched captures and report uncertainty; never infer that a link, mapping or engine causes the deficit solely from these numbers.
 
 ## Transfer-size sweep

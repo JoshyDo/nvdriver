@@ -115,6 +115,20 @@ class ClockOffsetRange(unittest.TestCase):
             with self.assertRaises(v.RomError):
                 v.widen(bad, {"mem": (-1000, 3000)})
 
+    def test_signed_range_boundaries_use_little_endian_twos_complement(self):
+        bounds = {"gpc": (-32768, 0), "mem": (-1, 32767)}
+        updated = v.widen(rom(), bounds)
+        for name, encoded in {"gpc": b"\x00\x80\x00\x00", "mem": b"\xff\xff\xff\x7f"}.items():
+            with self.subTest(name=name):
+                offset = TABLE + 9 + v.ROWS[name] * 11 + 3
+                self.assertEqual(updated[offset:offset + 4], encoded)
+        self.assertEqual(v.ranges(updated), bounds)
+
+    def test_values_one_step_outside_signed_range_are_refused(self):
+        for bounds in ((-32769, 0), (0, 32768)):
+            with self.subTest(bounds=bounds), self.assertRaisesRegex(v.RomError, "fit 16 bits"):
+                v.widen(rom(), {"mem": bounds})
+
     def test_a_range_without_zero_is_refused(self):
         for bad in ((100, 3000), (-1000, -1), (0, 40000)):
             with self.assertRaises(v.RomError):

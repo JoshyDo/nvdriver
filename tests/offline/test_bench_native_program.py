@@ -12,6 +12,10 @@ class ReviewRegressionTests(unittest.TestCase):
   for c,n in [(b,14),({**b,'writes':15},234),({**b,'bytes':1},234)]:
    with self.assertRaises(ValueError):mod.validate_counts(a,c,n)
  def test_oracle(self):
-  a=b'x\n'*40;mod.validate_oracle({'baseline':a,'candidate':a})
-  for b,c in [(a,b''),(b'',b'')]:
+  rows=[f'{subchannel}:{seed}:Ok(()):[00]\n'.encode() for subchannel in range(10)
+        for seed in (0, 1, 3735928559, 4294967295)]
+  a=b''.join(rows);mod.validate_oracle({'baseline':a,'candidate':a})
+  missing=b''.join(rows[:-1])
+  duplicate=missing+rows[0]
+  for b,c in [(a,b''),(b'',b''),(missing,missing),(duplicate,duplicate)]:
    with self.assertRaises(ValueError):mod.validate_oracle({'baseline':b,'candidate':c})

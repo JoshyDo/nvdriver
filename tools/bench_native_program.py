@@ -22,7 +22,15 @@ TOOL_TIMEOUT = 30
 
 def sha(x):return hashlib.sha256(x).hexdigest()
 def validate_oracle(proof):
- if proof['baseline']!=proof['candidate'] or len(proof['baseline'].splitlines())!=40:
+ if proof['baseline']!=proof['candidate']:
+  raise ValueError('differential oracle output mismatch or incomplete coverage')
+ # Match the subchannel/seed grid emitted by bench_native_program.rs.
+ expected=[f'{subchannel}:{seed}:'.encode() for subchannel in range(10)
+           for seed in (0, 1, 0xdead_beef, 0xffffffff)]
+ rows=proof['baseline'].splitlines()
+ if len(rows)!=len(expected) or any(
+     not row.startswith(prefix) for row,prefix in zip(rows,expected)
+ ):
   raise ValueError('differential oracle output mismatch or incomplete coverage')
 def validated_counts(counts):
  if len(counts)!=1:raise ValueError('inconsistent operation counts')

@@ -213,8 +213,8 @@ not exclusive to big-page mappings; the excess is in BP+ only. `[O]`
 
 ## Reproducing
 
-The tool is `tools/cuda_stride_sweep.c` from #1350. It is not in the tree until that pull request is merged; take
-the file and `tools/cuda_ptx_target.h` from there. These measurements used its first commit, `fdf2f99a`.
+The tool (`tools/cuda_stride_sweep.c`) and its header (`tools/cuda_ptx_target.h`) are included in the repository
+since #1350. These measurements used its first commit, `fdf2f99a`.
 
 ```sh
 mkdir -p target/hardware-hello

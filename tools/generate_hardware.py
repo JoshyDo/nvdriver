@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Generate no-allocation hardware lookup tables from hash-pinned recovered fixtures."""
 from pathlib import Path
+from shutil import copymode
+from tempfile import TemporaryDirectory
 import hashlib,json,sys
 R=Path(__file__).resolve().parents[1];D=R/'abi/hardware';p=json.loads((D/'provenance.json').read_text())
 if p['original_elf_sha256'] != '5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b':
@@ -39,5 +41,10 @@ if '--check' in sys.argv:
     if dest.read_text() != out:
         sys.exit(f"generated hardware tables stale: {dest.name}")
 else:
-    dest.write_text(out)
+    with TemporaryDirectory(dir=dest.parent) as directory:
+        staged = Path(directory) / dest.name
+        staged.write_text(out)
+        if dest.exists():
+            copymode(dest, staged)
+        staged.replace(dest)
 print('hardware tables verified:1129products,450IDs,1388blacklist records,113chip tuples')

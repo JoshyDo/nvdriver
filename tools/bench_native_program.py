@@ -38,6 +38,8 @@ def parse_timing_rows(output, label):
           (row.split(',') for row in rows)]
  if any(not math.isfinite(ns) or ns<0 for ns,_,_ in samples):
   raise ValueError(f'{label}: timing values must be finite and nonnegative')
+ if any(writes<0 or size<0 for _,writes,size in samples):
+  raise ValueError(f'{label}: write and byte counts must be nonnegative')
  return samples
 
 

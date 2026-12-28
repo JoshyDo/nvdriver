@@ -16,6 +16,11 @@ class ReviewRegressionTests(unittest.TestCase):
     mod.parse_timing_rows(f'{duration},234,1192\n'*11,'baseline')
   self.assertEqual(mod.parse_timing_rows('0,234,1192\n'*11,'baseline')[0][0],0.0)
 
+ def test_timing_rows_reject_negative_counters(self):
+  for writes,size in ((-1,1192),(234,-1)):
+   with self.subTest(writes=writes,size=size),self.assertRaisesRegex(ValueError,'counts must be nonnegative'):
+    mod.parse_timing_rows(f'1,{writes},{size}\n'*11,'baseline')
+
  def test_counts(self):
   self.assertEqual(mod.validated_counts({(234,1192)}),(234,1192))
   for v in [set(),{(1,1),(2,1)}]:

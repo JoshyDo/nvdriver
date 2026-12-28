@@ -120,7 +120,7 @@ def cpu_model():
     try:
         for line in Path("/proc/cpuinfo").read_text().splitlines():
             key, sep, value = line.partition(":")
-            if sep and key.strip().lower() in {"model name", "hardware", "cpu model"}:
+            if sep and key.strip().lower() in {"model name", "cpu model"}:
                 if value.strip():
                     return value.strip()
     except OSError:

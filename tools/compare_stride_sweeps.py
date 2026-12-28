@@ -45,12 +45,14 @@ def load(path):
     for row in csv.DictReader(data):
         if row.get("section") != "sweep":
             continue
-        try:
-            span = int(row.get("span_bytes") or "")
-        except ValueError:
-            # A log that also caught stderr can hold a summary line ("sweep, median Mreads/s
-            # ..."); its second field is text. A signed number is a row and is checked below.
+        span_field = (row.get("span_bytes") or "").strip()
+        if span_field.startswith("median Mreads/s ("):
+            # A capture that also includes stderr can contain the textual summary.
             continue
+        try:
+            span = int(span_field)
+        except ValueError:
+            raise ValueError(f"{path}: invalid sweep span {span_field!r}") from None
         key = (span, int(row["stride_bytes"]))
         rate = float(row["mreads_per_s"])
         # A zero stride or rate would divide by zero later; NaN would pass every --expect check.

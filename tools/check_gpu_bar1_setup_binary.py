@@ -80,13 +80,15 @@ INSTALL = "for name, handler in HANDLERS.items():"
 CASES = "\nrows = []\n"
 source = SOURCE.read_text()
 require(source.count(INSTALL) == 1 and source.count(CASES) == 1)
+# Look up names from the executed slice in its live namespace.
+_bar1_env = globals()
 exec(compile(source[:source.index(INSTALL)], str(SOURCE), "exec"), globals())  # noqa: S102
 
 # ------------------------------------------------------------ fixture replacements
 (base_fill, base_copy, base_bar2_access, base_map_descriptor, base_unmap_descriptor,
  base_destroy_descriptor, base_framebuffer_allocate, base_timeout_start) = (
-    fill, copy, bar2_access, map_descriptor, unmap_descriptor,  # noqa: F821
-    destroy_descriptor, framebuffer_allocate, timeout_start)  # noqa: F821
+    _bar1_env['fill'], _bar1_env['copy'], _bar1_env['bar2_access'], _bar1_env['map_descriptor'], _bar1_env['unmap_descriptor'],
+    _bar1_env['destroy_descriptor'], _bar1_env['framebuffer_allocate'], _bar1_env['timeout_start'])
 REPLACED = ("os_mem_set", "os_mem_copy", "_nv043739rm", "_nv044028rm", "_nv043773rm",
             "_nv043699rm", "_nv043691rm", "_nv043704rm", "_nv059509rm")
 # Callers whose timeout start belongs to the invalidate, the bus flush and the bind.
@@ -94,36 +96,36 @@ TIMED = ("_nv040843rm", "_nv018613rm", "_nv039290rm")
 
 
 def phase2():
-    return state.get("bar1", False)
+    return _bar1_env['state'].get("bar1", False)
 
 
 def caller():
-    return function_at(q(cpu.reg_read(UC_X86_REG_RSP)) - 1)
+    return _bar1_env['function_at'](_bar1_env['q'](_bar1_env['cpu'].reg_read(_bar1_env['UC_X86_REG_RSP'])) - 1)
 
 
 def fb_store(address, data):
     for position, byte in enumerate(data):
         word, shift = address + position & ~3, (address + position & 3) * 8
-        state["fb"][word] = state["fb"].get(word, 0) & ~(0xff << shift) | byte << shift
+        _bar1_env['state']["fb"][word] = _bar1_env['state']["fb"].get(word, 0) & ~(0xff << shift) | byte << shift
 
 
 def fb_load(address, size):
-    return bytes(state["fb"].get(address + position & ~3, 0) >> (address + position & 3) * 8 & 0xff
+    return bytes(_bar1_env['state']["fb"].get(address + position & ~3, 0) >> (address + position & 3) * 8 & 0xff
                  for position in range(size))
 
 
 def in_bar2(address):
-    return BAR2 <= address < BAR2 + BAR2_SIZE
+    return _bar1_env['BAR2'] <= address < _bar1_env['BAR2'] + _bar1_env['BAR2_SIZE']
 
 
 def fill(a):
     if not phase2() or not in_bar2(a[0]):
         return base_fill(a)
-    offset, value, size = a[0] - BAR2, a[1] & 0xff, a[2] & 0xffffffff
+    offset, value, size = a[0] - _bar1_env['BAR2'], a[1] & 0xff, a[2] & 0xffffffff
     require((offset & 0xfff) + size <= 0x1000)
-    physical = translate(offset)
+    physical = _bar1_env['translate'](offset)
     fb_store(physical, bytes([value]) * size)
-    emit(f"Z:{offset:x}:{physical:x}:{size:x}:{value:x}")
+    _bar1_env['emit'](f"Z:{offset:x}:{physical:x}:{size:x}:{value:x}")
     return a[0]
 
 
@@ -132,58 +134,58 @@ def copy(a):
         return base_copy(a)
     destination, source_address, size = a[0], a[1], a[2] & 0xffffffff
     require(not in_bar2(source_address))
-    data = bytes(cpu.mem_read(source_address, size))
+    data = bytes(_bar1_env['cpu'].mem_read(source_address, size))
     if in_bar2(destination):
-        offset = destination - BAR2
+        offset = destination - _bar1_env['BAR2']
         require((offset & 0xfff) + size <= 0x1000)
-        physical = translate(offset)
+        physical = _bar1_env['translate'](offset)
         fb_store(physical, data)
-        emit(f"C:{offset:x}:{physical:x}:{data.hex()}")
+        _bar1_env['emit'](f"C:{offset:x}:{physical:x}:{data.hex()}")
     else:
-        cpu.mem_write(destination, data)
+        _bar1_env['cpu'].mem_write(destination, data)
     return destination
 
 
 def bar2_access(emu, access, address, size, value, unused):
     if not phase2():
         return base_bar2_access(emu, access, address, size, value, unused)
-    offset = address - BAR2
-    physical = translate(offset)
-    if access == UC_MEM_WRITE:
+    offset = address - _bar1_env['BAR2']
+    physical = _bar1_env['translate'](offset)
+    if access == _bar1_env['UC_MEM_WRITE']:
         value &= (1 << 8 * size) - 1
         fb_store(physical, value.to_bytes(size, "little"))
-        emit(f"S{size}:{offset:x}:{physical:x}:{value:x}")
+        _bar1_env['emit'](f"S{size}:{offset:x}:{physical:x}:{value:x}")
     else:
         data = fb_load(physical, size)
-        cpu.mem_write(address, data)
-        emit(f"L{size}:{offset:x}:{physical:x}:{int.from_bytes(data, 'little'):x}")
+        _bar1_env['cpu'].mem_write(address, data)
+        _bar1_env['emit'](f"L{size}:{offset:x}:{physical:x}:{int.from_bytes(data, 'little'):x}")
     return None
 
 
 def mapped_bytes(descriptor):
     """Pages a BAR2 mapping of the descriptor covers (its in-page offset included)."""
-    return (d(descriptor + 0x68) + q(descriptor + 0x30) + 0xfff) & ~0xfff
+    return (_bar1_env['d'](descriptor + 0x68) + _bar1_env['q'](descriptor + 0x30) + 0xfff) & ~0xfff
 
 
 def map_descriptor(descriptor, flags):
     if not phase2():
         return base_map_descriptor(descriptor, flags)
-    adjust = d(descriptor + 0x68)
-    if descriptor in state["mapped"]:
-        state["cached"].discard(descriptor)
-        return BAR2 + state["mapped"][descriptor][0] + adjust
+    adjust = _bar1_env['d'](descriptor + 0x68)
+    if descriptor in _bar1_env['state']["mapped"]:
+        _bar1_env['state']["cached"].discard(descriptor)
+        return _bar1_env['BAR2'] + _bar1_env['state']["mapped"][descriptor][0] + adjust
     size = mapped_bytes(descriptor)
-    address = state["case"]["bar2_base"]
+    address = _bar1_env['state']["case"]["bar2_base"]
     while True:
-        clash = [start + length for start, length in state["mapped"].values()
+        clash = [start + length for start, length in _bar1_env['state']["mapped"].values()
                  if address < start + length and start < address + size]
         if not clash:
             break
         address = max(clash)
-    state["mapped"][descriptor] = (address, size)
-    emit(f"v:{address:x}:{size:x}")
-    nested(q(BUS + 0x138), [GPU, BUS, descriptor, address, size, 1],
-           lambda status: BAR2 + address + adjust if status & 0xffffffff == 0 else 0)
+    _bar1_env['state']["mapped"][descriptor] = (address, size)
+    _bar1_env['emit'](f"v:{address:x}:{size:x}")
+    _bar1_env['nested'](_bar1_env['q'](_bar1_env['BUS'] + 0x138), [_bar1_env['GPU'], _bar1_env['BUS'], descriptor, address, size, 1],
+           lambda status: _bar1_env['BAR2'] + address + adjust if status & 0xffffffff == 0 else 0)
     return None
 
 
@@ -191,31 +193,31 @@ def unmap_descriptor(a):
     if not phase2():
         return base_unmap_descriptor(a)
     descriptor, flags = a[1], a[2] & 0xffffffff
-    require(descriptor in state["mapped"] and descriptor not in state["cached"])
+    require(descriptor in _bar1_env['state']["mapped"] and descriptor not in _bar1_env['state']["cached"])
     if flags & 0x10:
-        address, size = state["mapped"].pop(descriptor)
-        emit(f"u:{address:x}:{size:x}")
-        nested(q(BUS + 0x138), [GPU, BUS, descriptor, address, size, 5], lambda unused: 0)
+        address, size = _bar1_env['state']["mapped"].pop(descriptor)
+        _bar1_env['emit'](f"u:{address:x}:{size:x}")
+        _bar1_env['nested'](_bar1_env['q'](_bar1_env['BUS'] + 0x138), [_bar1_env['GPU'], _bar1_env['BUS'], descriptor, address, size, 5], lambda unused: 0)
         return None
-    emit("f")
-    state["cached"].add(descriptor)
+    _bar1_env['emit']("f")
+    _bar1_env['state']["cached"].add(descriptor)
     if flags & 1:
         return 0
-    nested("_nv039418rm", [BUS, 2], lambda flag: nested(
-        q(BUS + 0x4a8), [GPU, BUS, flag & 0xffffffff], lambda unused: 0))
+    _bar1_env['nested']("_nv039418rm", [_bar1_env['BUS'], 2], lambda flag: _bar1_env['nested'](
+        _bar1_env['q'](_bar1_env['BUS'] + 0x4a8), [_bar1_env['GPU'], _bar1_env['BUS'], flag & 0xffffffff], lambda unused: 0))
     return None
 
 
 def destroy_descriptor(a):
     if not phase2():
         return base_destroy_descriptor(a)
-    if a[0] not in state["mapped"]:
+    if a[0] not in _bar1_env['state']["mapped"]:
         return 0
-    require(a[0] in state["cached"], "descriptor destroyed while mapped")
-    state["cached"].remove(a[0])
-    address, size = state["mapped"].pop(a[0])
-    emit(f"d:{address:x}:{size:x}")
-    nested(q(BUS + 0x138), [GPU, BUS, a[0], address, size, 3], lambda unused: 0)
+    require(a[0] in _bar1_env['state']["cached"], "descriptor destroyed while mapped")
+    _bar1_env['state']["cached"].remove(a[0])
+    address, size = _bar1_env['state']["mapped"].pop(a[0])
+    _bar1_env['emit'](f"d:{address:x}:{size:x}")
+    _bar1_env['nested'](_bar1_env['q'](_bar1_env['BUS'] + 0x138), [_bar1_env['GPU'], _bar1_env['BUS'], a[0], address, size, 3], lambda unused: 0)
     return None
 
 
@@ -223,51 +225,51 @@ def framebuffer_allocate(a):
     if not phase2():
         return base_framebuffer_allocate(a)
     descriptor = a[0]
-    pages = state["case"]["pages"]
+    pages = _bar1_env['state']["case"]["pages"]
     if not pages:
-        emit("a:none")
+        _bar1_env['emit']("a:none")
         return 0x51
     # The pool of T: gives its highest free page; the list of G: is taken in order.
-    address = pages.pop(pages.index(max(pages)) if state["case"].get("pool") else 0)
+    address = pages.pop(pages.index(max(pages)) if _bar1_env['state']["case"].get("pool") else 0)
     if address is None:
-        emit("a:fail")
+        _bar1_env['emit']("a:fail")
         return 0x51
-    state["address"][descriptor] = address
-    emit(f"a:{d(descriptor + 0xa0):x}:{q(descriptor + 0x30):x}:{q(descriptor + 0x28):x}:"
-         f"{q(descriptor + 0x10):x}:{address:x}")
-    nested("_nv043698rm", [descriptor, 2, address, q(descriptor + 0x30)], lambda unused: 0)
+    _bar1_env['state']["address"][descriptor] = address
+    _bar1_env['emit'](f"a:{_bar1_env['d'](descriptor + 0xa0):x}:{_bar1_env['q'](descriptor + 0x30):x}:{_bar1_env['q'](descriptor + 0x28):x}:"
+         f"{_bar1_env['q'](descriptor + 0x10):x}:{address:x}")
+    _bar1_env['nested']("_nv043698rm", [descriptor, 2, address, _bar1_env['q'](descriptor + 0x30)], lambda unused: 0)
     return None
 
 
 def framebuffer_free(a):
     # A sub-descriptor (_nv043696rm) was never allocated here; its release is not an event.
-    if phase2() and a[0] in state["address"]:
-        address = state["address"].pop(a[0])
-        emit(f"x:{address:x}")
-        if state["case"].get("pool"):
-            state["case"]["pages"].append(address)
+    if phase2() and a[0] in _bar1_env['state']["address"]:
+        address = _bar1_env['state']["address"].pop(a[0])
+        _bar1_env['emit'](f"x:{address:x}")
+        if _bar1_env['state']["case"].get("pool"):
+            _bar1_env['state']["case"]["pages"].append(address)
     return 0
 
 
 def timeout_start(a):
     if not phase2() or caller() in TIMED:
         return base_timeout_start(a)
-    emit(f"T:{caller()}")
+    _bar1_env['emit'](f"T:{caller()}")
     return 0
 
 
-base_read_register, base_write_register = read_register, write_register  # noqa: F821
+base_read_register, base_write_register = _bar1_env['read_register'], _bar1_env['write_register']
 
 
 def read_register_bar1(a):
     offset = a[3] & 0xffffffff
     if phase2() and offset == 0x1704:
-        value = state["bar1_block"]
-        emit(f"r:{offset:x}:{value:x}")
+        value = _bar1_env['state']["bar1_block"]
+        _bar1_env['emit'](f"r:{offset:x}:{value:x}")
         return value
     if phase2() and offset == 0x1710:
-        value = pop("bind1", 0)
-        emit(f"r:{offset:x}:{value:x}")
+        value = _bar1_env['pop']("bind1", 0)
+        _bar1_env['emit'](f"r:{offset:x}:{value:x}")
         return value
     return base_read_register(a)
 
@@ -276,13 +278,13 @@ def write_register_bar1(a):
     offset, value = a[3] & 0xffffffff, a[4] & 0xffffffff
     if phase2() and offset in (0x1704, 0x2254):
         if offset == 0x1704:
-            state["bar1_block"] = value
-        emit(f"w:{offset:x}:{value:x}")
+            _bar1_env['state']["bar1_block"] = value
+        _bar1_env['emit'](f"w:{offset:x}:{value:x}")
         return 0
     return base_write_register(a)
 
 
-HANDLERS.update({  # noqa: F821
+_bar1_env['HANDLERS'].update({
     "os_mem_set": fill, "os_mem_copy": copy,
     "_nv043739rm": lambda a: map_descriptor(a[1], a[2]),
     # In the BAR1 phase the original _nv044028rm runs (None: no return from the hook).
@@ -291,13 +293,13 @@ HANDLERS.update({  # noqa: F821
     "_nv043691rm": framebuffer_allocate, "_nv043704rm": framebuffer_free,
     "_nv059509rm": timeout_start,
     "_nv053907rm": read_register_bar1, "_nv053912rm": write_register_bar1})
-require(set(REPLACED) <= set(HANDLERS))  # noqa: F821
+require(set(REPLACED) <= set(_bar1_env['HANDLERS']))
 
 exec(compile(source[source.index(INSTALL):source.index(CASES)], str(SOURCE), "exec"),  # noqa: S102
      globals())
 
 # ------------------------------------------------------------ the BAR1 environment
-SYSTEM, OBJ_1E60, BIF = OBJ + 0x90000, OBJ + 0x91000, OBJ + 0x92000  # noqa: F821
+SYSTEM, OBJ_1E60, BIF = _bar1_env['OBJ'] + 0x90000, _bar1_env['OBJ'] + 0x91000, _bar1_env['OBJ'] + 0x92000
 BUS_SLOTS = {0x198: "_nv039512rm", 0x1f0: "_nv039280rm", 0x2c0: "_nv039488rm",
              0x2c8: "_nv039382rm", 0x470: "_nv039462rm", 0x478: "_nv039617rm",
              0x480: "_nv039502rm", 0x488: "_nv039630rm", 0x490: "_nv039402rm",
@@ -309,42 +311,42 @@ PHASES = {"_nv060601rm": "create", "_nv039280rm": "mailbox", "_nv040832rm": "blo
 
 def registry(a):
     """_nv049786rm(gpu, name, out): only RMBar1ApertureSizeMB can be present."""
-    name = bytes(cpu.mem_read(a[1], 32)).split(b"\0")[0].decode()  # noqa: F821
-    megabytes = state["case"].get("registry_megabytes") if phase2() else None
+    name = bytes(_bar1_env['cpu'].mem_read(a[1], 32)).split(b"\0")[0].decode()
+    megabytes = _bar1_env['state']["case"].get("registry_megabytes") if phase2() else None
     if name == "RMBar1ApertureSizeMB" and megabytes is not None:
-        wd(a[2], megabytes)  # noqa: F821
+        _bar1_env['wd'](a[2], megabytes)
         return 0
     return 0x56
 
 
 ADDED = {
     "_nv031394rm": lambda a: 0,
-    "_nv031398rm": lambda a: GPU,  # noqa: F821
+    "_nv031398rm": lambda a: _bar1_env['GPU'],
     "_nv049786rm": registry,
-    "_nv049086rm": lambda a: GPU if a[1] & 0xffffffff == 0x7ef3cb else 1 // 0,  # noqa: F821
-    "_nv005245rm": lambda a: GPU if a[0] == GPU else None,  # noqa: F821
+    "_nv049086rm": lambda a: _bar1_env['GPU'] if a[1] & 0xffffffff == 0x7ef3cb else 1 // 0,
+    "_nv005245rm": lambda a: _bar1_env['GPU'] if a[0] == _bar1_env['GPU'] else None,
     "_nv054098rm": lambda a: 1,
     # The global allocator object (.bss, filled at run time): allocate and release through it.
-    "_nv015312rm": lambda a: allocate(a[1], 0xcc),  # noqa: F821
+    "_nv015312rm": lambda a: _bar1_env['allocate'](a[1], 0xcc),
     "_nv015317rm": lambda a: 0,
 }
 for name, handler in ADDED.items():
-    install(by_name[name], handler)  # noqa: F821
+    _bar1_env['install'](_bar1_env['by_name'][name], handler)
 
 
 def phase(name):
     def mark(a):
         if phase2():
-            state["phases"].append(name)
-            emit(f"P:{PHASES[name]}")
+            _bar1_env['state']["phases"].append(name)
+            _bar1_env['emit'](f"P:{PHASES[name]}")
     return mark
 
 
 for name in PHASES:
-    install(by_name[name], phase(name))  # noqa: F821
+    _bar1_env['install'](_bar1_env['by_name'][name], phase(name))
 
 rows = []
-executed.clear()  # noqa: F821
+_bar1_env['executed'].clear()
 V100 = dict(visible_limit=0x1ffffff, rm_limit=0xffffff, hidden_base=0x2000000,
             hidden_limit=0xa090fff)
 GIB = 1 << 30
@@ -367,94 +369,94 @@ class Bar1:
             # The state after the BAR2 bring-up and the environment, saved by the first case.
             memory, saved = Bar1.snapshot
             for address, content in memory:
-                cpu.mem_write(address, content)  # noqa: F821
-            state.clear()  # noqa: F821
-            state.update(copying.deepcopy(saved))  # noqa: F821
-        self.fifo, self.slot = state["fifo"], state["slot"]  # noqa: F821
-        wq(GPU + 0x1e90, BIF)  # noqa: F821
-        wb(BIF + 0x331, case["bif"][0])  # noqa: F821
-        wb(BIF + 0x332, case["bif"][1])  # noqa: F821
-        wd(BIF + 0x350, case["bif"][2])  # noqa: F821
+                _bar1_env['cpu'].mem_write(address, content)
+            _bar1_env['state'].clear()
+            _bar1_env['state'].update(copying.deepcopy(saved))
+        self.fifo, self.slot = _bar1_env['state']["fifo"], _bar1_env['state']["slot"]
+        _bar1_env['wq'](_bar1_env['GPU'] + 0x1e90, BIF)
+        _bar1_env['wb'](BIF + 0x331, case["bif"][0])
+        _bar1_env['wb'](BIF + 0x332, case["bif"][1])
+        _bar1_env['wd'](BIF + 0x350, case["bif"][2])
         # The mailbox address as the constructor step _nv039330rm leaves it.
-        wq(BUS + 0xab70, 0xffffffffffffffff)  # noqa: F821
-        wq(BUS + 0xab78, 0)  # noqa: F821
+        _bar1_env['wq'](_bar1_env['BUS'] + 0xab70, 0xffffffffffffffff)
+        _bar1_env['wq'](_bar1_env['BUS'] + 0xab78, 0)
         # PCI sizes of the three memory BARs: 16 MiB, the case's BAR1, 32 MiB.
-        wd(BUS + 0x50c, 3)  # noqa: F821
+        _bar1_env['wd'](_bar1_env['BUS'] + 0x50c, 3)
         for number, size in enumerate((0x1000000, case["bar1_bytes"], 0x2000000)):
-            wq(BUS + 0x550 + 8 * number, size)  # noqa: F821
-        state["case"].update(pages=[], bar2_base=case["bar2_base"], mmu=list(mmu),  # noqa: F821
+            _bar1_env['wq'](_bar1_env['BUS'] + 0x550 + 8 * number, size)
+        _bar1_env['state']["case"].update(pages=[], bar2_base=case["bar2_base"], mmu=list(mmu),
                              bind1=list(bind1), check=list(check), flush=list(flush),
                              registry_megabytes=case["registry_megabytes"])
-        state.update(bar1=True, events=[], phases=[], address={}, bar1_block=0)  # noqa: F821
-        self.kept = dict(state["mapped"])  # noqa: F821
+        _bar1_env['state'].update(bar1=True, events=[], phases=[], address={}, bar1_block=0)
+        self.kept = dict(_bar1_env['state']["mapped"])
         slot = self.slot
         # _nv043997rm: the BAR1 instance block descriptor at the reserved base.
-        base = state["case"]["reserved_base"]  # noqa: F821
-        require(call("_nv043694rm", slot, GPU, 0x1000, 0x1000, 1, 2,  # noqa: F821
+        base = _bar1_env['state']["case"]["reserved_base"]
+        require(_bar1_env['call']("_nv043694rm", slot, _bar1_env['GPU'], 0x1000, 0x1000, 1, 2,
                     stack=(2, 0)) & 0xffffffff == 0)
-        self.block = q(slot)  # noqa: F821
-        call("_nv043698rm", self.block, 2, base, 0x1000)  # noqa: F821
-        wq(BUS + 0x5f8, self.block)  # noqa: F821
-        wq(BUS + 0x5f0, base)  # noqa: F821
+        self.block = _bar1_env['q'](slot)
+        _bar1_env['call']("_nv043698rm", self.block, 2, base, 0x1000)
+        _bar1_env['wq'](_bar1_env['BUS'] + 0x5f8, self.block)
+        _bar1_env['wq'](_bar1_env['BUS'] + 0x5f0, base)
         self.statuses = []
 
     def environment(self, record):
-        status, _, _ = run("bar2", **V100)  # noqa: F821
+        status, _, _ = _bar1_env['run']("bar2", **V100)
         rows.pop()
         require(status == 0)
         if record:
-            cpu.ctl_flush_tb()  # noqa: F821
-            self.hook = cpu.hook_add(UC_HOOK_CODE, record_function,  # noqa: F821
-                                     begin=BASES[".text"],  # noqa: F821
-                                     end=BASES[".text"] + len(sections[".text"]))  # noqa: F821
-        wq(externals["os_page_size"], 0x1000)  # noqa: F821
-        wq(by_name["_nv029075rm"], SYSTEM)  # noqa: F821
-        wq(GPU + 0x1e60, OBJ_1E60)  # noqa: F821
-        require(call("_nv040666rm", GPU, MMU) & 0xffffffff == 0)  # noqa: F821
-        fifo, object_22d8, slot = allocate(0x4000), allocate(0x1000), allocate(16)  # noqa: F821
+            _bar1_env['cpu'].ctl_flush_tb()
+            self.hook = _bar1_env['cpu'].hook_add(_bar1_env['UC_HOOK_CODE'], _bar1_env['record_function'],
+                                     begin=_bar1_env['BASES'][".text"],
+                                     end=_bar1_env['BASES'][".text"] + len(_bar1_env['sections'][".text"]))
+        _bar1_env['wq'](_bar1_env['externals']["os_page_size"], 0x1000)
+        _bar1_env['wq'](_bar1_env['by_name']["_nv029075rm"], SYSTEM)
+        _bar1_env['wq'](_bar1_env['GPU'] + 0x1e60, OBJ_1E60)
+        require(_bar1_env['call']("_nv040666rm", _bar1_env['GPU'], _bar1_env['MMU']) & 0xffffffff == 0)
+        fifo, object_22d8, slot = _bar1_env['allocate'](0x4000), _bar1_env['allocate'](0x1000), _bar1_env['allocate'](16)
         for binder in ("_nv005912rm", "_nv005792rm"):
-            call(binder, fifo, CHIP, RM)  # noqa: F821
-        wq(GPU + 0x22d0, fifo)  # noqa: F821
-        wq(GPU + 0x22d8, object_22d8)  # noqa: F821
-        require(d(by_name["_nv003171rm"] + 4) == 0xa030ab)  # noqa: F821
-        require(call("_nv006057rm", slot, 0, by_name["_nv003171rm"], 0) & 0xffffffff == 0)  # noqa: F821
-        wq(SYSTEM + 0x230, q(slot))  # noqa: F821
+            _bar1_env['call'](binder, fifo, _bar1_env['CHIP'], _bar1_env['RM'])
+        _bar1_env['wq'](_bar1_env['GPU'] + 0x22d0, fifo)
+        _bar1_env['wq'](_bar1_env['GPU'] + 0x22d8, object_22d8)
+        require(_bar1_env['d'](_bar1_env['by_name']["_nv003171rm"] + 4) == 0xa030ab)
+        require(_bar1_env['call']("_nv006057rm", slot, 0, _bar1_env['by_name']["_nv003171rm"], 0) & 0xffffffff == 0)
+        _bar1_env['wq'](SYSTEM + 0x230, _bar1_env['q'](slot))
         for offset, function in BUS_SLOTS.items():
-            require(q(BUS + offset) == by_name[function], hex(offset))  # noqa: F821
-        require(q(fifo + 0x208) == by_name["_nv040417rm"])  # noqa: F821
-        wd(GPU + 0xc9c, 0)  # noqa: F821
-        wd(GPU + 0x5308, 0xc00000)  # noqa: F821
-        state.update(fifo=fifo, slot=slot)  # noqa: F821
+            require(_bar1_env['q'](_bar1_env['BUS'] + offset) == _bar1_env['by_name'][function], hex(offset))
+        require(_bar1_env['q'](fifo + 0x208) == _bar1_env['by_name']["_nv040417rm"])
+        _bar1_env['wd'](_bar1_env['GPU'] + 0xc9c, 0)
+        _bar1_env['wd'](_bar1_env['GPU'] + 0x5308, 0xc00000)
+        _bar1_env['state'].update(fifo=fifo, slot=slot)
         if Bar1.snapshot is None and not record:
-            memory = [(base, bytes(cpu.mem_read(base, size))) for base, size in (  # noqa: F821
-                (BASES[".data"], len(sections[".data"])),  # noqa: F821
-                (BASES[".bss"], len(sections[".bss"])),  # noqa: F821
-                (EXT, 0x10000), (OBJ, OBJ_SIZE), (HEAP, state["heap"] - HEAP + 0x1000))]  # noqa: F821
-            Bar1.snapshot = (memory, copying.deepcopy(dict(state)))  # noqa: F821
+            memory = [(base, bytes(_bar1_env['cpu'].mem_read(base, size))) for base, size in (
+                (_bar1_env['BASES'][".data"], len(_bar1_env['sections'][".data"])),
+                (_bar1_env['BASES'][".bss"], len(_bar1_env['sections'][".bss"])),
+                (_bar1_env['EXT'], 0x10000), (_bar1_env['OBJ'], _bar1_env['OBJ_SIZE']), (_bar1_env['HEAP'], _bar1_env['state']["heap"] - _bar1_env['HEAP'] + 0x1000))]
+            Bar1.snapshot = (memory, copying.deepcopy(dict(_bar1_env['state'])))
 
     def step(self, target, *arguments, stack=()):
-        status = call(target, *arguments, stack=stack) & 0xffffffff  # noqa: F821
-        require(not state["continuations"])  # noqa: F821
+        status = _bar1_env['call'](target, *arguments, stack=stack) & 0xffffffff
+        require(not _bar1_env['state']["continuations"])
         self.statuses.append(status)
         return status
 
     def zero_block(self):
-        emit("P:zero")  # noqa: F821
-        return self.step("_nv044030rm", MEMMGR, self.block, 0, 0)  # noqa: F821
+        _bar1_env['emit']("P:zero")
+        return self.step("_nv044030rm", _bar1_env['MEMMGR'], self.block, 0, 0)
 
     def length(self):
-        call("_nv039375rm", BUS, 0)  # noqa: F821
-        return q(BUS + 0x5d0)  # noqa: F821
+        _bar1_env['call']("_nv039375rm", _bar1_env['BUS'], 0)
+        return _bar1_env['q'](_bar1_env['BUS'] + 0x5d0)
 
     def init(self):
-        emit("P:init")  # noqa: F821
-        return self.step("_nv039462rm", GPU, BUS, 0)  # noqa: F821
+        _bar1_env['emit']("P:init")
+        return self.step("_nv039462rm", _bar1_env['GPU'], _bar1_env['BUS'], 0)
 
     def finish(self, name, inputs):
         if self.hook is not None:
-            cpu.hook_del(self.hook)  # noqa: F821
-        state["bar1"] = False  # noqa: F821
-        events = list(state["events"])  # noqa: F821
+            _bar1_env['cpu'].hook_del(self.hook)
+        _bar1_env['state']["bar1"] = False
+        events = list(_bar1_env['state']["events"])
         rows.append(f"{name};" + " ".join(f"{value:x}" for value in inputs) + ";"
                     + " ".join(f"{value:x}" for value in self.statuses) + ";" + " ".join(events))
         return events
@@ -463,55 +465,55 @@ class Bar1:
     def descriptor(self, address, size, attribute, alignment=0x1000):
         """A framebuffer descriptor at `address` with the page size of `attribute`
         (MemoryManager+358: 1 = 4 KiB, 2 = 64 KiB, 3 = 2 MiB, 0 = default)."""
-        slot = allocate(16)  # noqa: F821
-        require(call("_nv043694rm", slot, GPU, size, alignment, 1, 2,  # noqa: F821
+        slot = _bar1_env['allocate'](16)
+        require(_bar1_env['call']("_nv043694rm", slot, _bar1_env['GPU'], size, alignment, 1, 2,
                     stack=(2, 0)) & 0xffffffff == 0)
-        descriptor = q(slot)  # noqa: F821
-        call("_nv043698rm", descriptor, 2, address, size)  # noqa: F821
-        status = call(q(MEMMGR + 0x358), GPU, MEMMGR, descriptor, 1, attribute) & 0xffffffff  # noqa: F821
+        descriptor = _bar1_env['q'](slot)
+        _bar1_env['call']("_nv043698rm", descriptor, 2, address, size)
+        status = _bar1_env['call'](_bar1_env['q'](_bar1_env['MEMMGR'] + 0x358), _bar1_env['GPU'], _bar1_env['MEMMGR'], descriptor, 1, attribute) & 0xffffffff
         require(status == 0, hex(status))
         return descriptor
 
     def map_single(self, descriptor, flags, offset=0, length=None):
         """kbusMapFbApertureSingle _nv039501rm; returns (status, address, length)."""
-        out = allocate(32)  # noqa: F821
-        wq(out, 0)  # noqa: F821
-        wq(out + 8, q(descriptor + 0x30) if length is None else length)  # noqa: F821
-        emit(f"P:single:{flags:x}")  # noqa: F821
-        status = self.step("_nv039501rm", GPU, BUS, descriptor, offset, out, out + 8,  # noqa: F821
+        out = _bar1_env['allocate'](32)
+        _bar1_env['wq'](out, 0)
+        _bar1_env['wq'](out + 8, _bar1_env['q'](descriptor + 0x30) if length is None else length)
+        _bar1_env['emit'](f"P:single:{flags:x}")
+        status = self.step("_nv039501rm", _bar1_env['GPU'], _bar1_env['BUS'], descriptor, offset, out, out + 8,
                            stack=(flags, 0))
-        emit(f"V:{q(out):x}:{q(out + 8):x}")  # noqa: F821
-        return status, q(out), q(out + 8)  # noqa: F821
+        _bar1_env['emit'](f"V:{_bar1_env['q'](out):x}:{_bar1_env['q'](out + 8):x}")
+        return status, _bar1_env['q'](out), _bar1_env['q'](out + 8)
 
     def unmap_single(self, descriptor, address, length, flags=0):
-        emit(f"P:unsingle:{flags:x}")  # noqa: F821
-        return self.step("_nv039629rm", GPU, BUS, descriptor, address, length, flags)  # noqa: F821
+        _bar1_env['emit'](f"P:unsingle:{flags:x}")
+        return self.step("_nv039629rm", _bar1_env['GPU'], _bar1_env['BUS'], descriptor, address, length, flags)
 
     def map_managed(self, descriptor, flags, offset=0, length=None):
         """kbusMapFbAperture _nv039502rm with a memory area the reuse database fills."""
-        area = allocate(32)  # noqa: F821
-        wq(area, 0)  # noqa: F821
-        wq(area + 8, 0)  # noqa: F821
-        emit(f"P:managed:{flags:x}")  # noqa: F821
-        status = self.step("_nv039502rm", GPU, BUS, descriptor, offset,  # noqa: F821
-                           q(descriptor + 0x30) if length is None else length, area,  # noqa: F821
+        area = _bar1_env['allocate'](32)
+        _bar1_env['wq'](area, 0)
+        _bar1_env['wq'](area + 8, 0)
+        _bar1_env['emit'](f"P:managed:{flags:x}")
+        status = self.step("_nv039502rm", _bar1_env['GPU'], _bar1_env['BUS'], descriptor, offset,
+                           _bar1_env['q'](descriptor + 0x30) if length is None else length, area,
                            stack=(flags, 0))
-        ranges = [(q(q(area) + 16 * n), q(q(area) + 16 * n + 8))  # noqa: F821
-                  for n in range(q(area + 8))] if status == 0 else []  # noqa: F821
-        emit("V:" + ",".join(f"{start:x}:{size:x}" for start, size in ranges))  # noqa: F821
+        ranges = [(_bar1_env['q'](_bar1_env['q'](area) + 16 * n), _bar1_env['q'](_bar1_env['q'](area) + 16 * n + 8))
+                  for n in range(_bar1_env['q'](area + 8))] if status == 0 else []
+        _bar1_env['emit']("V:" + ",".join(f"{start:x}:{size:x}" for start, size in ranges))
         return status, area, ranges
 
     def unmap_managed(self, descriptor, area, flags=0):
-        emit(f"P:unmanaged:{flags:x}")  # noqa: F821
-        return self.step("_nv039630rm", GPU, BUS, descriptor, q(area), q(area + 8), flags)  # noqa: F821
+        _bar1_env['emit'](f"P:unmanaged:{flags:x}")
+        return self.step("_nv039630rm", _bar1_env['GPU'], _bar1_env['BUS'], descriptor, _bar1_env['q'](area), _bar1_env['q'](area + 8), flags)
 
     def userd_base(self, enable, offset):
-        emit("P:userd")  # noqa: F821
-        call(q(self.fifo + 0x208), GPU, self.fifo, enable, offset)  # noqa: F821
+        _bar1_env['emit']("P:userd")
+        _bar1_env['call'](_bar1_env['q'](self.fifo + 0x208), _bar1_env['GPU'], self.fifo, enable, offset)
 
     def pre_unload(self, flags=0):
-        emit("P:preunload")  # noqa: F821
-        return self.step("_nv039601rm", GPU, BUS, flags)  # noqa: F821
+        _bar1_env['emit']("P:preunload")
+        return self.step("_nv039601rm", _bar1_env['GPU'], _bar1_env['BUS'], flags)
 
 
 def descending(top, count=64):
@@ -572,16 +574,16 @@ def script(name, text, record=False):
         if key in ("L", "R", "F") or key in polls:
             continue
         if key == "T":
-            state["case"]["pages"] = descending(numbers[0], 256)  # noqa: F821
-            state["case"]["pool"] = True  # noqa: F821
+            _bar1_env['state']["case"]["pages"] = descending(numbers[0], 256)
+            _bar1_env['state']["case"]["pool"] = True
         elif key == "G":
-            state["case"]["pages"] = [None if part == "-" else int(part, 16)  # noqa: F821
+            _bar1_env['state']["case"]["pages"] = [None if part == "-" else int(part, 16)
                                       for part in arguments[0].split(",") if part]
-            state["case"]["pool"] = False  # noqa: F821
+            _bar1_env['state']["case"]["pool"] = False
         elif key == "B":
-            state["case"]["bar2_base"] = numbers[0]  # noqa: F821
+            _bar1_env['state']["case"]["bar2_base"] = numbers[0]
         elif key == "E":
-            wb(GPU + numbers[0], numbers[1])  # noqa: F821
+            _bar1_env['wb'](_bar1_env['GPU'] + numbers[0], numbers[1])
         elif key == "z":
             case.zero_block()
         elif key == "i":
@@ -614,17 +616,17 @@ def script(name, text, record=False):
         elif key == "x":
             case.pre_unload(numbers[0])
         elif key == "k":
-            emit("P:unbind")  # noqa: F821
-            call(q(BUS + 0x478), GPU, BUS)  # noqa: F821
+            _bar1_env['emit']("P:unbind")
+            _bar1_env['call'](_bar1_env['q'](_bar1_env['BUS'] + 0x478), _bar1_env['GPU'], _bar1_env['BUS'])
         else:
             raise AssertionError(step)
     leftover = [value for key in ("bind1", "check", "flush", "mmu")
-                for value in state["case"][key]]  # noqa: F821
+                for value in _bar1_env['state']["case"][key]]
     events = case.finish(name, [])
     rows[-1] = f"{name};{text};" + rows[-1].split(";", 2)[2]
     require(not any(token.startswith("e:") for token in events) or name in LOGGING, (name, text))
     return dict(statuses=list(case.statuses), events=events, leftover=leftover,
-                phases=list(state["phases"]))  # noqa: F821
+                phases=list(_bar1_env['state']["phases"]))
 
 
 # Kinds whose cases reach a diagnostic call of the original (failure branches).
@@ -647,7 +649,7 @@ traced = script("v100", START + " m:7fd000000:200000:1:4a4:0:0 b:1:7ffdf0000"
                 " m:7eee20000:10000:2:20:0:0 u:1 b:0:0 u:0 x:0", record=True)
 require(traced["statuses"] == [0] * 7, traced["statuses"])
 require(traced["phases"][:4] == ["_nv060601rm", "_nv039280rm", "_nv040832rm", "_nv039290rm"])
-bar1_executed = sorted(executed - set(HOOKED) - set(ADDED) - set(PHASES)  # noqa: F821
+bar1_executed = sorted(_bar1_env['executed'] - set(_bar1_env['HOOKED']) - set(ADDED) - set(PHASES)
                        | {"_nv044028rm", "_nv005245rm"} | set(PHASES))
 
 
@@ -659,7 +661,7 @@ require(results(traced["events"]) == ["V:7ffdf0000:200000", "V:80000:10000"], re
     traced["events"]))
 
 # ---- transcript comparison of the traced case
-TRANSCRIPT_BAR12 = ROOT / "target/trace/b3-bar12-rle.txt"  # noqa: F821
+TRANSCRIPT_BAR12 = _bar1_env['ROOT'] / "target/trace/b3-bar12-rle.txt"
 WINDOWS = (("instance block zero fill (KernelBus InitLocked)", "P:zero", "P:init",
             None, (217483.852627, 217483.860593)),
            ("BAR1 bring-up (KernelBus PostLoad)", "P:init", "P:single:4a4",
@@ -692,8 +694,8 @@ def expected_extents(tokens):
 
 
 transcript = None
-if TRANSCRIPT.exists() and TRANSCRIPT_BAR12.exists():  # noqa: F821
-    bar0 = TRANSCRIPT.read_text().split("\n")  # noqa: F821
+if _bar1_env['TRANSCRIPT'].exists() and TRANSCRIPT_BAR12.exists():
+    bar0 = _bar1_env['TRANSCRIPT'].read_text().split("\n")
     extract = []
     for line in TRANSCRIPT_BAR12.read_text().split("\n"):
         part = line.split()
@@ -839,14 +841,14 @@ script("unload", START + " b:1:7ffdf0000 b:1:0 b:0:7ffdf0000 b:1:fffffffff000 x:
 for block in (0xc07fffa0, 0xffffffff, 0x80000000, 0x307fffa0, 0):
     rows.append(None)
     Bar1()
-    state["bar1_block"] = block  # noqa: F821
-    emit("P:unbind")  # noqa: F821
-    call(q(BUS + 0x478), GPU, BUS)  # noqa: F821
-    rows[-1] = f"unbind;{block:x};;" + " ".join(state["events"])  # noqa: F821
-    state["bar1"] = False  # noqa: F821
+    _bar1_env['state']["bar1_block"] = block
+    _bar1_env['emit']("P:unbind")
+    _bar1_env['call'](_bar1_env['q'](_bar1_env['BUS'] + 0x478), _bar1_env['GPU'], _bar1_env['BUS'])
+    rows[-1] = f"unbind;{block:x};;" + " ".join(_bar1_env['state']["events"])
+    _bar1_env['state']["bar1"] = False
 
 CHECK_MODE = "--check" in sys.argv
-out = ROOT / "target/gpu-stage"  # noqa: F821
+out = _bar1_env['ROOT'] / "target/gpu-stage"
 oracle = "\n".join(rows) + "\n"
 write_or_check_text(out / "original-bar1-setup.txt", oracle, check=CHECK_MODE)
 digest = hashlib.sha256(oracle.encode()).hexdigest()
@@ -857,7 +859,7 @@ for row in rows:
     nonzero += any(status != "0" for status in fields[2].split())
 window = traced["events"]
 report = {
-    "original_sha256": DIGEST, "chip_hal": "0x23", "rm_hal": 2,  # noqa: F821
+    "original_sha256": _bar1_env['DIGEST'], "chip_hal": "0x23", "rm_hal": 2,
     "entry": "_nv044030rm (instance block zero fill), _nv039375rm, KernelBus+470 _nv039462rm, "
              "_nv039501rm / KernelBus+480 _nv039502rm, _nv039629rm / KernelBus+488 _nv039630rm, "
              "KernelFifo+208 _nv040417rm, KernelBus PreUnload _nv039601rm (_nv039357rm, "
@@ -865,7 +867,7 @@ report = {
     "phase_functions_of_the_traced_case_in_call_order": traced["phases"],
     "executed_after_the_bar2_bring_up_of_the_traced_case": bar1_executed,
     "executed_count": len(bar1_executed),
-    "fixture_supplied": sorted(set(HANDLERS) | set(ADDED)),  # noqa: F821
+    "fixture_supplied": sorted(set(_bar1_env['HANDLERS']) | set(ADDED)),
     "fixture_replaced_from_the_bar2_harness": sorted(REPLACED + ("_nv053907rm", "_nv053912rm")),
     "phase_markers_on_original_functions": PHASES,
     "slots_checked": {f"{offset:#x}": function for offset, function in BUS_SLOTS.items()},
@@ -900,7 +902,7 @@ report = {
              "console mapping (KernelBus+acba), a virtual function, SLI, the static BAR1 "
              "path (stubs on GV100), system-memory mappings through BAR1, the PostLoad "
              "conditions of _nv039597rm around the call (read at instruction level only)."}
-write_or_check_json(ROOT / "reports/gpu-bar1-setup-original.json", report, check=CHECK_MODE)  # noqa: F821
+write_or_check_json(_bar1_env['ROOT'] / "reports/gpu-bar1-setup-original.json", report, check=CHECK_MODE)
 print(f"{len(rows)} original BAR1 cases ({nonzero} with a nonzero status); executed "
       f"{len(bar1_executed)} original functions after the BAR2 bring-up; oracle SHA-256 {digest}"
       + ("; transcript: " + ", ".join(f"{entry['bar0_accesses_equal']} BAR0 + "

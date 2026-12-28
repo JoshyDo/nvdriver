@@ -136,11 +136,22 @@ def evaluate_conformance(
 
     if modversions_enabled:
         assert stock_ms_crcs is not None and stock_drm_crcs is not None and bridge_modvers is not None
-        stock_required_crcs = {**stock_drm_crcs, **stock_ms_crcs}
+        stock_required_crcs = {
+            symbol: crcs.get(symbol)
+            for imports, crcs in ((stock_drm_und, stock_drm_crcs), (stock_ms_und, stock_ms_crcs))
+            for symbol in imports
+        }
+        # A matching CRC from one importer must not hide a different or missing
+        # CRC from the other. Report identical mismatches only once.
         crc_mismatches = [
-            {"symbol": s, "stock_crc": stock_required_crcs.get(s), "bridge_crc": combined_symvers.get(s)}
+            {"symbol": s, "stock_crc": crc, "bridge_crc": combined_symvers.get(s)}
             for s in required_from_nvidia
-            if stock_required_crcs.get(s) != combined_symvers.get(s)
+            for crc in dict.fromkeys(
+                crcs.get(s)
+                for imports, crcs in ((stock_ms_und, stock_ms_crcs), (stock_drm_und, stock_drm_crcs))
+                if s in imports
+            )
+            if crc is None or crc != combined_symvers.get(s)
         ]
     elif modversions_mismatch:
         stock_required_crcs = {**(stock_drm_crcs or {}), **(stock_ms_crcs or {})}
@@ -249,7 +260,10 @@ def evaluate_conformance(
         "stock_drm_modeset_nvkmskapi_crc_mismatches": stock_pair_crc_mismatches,
         "required_symbol_count": len(required_from_nvidia),
         "bridge_exported_count": len(required_from_nvidia) - len(missing_bridge_exports),
-        "exact_crc_match_count": (len(required_from_nvidia) - len(crc_mismatches)) if modversions_enabled else 0,
+        "exact_crc_match_count": (
+            len(required_from_nvidia) - len({mismatch["symbol"] for mismatch in crc_mismatches})
+            if modversions_enabled else 0
+        ),
         "rust_ffi_backing_count": len(bridge_nv_rs_imports),
         "symbol_crcs": {
             s: {

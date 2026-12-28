@@ -304,6 +304,22 @@ class TestSymbolConformance(unittest.TestCase):
         self.assertTrue(report["modversions_enabled"])
         self.assertEqual(report["exact_crc_match_count"], 1)
 
+    def test_modeset_checks_each_importer_of_a_shared_symbol(self) -> None:
+        symbol = "nvidia_get_rm_ops"
+        inputs = self._modeset_base_inputs()
+        inputs["stock_drm_und"].add(symbol)
+        crc = inputs["stock_ms_crcs"][symbol]
+        for drm_crc in (crc, "0x12345678", None):
+            with self.subTest(drm_crc=drm_crc):
+                if drm_crc is None:
+                    inputs["stock_drm_crcs"].pop(symbol)
+                else:
+                    inputs["stock_drm_crcs"][symbol] = drm_crc
+                report = ms_check.evaluate_conformance(**inputs)
+                self.assertEqual(report["required_symbol_count"], 1)
+                self.assertEqual(report["exact_crc_match_count"], int(drm_crc == crc))
+                self.assertEqual(report["passed"], drm_crc == crc)
+
     def test_modeset_passes_without_modversions(self) -> None:
         report = ms_check.evaluate_conformance(**self._modeset_base_inputs(modversions=False))
         self.assertTrue(report["passed"])

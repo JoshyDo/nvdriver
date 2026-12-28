@@ -115,11 +115,15 @@ RUSTC_VER=$("$RUSTC" -vV 2>/dev/null || true)
 AR=${AR:-ar}
 NM=${NM:-nm}
 BINUTILS_VER=""
+BINUTILS_READY=1
 for _tool in "$AR" "$NM" ld objcopy; do
     _tpath=$(command -v "$_tool" 2>/dev/null || true)
     # The whole output: llvm tools print the same banner line for every release and the
     # version below it.
-    _tver=$("$_tool" --version 2>&1 || true)
+    if [ -z "$_tpath" ] || ! _tver=$("$_tool" --version 2>&1) || [ -z "$_tver" ]; then
+        BINUTILS_READY=0
+        break
+    fi
     BINUTILS_VER="${BINUTILS_VER}${_tool}=${_tpath}|${_tver}
 "
 done
@@ -213,7 +217,7 @@ fi
 
 BACKING_RECEIPT="$OUT/.rust_backing.receipt"
 backing_pre=""
-if [ "$HASH_READY" = 1 ] && [ -f "$OUT/libnv_rs_abi.rlib" ] && [ -f "$OUT/libnv_rs_core.rlib" ]; then
+if [ "$HASH_READY" = 1 ] && [ "$BINUTILS_READY" = 1 ] && [ -f "$OUT/libnv_rs_abi.rlib" ] && [ -f "$OUT/libnv_rs_core.rlib" ]; then
     backing_pre=$(hash_files backing_inputs)
 fi
 if ! receipt_matches "$OUT/rust_backing.o_binary" "$BACKING_RECEIPT" "$backing_pre"; then
@@ -229,7 +233,7 @@ if ! receipt_matches "$OUT/rust_backing.o_binary" "$BACKING_RECEIPT" "$backing_p
     if [ -f "$OUT/rust_backing.o_binary.tmp.$$" ]; then
         mv -f "$OUT/rust_backing.o_binary.tmp.$$" "$OUT/rust_backing.o_binary"
     fi
-    if [ "$HASH_READY" = 1 ] && [ -f "$OUT/libnv_rs_abi.rlib" ] && [ -f "$OUT/libnv_rs_core.rlib" ]; then
+    if [ -n "$backing_pre" ]; then
         write_receipt "$OUT/rust_backing.o_binary" "$BACKING_RECEIPT" "$backing_pre" "$(hash_files backing_inputs)"
     fi
 fi

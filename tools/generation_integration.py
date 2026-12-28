@@ -155,7 +155,8 @@ def observation(root, plan, ref):
             "reference_rows": len(old), "target_rows": len(new),
             "added_rows": [json.loads(x) for x in sorted((b - a).elements())],
             "removed_rows": [json.loads(x) for x in sorted((a - b).elements())],
-            "same_ordered_metadata": json.dumps(old, allow_nan=False) == json.dumps(new, allow_nan=False),
+            "same_ordered_metadata": json.dumps(old, sort_keys=True, allow_nan=False)
+            == json.dumps(new, sort_keys=True, allow_nan=False),
             "unknown_engine_kinds": sorted(k for chip, k in data.get("unknown_engine_kinds", []) if chip == target),
             "scope": "Extracted metadata only; matching rows do not prove reusable implementations."}
 
@@ -195,7 +196,8 @@ def rank_references(root, commit, target, database):
             "name": name, "reference_rows": len(rows),
             "shared_rows": sum((counts & target_counts).values()),
             "added_rows": added, "removed_rows": removed,
-            "same_ordered_metadata": json.dumps(rows, allow_nan=False) == json.dumps(target_rows, allow_nan=False),
+            "same_ordered_metadata": json.dumps(rows, sort_keys=True, allow_nan=False)
+            == json.dumps(target_rows, sort_keys=True, allow_nan=False),
             "unknown_engine_kinds": sorted(unknown.get(name, ())),
         })
     candidates.sort(key=lambda c: (c["added_rows"] + c["removed_rows"],

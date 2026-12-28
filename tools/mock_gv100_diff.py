@@ -574,7 +574,14 @@ int main(void) {
 """
     out = _compile_and_run_c(c_src, ("-O2",), name="pkt")
 
-    c_vals = dict(line.split("=", 1) for line in out.strip().splitlines())
+    c_vals, duplicates = {}, []
+    for line in out.strip().splitlines():
+        field, value = line.split("=", 1)
+        if field in c_vals:
+            duplicates.append({"field": field, "error": "duplicate probe field",
+                               "first": c_vals[field], "duplicate": value})
+        else:
+            c_vals[field] = value
     rust_vals = {
         "f_inst_ap": "0",
         "f_inst": "0x00000007fdf01000",
@@ -603,7 +610,7 @@ int main(void) {
         "a_eng": "43",
         "a_valid": "1",
     }
-    diffs = [
+    diffs = duplicates + [
         {"field": k, "c_580": c_vals.get(k), "rust": rust_vals.get(k)}
         for k in dict.fromkeys((*rust_vals, *c_vals))
         if c_vals.get(k) != rust_vals.get(k)

@@ -23,7 +23,8 @@ class OracleReportTests(unittest.TestCase):
                                 for target in node.targets))
         rows = [f"{key}={value}" for key, value in ast.literal_eval(expected).items()]
         for output, fields in ((rows, []), (rows + ["unexpected=1"], ["unexpected"]),
-                               (rows[:-1], ["a_valid"])):
+                               (rows[:-1], ["a_valid"]),
+                               (["a_valid=0"] + rows, ["a_valid", "a_valid"])):
             with self.subTest(fields=fields):
                 scope = {"_compile_and_run_c": lambda *args, **kwargs: "\n".join(output)}
                 exec(compile(ast.Module(body=[probe], type_ignores=[]), str(SOURCE), "exec"), scope)

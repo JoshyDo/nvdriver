@@ -12,10 +12,18 @@ SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "bench_control_lookup.p
 
 class ControlLookupBenchmarkJsonTests(unittest.TestCase):
     def test_nonfinite_raw_sample_prevents_invalid_json(self):
+        self.assert_no_report(("10", "NaN"), "Out of range float")
+
+    def test_zero_raw_sample_prevents_a_latency_comparison(self):
+        for sample in (("0.0000", "12"), ("10", "0.0000")):
+            with self.subTest(sample=sample):
+                self.assert_no_report(sample, r"mixed.*pair 5.*positive")
+
+    def assert_no_report(self, sample, message):
         main = runpy.run_path(str(SCRIPT))["main"]
         cases = "first early_7 early_15 early_31 middle last miss mixed".split()
         rows = "".join(
-            f"{name},{pair},10,{'NaN' if name == 'mixed' and pair == 5 else '12'},42\n"
+            f"{name},{pair},{','.join(sample) if (name, pair) == ('mixed', 5) else '10,12'},42\n"
             for name in cases for pair in range(9)
         )
 
@@ -38,7 +46,7 @@ class ControlLookupBenchmarkJsonTests(unittest.TestCase):
             }),
             contextlib.redirect_stdout(stdout),
         ):
-            with self.assertRaisesRegex(ValueError, "Out of range float"):
+            with self.assertRaisesRegex(ValueError, message):
                 main()
         self.assertEqual(stdout.getvalue(), "")
 

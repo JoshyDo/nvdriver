@@ -189,9 +189,12 @@ def main():
         )
     groups = {}
     for name, rep, old, new, digest in csv.reader(io.StringIO(raw)):
+        baseline_ns, candidate_ns = float(old), float(new)
+        if baseline_ns <= 0 or candidate_ns <= 0:
+            raise ValueError(f"{name} pair {rep}: measured latencies must be positive")
         groups.setdefault(name, []).append({
-            "pair": int(rep), "baseline_ns": float(old),
-            "candidate_ns": float(new), "checksum": int(digest),
+            "pair": int(rep), "baseline_ns": baseline_ns,
+            "candidate_ns": candidate_ns, "checksum": int(digest),
         })
     results = {}
     for name, pairs in groups.items():

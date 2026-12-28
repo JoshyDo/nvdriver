@@ -1206,6 +1206,8 @@ class DriverBenchTest(unittest.TestCase):
         self.assertIn("| Test GPU (10de:2207) |", text)
         candidate["driver"]["pci_device_id"] = None
         self.assertIn("| Test GPU |", results_table.render(Path("."), bundles))
+        candidate["driver"]["pci_device_id"] = "0000:03:00.0"
+        self.assertNotIn("0000:03:00.0", results_table.render(Path("."), bundles))
 
     def test_combined_results_include_paired_gpus_and_unavailable_reasons(self):
         good_stock = capture("nvidia", {

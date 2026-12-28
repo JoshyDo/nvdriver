@@ -109,6 +109,9 @@ def collect(root: Path, tmp: Path, tag: str):
         line.split(" ", 1)
         for line in _run_bounded([str(exe)], timeout=PROBE_TIMEOUT, check=True).stdout.splitlines()
     )
+    missing = sorted(ioctls.keys() - numbers.keys())
+    if missing:
+        raise SystemExit(f"{tag}: missing ioctl probe results: {', '.join(missing)}")
     # one number, one command: two names on one number leave the command unidentified
     by_number = {}
     for name, number in numbers.items():

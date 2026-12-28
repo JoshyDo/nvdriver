@@ -813,7 +813,11 @@ def compare_artifacts(
     # An arm must have exercised something: a PASS check or a passing suite summary. SKIP-only or
     # empty output proves nothing, so the comparison fails rather than passing on nothing.
     def _exercised(wl: dict[str, Any]) -> bool:
-        return any(c["status"] == "PASS" for c in wl["checks"].values()) or (
+        # A smoke completion marker is a suite verdict, not an individual check.
+        return any(
+            check["status"] == "PASS" and name.partition("#")[0] != "GA10X_CUDA_SMOKE_PASS"
+            for name, check in wl["checks"].items()
+        ) or (
             bool(wl["suite_jsons"]) and not wl["suite_failed"])
 
     config_strict = config_problems(stock_report, rust_report, same_invocation=same_invocation)

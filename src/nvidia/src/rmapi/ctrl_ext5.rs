@@ -21,7 +21,8 @@ pub const CMD_DEV_GPU_0297: u32 = 0x0080_0297;
 /// `_nv022240rm` -> fwd `0x00802002` (32 B): GV100 REA-verified [T3_FORWARDER] (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_FIFO_1107: u32 = 0x0080_1107;
 /// `_nv022242rm` -> fwd `0x00802003` (32 B): `NV0080_CTRL_CMD_GR_SET_TPC_PARTITION_MODE`. Stock accepts it on a GV100
-/// (`gpu::tpc_partition`). Refused here, because no graphics context takes the mode yet (#2570).
+/// (`gpu::tpc_partition`). Refused here, because no graphics context takes the mode yet
+/// (stock divergence SD-3868, #2570).
 pub const CMD_DEV_FIFO_1108: u32 = 0x0080_1108;
 /// `_nv022236rm` (48 B): GV100 REA-verified [T1_UNICORN] (`st0=0x40`, `stA=0x40`).
 pub const CMD_DEV_GR_CAPS_V2: u32 = 0x0080_1109;

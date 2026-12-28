@@ -3960,6 +3960,17 @@ Existing entries keep their original numbers.
 - **Code**: `src/nvidia/src/rmapi/node.rs` (`copy_channel_group`), `src/nvidia/src/rmapi/channel.rs` (`channel_alloc`).
 - **Status**: Open. Compared with an offline run of stock's code; not run on a card.
 
+### SD-3868: a GV100 refuses the TPC partition mode (`0x00801108`)
+
+- **Stock**: `_nv022242rm` passes the mode to the graphics context of the channel group. It stays pending until the
+  context is loaded (`_nv031756rm`). Then stock patches `0x405b2c` and `0x405b30` for each subcontext.
+- **nvdriver**: answers `NOT_SUPPORTED` and keeps no mode. `tpc_partition.rs` has stock's algorithm, but nothing calls it.
+- **Why**: no patch buffer of a live context can take these writes yet, and an OK would report work that was not done.
+- **Stock's likely reason**: Guess: the clients of an MPS server share the TPCs of one channel group.
+- **Suspect it when**: `nvidia-cuda-mps-server` logs `Failed to start : operation not supported` on a V100 (#2570).
+- **Code**: `src/nvidia/src/rmapi/ctrl_ext5.rs` (`CMD_DEV_FIFO_1108`), `src/nvidia/src/gpu/tpc_partition.rs`.
+- **Status**: Open. Compared with an offline run of stock's code; not run on a card.
+
 ### SD-169: the SM errors of a stopped context go through a table, and some are not kept
 
 - **Stock:** the interrupt writes each SM that a TPC names into the one record of the channel group (`_nv033790rm`,

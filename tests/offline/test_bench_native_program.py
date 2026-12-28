@@ -3,6 +3,13 @@ from pathlib import Path
 import unittest
 spec=importlib.util.spec_from_file_location('bench',Path(__file__).resolve().parents[2]/'tools/bench_native_program.py');mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
 class ReviewRegressionTests(unittest.TestCase):
+ def test_timing_rows_require_all_batches(self):
+  row='1.5,234,1192\n'
+  self.assertEqual(mod.parse_timing_rows(row*11,'baseline'),[[1.5,234,1192]]*11)
+  for count in (0,10,12):
+   with self.subTest(count=count),self.assertRaisesRegex(ValueError,'baseline: expected 11 timing rows'):
+    mod.parse_timing_rows(row*count,'baseline')
+
  def test_counts(self):
   self.assertEqual(mod.validated_counts({(234,1192)}),(234,1192))
   for v in [set(),{(1,1),(2,1)}]:

@@ -21,11 +21,22 @@ import argparse
 import csv
 import math
 import os
-import statistics
 import sys
 import tempfile
 
 STEADY = 0.005   # readings within 0.5 % of each other count as one clock
+
+
+def positive_midpoint(a, b):
+    # Split only on overflow so tiny inputs retain normal rounding.
+    total = a + b
+    return total / 2 if math.isfinite(total) else a / 2 + b / 2
+
+
+def positive_median(values):
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    return ordered[mid] if len(ordered) % 2 else positive_midpoint(ordered[mid - 1], ordered[mid])
 
 
 def load(path):
@@ -59,7 +70,7 @@ def load(path):
         samples.setdefault(key, []).append(rate)
     if not samples:
         raise ValueError(f"{path} has no sweep rows")
-    medians = {key: statistics.median(values) for key, values in samples.items()}
+    medians = {key: positive_median(values) for key, values in samples.items()}
     spreads = {key: (max(v) - min(v)) / medians[key] for key, v in samples.items()}
     return header, medians, spreads
 
@@ -96,7 +107,7 @@ def within(ratio, pct):
 
 def summary(ratios, tolerances):
     values = sorted(ratios.values())
-    lines = [f"pairs {len(values)}; B/A median {statistics.median(values):.4f}, "
+    lines = [f"pairs {len(values)}; B/A median {positive_median(values):.4f}, "
              f"range {values[0]:.4f} to {values[-1]:.4f}"]
     for pct in tolerances:
         count = sum(within(v, pct) for v in values)

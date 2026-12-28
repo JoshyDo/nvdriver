@@ -19018,7 +19018,11 @@ mod tests {
             wr(&mut top, 16, if len == 0 { 0 } else { 0x1000 });
             wr(&mut top, 24, len as u32);
             let mut params = std::vec![0u8; len];
-            let call = Call { caller: *caller, escape: 0x2b, control_node: true };
+            let call = Call {
+                caller: *caller,
+                escape: 0x2b,
+                control_node: true,
+            };
             let value = node.execute_full(
                 &mut NoOs,
                 &mut NoEngine,
@@ -19035,7 +19039,8 @@ mod tests {
 
     /// #2355: Nsight Systems called GPU_EXEC_REG_OPS (48 bytes with the user pointer `regOps`) eleven times on its
     /// subdevice; each call went to GSP-RM, which stopped at the last one. The route must leave every call to
-    /// nvdriver's own server, which refuses it, and send nothing: any message to GSP-RM ends this test.
+    /// nvdriver's own server, which refuses it, and send nothing. The results are checked after the fixture is down, so
+    /// that a failure leaves nothing behind for the other tests.
     #[test]
     fn exec_reg_ops_on_a_gsp_subdevice_is_refused_here_and_never_sent() {
         use nv_rs_core::rmapi::channel::NoEngine;
@@ -19048,9 +19053,19 @@ mod tests {
         let (gpu, owner) = (1u32, 0x7790u64);
         let (client, dev, sub) = (0xc1d0_009au32, 0x0080_009au32, 0x2080_009au32);
         // The reporter's profiler ran as an ordinary user.
-        let caller = Caller { owner, pid: 100, admin: false, gpu_access: u32::MAX, pinned: false };
-        let mut node =
-            node_with_native_objects(gpu, &caller, client, &[(client, dev, 0x80, 56), (dev, sub, 0x2080, 4)]);
+        let caller = Caller {
+            owner,
+            pid: 100,
+            admin: false,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let mut node = node_with_native_objects(
+            gpu,
+            &caller,
+            client,
+            &[(client, dev, 0x80, 56), (dev, sub, 0x2080, 4)],
+        );
         let control = |cmd: u32, len: usize| {
             let mut top = [0u8; 32];
             wr(&mut top, 0, client);
@@ -19061,41 +19076,93 @@ mod tests {
             wr(&mut top, 28, u32::MAX);
             top
         };
-        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
-            ga10x::with_test_control_gpu(gpu, gsp, || {
+        let mut reg_ops = [0u8; 48];
+        wr(&mut reg_ops, 20, 1); // regOpCount
+        reg_ops[24..32].copy_from_slice(&0x7fff_0000_1000u64.to_le_bytes()); // regOps
+                                                                             // SAFETY: a fixture switch; the kernel-unit tests run on one thread
+        unsafe { fixture_gsp_regs(true) };
+        // No reply is queued: a control that goes to GSP-RM counts as a write and times out.
+        let (cached, calls, sent) = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            let (cached, calls) = ga10x::with_test_control_gpu(gpu, gsp, || {
                 drop_client(gpu, client);
-                for (parent, object, class) in [(0, client, CLASS_ROOT), (client, dev, 0x80), (dev, sub, 0x2080)] {
-                    assert!(add(Mirror { gpu, owner, client, parent, object, class, ..EMPTY }));
+                for (parent, object, class) in [
+                    (0, client, CLASS_ROOT),
+                    (client, dev, 0x80),
+                    (dev, sub, 0x2080),
+                ] {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent,
+                        object,
+                        class,
+                        ..EMPTY
+                    }));
                 }
                 // The route does handle controls on this subdevice: it answers this one from its cache.
                 let mut engines = [0u8; 340];
-                ga10x::get(gpu).unwrap().rm_ctrl_cache.note_answer(0x2080, 0x2080_0170, None, 0, Some(&mut engines));
+                ga10x::get(gpu).unwrap().rm_ctrl_cache.note_answer(
+                    0x2080,
+                    0x2080_0170,
+                    None,
+                    0,
+                    Some(&mut engines),
+                );
                 let mut top = control(0x2080_0170, engines.len());
-                let routed = pre(&mut node, &mut NoEngine, owner, true, 0x2a, &mut top, &mut engines, &mut []);
-                assert_eq!((routed, rd(&top, 28)), (Some(0), 0));
+                let routed = pre(
+                    &mut node,
+                    &mut NoEngine,
+                    owner,
+                    true,
+                    0x2a,
+                    &mut top,
+                    &mut engines,
+                    &mut [],
+                );
+                let cached = (routed, rd(&top, 28));
 
-                let mut reg_ops = [0u8; 48];
-                wr(&mut reg_ops, 20, 1); // regOpCount
-                reg_ops[24..32].copy_from_slice(&0x7fff_0000_1000u64.to_le_bytes()); // regOps
-                for call in 1..=11 {
+                let calls = [(); 11].map(|()| {
                     let (mut top, mut params) = (control(0x2080_0122, reg_ops.len()), reg_ops);
-                    let routed = pre(&mut node, &mut NoEngine, owner, true, 0x2a, &mut top, &mut params, &mut []);
-                    assert_eq!((routed, rd(&top, 28)), (None, u32::MAX), "call {call}");
+                    let routed = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut top,
+                        &mut params,
+                        &mut [],
+                    );
+                    let after_route = rd(&top, 28);
                     let value = node.execute_full(
                         &mut NoOs,
                         &mut NoEngine,
-                        &Call { caller, escape: 0x2a, control_node: true },
+                        &Call {
+                            caller,
+                            escape: 0x2a,
+                            control_node: true,
+                        },
                         &mut top,
                         &mut params,
                         &mut [],
                         &mut UserWrites::default(),
                     );
-                    assert_eq!((value, rd(&top, 28)), (0, status::NOT_SUPPORTED.0), "call {call}");
-                    assert_eq!(params, reg_ops, "call {call}");
-                }
+                    (routed, after_route, value, rd(&top, 28), params)
+                });
                 drop_client(gpu, client);
-            })
+                (cached, calls)
+            });
+            (cached, calls, gsp.test_cmdq_writes())
         });
+        // SAFETY: as above
+        unsafe { fixture_gsp_regs(false) };
+        assert_eq!(cached, (Some(0), 0));
+        assert_eq!(sent, 0, "messages sent to GSP-RM");
+        assert_eq!(
+            calls,
+            [(None, u32::MAX, 0, status::NOT_SUPPORTED.0, reg_ops); 11]
+        );
     }
 
     #[test]

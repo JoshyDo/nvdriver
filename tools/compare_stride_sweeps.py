@@ -201,6 +201,8 @@ def main(argv=None):
             return 2
 
     failed = []
+    if (args.expect_min_ratio is not None or expect_within) and "0" in (ha.get("complete"), hb.get("complete")):
+        failed.append("at least one run did not complete")
     if args.expect_min_ratio is not None and min(ratios.values()) < args.expect_min_ratio:
         worst = min(keys, key=lambda k: ratios[k])
         failed.append(f"B/A {ratios[worst]:.4f} at span {size(worst[0])}, stride {size(worst[1])} "

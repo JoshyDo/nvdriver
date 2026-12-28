@@ -144,6 +144,10 @@ GitHub may hold the first workflow run of a first-time contributor until a maint
 
 The `Build gate` workflow runs these; run them before you push (Python 3.10 or newer):
 
+`make check` also needs the host assembler and ELF tools from `binutils`:
+the kernel-module checker fixtures invoke tools such as `as` and `objdump`
+even when you are not building the driver module.
+
 ```sh
 make check                                           # cargo fmt, clippy, lib tests and generated-file checks
 make modules KERNEL_OUTPUT=/path/to/kernel/headers   # builds nvidia_rs.ko; needs Linux kernel headers

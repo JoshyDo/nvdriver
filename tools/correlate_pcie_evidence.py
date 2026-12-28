@@ -12,7 +12,8 @@ from pathlib import Path
 import re
 import sys
 
-from evidence_json import loads
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from evidence_json import loads  # noqa: E402
 
 CLOCK = "time.monotonic (same host only)"
 BDF = re.compile(r"([0-9a-f]{4,8}):([0-9a-f]{2}):([0-9a-f]{2})\.([0-7])", re.I)

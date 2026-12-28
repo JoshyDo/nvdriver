@@ -94,7 +94,8 @@ def main(argv=None):
     except json.JSONDecodeError as error:
         raise SystemExit(f"Rejected capture: invalid workload stdout JSON: {error}") from error
     require_capture(isinstance(workload, dict)
-                    and workload.get("passed") is True and workload.get("verified_words") == 64,
+                    and workload.get("passed") is True
+                    and type(workload.get("verified_words")) is int and workload["verified_words"] == 64,
                     "CUDA workload did not verify all 64 words")
     require_capture(workload.get("context_destroyed") is True, "CUDA context was not destroyed")
     calls = [message for message in messages if "request" in message]

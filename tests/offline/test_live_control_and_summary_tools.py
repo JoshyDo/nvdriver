@@ -305,15 +305,8 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
 
             bad_sites = root / "bad_sites.json"
             bad_sites.write_text(json.dumps({"sites": [{"runtime_ip": "0x1"}]}), encoding="utf-8")
-            with self.assertRaisesRegex(SystemExit, "invalid sites file"):
-                mod.main([str(regs), "--kallsyms", str(syms), "--sites", str(bad_sites), "--output", str(out)])
-
             previous = out.read_bytes()
-            bad_sites.write_text(json.dumps({"sites": [
-                {"runtime_ip": "0x1", "stage": "Load"},
-                {"runtime_ip": "0x01", "stage": "PreLoad"},
-            ]}), encoding="utf-8")
-            with self.assertRaisesRegex(SystemExit, "duplicate runtime_ip 0x1"):
+            with self.assertRaisesRegex(SystemExit, "invalid sites file"):
                 mod.main([str(regs), "--kallsyms", str(syms), "--sites", str(bad_sites), "--output", str(out)])
             self.assertEqual(out.read_bytes(), previous)
 

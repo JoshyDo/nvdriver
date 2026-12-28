@@ -19079,8 +19079,7 @@ mod tests {
         let mut reg_ops = [0u8; 48];
         wr(&mut reg_ops, 20, 1); // regOpCount
         reg_ops[24..32].copy_from_slice(&0x7fff_0000_1000u64.to_le_bytes()); // regOps
-                                                                             // SAFETY: a fixture switch; the kernel-unit tests run on one thread
-        unsafe { fixture_gsp_regs(true) };
+        let regs = RegsFixture::on();
         // No reply is queued: a control that goes to GSP-RM counts as a write and times out.
         let (cached, calls, sent) = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
             let (cached, calls) = ga10x::with_test_control_gpu(gpu, gsp, || {
@@ -19155,8 +19154,7 @@ mod tests {
             });
             (cached, calls, gsp.test_cmdq_writes())
         });
-        // SAFETY: as above
-        unsafe { fixture_gsp_regs(false) };
+        drop(regs);
         assert_eq!(cached, (Some(0), 0));
         assert_eq!(sent, 0, "messages sent to GSP-RM");
         assert_eq!(

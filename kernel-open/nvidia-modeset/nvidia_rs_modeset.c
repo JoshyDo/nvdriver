@@ -2268,6 +2268,18 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 	u32 st, h, head_count;
 	struct nv0073_get_num_heads_params heads_p;
 	ktime_t t_start = ktime_get(), t_mark = t_start;
+	/* The first step that failed, for the last log line: its RM status, or its errno if it is no RM call. */
+	const char *fail_step = NULL;
+	u32 fail_rc = 0;
+	int fail_err = 0, rc = 0;
+
+#define KMS_STEP_FAILED(step, rm_status, err) do {				\
+	if (!fail_step) {							\
+		fail_step = (step);						\
+		fail_rc = (rm_status);						\
+		fail_err = (err);						\
+	}									\
+} while (0)
 
 /* A second nvdriver load in the same boot spends four seconds somewhere
  * between this entry and the first window push: name the calls that eat it,
@@ -2291,8 +2303,10 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 
 	/* Root client (NV01_ROOT_CLIENT = 0x0000): capture RM-assigned client handle. */
 	st = kms_rm_alloc_root(&h_client);
-	if (st != 0 || h_client == 0)
+	if (st != 0 || h_client == 0) {
+		KMS_STEP_FAILED("root client", st, 0);
 		goto done;
+	}
 	dev->h_client = h_client;
 	KMS_MARK("root-client");
 
@@ -2310,7 +2324,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 				dev->gpu_id, inst_rc);
 			if (kms_rm_free_confirmed(h_client, 0, h_client))
 				dev->h_client = 0;
-			st = 0x1fU;
+			KMS_STEP_FAILED("device instance query", 0, inst_rc);
 			goto done;
 		}
 		if (dev_inst != enum_inst)
@@ -2322,21 +2336,27 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 	memset(dev_params, 0, sizeof(dev_params));
 	memcpy(dev_params, &dev_inst, sizeof(dev_inst));
 	st = kms_rm_alloc(h_client, h_client, NV_KMS_H_DEVICE, 0x0080U, dev_params);
-	if (st != 0)
+	if (st != 0) {
+		KMS_STEP_FAILED("device", st, 0);
 		goto done;
+	}
 
 	/* Subdevice (0x2080). */
 	st = kms_rm_alloc(h_client, NV_KMS_H_DEVICE, NV_KMS_H_SUBDEVICE,
 			  0x2080U, &sub_params);
-	if (st != 0)
+	if (st != 0) {
+		KMS_STEP_FAILED("subdevice", st, 0);
 		goto done;
+	}
 	KMS_MARK("device+subdevice");
 
 	/* NV04_DISPLAY_COMMON (0x0073) -> routed to GSP-RM on Turing-Blackwell. */
 	st = kms_rm_alloc(h_client, NV_KMS_H_DEVICE, NV_KMS_H_DISP_COMMON,
 			  0x0073U, NULL);
-	if (st != 0)
+	if (st != 0) {
+		KMS_STEP_FAILED("display common", st, 0);
 		goto done;
+	}
 
 	kms_register_hotplug_event(h_client);
 
@@ -2367,6 +2387,8 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 			    &heads_p, sizeof(heads_p));
 	if (st == 0 && heads_p.num_heads > 0 && heads_p.num_heads <= NV_RS_KMS_MAX_HEADS)
 		dev->num_heads = heads_p.num_heads;
+	else if (st != 0)
+		KMS_STEP_FAILED("head count query", st, 0);
 	dev->boot_display_mask = kms_get_boot_displays(h_client);
 	KMS_MARK("num-heads+boot-displays");
 
@@ -2383,17 +2405,21 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 	 * buffer's DMA address. It is the target only while kms_core_update_sync()
 	 * asks for a notification; otherwise the handle stays 0. */
 	if (dev->caps.display_present) {
-		if (nv_rs_modeset_dma_alloc(dev->gpu_id, NVDISP_NOTIFIER_SIZE,
-					    &dev->notify_pb) != 0) {
-			pr_warn("nvidia_rs_modeset: display notifier DMA alloc failed\n");
+		rc = nv_rs_modeset_dma_alloc(dev->gpu_id, NVDISP_NOTIFIER_SIZE,
+					     &dev->notify_pb);
+		if (rc != 0) {
+			KMS_STEP_FAILED("notifier DMA alloc", 0, rc);
+			pr_warn("nvidia_rs_modeset: display notifier DMA alloc failed err=%d\n", rc);
 		} else {
 			st = kms_register_sysmem_ctxdma(dev, h_client, NV_KMS_H_SYNC_PB_MEM,
 							NV_KMS_H_SYNC_PB_CTX, &dev->notify_pb);
-			if (st == 0)
+			if (st == 0) {
 				dev->notify_ready = true;
-			else
+			} else {
+				KMS_STEP_FAILED("notifier ctxdma", st, 0);
 				pr_warn("nvidia_rs_modeset: display notifier ctxdma setup failed rc=0x%x\n",
 					st);
+			}
 		}
 	}
 	KMS_MARK("notifier-ctxdma");
@@ -2401,7 +2427,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 	/* Allocate DMA-coherent Core + per-head Window & CursorImm channels on display GPUs. */
 	if (dev->caps.display_present && dev->caps.core_channel_class != 0 &&
 	    dev->caps.window_channel_class != 0 &&
-	    nv_rs_modeset_dma_alloc(dev->gpu_id, NVDISP_PB_RING_BYTES, &dev->core_pb) == 0) {
+	    (rc = nv_rs_modeset_dma_alloc(dev->gpu_id, NVDISP_PB_RING_BYTES, &dev->core_pb)) == 0) {
 		struct nvdisp_dma_ch_alloc_params ch_p;
 		struct nvdisp_pio_ch_alloc_params cur_p;
 		bool core_init_ok = false;
@@ -2443,6 +2469,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 									NVDISP_CORE_SET_CONTEXT_DMA_NOTIFIER,
 									NV_KMS_H_SYNC_PB_CTX);
 						} else {
+							KMS_STEP_FAILED("core notifier bind", bind_st, 0);
 							pr_warn("nvidia_rs_modeset: failed to bind core notifier ctxdma (rc=0x%x)\n",
 								bind_st);
 							notifier_ok = false;
@@ -2476,20 +2503,27 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 										  dev->core_put);
 					}
 				}
-				if (!core_init_ok)
+				if (!core_init_ok) {
+					KMS_STEP_FAILED("core channel init", 0, 0);
 					pr_warn("nvidia_rs_modeset: core channel init did not complete\n");
+				}
 				for (h = 0; core_init_ok && h < head_count; h++) {
 					u32 h_pb_mem = NV_KMS_H_WIN_PB_MEM_BASE + h;
 					u32 h_pb_ctx = NV_KMS_H_WIN_PB_CTX_BASE + h;
 
-					if (nv_rs_modeset_dma_alloc(dev->gpu_id,
-								    NVDISP_PB_RING_BYTES,
-								    &dev->win_pb[h]) != 0)
+					rc = nv_rs_modeset_dma_alloc(dev->gpu_id,
+								     NVDISP_PB_RING_BYTES,
+								     &dev->win_pb[h]);
+					if (rc != 0) {
+						KMS_STEP_FAILED("window push buffer DMA alloc", 0, rc);
 						break;
-					if (kms_register_sysmem_ctxdma(dev, h_client, h_pb_mem,
-								       h_pb_ctx,
-								       &dev->win_pb[h]) != 0)
+					}
+					st = kms_register_sysmem_ctxdma(dev, h_client, h_pb_mem,
+									h_pb_ctx, &dev->win_pb[h]);
+					if (st != 0) {
+						KMS_STEP_FAILED("window push buffer ctxdma", st, 0);
 						break;
+					}
 					memset(&ch_p, 0, sizeof(ch_p));
 					ch_p.channel_instance = h;
 					ch_p.h_object_buffer = h_pb_ctx;
@@ -2497,11 +2531,11 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 					 * channel never runs, GET stays 0xffffffff and every
 					 * flip fails with -EBUSY in nvdisp_pb_make_room(). */
 					ch_p.p_control = dev->win_pb[h].dma_addr;
-					if (kms_rm_alloc_sized(h_client, NV_KMS_H_NVDISPLAY,
-							       NV_KMS_H_WIN_CH_BASE + h,
-							       dev->caps.window_channel_class,
-							       &ch_p,
-							       sizeof(ch_p)) == 0) {
+					st = kms_rm_alloc_sized(h_client, NV_KMS_H_NVDISPLAY,
+								NV_KMS_H_WIN_CH_BASE + h,
+								dev->caps.window_channel_class,
+								&ch_p, sizeof(ch_p));
+					if (st == 0) {
 						void __iomem *wc;
 
 						dev->win_ready[h] = true;
@@ -2564,6 +2598,7 @@ win_crc_notifier:
 							}
 						}
 					} else {
+						KMS_STEP_FAILED("window channel alloc", st, 0);
 						break;
 					}
 					if (dev->caps.cursor_channel_class != 0) {
@@ -2582,25 +2617,30 @@ win_crc_notifier:
 				if (core_init_ok && h == head_count)
 					ca_capture_boot_route(dev, head_count);
 			} else {
+				KMS_STEP_FAILED("core channel alloc", st, 0);
 				pr_warn("nvidia_rs_modeset: core channel alloc failed rc=0x%x\n", st);
 			}
 		} else {
+			KMS_STEP_FAILED("core push buffer ctxdma", st, 0);
 			pr_warn("nvidia_rs_modeset: core push buffer setup (register_mem/alloc_ctxdma) failed rc=0x%x\n",
 				st);
 		}
 	} else if (dev->caps.display_present && dev->caps.core_channel_class != 0 &&
 		   dev->caps.window_channel_class != 0) {
-		pr_warn("nvidia_rs_modeset: core push buffer DMA alloc failed\n");
+		KMS_STEP_FAILED("core push buffer DMA alloc", 0, rc);
+		pr_warn("nvidia_rs_modeset: core push buffer DMA alloc failed err=%d\n", rc);
 	}
 
 	dev->rm_disp_ready = true;
 
 done:
-	pr_info("nvidia_rs_modeset: display session init done: h_client=0x%x notify=%u core=%u win=%u%u%u%u rc=0x%x\n",
+	pr_info("nvidia_rs_modeset: display session init done: h_client=0x%x notify=%u core=%u win=%u%u%u%u failed=%s rc=0x%x err=%d\n",
 		dev->h_client, dev->notify_ready, dev->hw_channels_ready,
 		dev->win_ready[0] ? 1U : 0U, dev->win_ready[1] ? 1U : 0U,
-		dev->win_ready[2] ? 1U : 0U, dev->win_ready[3] ? 1U : 0U, st);
+		dev->win_ready[2] ? 1U : 0U, dev->win_ready[3] ? 1U : 0U,
+		fail_step ? fail_step : "none", fail_rc, fail_err);
 	KMS_MARK("done");
+#undef KMS_STEP_FAILED
 #undef KMS_MARK
 }
 

@@ -64,6 +64,9 @@ struct nv_rs_kms_device {
 
 MOCKS = r"""
 static u32 register_st, ctxdma_st, fail_mem; /* fail_mem: only this memory handle fails (0: all) */
+static u32 dma_fail; /* the DMA allocation that fails (1: the first, 0: none) */
+static u32 channel_st; /* RM status of the channel allocations */
+static bool idle_ok = true;
 static u32 registers, ctxdmas, channels, pushes, kicks, last_mem;
 static u8 pages[32][4096];
 static u32 page_n;
@@ -78,7 +81,7 @@ static u32 kms_rm_alloc_sized(u32 c, u32 p, u32 h, u32 cls, void *a, u32 n)
 {
     (void)c; (void)p; (void)h; (void)cls; (void)a; (void)n;
     channels++;
-    return 0;
+    return channel_st;
 }
 static void kms_register_hotplug_event(u32 c) { (void)c; }
 static u32 kms_rm_control(u32 c, u32 o, u32 cmd, void *p, u32 n)
@@ -93,6 +96,8 @@ static int nv_rs_modeset_dma_alloc(u32 g, size_t n, struct nv_rs_modeset_dma_buf
 {
     (void)g;
     assert(page_n < 32U);
+    if (page_n + 1U == dma_fail)
+        return -12;
     b->cpu_va = pages[page_n];
     b->dma_addr = 0x100000ULL + 0x1000ULL * page_n++;
     b->size = n;
@@ -119,7 +124,7 @@ static bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *d) { return d-
 static bool nvdisp_pb_make_room(void *c, void *pb, u32 *put, u32 n) { (void)c; (void)pb; (void)put; (void)n; return true; }
 static void nvdisp_pb_push1(void *pb, u32 *put, u32 m, u32 v) { (void)pb; (void)put; (void)m; (void)v; pushes++; }
 static void nvdisp_pb_kickoff(void *c, u32 put) { (void)c; (void)put; kicks++; }
-static bool nvdisp_pb_wait_idle(void *c, u32 put) { (void)c; (void)put; return true; }
+static bool nvdisp_pb_wait_idle(void *c, u32 put) { (void)c; (void)put; return idle_ok; }
 static void ca_capture_boot_route(struct nv_rs_kms_device *d, u32 n) { (void)d; assert(n == 4U); }
 """
 
@@ -161,7 +166,7 @@ int main(void)
     assert(!dev.notify_ready && registers == 2U && !ctxdmas);
     assert(logged("display notifier ctxdma setup failed rc=0x56\n"));
     assert(logged("(register_mem/alloc_ctxdma) failed rc=0x56\n"));
-    assert(logged("notify=0 core=0 win=0000 rc=0x56\n"));
+    assert(logged("notify=0 core=0 win=0000 failed=notifier ctxdma rc=0x56 err=0\n"));
 
     /* The ctxdma step fails: its own status is reported. */
     register_st = 0;
@@ -169,26 +174,54 @@ int main(void)
     run(0xc57dU, 0xc57eU, 1U);
     check_no_channel();
     assert(!dev.notify_ready && registers == 2U && ctxdmas == 2U);
-    assert(logged("notify=0 core=0 win=0000 rc=0x1f\n"));
+    assert(logged("notify=0 core=0 win=0000 failed=notifier ctxdma rc=0x1f err=0\n"));
 
     /* Only the core push buffer fails. */
     fail_mem = NV_KMS_H_CORE_PB_MEM;
     run(0xc57dU, 0xc57eU, 1U);
     check_no_channel();
-    assert(dev.notify_ready && logged("notify=1 core=0 win=0000 rc=0x1f\n"));
+    assert(dev.notify_ready && logged("notify=1 core=0 win=0000 failed=core push buffer ctxdma rc=0x1f err=0\n"));
+
+    /* A DMA allocation is no RM call: the last line names the step and its errno. */
+    fail_mem = ctxdma_st = 0;
+    dma_fail = 2U;
+    run(0xc57dU, 0xc57eU, 1U);
+    check_no_channel();
+    assert(logged("core push buffer DMA alloc failed err=-12\n"));
+    assert(logged("notify=1 core=0 win=0000 failed=core push buffer DMA alloc rc=0x0 err=-12\n"));
+    dma_fail = 1U;
+    run(0xc57dU, 0xc57eU, 1U);
+    check_no_channel();
+    assert(logged("display notifier DMA alloc failed err=-12\n"));
+    assert(logged("failed=notifier DMA alloc rc=0x0 err=-12\n"));
+    dma_fail = 3U; /* the first window; the core channel is up */
+    run(0xc57dU, 0xc57eU, 1U);
+    assert(dev.hw_channels_ready && !dev.win_ready[0]);
+    assert(logged("notify=1 core=1 win=0000 failed=window push buffer DMA alloc rc=0x0 err=-12\n"));
+    dma_fail = 0;
+
+    /* The core channel is refused, or takes its first methods and never gets idle (no status exists). */
+    channel_st = 0x1fU;
+    run(0xc57dU, 0xc57eU, 1U);
+    assert(!dev.core_ch_ready && logged("failed=core channel alloc rc=0x1f err=0\n"));
+    channel_st = 0;
+    idle_ok = false;
+    run(0xc57dU, 0xc57eU, 1U);
+    assert(dev.core_ch_ready && !dev.hw_channels_ready);
+    assert(logged("notify=1 core=0 win=0000 failed=core channel init rc=0x0 err=0\n"));
+    idle_ok = true;
 
     /* A GPU with a GSP-RM session gets all channels: notifier, core, and window and CRC notifier per head. */
-    fail_mem = ctxdma_st = 0;
     run(0xc57dU, 0xc57eU, 1U);
     assert(dev.core_ch_ready && dev.hw_channels_ready && dev.rm_disp_ready);
     assert(channels == 5U && registers == 10U && ctxdmas == 10U && kicks == 1U);
-    assert(dev.heads[3].crc_notifier_ready && logged("notify=1 core=1 win=1111 rc=0x0\n"));
+    assert(dev.heads[3].crc_notifier_ready && logged("notify=1 core=1 win=1111 failed=none rc=0x0 err=0\n"));
 
     /* A GPU without displays needs no channel; that is no failure. */
     register_st = 0x56U;
     run(0U, 0U, 0U);
     check_no_channel();
-    assert(!registers && logged("notify=0 core=0 win=0000 rc=0x0\n"));
+    assert(!registers && logged("notify=0 core=0 win=0000 failed=none rc=0x0 err=0\n"));
     return 0;
 }
 """

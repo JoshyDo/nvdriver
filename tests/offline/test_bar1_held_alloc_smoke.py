@@ -137,16 +137,19 @@ class HeldAllocSmokeTests(unittest.TestCase):
 
     def test_memory_is_released_when_starting_contexts_raises(self):
         for error in (RuntimeError("spawn failed"), OSError("cannot fork")):  # smoke.ck, or the OS refusing
-            cuda = FakeCuda()
+            cuda = FakeCuda(capacity_mib=600)
             output = io.StringIO()
 
             def boom(count, error=error):
                 raise error
 
             with self.subTest(error=error), patch.object(held.smoke, "load_cuda", return_value=cuda), \
+                    patch.object(cuda, "cuCtxDestroy_v2", return_value=0) as destroy, \
                     patch.object(held, "run_contexts", boom), contextlib.redirect_stdout(output):
-                status = held.main(["--hold-mib", "512"])
+                status = held.main(["--hold-mib", "768"])
                 self.assertEqual((status, cuda.frees), (1, 2))
+                destroy.assert_called_once()
+                self.assertIn("holding 512 of 768 MiB", output.getvalue())
                 self.assertIn(f"error: {error}", output.getvalue())
                 self.assertTrue(output.getvalue().rstrip().endswith("BAR1_HELD_ALLOC_FAIL"))
 

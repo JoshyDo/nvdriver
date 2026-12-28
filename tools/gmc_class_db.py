@@ -100,6 +100,8 @@ def chip_ids(data):
     if set(ids) != set(chips) or len(set(ids.values())) != len(ids):
         raise ValueError("class database identity coverage or uniqueness mismatch")
     for chip, cid in ids.items():
+        if chip == "CHIPS":
+            raise ValueError("class database chip name CHIPS is reserved for the generated Rust table")
         if (not re.fullmatch(r"[A-Z][A-Z0-9]+", chip)
                 or type(cid) is not int or not 0x10 <= cid <= 0x3ff
                 or (chip in CHIPS and cid != CHIPS[chip])):

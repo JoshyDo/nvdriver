@@ -149,8 +149,9 @@ executable pathname, matching the build, without running the compiler. Malformed
 For a different prepared kernel tree, use `--kernel-release` and
 `--kernel-output`; otherwise the tool follows the build's environment
 overrides. Add `--summary` for human-readable output instead of JSON; it can
-be combined with either kernel option. Missing information is explicitly
-reported; this is advisory diagnostics, not an installation gate or proof of
+be combined with either kernel option. Both formats exit successfully when
+a report is printed, even if it lists observed build blockers or warnings.
+Read those findings before building: the report is advisory, not proof of
 driver compatibility.
 The report does not explicitly collect hostnames, GPU UUIDs or absolute user
 paths. Kernel release strings (`running_kernel`, `target_kernel` and

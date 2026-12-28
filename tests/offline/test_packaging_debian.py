@@ -147,7 +147,9 @@ class DebianPackagingTests(unittest.TestCase):
         archs = pkg["Architecture"].split()
         self.assertIn("amd64", archs)
         self.assertIn("arm64", archs)
-        self.assertIn("dkms", pkg["Depends"])
+        runtime_dependencies = {clause.strip() for clause in pkg["Depends"].split(",")}
+        for dependency in ("dkms", "build-essential", "binutils", "kmod", "python3"):
+            self.assertIn(dependency, runtime_dependencies, f"missing binary Depends: {dependency}")
 
     def test_rules_executable_tabs_and_required_sources(self) -> None:
         rules_path = DEB_DIR / "rules"

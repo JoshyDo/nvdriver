@@ -179,15 +179,15 @@ jobs:
         env:
           SHELLCHECK_OPTS: -e SC2012
         run: actionlint
-      # Only syntax errors and undefined names (E9, F63, F7, F82); no style
-      # rules and no ruff format. reports/ and analysis/ hold recorded evidence.
+      # Syntax errors, undefined names and selected correctness checks only.
+      # No style rules or formatting. reports/ and analysis/ hold recorded evidence.
       # The 12 tools/ files below still fail F821 on master (baseline reduced
       # after fixing hbm_gate.py and perf_bench.py). They are a baseline, not
       # an endorsement: fix a file, then delete its line here.
       - name: ruff check (error subset)
         run: |
           set -euo pipefail
-          ruff check --select E9,F63,F7,F82 \
+          ruff check --select E9,F63,F7,F82,B006,B012,B025,PLE0704 \
             --extend-exclude reports --extend-exclude analysis \
             --extend-exclude tools/check_gpu_bar1_setup_binary.py \
             --extend-exclude tools/check_gpu_falcon_ls_start_binary.py \

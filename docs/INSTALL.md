@@ -206,6 +206,24 @@ What `./install.sh` does automatically:
    The boot binder is armed when `nvidia_rs` is expected to load at boot: with `AUTOLOAD=1`, or with `CONFIGURE_MODPROBE=0` (module loading managed outside the installer). Trial mode leaves it installed but disabled, and a rerun with `BIND_DEV_NODES=0` disables a unit an earlier run enabled, because nothing would create the control node at boot and the unit would wait 60 s before failing.
    Autoloading at boot is opt-in (`AUTOLOAD=1`). By default the installer loads the modules for the current boot only and writes no blacklist. Before rebooting into stock `nvidia`, check for manual overrides and a stale initramfs (Step 5).
 
+#### Loading modeset and DRM on headless hosts
+
+`./install.sh` installs `nvidia_rs_modeset.ko` and `nvidia_rs_drm.ko` when their
+build outputs exist (the DRM module requires kernel `CONFIG_DRM`). Loading them
+is a separate choice: `LOAD_DESKTOP_KMS` defaults to `STANDALONE_DESKTOP` (`1`),
+except when the installer sees NVIDIA PCI 3D controllers and no NVIDIA VGA
+controller, as on a headless V100-only host. In that case it defaults to `0`.
+Set `LOAD_DESKTOP_KMS=1` explicitly to have the installer load the available
+modules during the current run.
+
+For boot-time loading, `CONFIGURE_MODPROBE=1` (the default) and `AUTOLOAD=1`
+write `/etc/modules-load.d/nvdriver.conf`. The file lists each of the two modules
+only if `LOAD_DESKTOP_KMS=1` and its `.ko` exists. With `AUTOLOAD=0`, the installer
+removes its boot list but can still load the modules during the current run.
+With `CONFIGURE_MODPROBE=0`, it leaves existing boot policy alone, even if
+`AUTOLOAD=1`. A manual `modprobe` loads modules for the running boot only;
+if you manage loading yourself, check your boot configuration separately.
+
 #### Common `./install.sh` options
 
 | Environment Variable | Example | When to use |

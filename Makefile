@@ -260,6 +260,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/check_native_shader.py
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_gr_load_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_gr_netlist_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_tpc_partition_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_fecs_mailbox_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_nbsi_prefix_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_acpi_oracle.py --check

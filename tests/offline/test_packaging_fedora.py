@@ -150,6 +150,12 @@ class FedoraPackagingTests(unittest.TestCase):
 
     def test_install_section_copies_required_dkms_sources(self) -> None:
         install_sec = _extract_spec_section(SPEC_PATH.read_text(encoding="utf-8"), "install")
+        installed_sources = set()
+        for line in install_sec.splitlines():
+            if line.lstrip().startswith(("install -m ", "cp -a ")):
+                args = shlex.split(line)
+                if args[-1] in {"$SRC_DEST/", "$SRC_DEST/tools/"}:
+                    installed_sources.update(args[3:-1] if args[0] == "install" else args[2:-1])
         for required in (
             "Makefile",
             "utils.mk",
@@ -167,7 +173,7 @@ class FedoraPackagingTests(unittest.TestCase):
             "tools/bridge_modversions.py",
             "tools/stock_abi.py",
         ):
-            self.assertIn(required, install_sec, f"%install missing {required}")
+            self.assertIn(required, installed_sources, f"%install does not copy {required}")
 
     def test_dkms_conf_awk_validates_version(self) -> None:
         dkms_path = REPO_ROOT / "dkms.conf"

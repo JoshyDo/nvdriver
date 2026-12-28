@@ -94,10 +94,11 @@ puts the release's previous files back; concurrent `add` runs publish one at a t
 release changed a structure or a function a profile value is read from: that is code to port first.
 
 `add` does not look for GB20x boot files. For a release whose GSP-RM boots GB20x through the FMC, write
-`analysis/driver-profiles/<release>/gb20x-firmware.json` before `generate`, with the two paths below `/lib/firmware`
-the boot requests: `{"fmc": "nvidia/gb202/gsp/fmc-<release>.bin", "bootloader":
+`analysis/driver-profiles/<release>/gb20x-firmware.json` before `generate`. Both paths are relative to the
+firmware search directories: `{"fmc": "nvidia/gb202/gsp/fmc-<release>.bin", "bootloader":
 "nvidia/gb202/gsp/bootloader-<release>.bin"}` (620.73.04's is the example). Without it the profile names no GB20x
-files and GB20x boots with the 580 ones.
+files and requests the family-specific 580 paths instead. If the profile names a file and the firmware loader
+cannot find it, the driver does not retry the 580 path.
 
 The tree passed to `--ogkm` is trusted input: `add` compiles and runs probes and NVIDIA's reference functions
 from it as they are, so use a clean clone of NVIDIA's tag for the release (`git status` empty), not a working

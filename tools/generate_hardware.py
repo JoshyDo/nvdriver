@@ -5,6 +5,9 @@ import hashlib,json,sys
 R=Path(__file__).resolve().parents[1];D=R/'abi/hardware';p=json.loads((D/'provenance.json').read_text())
 if p['original_elf_sha256'] != '5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b':
     sys.exit("unexpected original ELF digest in provenance.json")
+for name in ('product-matrix.json', 'pci-blacklist.json', 'chip-tuples.json'):
+    if name not in p['fixtures']:
+        sys.exit(f"missing fixture digest: {name}")
 for name, digest in p['fixtures'].items():
     if hashlib.sha256((D/name).read_bytes()).hexdigest() != digest:
         sys.exit(f"fixture digest mismatch: {name}")

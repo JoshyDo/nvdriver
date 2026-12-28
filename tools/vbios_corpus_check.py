@@ -792,11 +792,13 @@ def main(argv=None):
     ap.add_argument("--json", help="write the full report here")
     ap.add_argument("--no-paths", action="store_true", help="leave file paths out of the report")
     a = ap.parse_args(argv)
-    checks = [c for c in a.checks.split(",") if c]
+    checks = list(dict.fromkeys(c for c in a.checks.split(",") if c))
     if set(checks) - set(CHECKS):
         ap.error(f"unknown check: {','.join(sorted(set(checks) - set(CHECKS)))}")
     if a.no_parser:
         checks = [c for c in checks if c not in PARSER_CHECKS]
+    if not checks:
+        ap.error("select at least one enabled check")
     if any(c in PARSER_CHECKS for c in checks) and not a.parser_jsonl and sys.version_info < (3, 11):
         ap.error("running the parsers needs Python 3.11 or later (cargo runs in a process group of its "
                  "own); use --no-parser or --parser-jsonl with an older python3")

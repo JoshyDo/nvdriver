@@ -54,8 +54,13 @@ is not evidence of absent hardware.
 Inspect the shortlist and actual firmware, register layouts, engine semantics,
 resource ownership and lifecycle evidence before choosing a reference.
 Use the existing `init`, `observe` and `check` workflow with the explicitly
-chosen reference. Pass the ranking report's `baseline_commit` to `init --base`
-and use the same class database for `observe` (compare its SHA-256 with the
+chosen reference. Pass the ranking report's `baseline_commit` to `init --base`,
+the chosen entry's `reference_chip` to `init --reference`, and the report's
+`target_chip` to `init --target`. The chip fields use the full lowercase
+hexadecimal BOOT42 `ARCH:IMPL` tuple, which distinguishes implementations
+within an architecture. It does not distinguish revisions or boards that
+share the tuple; retain those details in the hardware evidence.
+Use the same class database for `observe` (compare its SHA-256 with the
 report's `evidence.sha256`). `observe` checks the plan and the database it
 receives; it does not read the ranking report or flag a different baseline
 from the one used for ranking. If the baseline or database changes, rerun

@@ -67,6 +67,11 @@ static u32 register_st, ctxdma_st, fail_mem; /* fail_mem: only this memory handl
 static u32 dma_fail; /* the DMA allocation that fails (1: the first, 0: none) */
 static u32 channel_st; /* RM status of the channel allocations */
 static bool idle_ok = true;
+static bool dma_fail_once; /* the DMA allocations after the failed one succeed */
+static u32 disp_class, sf_class, cursor_class; /* caps of the next run */
+static u32 fail_class, class_st; /* RM status of the allocations of one class */
+static u32 fail_ctx, bind_st; /* RM status of binding one ctxdma */
+static u32 dma_frees;
 static u32 registers, ctxdmas, channels, pushes, kicks, last_mem;
 static u8 pages[32][4096];
 static u32 page_n;
@@ -76,7 +81,7 @@ static void kms_restore_disp_instmem(struct nv_rs_kms_device *d) { (void)d; }
 static u32 kms_rm_alloc_root(u32 *c) { *c = 0xc1d00000U; return 0; }
 static int kms_resolve_rm_device_instance(u32 c, u32 g, u32 *i, u32 *s) { (void)c; (void)g; *i = *s = 0; return 0; }
 static bool kms_rm_free_confirmed(u32 c, u32 p, u32 h) { (void)c; (void)p; (void)h; return true; }
-static u32 kms_rm_alloc(u32 c, u32 p, u32 h, u32 cls, void *a) { (void)c; (void)p; (void)h; (void)cls; (void)a; return 0; }
+static u32 kms_rm_alloc(u32 c, u32 p, u32 h, u32 cls, void *a) { (void)c; (void)p; (void)h; (void)a; return cls == fail_class ? class_st : 0; }
 static u32 kms_rm_alloc_sized(u32 c, u32 p, u32 h, u32 cls, void *a, u32 n)
 {
     (void)c; (void)p; (void)h; (void)cls; (void)a; (void)n;
@@ -96,14 +101,17 @@ static int nv_rs_modeset_dma_alloc(u32 g, size_t n, struct nv_rs_modeset_dma_buf
 {
     (void)g;
     assert(page_n < 32U);
-    if (page_n + 1U == dma_fail)
+    if (page_n + 1U == dma_fail) {
+        if (dma_fail_once)
+            dma_fail = 0;
         return -12;
+    }
     b->cpu_va = pages[page_n];
     b->dma_addr = 0x100000ULL + 0x1000ULL * page_n++;
     b->size = n;
     return 0;
 }
-static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) { memset(b, 0, sizeof(*b)); }
+static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) { memset(b, 0, sizeof(*b)); dma_frees++; }
 static u32 nv_rs_modeset_gsp_register_mem(u32 g, u32 c, u32 d, u32 mem, u32 cls, u64 addr, u64 size, u32 kind, u32 flags)
 {
     (void)g; (void)c; (void)d;
@@ -119,7 +127,7 @@ static u32 nv_rs_modeset_gsp_alloc_ctxdma(u32 g, u32 c, u32 d, u32 sd, u32 ctx, 
     ctxdmas++;
     return !fail_mem || fail_mem == mem ? ctxdma_st : 0;
 }
-static u32 nv_rs_modeset_gsp_bind_ctxdma(u32 g, u32 c, u32 ch, u32 ctx) { (void)g; (void)c; (void)ch; (void)ctx; return 0; }
+static u32 nv_rs_modeset_gsp_bind_ctxdma(u32 g, u32 c, u32 ch, u32 ctx) { (void)g; (void)c; (void)ch; return ctx == fail_ctx ? bind_st : 0; }
 static bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *d) { return d->caps.core_channel_class >= 0xc97dU; }
 static bool nvdisp_pb_make_room(void *c, void *pb, u32 *put, u32 n) { (void)c; (void)pb; (void)put; (void)n; return true; }
 static void nvdisp_pb_push1(void *pb, u32 *put, u32 m, u32 v) { (void)pb; (void)put; (void)m; (void)v; pushes++; }
@@ -136,16 +144,30 @@ static void run(u32 core, u32 win, u32 present)
     memset(&dev, 0, sizeof(dev));
     memset(log_buf, 0, sizeof(log_buf));
     log_len = 0;
-    registers = ctxdmas = channels = pushes = kicks = page_n = 0;
+    registers = ctxdmas = channels = pushes = kicks = page_n = dma_frees = 0;
     dev.gpu_id = 0x4200U;
     dev.disp_bar0 = bar0;
     dev.caps.core_channel_class = core;
     dev.caps.window_channel_class = win;
     dev.caps.display_present = present;
+    dev.caps.disp_class = disp_class;
+    dev.caps.sf_user_class = sf_class;
+    dev.caps.cursor_channel_class = cursor_class;
     kms_init_rm_display_session(&dev);
     assert(log_len < sizeof(log_buf));
 }
 static bool logged(const char *s) { return strstr(log_buf, s) != NULL; }
+/* Head 1 lost its CRC notifier; everything else came up and the buffer was given back once if it existed. */
+static void check_head1_without_crc(u32 frees)
+{
+    u32 h;
+
+    assert(dev.hw_channels_ready && dma_frees == frees && !dev.heads[1].crc_notifier_buf.cpu_va);
+    for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
+        assert(dev.win_ready[h] && dev.cursor_ready[h]);
+        assert(dev.heads[h].crc_notifier_ready == (h != 1U) && !dev.heads[h].crc_notifier_ctxdma == (h == 1U));
+    }
+}
 static void check_no_channel(void)
 {
     u32 h;
@@ -216,6 +238,53 @@ int main(void)
     assert(dev.core_ch_ready && dev.hw_channels_ready && dev.rm_disp_ready);
     assert(channels == 5U && registers == 10U && ctxdmas == 10U && kicks == 1U);
     assert(dev.heads[3].crc_notifier_ready && logged("notify=1 core=1 win=1111 failed=none rc=0x0 err=0\n"));
+
+    /* An optional step that fails is named too, and the setup goes on: the CRC notifier of head 1 ... */
+    disp_class = 0xc570U;
+    sf_class = 0xc574U;
+    cursor_class = 0xc57aU;
+    dma_fail = 6U; /* notifier, core, window 0, CRC 0, window 1, CRC 1 */
+    dma_fail_once = true;
+    run(0xc57dU, 0xc57eU, 1U);
+    check_head1_without_crc(0U);
+    assert(logged("head 1: CRC notifier DMA alloc failed rc=0x0 err=-12;"));
+    assert(logged("win=1111 failed=CRC notifier DMA alloc rc=0x0 err=-12\n"));
+    fail_mem = NV_KMS_H_CRC_MEM_BASE + 1U;
+    register_st = 0x1fU;
+    run(0xc57dU, 0xc57eU, 1U);
+    check_head1_without_crc(1U);
+    assert(logged("win=1111 failed=CRC notifier ctxdma rc=0x1f err=0\n"));
+    register_st = 0;
+    ctxdma_st = 0x57U;
+    run(0xc57dU, 0xc57eU, 1U);
+    check_head1_without_crc(1U);
+    assert(logged("win=1111 failed=CRC notifier ctxdma rc=0x57 err=0\n"));
+    fail_mem = ctxdma_st = 0;
+    fail_ctx = NV_KMS_H_CRC_CTX_BASE + 1U;
+    bind_st = 0x1fU;
+    run(0xc57dU, 0xc57eU, 1U);
+    check_head1_without_crc(1U);
+    assert(logged("win=1111 failed=CRC notifier bind rc=0x1f err=0\n"));
+    fail_ctx = bind_st = 0;
+
+    /* ... and the cursor channels. */
+    fail_class = cursor_class;
+    class_st = 0x1fU;
+    run(0xc57dU, 0xc57eU, 1U);
+    assert(dev.hw_channels_ready && dev.win_ready[3] && dev.heads[3].crc_notifier_ready && !dev.cursor_ready[0]);
+    assert(logged("head 3: cursor channel alloc failed rc=0x1f\n"));
+    assert(logged("win=1111 failed=cursor channel alloc rc=0x1f err=0\n"));
+
+    /* A refused class object is named, not the core channel that is refused after it. */
+    channel_st = 0x57U;
+    fail_class = disp_class;
+    run(0xc57dU, 0xc57eU, 1U);
+    assert(channels == 1U && logged("core channel alloc failed rc=0x57\n"));
+    assert(logged("failed=NvDisplay class alloc rc=0x1f err=0\n"));
+    fail_class = sf_class;
+    run(0xc57dU, 0xc57eU, 1U);
+    assert(channels == 1U && logged("failed=SF user class alloc rc=0x1f err=0\n"));
+    channel_st = fail_class = class_st = disp_class = sf_class = cursor_class = 0;
 
     /* A GPU without displays needs no channel; that is no failure. */
     register_st = 0x56U;

@@ -2268,7 +2268,8 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 	u32 st, h, head_count;
 	struct nv0073_get_num_heads_params heads_p;
 	ktime_t t_start = ktime_get(), t_mark = t_start;
-	/* The first step that failed, for the last log line: its RM status, or its errno if it is no RM call. */
+	/* The first step that failed, for the last log line: its RM status, or its errno if it is no RM call.
+	 * The hotplug event and the boot display query are not covered: their helpers return no status. */
 	const char *fail_step = NULL;
 	u32 fail_rc = 0;
 	int fail_err = 0, rc = 0;
@@ -2366,17 +2367,21 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 		u32 ast = kms_rm_alloc(h_client, NV_KMS_H_DEVICE, NV_KMS_H_NVDISPLAY,
 				       dev->caps.disp_class, NULL);
 
-		if (ast != 0U)
+		if (ast != 0U) {
+			KMS_STEP_FAILED("NvDisplay class alloc", ast, 0);
 			kms_fail(ast, "NvDisplay class 0x%x alloc: RM status 0x%x",
 				 dev->caps.disp_class, ast);
+		}
 	}
 	if (dev->caps.sf_user_class != 0) {
 		u32 ast = kms_rm_alloc(h_client, NV_KMS_H_SUBDEVICE, NV_KMS_H_SF_USER,
 				       dev->caps.sf_user_class, NULL);
 
-		if (ast != 0U)
+		if (ast != 0U) {
+			KMS_STEP_FAILED("SF user class alloc", ast, 0);
 			kms_fail(ast, "SF user class 0x%x alloc: RM status 0x%x",
 				 dev->caps.sf_user_class, ast);
+		}
 	}
 	KMS_MARK("display-class-objects");
 
@@ -2572,29 +2577,40 @@ win_crc_notifier:
 						/* C97D/CA7D have CRC surface addresses at 0x2150/54, not
 						 * SET_CONTEXT_DMA_CRC at 0x2180. Leave optional CRC off
 						 * until the address-based notifier is implemented. */
-						if (!nvdisp_core_is_c9_plus(dev) &&
-						    nv_rs_modeset_dma_alloc(
-							    dev->gpu_id, PAGE_SIZE,
-							    &dev->heads[h].crc_notifier_buf) == 0) {
+						if (!nvdisp_core_is_c9_plus(dev)) {
+							struct nv_rs_modeset_dma_buf *crc_buf =
+								&dev->heads[h].crc_notifier_buf;
 							u32 h_crc_mem = NV_KMS_H_CRC_MEM_BASE + h;
 							u32 h_crc_ctx = NV_KMS_H_CRC_CTX_BASE + h;
+							const char *crc_step = "CRC notifier DMA alloc";
 
-							memset(dev->heads[h].crc_notifier_buf.cpu_va,
-							       0, dev->heads[h].crc_notifier_buf.size);
-							if (kms_register_sysmem_ctxdma(
-								    dev, h_client, h_crc_mem, h_crc_ctx,
-								    &dev->heads[h].crc_notifier_buf) == 0 &&
-							    nv_rs_modeset_gsp_bind_ctxdma(
-								    dev->gpu_id, h_client,
-								    NV_KMS_H_CORE_CH,
-								    h_crc_ctx) == 0) {
+							st = 0;
+							rc = nv_rs_modeset_dma_alloc(dev->gpu_id,
+										     PAGE_SIZE, crc_buf);
+							if (rc == 0) {
+								memset(crc_buf->cpu_va, 0, crc_buf->size);
+								crc_step = "CRC notifier ctxdma";
+								st = kms_register_sysmem_ctxdma(
+									dev, h_client, h_crc_mem,
+									h_crc_ctx, crc_buf);
+								if (st == 0) {
+									crc_step = "CRC notifier bind";
+									st = nv_rs_modeset_gsp_bind_ctxdma(
+										dev->gpu_id, h_client,
+										NV_KMS_H_CORE_CH, h_crc_ctx);
+								}
+								if (st != 0)
+									nv_rs_modeset_dma_free(crc_buf);
+							}
+							if (rc == 0 && st == 0) {
 								dev->heads[h].crc_notifier_ctxdma =
 									h_crc_ctx;
 								dev->heads[h].crc_notifier_ready =
 									true;
 							} else {
-								nv_rs_modeset_dma_free(
-									&dev->heads[h].crc_notifier_buf);
+								KMS_STEP_FAILED(crc_step, st, rc);
+								pr_warn("nvidia_rs_modeset: head %u: %s failed rc=0x%x err=%d; no CRC capture\n",
+									h, crc_step, st, rc);
 							}
 						}
 					} else {
@@ -2604,11 +2620,17 @@ win_crc_notifier:
 					if (dev->caps.cursor_channel_class != 0) {
 						memset(&cur_p, 0, sizeof(cur_p));
 						cur_p.channel_instance = h;
-						if (kms_rm_alloc(h_client, NV_KMS_H_NVDISPLAY,
-								 NV_KMS_H_CURSOR_CH_BASE + h,
-								 dev->caps.cursor_channel_class,
-								 &cur_p) == 0)
+						st = kms_rm_alloc(h_client, NV_KMS_H_NVDISPLAY,
+								  NV_KMS_H_CURSOR_CH_BASE + h,
+								  dev->caps.cursor_channel_class,
+								  &cur_p);
+						if (st == 0) {
 							dev->cursor_ready[h] = true;
+						} else {
+							KMS_STEP_FAILED("cursor channel alloc", st, 0);
+							pr_warn("nvidia_rs_modeset: head %u: cursor channel alloc failed rc=0x%x\n",
+								h, st);
+						}
 					}
 				}
 				/* Keep the initialized Core and each allocated Window visible

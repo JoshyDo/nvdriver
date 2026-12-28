@@ -179,7 +179,13 @@ def compiled_layouts(root: Path, rm: Path, tmp: Path, tag: str, header: str, pla
     layouts = {}
     for chunk in out.split("@@")[1:]:
         name, _, body = chunk.partition("\n")
-        layouts[name.strip()] = plain[name.strip()].splitlines()[0] + "\n" + body.strip()
+        name = name.strip()
+        declarations = plain[name].splitlines()
+        measured = body.strip().splitlines()
+        # The probe prints one line per member and a final size line.
+        if len(measured) != len(declarations) - 1:
+            raise SystemExit(f"{tag}: incomplete compiler layout for {name}")
+        layouts[name] = declarations[0] + "\n" + body.strip()
     return layouts
 
 

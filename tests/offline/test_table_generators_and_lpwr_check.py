@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import tempfile
 import unittest
 from unittest import mock
@@ -115,6 +116,38 @@ class TableGeneratorsAndLpwrCheckTest(unittest.TestCase):
                 mock.patch.object(shutil, "which", return_value=None),
             ):
                 self.assertEqual(mod.find_rustfmt(), str(fake))
+
+    def test_generate_pf_board_ids_preserves_order_and_duplicate_words(self):
+        mod = _load("generate_pf_board_ids", "tools/generate_pf_board_ids.py")
+        ids = [0x1F8, 0x00000007, 0x12340007, 0x00000007, *range(0x200, 0x336)]
+        table = struct.pack("<314I", *ids)
+        relocations = struct.pack("<QQqQQq", 0x18E, (1 << 32) | 11, 4,
+                                  0x19B, (1 << 32) | 11, len(table))
+        sections = [
+            (".rodata", (0, 0, 0, 0, 0, len(table))),
+            (".rela.text", (0, 0, 0, 0, len(table), len(relocations), 2, 0, 0, 24)),
+        ]
+        symbols = [("_nv031218rm", 0, 0, 0, 0), (".rodata", 0, 0, 0, 0)]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake = root / "synthetic.bin"
+            raw = table + relocations
+            fake.write_bytes(raw)
+            with (
+                mock.patch.object(mod, "R", root),
+                mock.patch.object(mod, "EXPECTED_SHA256", mod.hashlib.sha256(raw).hexdigest()),
+                mock.patch.object(mod, "find_rm_object", return_value=fake),
+                mock.patch.object(mod, "parse_elf64", return_value=(sections, {".rodata": 0, ".rela.text": 1})),
+                mock.patch.object(mod, "load_symbols", return_value=symbols),
+                mock.patch.object(mod, "find_rustfmt", return_value="unused"),
+                mock.patch.object(mod.subprocess, "check_output", side_effect=lambda *args, **kwargs: kwargs["input"]),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                mod.main([])
+            report = json.loads((root / "reports/gpu-pf-board-ids.json").read_text())
+            self.assertEqual(report["ids"], ids)
+            generated = (root / "src/nvidia/src/gpu/pf_board_ids.rs").read_text()
+            self.assertIn("&[0x1f8,0x7,0x12340007,0x7,", generated)
 
     def test_eight_scripts_share_elf64_reader_helpers(self):
         import struct

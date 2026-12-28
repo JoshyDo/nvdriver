@@ -58,7 +58,9 @@ compiled-in [profile](DRIVER_PROFILES.md#selecting-a-profile) with both
 `nvidia/<release>/gsp_ga10x.bin` and `nvidia/<release>/ucodes_ga10x.bin`
 visible in the firmware search directories. The `nvdriver/<release>/` image
 store above is a load-time fallback; an image present only there does not
-make a profile eligible for `auto`. GMCAPI profiles (including
+make a profile eligible for `auto`. An incomplete pair is skipped, so an older
+complete profile can still be selected. If no compiled-in profile has both
+files, the driver logs a warning and keeps the R580 path. GMCAPI profiles (including
 R620) boot only on AD10x and GB20x. Keep `580` on every GA10x GPU. The
 `gsp_abi` parameter applies to the separate `gsp_bringup` path.
 

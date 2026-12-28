@@ -126,6 +126,8 @@ def main(argv=None):
     parser.add_argument("--expect-within", metavar="PCT:COUNT",
                         help="fail unless at least COUNT pairs are within PCT percent")
     args = parser.parse_args(argv)
+    if args.expect_min_ratio is not None and not math.isfinite(args.expect_min_ratio):
+        parser.error("--expect-min-ratio must be finite")
     try:
         tolerances = [float(t) for t in args.within.split(",")]
         expect_within = None

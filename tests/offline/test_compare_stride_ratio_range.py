@@ -11,6 +11,23 @@ main = runpy.run_path(str(SCRIPT))["main"]
 
 
 class RatioRangeTests(unittest.TestCase):
+    def test_minimum_ratio_uses_unrounded_value_and_requires_finite_threshold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = (Path(tmp) / name for name in ("a.csv", "b.csv"))
+            for path, rate in ((a, "1"), (b, "0.99999")):
+                path.write_text("section,span_bytes,stride_bytes,rep,mreads_per_s\n"
+                                f"sweep,1024,64,0,{rate}\n")
+            with contextlib.redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(main([str(a), str(b), "--expect-min-ratio", "1"]), 1)
+            self.assertIn("EXPECTATION FAILED: B/A 1.0000", stdout.getvalue())
+
+            for threshold in ("nan", "inf", "-inf"):
+                with self.subTest(threshold=threshold), contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    with self.assertRaises(SystemExit) as error:
+                        main([str(a), str(b), f"--expect-min-ratio={threshold}"])
+                    self.assertEqual(error.exception.code, 2)
+                    self.assertIn("--expect-min-ratio must be finite", stderr.getvalue())
+
     def test_large_finite_ratios_have_finite_median(self):
         header = "# reps=2\nsection,span_bytes,stride_bytes,rep,mreads_per_s\n"
         with tempfile.TemporaryDirectory() as tmp:

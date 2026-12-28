@@ -649,13 +649,6 @@ class VfioParityDiffTests(unittest.TestCase):
         for mut in (("deadbeef01", "deadbeef02"), ("n 7", "n 8")):
             self.assertFalse(_compare({"state": "passed", "passed": True}, unit + tele, {"state": "passed", "passed": True}, unit.replace(*mut) + tele)["passed"], mut)
 
-    def test_smoke_completion_markers_alone_are_not_workload_evidence(self) -> None:
-        run = {"state": "passed", "passed": True}
-        log = "GA10X_CUDA_SMOKE_PASS\n" * 2 + _smi_block("1 MHz")
-        self.assertFalse(_compare(run, log, run, log)["passed"])
-        log = "PINNED_HOST_ASYNC: OK\n" + log
-        self.assertTrue(_compare(run, log, run, log)["passed"])
-
     def test_device_identity_and_hwmon_gaps_decide_the_verdict(self) -> None:
         tele = _smi_block("1 MHz")
         dev = "DEVICE: NVIDIA GeForce RTX 4070 Laptop GPU sm_89 vram_mib=7621\nPASS a\n"
@@ -1224,6 +1217,13 @@ class VfioParityDiffTests(unittest.TestCase):
         with_checks = base + "PASS stage_a ok\n"
         self.assertFalse(_compare(ok, with_checks, ok, base)["passed"])  # one side has none
         self.assertTrue(_compare(ok, with_checks, ok, with_checks)["passed"])
+
+    def test_smoke_completion_markers_alone_are_not_workload_evidence(self) -> None:
+        run = {"state": "passed", "passed": True}
+        log = "GA10X_CUDA_SMOKE_PASS\n" * 2 + _smi_block("1 MHz")
+        self.assertFalse(_compare(run, log, run, log)["passed"])
+        log = "PINNED_HOST_ASYNC: OK\n" + log
+        self.assertTrue(_compare(run, log, run, log)["passed"])
 
     def test_smoke_script_output_forms_are_recognised(self) -> None:
         # The literal statements printed by tools/vm/ga10x_cuda_smoke.py.

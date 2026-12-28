@@ -6,6 +6,21 @@ For the full raw benchmark tables and architecture matrix, see [docs/PARITY_AND_
 
 ---
 
+## Runtime suspend on hybrid laptops
+
+On a Dell G15 5530 with an RTX 4060 Laptop GPU (`10de:28e0`), the reporter in
+[#1979](https://github.com/nvdriver/nvdriver/issues/1979) saw stock runtime-suspend
+the GPU, while nvdriver at `aa4ab868` stayed active at P8 even with `power/control=auto`.
+That build predates [#1932](https://github.com/nvdriver/nvdriver/pull/1932), which
+added opt-in coarse-grained runtime suspend (`rtd3_enable`, off by default).
+There is no follow-up result with it enabled on that laptop.
+
+The `/proc/driver/nvidia/gpus/<bdf>/power` label `Enabled (coarse-grained)` reports
+the configured policy, not the current PCI power state. Likewise, sysfs
+`power/runtime_status=suspended` does not distinguish D3hot from D3cold. See
+[SD-83](STOCK_DIVERGENCES.md#sd-83-runtime-d3-is-opt-in-and-works-only-while-no-client-has-the-gpu-open)
+for the open-client restrictions and how the PCI core selects the state.
+
 ## Performance vs. NVIDIA's Official Driver (RTX 4060)
 
 All comparisons were run on the **exact same physical RTX 4060** inside identical disposable Linux VFIO VMs, comparing `nvidia_rs.ko` against NVIDIA's stock `580.196.07` driver.

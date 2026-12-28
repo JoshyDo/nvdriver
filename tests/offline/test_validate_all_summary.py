@@ -98,5 +98,22 @@ class ValidateSummaryTests(unittest.TestCase):
         self.assertIn("observed tests passed 1 failed 1", result.stdout)
 
 
+    def test_completed_suites_keep_earlier_failures(self):
+        log = (
+            "test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+            "test result: FAILED. 3 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n"
+            "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s\n"
+        )
+        # Run the report's AWK program with a synthetic Cargo exit status.
+        program = SCRIPT.read_text().split("awk -v status=\"$test_status\" '", 1)[1]
+        program = program.split("' \"$LOGS/test.log\"", 1)[0]
+        result = subprocess.run(["awk", "-v", "status=101", program], input=log,
+                                capture_output=True, text=True, check=True, timeout=5)
+        self.assertEqual(result.stdout.splitlines(), [
+            "observed tests passed 10 failed 3 (completed suites only)",
+            "test results partial; cargo test failed",
+        ])
+
+
 if __name__ == "__main__":
     unittest.main()

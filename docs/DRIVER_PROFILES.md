@@ -58,6 +58,11 @@ files is selected without them too, with a warning that a GB20x GPU's first open
 (under the names the profile gives, e.g. `nvidia/gb202/gsp/fmc-620.73.04.bin` and `bootloader-620.73.04.bin`). Under
 a profile that names none, GB20x boots with the 580 files, `fmc-580.bin` and `bootloader-580.bin`.
 
+For RPC comparisons, use the exact release: `615.71.09`, `620.73.04`, `620.85.02`, and `621.73.03` each use
+their own `analysis/driver-profiles/<release>/rpc.json` via the compiled profile. The module parameter
+`ga10x_gsp_rm=620` currently selects `620.85.02`; use `ga10x_gsp_rm=620.73.04` to select the older profile.
+Without an active profile, the RPC interface comes from `analysis/gsp-rpc/580.178.04.json`.
+
 The profile sets the RM API interface of the whole module, as a stock driver serves one release: every GPU it runs
 is then booted with that release's GSP-RM, which nvdriver's GMCAPI path does on AD10x and GB20x only. A machine with other GPUs
 keeps `ga10x_gsp_rm=580`.

@@ -56,7 +56,11 @@ jobs:
           test -n "$pin"
           rustup toolchain install "$pin" --profile minimal \
             --component rustfmt --component clippy --target x86_64-unknown-none
-          rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
+          version=$(rustc --version) || { echo "could not query rustc version"; exit 2; }
+          case "$version" in
+            "rustc $pin"|"rustc $pin "*) ;;
+            *) echo "unexpected rustc: $version"; exit 2 ;;
+          esac
           cargo --version
           rustfmt --version
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -92,7 +96,11 @@ jobs:
           test -n "$pin"
           rustup toolchain install "$pin" --profile minimal \
             --component rustfmt --component clippy --target x86_64-unknown-none
-          rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
+          version=$(rustc --version) || { echo "could not query rustc version"; exit 2; }
+          case "$version" in
+            "rustc $pin"|"rustc $pin "*) ;;
+            *) echo "unexpected rustc: $version"; exit 2 ;;
+          esac
       - name: Install python dependencies of the offline checks
         run: python3 -m pip install --disable-pip-version-check -r requirements-ci.txt
       - name: Check workflow security policy
@@ -133,7 +141,11 @@ jobs:
           test -n "$pin"
           rustup toolchain install "$pin" --profile minimal \
             --component rustfmt --component clippy --target x86_64-unknown-none
-          rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
+          version=$(rustc --version) || { echo "could not query rustc version"; exit 2; }
+          case "$version" in
+            "rustc $pin"|"rustc $pin "*) ;;
+            *) echo "unexpected rustc: $version"; exit 2 ;;
+          esac
       - name: make modules
         run: make modules
       - name: IBT rule status of this module

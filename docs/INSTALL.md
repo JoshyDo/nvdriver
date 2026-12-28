@@ -520,6 +520,27 @@ stock `240:0` node left from a previous stock module load makes `cuInit` fail wi
 with the sysfs link present; replace it with the bind mount or symlink to `/dev/nvidia-rs-uvm`. When
 the UVM node has stock's kind of number (next section), `nvidia-modprobe` repairs a stale node itself.
 
+### Vulkan does not start, or `vulkaninfo` lists only `llvmpipe`
+
+If `vkCreateInstance` returns `ERROR_INCOMPATIBLE_DRIVER`, first check that `libEGL.so.1` is installed. NVIDIA's
+Vulkan driver needs it and fails this way without it, with the stock kernel driver too
+([test on an RTX 500 Ada Laptop](https://github.com/nvdriver/nvdriver/issues/1425#issuecomment-7729084159)):
+
+```sh
+ldconfig -p | grep 'libEGL\.so\.1'   # prints nothing when it is missing
+```
+
+The package is `libegl1` on Debian/Ubuntu and `libglvnd` on Arch.
+
+`tools/rmapi_namespace_launcher.py` gives the program a private `/dev` without `/dev/dri`. `vulkaninfo --summary` and
+creating a Vulkan device worked there on that card ([report](https://github.com/nvdriver/nvdriver/issues/1425#issuecomment-7839713907)), but
+a program that opens a DRM render node, such as `tools/vm/vulkan_smoke.c`, finds none. Run it on the normal `/dev`
+instead, with a DRM module loaded (see [Stage 1 and Stage 2](DESKTOP.md#stage-1-and-stage-2)).
+
+One report is still unexplained: on an RTX 4060 with `580.178.04` userspace, `vulkaninfo` crashed in
+`libnvidia-eglcore.so` under the launcher ([#1425](https://github.com/nvdriver/nvdriver/issues/1425)). If you see this, add a backtrace
+(`coredumpctl gdb`), the `dmesg` output and your `master` commit to that issue.
+
 ### The UVM node's device number and mode
 
 When `nvidia_rs` stands in for `nvidia_uvm` (the case above), `/dev/nvidia-rs-uvm` has stock's kind of number: minor 0

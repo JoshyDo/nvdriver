@@ -32,7 +32,7 @@ def load(path):
     """(header, {(span, stride): median}, {(span, stride): spread}) for the sweep section."""
     header, samples = {}, {}
     with open(path, newline="") as stream:
-        lines = stream.read().splitlines()
+        lines = [line.rstrip("\r\n") for line in stream]
     for line in lines:
         if line.startswith("# label="):
             header.setdefault("label", line[8:])

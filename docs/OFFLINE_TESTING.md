@@ -142,9 +142,15 @@ sources: `message_queue_cpu.c` and `kernel_gsp.c` in `src/nvidia/src/kernel/gpu/
 `src/nvidia/src/rmapi/fuzz_tests.rs` (seeded xorshift, no extra dependencies):
 
 ```sh
-cd src/nvidia && cargo test -p nv-rs-core --lib fuzz_
-NV_RS_FUZZ_ITERS=30 cargo test -p nv-rs-core --lib fuzz_   # random payloads per case (default 2); scales the codec rounds too
+(
+  cd src/nvidia &&
+    cargo test -p nv-rs-core --lib fuzz_ &&
+    NV_RS_FUZZ_ITERS=30 cargo test -p nv-rs-core --lib fuzz_
+)
 ```
+
+The second pass increases random payloads per case from 2 to 30 and scales
+the codec rounds. It runs only if the default pass succeeds.
 
 - **Control sweep**: every exported method of `control_table::METHODS` (plus unknown, null and
   deprecated-converter commands) goes through `ControlNode::prepare` + `execute` as

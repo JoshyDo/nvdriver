@@ -1536,7 +1536,7 @@ def digest_rows(a, b=None, context=None):
         first, second = (data.get("output_sha256") for data in (aa, bb))
         if not (first or second):
             continue
-        verdict = "no stock baseline"
+        verdict = single_run_note(a)
         if b:
             if not (first and second):
                 verdict = "failed on one side"
@@ -1545,6 +1545,10 @@ def digest_rows(a, b=None, context=None):
                 if backend in mismatches:
                     verdict += " (different workloads)"
         yield escape_md(backend), escape_md(first or "missing"), escape_md(second or "missing"), verdict
+
+
+def single_run_note(run):
+    return "stock only" if run["driver"]["module"] == "nvidia" else "no stock baseline"
 
 
 def render_tables(a, b=None, min_effect=DEFAULT_MIN_EFFECT, context=None):
@@ -1570,7 +1574,7 @@ def render_tables(a, b=None, min_effect=DEFAULT_MIN_EFFECT, context=None):
         lines.append("Unavailable includes missing, skipped, partial and non-comparable metrics.")
     else:
         failed = failed_worker_metrics(a["worker_errors"])
-        lines = [f"{run_label(a['driver'])} · **no stock baseline**", "",
+        lines = [f"{run_label(a['driver'])} · **{single_run_note(a)}**", "",
                  f"**Measurements** · {counts_text(single_counts(a, failed))}", "",
                  "Values are median (p95)."]
     for title, members in group_metrics(names):

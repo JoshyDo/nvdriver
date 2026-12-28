@@ -91,6 +91,7 @@ def main(argv=None) -> None:
     defined_names = {parts[-1] for line in symbols.splitlines() if (parts := line.split())}
     entrypoints = options.entrypoint or ['NV_RS_AUDIT_' + n for n in REQUIRED]
     checks = {
+        'binutils_output_present': all(text.strip() for text in (assembly, relocations, sections)),
         'actual_constructor_and_payload_roots_present': all(name in defined_names for name in entrypoints),
         'no_unsupported_GOT_relocations': 'GOT' not in relocations,
         'no_SIMD_x87_registers': not re.search(r'%(?:[xyz]mm\d+|mm\d+|st(?:\(|\b))', assembly),

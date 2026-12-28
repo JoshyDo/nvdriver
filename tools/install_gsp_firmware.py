@@ -225,7 +225,8 @@ def install_archives(sources, destdir):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("archives", type=Path, nargs="+", help="extracted release directories")
+    parser.add_argument("archives", type=Path, nargs="+",
+                        help="extracted release directories containing manifest.json")
     parser.add_argument("--destdir", type=Path, required=True,
                         help="package root; use / explicitly to install on the host")
     args = parser.parse_args()

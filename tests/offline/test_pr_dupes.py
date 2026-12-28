@@ -17,6 +17,17 @@ def pr(n, files, title="t"):
 
 
 class FetchOpen(unittest.TestCase):
+    def test_refuses_open_pr_listing_at_limit(self):
+        listing = [{"number": number, "title": "test", "changedFiles": 0, "files": []}
+                   for number in range(1, 1001)]
+        for count in (999, 1000):
+            with self.subTest(count=count), patch.object(pd, "_gh", return_value=json.dumps(listing[:count])):
+                if count == 999:
+                    self.assertEqual(len(pd.fetch_open("example/repo")), count)
+                else:
+                    with self.assertRaisesRegex(SystemExit, "listing reached 1000"):
+                        pd.fetch_open("example/repo")
+
     def test_paginates_truncated_lists_and_rejects_incomplete_results(self):
         listing = [{"number": 12, "title": "test", "changedFiles": 2, "files": [{"path": "a"}]}]
         first, second = [{"filename": "a"}], [{"filename": "b"}]

@@ -6,8 +6,9 @@ commented. With --label (needs --apply) both PRs of each listed pair get the
 label `duplicate-candidate`; remove it by hand if the pair is not a duplicate.
 
 Overlap is the Jaccard index of the two file sets after dropping filtered
-paths (see tools/pr_labels.py). The GitHub list API returns at most 100 files
-per PR, so very large PRs are compared on their first 100 files.
+paths (see tools/pr_labels.py). File lists are verified before comparison.
+The tool refuses to compare when the open PR listing hits its 1000-PR limit,
+because the listing may be incomplete.
 
   python3 tools/pr_dupes.py                  # table to stdout
   python3 tools/pr_dupes.py --out dupes.md --top 50
@@ -23,6 +24,7 @@ import sys
 from pr_labels import is_ignored
 
 LABEL = "duplicate-candidate"
+OPEN_PR_LIMIT = 1000
 
 
 def file_set(files: list[str]) -> frozenset[str]:
@@ -72,8 +74,10 @@ def _gh(args: list[str]) -> str:
 
 
 def fetch_open(repo: str) -> list[dict]:
-    raw = json.loads(_gh(["pr", "list", "-R", repo, "--state", "open", "--limit", "1000",
+    raw = json.loads(_gh(["pr", "list", "-R", repo, "--state", "open", "--limit", str(OPEN_PR_LIMIT),
                           "--json", "number,title,files,changedFiles"]))
+    if len(raw) >= OPEN_PR_LIMIT:
+        raise SystemExit(f"Open PR listing reached {OPEN_PR_LIMIT}; comparison may be incomplete")
     prs = []
     for pr in raw:
         number = pr["number"]

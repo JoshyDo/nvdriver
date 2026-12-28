@@ -12,6 +12,8 @@ from pathlib import Path
 import re
 import sys
 
+from evidence_json import loads
+
 CLOCK = "time.monotonic (same host only)"
 BDF = re.compile(r"([0-9a-f]{4,8}):([0-9a-f]{2}):([0-9a-f]{2})\.([0-7])", re.I)
 
@@ -106,7 +108,7 @@ def main():
     parser.add_argument("profile", type=Path)
     args = parser.parse_args()
     try:
-        result = correlate(json.loads(args.transfers.read_text()), json.loads(args.profile.read_text()))
+        result = correlate(loads(args.transfers.read_text()), loads(args.profile.read_text()))
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, indent=2, allow_nan=False))

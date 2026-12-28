@@ -330,6 +330,8 @@ excluded from improvement and regression counts and rankings.
 
 The grouped tables show the median and 95th percentile (p95) to three
 significant digits, and the ratio B/A.
+Bandwidth uses decimal GB/s (1 GB = 1,000,000,000 bytes). Memory sizes
+use binary MiB or GiB (1 MiB = 1,048,576 bytes; 1 GiB = 1,024 MiB).
 Incomplete rows show the successful/requested sample count when they have a
 measurement. JSON retains the original numbers and units. Higher is better
 for bandwidth and token rates. Lower is better for latency. A complete,

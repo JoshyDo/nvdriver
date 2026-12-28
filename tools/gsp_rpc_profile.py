@@ -258,10 +258,10 @@ def dispatch(tree: Path) -> "tuple[list, list]":
 def bugcodes(tree: Path) -> list:
     """`OS_BUG_CHECK_BUGCODE_STR` (`g_os_nvoc.h`): the text `osBugCheck` panics with, by bug code."""
     text = strip_comments((tree / "src/nvidia/generated/g_os_nvoc.h").read_text(errors="replace"))
-    m = re.search(r"#define OS_BUG_CHECK_BUGCODE_STR\s*\\\s*\{(.*?)\}", text, re.S)
+    m = re.search(r"#define OS_BUG_CHECK_BUGCODE_STR\s*\\\s*\{(.*?)\}", mask(text), re.S)
     if not m:
         die("g_os_nvoc.h: no OS_BUG_CHECK_BUGCODE_STR")
-    return re.findall(r'"([^"]*)"', m.group(1))
+    return re.findall(r'"([^"]*)"', text[m.start(1):m.end(1)])
 
 
 # Enumerations an event's handler switches on, by the name the RpcAbi carries them under. The members are numbered

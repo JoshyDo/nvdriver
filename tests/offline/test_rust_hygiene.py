@@ -280,6 +280,15 @@ class RustHygieneTests(unittest.TestCase):
         findings = hygiene.scan_source("src/nvidia/kernel/a.rs", two_in_mod, rule="banned")
         self.assertEqual([(f.line, f.check) for f in findings], [(4, "repeated_extern_c")])
 
+    def test_repeated_extern_uses_abi_literal_not_comment(self):
+        path = "src/nvidia/kernel/a.rs"
+        first = 'unsafe extern "C" { fn foo(); }\n'
+        for abi, expected in (("system", []), ("C", [(2, "repeated_extern_c")])):
+            with self.subTest(abi=abi):
+                src = first + f'unsafe extern /* "C" is mentioned here */\n"{abi}" {{ fn bar(); }}\n'
+                findings = hygiene.scan_source(path, src, rule="banned")
+                self.assertEqual([(f.line, f.check) for f in findings], expected)
+
     def test_safety_comment_rules(self):
         src = (
             "pub unsafe fn api() {}\n"

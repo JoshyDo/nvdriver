@@ -62,7 +62,7 @@ _DIVERGENCE_RE = re.compile(rf"(?://|/\*)\s*{_DIVERGENCE_CORE}", re.IGNORECASE)
 _SAFETY_LINE_RE = re.compile(r"//\s*SAFETY:\s*\S+")
 _SAFETY_BLOCK_RE = re.compile(r"/\*\s*(?:\*\s*)?SAFETY:\s*(.*?)\*/", re.DOTALL)
 _UNSAFE_BLOCK_RE = re.compile(r"(?<!r#)\bunsafe\s*\{")
-_UNSAFE_EXTERN_RE = re.compile(r'(?<!r#)\bunsafe\s+extern\s+"[^"]*"\s*\{')
+_UNSAFE_EXTERN_RE = re.compile(r'(?<!r#)\bunsafe\s+extern\s+(?P<abi>"[^"]*")\s*\{')
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _GUARDED_STR_MATCH_START_RE = re.compile(r'"#*\s*\bif\b')
 
@@ -402,7 +402,7 @@ def _collect_extern_c_by_module(src: str, prod: str) -> dict[int, list[int]]:
     matches = [
         (m.start(), _line_of(prod, m.start()))
         for m in _UNSAFE_EXTERN_RE.finditer(prod)
-        if '"C"' in src[m.start() : m.end()]
+        if src[m.start("abi") : m.end("abi")] == '"C"'
     ]
     if not matches:
         return {}

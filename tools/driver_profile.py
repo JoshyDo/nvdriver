@@ -275,13 +275,14 @@ def published_generation_complete(version: str) -> bool:
     unrecorded or recorded with other digests)."""
     final = DATA / version
     try:
-        record = json.loads((final / "facts.json").read_text()).get("generation")
+        facts = json.loads((final / "facts.json").read_text())
+        record = facts.get("generation") if isinstance(facts, dict) else None
+        if not isinstance(record, dict):
+            return False
+        return all((final / n).is_file() and record.get(f"data/{n}") == sha256(final / n)
+                   for n in ("rmapi-tables-open.json", "sources.json"))
     except (OSError, ValueError):
         return False
-    if not isinstance(record, dict):
-        return False
-    return all((final / n).is_file() and record.get(f"data/{n}") == sha256(final / n)
-               for n in ("rmapi-tables-open.json", "sources.json"))
 
 
 def load(version: str, name: str):

@@ -33,6 +33,7 @@ class AssemblyTests(unittest.TestCase):
         m, v = self.row(0x17)
         self.assertEqual(len(m["architectures"]), 1)
         self.assertEqual(v["architectures_passing"], 1)
+        self.assertIn("at least 2 passing architectures required; got 1", v["content_checked_gate_blockers"])
         self.assertFalse(v["passes_declared_checks"])
         self.assertFalse(v["rows"][0]["blockers"])
 

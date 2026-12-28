@@ -147,6 +147,8 @@ def qualify(matrix, directory):
     content_blockers = []
     if not declared:
         content_blockers.append("declared matrix checks did not pass")
+    if len(passed_families) < 2:
+        content_blockers.append(f"at least 2 passing architectures required; got {len(passed_families)}")
     if not contents:
         content_blockers.append("structured performance contents not checked for every architecture")
     if not builds:

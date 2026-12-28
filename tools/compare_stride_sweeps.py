@@ -52,6 +52,8 @@ def load(path):
             # ..."); its second field is text. A signed number is a row and is checked below.
             continue
         key = (span, int(row["stride_bytes"]))
+        if None in row:
+            raise ValueError(f"{path}: sweep row has extra CSV fields for pair {key}")
         rate = float(row["mreads_per_s"])
         # A zero stride or rate would divide by zero later; NaN would pass every --expect check.
         if key[0] <= 0 or key[1] <= 0 or not math.isfinite(rate) or rate <= 0:

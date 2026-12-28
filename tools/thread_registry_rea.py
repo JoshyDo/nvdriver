@@ -22,7 +22,10 @@ def rpc(method,params=None):
    return r['result']
 def decode(result):
  if 'structuredContent' in result:return result['structuredContent']
- return json.loads(next(c['text'] for c in result['content'] if c.get('type')=='text'))
+ parts = [c['text'] for c in result.get('content', []) if c.get('type') == 'text']
+ if not parts or not any(part.strip() for part in parts):
+  raise ValueError('tool result has no JSON text content')
+ return json.loads(''.join(parts))
 def tool(name,args,dest):
  result=rpc('tools/call',{'name':name,'arguments':args});dest.write_text(json.dumps(result)+'\n')
  if result.get('isError'):raise RuntimeError('Tool failed '+name+':'+str(decode(result))[:1000])

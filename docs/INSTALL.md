@@ -552,7 +552,16 @@ sudo systemctl restart nvidia-cdi-refresh.service
 
 Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_MODVERSIONS`. Update to the latest `master` (or pass `BUILD_BRIDGES=0 ./install.sh` to use `nvidia_rs.ko`'s built-in UVM).
 
-### Firmware file not found (`gv100.fw` / `gp10x.fw` / `gsp_*.bin`)
+### Firmware file not found (`gm20x.fw` / `gv100.fw` / `gp10x.fw` / `gsp_*.bin`)
+
+On Maxwell 2 cards such as the GTX 980 (GM204), `Direct firmware load for
+nvidia-rs/580.178.04/gm20x.fw failed with error -2` means the file was not found
+when the driver requested it. Check `/lib/firmware/nvidia-rs/580.178.04/gm20x.fw`.
+If the module loads from the initramfs, also check that the booted image contains
+the pack (on Arch, use `lsinitcpio` on that image). A copy on the root filesystem
+may not be available at that point. The log line alone does not explain a
+later CUDA error or missing display output: in [#743](https://github.com/nvdriver/nvdriver/issues/743),
+the DRM device registered after the failed firmware request.
 
 - **Pre-GSP cards (Maxwell / Pascal / Volta):** Extract the signed firmware packs from your installed 580.178.04 driver package. With another version installed, or none, run `sh tools/fetch_580_kernel_object.sh` first and add `--rm-object target/stock-580.178.04/nv-kernel.o_binary` to the first command:
   ```sh

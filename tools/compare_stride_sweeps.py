@@ -123,6 +123,8 @@ def main(argv=None):
             expect_within = (float(pct), int(count))
     except ValueError:
         parser.error("--within takes numbers; --expect-within takes PCT:COUNT")
+    if expect_within is not None and expect_within[1] < 0:
+        parser.error("--expect-within COUNT must be nonnegative")
 
     csv_path = os.path.realpath(args.csv) if args.csv else None
     for name in (args.a, args.b):

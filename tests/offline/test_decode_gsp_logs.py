@@ -173,6 +173,26 @@ class DecodeGspLogsTests(unittest.TestCase):
         with redirect_stdout(StringIO()):
             self.assertEqual(dec.decode_words("init", 3, [meta, 5, 0], res, False, "packed"), 0)
 
+    def test_empty_raw_ring(self) -> None:
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(dec.decode("init", b"", dec.Resolver([]), True), 0)
+        self.assertIn("words=0", output.getvalue())
+        self.assertIn("(empty)", output.getvalue())
+
+    def test_incomplete_packed_records_do_not_render_missing_arguments(self) -> None:
+        data = bytearray(96)
+        data[:13] = b"f.c\0value=%d\0"
+        struct.pack_into("<QQIBB", data, 64, 0, 4, 10, 1, 1)
+        res = dec.Resolver([dec.Region("fw", ".logging", 0, data)])
+        trailer = (3 << 48) | 64
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(dec.decode_words("init", 3, [7, trailer, 5], res, True, "packed"), 1)
+        self.assertIn("value=7", output.getvalue())
+        for words in ([7, trailer], [trailer, 5], [None, trailer, 5]):
+            with self.subTest(words=words), redirect_stdout(StringIO()) as output:
+                self.assertEqual(dec.decode_words("init", len(words), words, res, True, "packed"), 0)
+                self.assertNotIn("value=", output.getvalue())
+
     def test_resolve_ring_names_libos2_vs_libos3(self) -> None:
         self.assertEqual(
             dec.resolve_ring_names([0, 1], Path("gsp_tu10x.bin")),

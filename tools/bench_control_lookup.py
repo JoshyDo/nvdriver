@@ -195,6 +195,8 @@ def main():
         })
     results = {}
     for name, pairs in groups.items():
+        if len({p["checksum"] for p in pairs}) != 1:
+            raise ValueError(f"{name}: checksum changed across benchmark pairs")
         old = statistics.median(p["baseline_ns"] for p in pairs)
         new = statistics.median(p["candidate_ns"] for p in pairs)
         results[name] = {

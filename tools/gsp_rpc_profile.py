@@ -113,7 +113,7 @@ def digest(body: str) -> str:
 
 
 def enums(tree: Path) -> "tuple[dict, dict]":
-    text = (tree / "src/nvidia/inc/kernel/vgpu/rpc_global_enums.h").read_text(errors="replace")
+    text = mask((tree / "src/nvidia/inc/kernel/vgpu/rpc_global_enums.h").read_text(errors="replace"))
     # every unit (RM, GSP, UVM): GSP_RM_CONTROL, GSP_RM_ALLOC and GET_GSP_STATIC_INFO are X(GSP, ...); the value
     # must be a number, which leaves out the macro's own definition X(UNIT, RPC, VAL)
     def values(pattern):

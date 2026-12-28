@@ -1359,7 +1359,7 @@ def human_value(value, unit):
     return f"{Decimal(f'{value:.3g}'):f} {unit}"
 
 
-def cell(entry):
+def cell(entry, name=""):
     if not entry:
         return "missing"
     summary = entry["stats"]
@@ -1371,7 +1371,15 @@ def cell(entry):
     successes = sum("value" in trial for trial in entry["trials"])
     count = f", {successes}/{entry['requested']}" if successes != entry["requested"] else ""
     unit = entry["unit"]
-    return f"{human_value(summary['median'], unit)} (p95 {human_value(summary['p95'], unit)}{count})"
+    text = f"{human_value(summary['median'], unit)} (p95 {human_value(summary['p95'], unit)}{count})"
+    case = "_".join(name.split("_", 3)[:3])
+    if case.startswith("vram_") and case in CASES:
+        sizes = {trial["bytes"] for trial in entry["trials"]
+                 if "value" in trial and trial.get("bytes") is not None}
+        if sizes and sizes != {CASES[case][1]}:
+            actual = ", ".join(f"{size:,}" for size in sorted(sizes))
+            text += f" · measured {actual} bytes"
+    return text
 
 
 def llm_workload(data):
@@ -1581,12 +1589,12 @@ def render_tables(a, b=None, min_effect=DEFAULT_MIN_EFFECT, context=None):
             lines.extend(("| Metric | Result |", "| --- | ---: |"))
         for name in members:
             label = escape_md(name) + (" [1]" if name in flagged else "")
-            first = cell(a["metrics"].get(name))
+            first = cell(a["metrics"].get(name), name)
             if b:
                 ratio, verdict = rows[name]
                 if verdict == "not comparable":
                     verdict = f"{verdict} [{cache_note}]"
-                second = cell(b["metrics"].get(name))
+                second = cell(b["metrics"].get(name), name)
                 lines.append(f"| {label} | {first} | {second} | "
                              f"{ratio_text(ratio) if ratio is not None else '—'} | {verdict} |")
             else:

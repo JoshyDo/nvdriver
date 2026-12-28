@@ -101,6 +101,17 @@ class DriverBenchTest(unittest.TestCase):
         right["driver"]["kernel"] = "different kernel"
         self.assertNotIn("| better |", bench.compare(left, right))
 
+    def test_compare_vram_displays_actual_fallback_size(self):
+        name = "vram_3072_mib_first_touch_us"
+        size = 1024 * cuda.MIB
+        left = capture("nvidia", {name: samples([40] * 5, size)})
+        right = capture("nvidia_rs", {name: samples([10] * 5, size)})
+        self.assertIn(
+            f"| {name} | 40 us (p95 40 us) · measured {size:,} bytes | "
+            f"10 us (p95 10 us) · measured {size:,} bytes | 0.250× | better |",
+            bench.compare(left, right),
+        )
+
     def test_compare_cli_uses_saved_json_with_different_reported_vram(self):
         vram = 3_920_000_000
         with tempfile.TemporaryDirectory() as tmp:

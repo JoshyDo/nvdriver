@@ -4,6 +4,9 @@
 This does not imply support for a new GPU. The combined host fixture accompanies this qualification contribution. Physical
 validation remains separate.
 
+Use the [contributor map](GENERATION_CONTRIBUTOR_MAP.md) to find existing
+implementation families and the review responsibilities for each integration area.
+
 ## 1. Identify what changed
 
 Use the actual BOOT42 identity, implementation/revision, PCI device/subsystem,

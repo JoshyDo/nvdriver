@@ -233,7 +233,7 @@ fn update_subcontext<I: Io>(
     written.and(resumed)
 }
 
-/// After a refused entry the table keeps the entries before it, and the subcontext is not dirty.
+/// After a refused entry the table keeps the entries before it, and the dirty flag keeps its previous value.
 fn take_request<I: Io>(
     io: &mut I,
     partition: &Partition,

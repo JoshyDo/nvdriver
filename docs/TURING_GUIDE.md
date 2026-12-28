@@ -48,6 +48,24 @@ Notes:
 
 ---
 
+### TU102: four RTX 2080 Ti cards on bare metal
+
+In [#4073](https://github.com/nvdriver/nvdriver/issues/4073), @AP1028 reported four 22 GiB RTX 2080 Ti cards
+(`10de:1e07` and `10de:1e04`) behind a Broadcom PEX880xx switch on NixOS 26.05 (Linux `6.18.67`).
+The replacement driver was `4b7278a5` with `580.178.04` userspace and GSP firmware. The P2P boot used
+`force_p2p=17`, `dyn_bar1_p2p=Y`, `enable_resizable_bar=Y`, `ga10x_gsp=Y`, `gsp_abi=580`,
+`iommu=pt`, ACS redirection disabled on the listed ports, `module_blacklist=xhci_pci`, and `pcie_port_pm=off`.
+The report includes boots with an external 32 GiB-per-card BAR1 resize and runs with and without `gpu_unlock`.
+
+- **Replacement:** with 256 MiB BAR1, raw peer copies worked but PyTorch D2D and NCCL IPC failed.
+  At 32 GiB, the reporter verified PyTorch D2D and measured two- and four-rank NCCL over PCIe. NVLink
+  stayed inactive. The report also records four-GPU inference and a separate manual unload/reload.
+- **Stock comparisons:** closed 595 used the two NVLink pairs, with cross-pair P2P unavailable.
+  Open 595 with an external P2P patch and the same 32 GiB BAR1 resize enabled all-pair PCIe P2P
+  while retaining NVLink on the two pairs.
+- **Scope:** one contributor's host. The standard benchmark omitted automated module cycling,
+  BAR1 DMA-BUF mmap and Vulkan. Stock recovery after the manual reload was not reported.
+
 ## 2. How Turing boots on nvdriver
 
 - **Firmware family:** Turing loads `gsp_tu10x.bin` from the selected GSP-RM release.

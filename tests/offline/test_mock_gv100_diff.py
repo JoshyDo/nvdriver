@@ -14,6 +14,23 @@ SOURCE = Path(__file__).resolve().parents[2] / "tools/mock_gv100_diff.py"
 
 
 class OracleReportTests(unittest.TestCase):
+    def test_packet_probe_reports_extra_and_missing_fields(self):
+        tree = ast.parse(SOURCE.read_text())
+        probe = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name == "check_uvm_fault_and_access_counter_c_parity")
+        expected = next(node.value for node in probe.body if isinstance(node, ast.Assign)
+                        and any(isinstance(target, ast.Name) and target.id == "rust_vals"
+                                for target in node.targets))
+        rows = [f"{key}={value}" for key, value in ast.literal_eval(expected).items()]
+        for output, fields in ((rows, []), (rows + ["unexpected=1"], ["unexpected"]),
+                               (rows[:-1], ["a_valid"])):
+            with self.subTest(fields=fields):
+                scope = {"_compile_and_run_c": lambda *args, **kwargs: "\n".join(output)}
+                exec(compile(ast.Module(body=[probe], type_ignores=[]), str(SOURCE), "exec"), scope)
+                result = scope[probe.name]()
+                self.assertEqual(result["passed"], not fields)
+                self.assertEqual([diff["field"] for diff in result["diffs"]], fields)
+
     def test_timeout_keeps_completed_checks_and_writes_report(self):
         # Run the real report path with synthetic checks: this must not run a stock oracle.
         tree = ast.parse(SOURCE.read_text())

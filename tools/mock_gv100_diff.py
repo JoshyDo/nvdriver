@@ -604,9 +604,9 @@ int main(void) {
         "a_valid": "1",
     }
     diffs = [
-        {"field": k, "c_580": c_vals[k], "rust": rust_vals[k]}
-        for k in rust_vals
-        if c_vals.get(k) != rust_vals[k]
+        {"field": k, "c_580": c_vals.get(k), "rust": rust_vals.get(k)}
+        for k in dict.fromkeys((*rust_vals, *c_vals))
+        if c_vals.get(k) != rust_vals.get(k)
     ]
     return {
         "name": "uvm_fault_and_access_counter_c_parity",

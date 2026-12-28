@@ -14,6 +14,33 @@ SOURCE = Path(__file__).resolve().parents[2] / "tools/mock_gv100_diff.py"
 
 
 class OracleReportTests(unittest.TestCase):
+    def test_stdout_matches_report_and_exit_status_for_direct_checks(self):
+        main = next(node for node in ast.parse(SOURCE.read_text()).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "main")
+        code = compile(ast.Module(body=[main], type_ignores=[]), str(SOURCE), "exec")
+        passing = {"name": "other", "passed": True}
+        names = {node.id for node in ast.walk(main) if isinstance(node, ast.Name)
+                 and node.id.startswith("check_")}
+        with tempfile.TemporaryDirectory() as tmp:
+            for passed in (True, False):
+                with self.subTest(passed=passed):
+                    report = Path(tmp) / f"{passed}.json"
+                    check = {"name": "uvm_mmu_v1", "passed": passed}
+                    ns = dict.fromkeys(names, lambda *_: passing)
+                    ns.update(__file__=str(SOURCE), MockGv100Card=SimpleNamespace(
+                        from_trace=lambda _: SimpleNamespace(regs={})), TRACE_BAR0=None,
+                        REPORT_OUT=report, json=json, sys=sys, Path=Path,
+                        check_uvm_mmu_v1_bit_parity=lambda: check,
+                        check_rm_multistate_subprocess=lambda: [passing])
+                    exec(code, ns)
+                    with patch("importlib.import_module", return_value=SimpleNamespace(run_checks=lambda: [])), \
+                            patch.object(sys, "path", sys.path.copy()), redirect_stdout(io.StringIO()) as out:
+                        self.assertEqual(ns["main"](), 0 if passed else 1)
+                    contents = json.loads(report.read_text())
+                    self.assertEqual(json.loads(out.getvalue()), contents)
+                    self.assertIs(contents["passed"], passed)
+                    self.assertEqual(contents["checks"][0], check)
+
     def test_timeout_keeps_completed_checks_and_writes_report(self):
         # Run the real report path with synthetic checks: this must not run a stock oracle.
         tree = ast.parse(SOURCE.read_text())

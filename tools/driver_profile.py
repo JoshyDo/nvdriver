@@ -1758,6 +1758,14 @@ def rpc_items(version: str, base: str) -> list:
         what = "removed" if lb is None else "new" if la is None else f"layout changed ({sa} -> {sb})"
         items.append(item("rpc", f"rpc:request:{prefix}", f"request `{prefix}` {what} (sender encodes the base layout)",
                           True, evidence={"base": [base, la], "release": lb}))
+    old_unlocked = set(old.get("bootup_unlocked", ()))
+    new_unlocked = set(new.get("bootup_unlocked", ()))
+    for name in sorted(old_unlocked ^ new_unlocked):
+        change = "added to" if name in new_unlocked else "removed from"
+        items.append(item("rpc", f"rpc:bootup-unlocked:{name}",
+                          f"`{name}` {change} the boot-time unlocked event list.", False,
+                          evidence={"base": [base, name in old_unlocked],
+                                    "release": [version, name in new_unlocked]}))
     # what kgspInitRm sends once GSP-RM answers (gsp_event::Boot)
     ba, bb = old.get("boot", {}), new.get("boot", {})
     for key in sorted(set(ba) | set(bb)):

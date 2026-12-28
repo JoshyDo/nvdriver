@@ -507,9 +507,11 @@ When it does not own those nodes, `/sys/module/nvidia` does not exist unless pre
 
 ### `cuInit` returns 999 (CUDA_ERROR_UNKNOWN) in a VFIO guest
 
-If `nvidia-smi` works after a manual load (`AUTOLOAD=0`), check that the UVM
-bridge was loaded too (`lsmod | grep '^nvidia_rs_uvm_bridge '`). If it is
-missing, load it with `sudo modprobe nvidia_rs_uvm_bridge`. Check that
+If `nvidia-smi` works after a manual load (`AUTOLOAD=0`) and you use stock UVM
+(`BUILD_BRIDGES=1`), check that the UVM bridge was loaded too
+(`lsmod | grep '^nvidia_rs_uvm_bridge '`). If it is missing, load it with
+`sudo modprobe nvidia_rs_uvm_bridge`. For built-in UVM (`BUILD_BRIDGES=0`),
+skip the bridge. In either case, check that
 `/dev/nvidia-uvm` exists and is readable and writable by the account running
 CUDA. In the [CMP 70HX field report](https://github.com/nvdriver/nvdriver/issues/2669),
 the CUDA smoke test passed after the bridge and device access were in place.

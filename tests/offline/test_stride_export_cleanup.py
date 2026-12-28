@@ -37,6 +37,28 @@ class StrideExportTests(unittest.TestCase):
             self.assertEqual(out.read_bytes(), b"previous report\n")
             self.assertEqual(set(Path(tmp).iterdir()), {a, b, out})
 
+    def test_replace_and_cleanup_failures_preserve_target_and_diagnosis(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b, out = self.inputs(tmp)
+            out.write_bytes(b"previous report\n")
+            staged = []
+
+            def refuse_replace(source, destination):
+                with Path(source).open(newline="") as stream:
+                    staged.extend(csv.DictReader(stream))
+                raise PermissionError("publish denied")
+
+            with (mock.patch("os.replace", side_effect=refuse_replace),
+                  mock.patch("os.unlink", side_effect=PermissionError("cleanup denied")),
+                  contextlib.redirect_stdout(io.StringIO()),
+                  contextlib.redirect_stderr(io.StringIO()) as stderr):
+                result = main([str(a), str(b), "--csv", str(out)])
+            self.assertEqual(result, 2)
+            self.assertEqual(len(staged), 2)
+            self.assertEqual(out.read_bytes(), b"previous report\n")
+            self.assertIn("publish denied", stderr.getvalue())
+            self.assertIn("cleanup denied", stderr.getvalue())
+
     @staticmethod
     def inputs(tmp):
         a, b, out = (Path(tmp) / name for name in ("a.csv", "b.csv", "out.csv"))

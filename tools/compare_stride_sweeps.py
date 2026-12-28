@@ -204,6 +204,8 @@ def main(argv=None):
                     os.unlink(tmp_path)
                 except FileNotFoundError:
                     pass
+                except OSError as err:
+                    print(f"warning: cannot remove temporary CSV {tmp_path}: {err}", file=sys.stderr)
 
     failed = []
     if args.expect_min_ratio is not None and min(ratios.values()) < args.expect_min_ratio:

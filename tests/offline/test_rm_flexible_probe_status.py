@@ -13,11 +13,13 @@ class FlexibleProbeTests(unittest.TestCase):
         plain = {"Example": "type = struct {\nint count;\nchar data[];\n}"}
         full = "@@Example\n/* 0 | 4 */ int count;\n/* 4 | - */ char data[];\n/* total size (bytes): 4 */\n"
         partial = full.replace("/* 0 | 4 */ int count;\n", "")
+        repeated = full.replace("/* 0 | 4 */ int count;", "/* 4 | - */ char data[];")
         with tempfile.TemporaryDirectory() as tmp, patch.dict(compare.__globals__, build=lambda *_: None):
             root = Path(tmp)
             for output, error in (
                 (full, subprocess.CalledProcessError(7, ["fake-probe"], output=full)),
                 (partial, None),
+                (repeated, None),
                 (full, None),
             ):
                 with self.subTest(output=output, error=error), patch.object(
@@ -30,6 +32,9 @@ class FlexibleProbeTests(unittest.TestCase):
                         self.assertTrue(run.call_args.kwargs["check"])
                     elif output == partial:
                         with self.assertRaisesRegex(SystemExit, "580: incomplete compiler layout for Example"):
+                            compare(*args)
+                    elif output == repeated:
+                        with self.assertRaisesRegex(SystemExit, "expected int count;"):
                             compare(*args)
                     else:
                         self.assertIn("int count;", compare(*args)["Example"])

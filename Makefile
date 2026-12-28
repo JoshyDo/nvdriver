@@ -186,6 +186,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_register_policy_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_dma_caps_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_check_lpwr108.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_maxwell_mclk_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_clock_pool_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_clock_objects_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_clock_object_metadata.py --check

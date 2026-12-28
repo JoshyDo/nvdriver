@@ -248,7 +248,7 @@ def main() -> int:
     # a value or layout that was not measured on both sides is not "same": it counts as a difference
     for n in NUMBERS:
         a, b = n580.get(n), n615.get(n)
-        measured = a not in (None, "undefined") and b not in (None, "undefined")
+        measured = all(re.fullmatch(r"-?[0-9]+", value or "") for value in (a, b))
         same = measured and a == b
         diffs += not same
         label = "same" if same else ("DIFF" if measured else "MISSING")

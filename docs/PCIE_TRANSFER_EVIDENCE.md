@@ -1,22 +1,26 @@
 # PCIe transfer evidence
 
-Run `python3 tools/perf_bench.py --transfer-evidence > transfer.json` on an authorized, isolated test GPU. Add `--queued-transfers` to measure queued copies too. The top-level bandwidth fields retain synchronized **batch** wall-time measurements. `transfer_evidence` adds separately timed, per-copy synchronized samples for the three non-queued phases. These include API submission and synchronization overhead and must not be compared directly to batch results. Both builds must use the same benchmark revision, initialized buffers, sizes, warmups, GPU, configuration and workload. Buffer initialization, pattern changes and full checks of each phase's final output occur outside timed regions. A failed transfer check fails the benchmark. A later successful copy can mask an earlier failure.
+Run the transfer benchmark on an authorized, isolated test GPU. Add `--queued-transfers` to measure queued copies too. The top-level bandwidth fields retain synchronized **batch** wall-time measurements. `transfer_evidence` adds separately timed, per-copy synchronized samples for the three non-queued phases. These include API submission and synchronization overhead and must not be compared directly to batch results. Both builds must use the same benchmark revision, initialized buffers, sizes, warmups, GPU, configuration and workload. Buffer initialization, pattern changes and full checks of each phase's final output occur outside timed regions. A failed transfer check fails the benchmark. A later successful copy can mask an earlier failure.
 
 When `tools/pcie_link_profile.py` is available, collect its schema-2 read-only link samples concurrently on the same host and boot, including the actual CUDA PCI BDF. The benchmark records the context's PCI identity when libcuda supports the query; unknown identity is not treated as matched. Sample sufficiently frequently and collect idle and loaded intervals. The ephemeral boot hash correlates clock domains; review/remove identifying metadata before public sharing. It is not proof of authenticity.
 
-The link sampler writes its schema-2 JSON to stdout. With `gpu_bdf` set to
-the full PCI address, save stdout to a fresh `link-profile.json` for offline
-analysis:
+With `gpu_bdf` set to the full PCI address, capture both tools' JSON stdout
+in fresh files. Correlation runs only after both captures succeed:
 
 ```sh
-(set -C; python3 tools/pcie_link_profile.py --pci "$gpu_bdf" > link-profile.json)
+(
+  set -C
+  python3 tools/pcie_link_profile.py --pci "$gpu_bdf" > link-profile.json &
+  link_pid=$!
+  transfer_status=0
+  python3 tools/perf_bench.py --transfer-evidence > transfer.json || transfer_status=$?
+  wait "$link_pid" && [ "$transfer_status" -eq 0 ] &&
+    python3 tools/correlate_pcie_evidence.py transfer.json link-profile.json
+)
 ```
 
-After both captures are complete:
-
-```sh
-python3 tools/correlate_pcie_evidence.py transfer.json link-profile.json
-```
+If either capture fails, the block skips correlation. A failed capture may
+leave a new partial file; use fresh output names for the next run.
 
 Pass the benchmark JSON containing `transfer_evidence` first and the
 schema-2 link-profile JSON second. On success, the command emits a JSON

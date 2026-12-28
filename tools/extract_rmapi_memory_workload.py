@@ -67,22 +67,23 @@ def main(argv=None):
         data = bytes.fromhex(text)
         return struct.unpack(f"<{len(data) // 4}I", data[:len(data) // 4 * 4])
 
-    devices, client = [], None
-    for row in rows:
-        if number(row) == 0x2b and words(row["after"])[3] == 0x80:
-            devices.append(words(row["after"])[2])
-            client = words(row["after"])[0]
+    allocations = []
+    for index, row in enumerate(rows):
+        if number(row) == 0x2b:
+            after = words(row["after"])
+            if len(after) < 4:
+                raise SystemExit(f"{capture}: truncated RM allocation reply at event {index}")
+            allocations.append(after)
+    devices = [after for after in allocations if after[3] == 0x80]
+    client = devices[-1][0] if devices else None
     if not devices or client is None:
         raise SystemExit(f"no RM device allocation (class 0x80) found in {capture}")
-    device = devices[-1]
+    device = devices[-1][2]
     subdevice = next(
         (
-            words(row["after"])[2]
-            for row in rows
-            if number(row) == 0x2b
-            and words(row["after"])[3] == 0x2080
-            and words(row["after"])[0] == client
-            and words(row["after"])[1] == device
+            after[2]
+            for after in allocations
+            if after[3] == 0x2080 and after[0] == client and after[1] == device
         ),
         None,
     )
@@ -105,6 +106,8 @@ def main(argv=None):
         # RM object handles are local to the root client in the escape block.
         if not after or after[0] != client:
             continue
+        if escape in (0x27, 0x4e, 0x4f, 0x5e, 0x2a, 0x29) and len(after) < 3:
+            raise SystemExit(f"{capture}: truncated RM reply at event {index} (escape {escape:#x})")
         kind = None
         if escape == 0x2b and after[3] in CLASSES and after[1] in objects:
             kind = "alloc"

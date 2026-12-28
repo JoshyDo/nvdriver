@@ -174,16 +174,17 @@ def main():
     ):
         parser.error("control method tables differ; choose a matching baseline")
     lookup = (ROOT / LOOKUP).read_bytes()
-    try:
-        candidate_matches_head = all(
-            source == subprocess.check_output(
-                ["git", "show", f"{candidate_head}:{path}"],
-                cwd=ROOT, stderr=subprocess.PIPE, timeout=GIT_TIMEOUT,
-            )
-            for path, source in ((TABLE, table), (LOOKUP, lookup))
+    head_paths = subprocess.check_output(
+        ["git", "ls-tree", "--name-only", "-z", candidate_head, "--", TABLE, LOOKUP],
+        cwd=ROOT, text=True, timeout=GIT_TIMEOUT,
+    )
+    head_sources = {
+        path: subprocess.check_output(
+            ["git", "show", f"{candidate_head}:{path}"], cwd=ROOT, timeout=GIT_TIMEOUT,
         )
-    except subprocess.CalledProcessError:
-        candidate_matches_head = False
+        for path in head_paths.split("\0") if path
+    }
+    candidate_matches_head = head_sources == {TABLE: table, LOOKUP: lookup}
     with tempfile.TemporaryDirectory(prefix="nvdriver-control-bench-") as tmp:
         work = Path(tmp)
         (work / "control_table.rs").write_bytes(table)

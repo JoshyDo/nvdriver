@@ -15,6 +15,61 @@ SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "bench_control_lookup.p
 
 
 class CandidateProvenanceTests(unittest.TestCase):
+    def test_new_lookup_is_measurable_but_unreadable_head_is_an_error(self):
+        main = runpy.run_path(str(SCRIPT))["main"]
+        bench = main.__globals__
+        check_output = subprocess.check_output
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return check_output(["git", *args], cwd=root, text=True).strip()
+
+            git("init", "-q")
+            for name in ("SERVER", "TABLE"):
+                path = root / bench[name]
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(name.encode())
+            git("add", ".")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "commit", "-qm", "Fixture without lookup")
+            head = git("rev-parse", "HEAD")
+            (root / bench["LOOKUP"]).write_bytes(b"new local lookup")
+            cases = "first early_7 early_15 early_31 middle last miss mixed".split()
+            rows = "".join(f"{case},{pair},10,12,42\n" for case in cases for pair in range(9))
+
+            def fake_output(command, **kwargs):
+                if command[0] == "git":
+                    if command[:3] == ["git", "show", f"{head}:{bench['TABLE']}"]:
+                        table_reads.append(command)
+                        if fail_read and len(table_reads) == 2:
+                            raise subprocess.CalledProcessError(128, command)
+                    return check_output(command, **kwargs)
+                return "synthetic" if command[0] == "rustc" else rows
+
+            for fail_read in (False, True):
+                table_reads = []
+                out = io.StringIO()
+                with (
+                    patch.object(sys, "argv", [str(SCRIPT), head, "--no-affinity"]),
+                    patch("subprocess.check_output", side_effect=fake_output),
+                    patch.dict(bench, ROOT=root, linear_baseline=lambda _: True,
+                               run_in_process_group=lambda *a, **k: None, cpu_model=lambda: "synthetic"),
+                    contextlib.redirect_stdout(out),
+                ):
+                    if fail_read:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            main()
+                    else:
+                        main()
+                if fail_read:
+                    self.assertEqual(out.getvalue(), "")
+                else:
+                    report = json.loads(out.getvalue())
+                    self.assertFalse(report["candidate_matches_head"])
+                    self.assertEqual(report["candidate_sha256"], hashlib.sha256(b"new local lookup").hexdigest())
+
     def test_candidate_metadata_describes_the_copied_sources(self):
         main = runpy.run_path(str(SCRIPT))["main"]
         bench = main.__globals__

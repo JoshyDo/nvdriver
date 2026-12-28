@@ -12,6 +12,10 @@ authenticate the signing public key separately before relying on tag signatures.
 
 After publication, download the assets and verify them:
 
+In the commands below, `<version>` is the full tag without the leading `v`,
+including any `-rcN` suffix. For example, `v0.3.2-rc1` publishes
+`nvdriver-dkms-0.3.2-rc1.tar.gz`, which extracts under `nvdriver-0.3.2-rc1/`.
+
 ```sh
 gh release download v<version> -R nvdriver/nvdriver
 sha256sum -c SHA256SUMS

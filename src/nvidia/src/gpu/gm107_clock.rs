@@ -380,25 +380,21 @@ mod tests {
             let mut words = words
                 .split(' ')
                 .map(|word| u32::from_str_radix(word, 16).unwrap());
+            // Keep the fixture's stock offsets independent of the decoder.
             let regs = [
-                MEMORY_SOURCE,
-                REFERENCE_PLL_CONTROL,
-                REFERENCE_PLL_COEFF,
-                REFERENCE_PLL_MODE,
-                REFERENCE_PLL_FRACTION,
-                MEMORY_PLL_CONTROL,
-                MEMORY_PLL_COEFF,
+                0x13_73f4, 0x13_2020, 0x13_2024, 0x13_202c, 0x13_2030, 0x13_2000, 0x13_2004,
             ]
             .map(|reg| (reg, words.next().unwrap()));
             let read = |off| match off {
-                CRYSTAL_STRAP => Some(0x8040_008a),
-                REFERENCE_SOURCE => Some(0),
+                0x10_1000 => Some(0x8040_008a),
+                0x13_7320 => Some(0),
                 _ => regs
                     .iter()
                     .find(|&&(reg, _)| reg == off)
                     .map(|&(_, word)| word),
             };
-            assert_eq!(live_mclk_khz(read), khz.parse().ok(), "{line}");
+            let expected = khz.parse::<u32>().unwrap();
+            assert_eq!(live_mclk_khz(read), Some(expected), "{line}");
             clocks += 1;
         }
         assert_eq!(clocks, 10);

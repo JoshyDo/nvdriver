@@ -102,7 +102,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rm-object", help="path of the 580.178.04 nv-kernel.o_binary")
     options = parser.parse_args(argv)
     if options.rm_object:
-        os.environ["NV_RS_RM_OBJECT"] = str(Path(options.rm_object).resolve())
+        path = str(Path(options.rm_object).resolve())
+        os.environ["NV_KERNEL_O_BINARY"] = path
+        os.environ["NV_RS_RM_OBJECT"] = path
     write_or_check_text(OUTPUT, render(Stock()), options.check, "Maxwell memory clock vectors")
     return 0
 

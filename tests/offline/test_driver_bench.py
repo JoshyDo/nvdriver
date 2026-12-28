@@ -1195,6 +1195,18 @@ class DriverBenchTest(unittest.TestCase):
                 saved["hardware_mismatch"] = True
                 check(0)
 
+    def test_results_summary_distinguishes_same_named_devices_by_pci_id(self):
+        stock = capture("nvidia", {"init_us": samples([40] * 5)})
+        candidate = capture("nvidia_rs", {"init_us": samples([20] * 5)})
+        stock["driver"]["pci_device_id"] = "10de:2206"
+        candidate["driver"]["pci_device_id"] = "10de:2207"
+        bundles = [(Path("pair.json"), [stock, candidate], 5, None)]
+        text = results_table.render(Path("."), bundles)
+        self.assertIn("| Test GPU (10de:2206) |", text)
+        self.assertIn("| Test GPU (10de:2207) |", text)
+        candidate["driver"]["pci_device_id"] = None
+        self.assertIn("| Test GPU |", results_table.render(Path("."), bundles))
+
     def test_combined_results_include_paired_gpus_and_unavailable_reasons(self):
         good_stock = capture("nvidia", {
             "init_us": samples([10_000] * 10),

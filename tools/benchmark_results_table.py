@@ -90,7 +90,10 @@ def render(root, bundles=None):
                 driver = run["driver"]
                 tag = ("A", "B")[index] if counts is not None else "single"
                 label = " ".join(str(driver[key]) for key in ("module", "nvrm_version") if driver[key])
-                cells = [bench.escape_md(driver["device_name"] or "unknown"),
+                gpu = driver["device_name"] or "unknown"
+                if device_id := driver.get("pci_device_id"):
+                    gpu += f" ({device_id})"
+                cells = [bench.escape_md(gpu),
                          architecture(driver), bench.escape_md(label or "unknown")]
                 for name in HEADLINES.values():
                     entry = run["metrics"].get(name, {})

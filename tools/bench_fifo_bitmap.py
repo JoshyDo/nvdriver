@@ -27,6 +27,13 @@ fn main(){
 }
 '''
 def sha(x):return hashlib.sha256(x).hexdigest()
+
+def parse_timing_samples(output, label):
+ samples=output.splitlines()
+ if len(samples)!=11:  # The harness omits the first of twelve batches.
+  raise ValueError(f'{label}: expected 11 timing rows, got {len(samples)}')
+ return [float(sample) for sample in samples]
+
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=15);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();old=subprocess.check_output(['git','show',f'{base}:{SRC}'],cwd=ROOT,timeout=GIT_TIMEOUT);new=(ROOT/SRC).read_bytes();cpu=min(os.sched_getaffinity(0));os.sched_setaffinity(0,{cpu});cases=[]
  with tempfile.TemporaryDirectory() as tmp:
@@ -37,7 +44,9 @@ def main():
    pairs=[]
    for i in range(a.pairs):
     row={}
-    for name in (['baseline','candidate'] if i%2==0 else ['candidate','baseline']):row[name]=list(map(float,subprocess.check_output([str(bins[name]),str(n)],text=True,timeout=BENCH_TIMEOUT).split()))
+    for name in (['baseline','candidate'] if i%2==0 else ['candidate','baseline']):
+     output=subprocess.check_output([str(bins[name]),str(n)],text=True,timeout=BENCH_TIMEOUT)
+     row[name]=parse_timing_samples(output,f'{name} occupied={n} pair {i+1}')
     pairs.append(row)
    summary={}
    for name in bins:

@@ -257,7 +257,7 @@ def dispatch(tree: Path) -> "tuple[list, list]":
 
 def bugcodes(tree: Path) -> list:
     """`OS_BUG_CHECK_BUGCODE_STR` (`g_os_nvoc.h`): the text `osBugCheck` panics with, by bug code."""
-    text = (tree / "src/nvidia/generated/g_os_nvoc.h").read_text(errors="replace")
+    text = strip_comments((tree / "src/nvidia/generated/g_os_nvoc.h").read_text(errors="replace"))
     m = re.search(r"#define OS_BUG_CHECK_BUGCODE_STR\s*\\\s*\{(.*?)\}", text, re.S)
     if not m:
         die("g_os_nvoc.h: no OS_BUG_CHECK_BUGCODE_STR")

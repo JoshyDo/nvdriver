@@ -205,6 +205,20 @@ def main():
         parser.error(str(exc))
 
 
+def fixture_counters(output):
+    observed = re.fullmatch(
+        r"generated contracts=(\d+), reused subsystem selectors=(\d+), simulated lifecycle callbacks=(\d+), unchanged historical route selections=(\d+)",
+        output,
+    )
+    if observed is None:
+        raise RuntimeError("missing measured Rust fixture counters")
+    contracts, selectors, callbacks, baseline = map(int, observed.groups())
+    # Mirror the synthetic harness assertions; the historical profile count can grow.
+    if (contracts, selectors, callbacks) != (7, 6, 4) or baseline == 0:
+        raise RuntimeError(f"inconsistent measured Rust fixture counters: {output}")
+    return contracts, selectors, callbacks, baseline
+
+
 def verify(args):
     root = ROOT
     base = subprocess.check_output(
@@ -254,12 +268,7 @@ def verify(args):
             env=dict(os.environ, CARGO_TARGET_DIR=str(target)),
         )  # cargo's errors stay on stderr
         output = result.stdout.strip()
-        observed = re.fullmatch(
-            r"generated contracts=(\d+), reused subsystem selectors=(\d+), simulated lifecycle callbacks=(\d+), unchanged historical route selections=(\d+)",
-            output)
-        if observed is None:
-            raise RuntimeError("missing measured Rust fixture counters")
-        contracts, selectors, callbacks, baseline = map(int, observed.groups())
+        contracts, selectors, callbacks, baseline = fixture_counters(output)
         files = {}
         for name, role in (
             ("class-db.json", "synthetic input"),

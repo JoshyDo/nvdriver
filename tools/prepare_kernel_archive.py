@@ -78,7 +78,10 @@ def main() -> None:
     parser.add_argument("--ar", default="ar")
     parser.add_argument("--nm", default="nm")
     args = parser.parse_args()
-    prepare(args.source, args.destination, args.ar, args.nm)
+    try:
+        prepare(args.source, args.destination, args.ar, args.nm)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"{parser.prog}: {error}\n")
 
 
 if __name__ == "__main__":

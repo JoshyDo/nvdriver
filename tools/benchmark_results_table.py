@@ -71,7 +71,7 @@ def versions_differ(a, b):
 def render(root, bundles=None):
     lines = ["# Community driver benchmark results", "",
              "Each row is one capture. Values are medians. An em dash indicates a missing measurement.",
-             "Verdict counts apply to the B/A comparison and appear on the candidate row.", "",
+             "Verdict counts apply to the B/A comparison and appear on the second (B) row.", "",
              "| GPU | Architecture | Driver | " + " | ".join(HEADLINES) +
              " | Better | Worse | Within noise | Result |",
              "| --- | --- | --- |" + " ---: |" * (len(HEADLINES) + 3) + " --- |"]

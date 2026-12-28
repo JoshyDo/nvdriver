@@ -1195,6 +1195,17 @@ class DriverBenchTest(unittest.TestCase):
                 saved["hardware_mismatch"] = True
                 check(0)
 
+    def test_results_summary_explains_verdicts_when_stock_is_second(self):
+        baseline = capture("nvidia", {"init_us": samples([40] * 5)})
+        candidate = capture("nvidia_rs", {"init_us": samples([20] * 5)})
+        text = results_table.render(Path("."), [
+            (Path("reversed.json"), [candidate, baseline], 5, None),
+        ])
+        self.assertIn("appear on the second (B) row", text)
+        stock = next(line for line in text.splitlines() if "[B]" in line)
+        self.assertIn("| nvidia 580.178.04 |", stock)
+        self.assertIn("| 0 | 1 | 0 | [B](reversed.json)", stock)
+
     def test_combined_results_include_paired_gpus_and_unavailable_reasons(self):
         good_stock = capture("nvidia", {
             "init_us": samples([10_000] * 10),

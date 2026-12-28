@@ -98,9 +98,13 @@ def compare_records(original, rust):
             new.get("input_payload") or ""
         ):
             issues.append("normalized input payload differs")
-        if old["linux_errno"] != new["linux_errno"]:
+        if type(old["linux_errno"]) is not int or type(new["linux_errno"]) is not int:
+            issues.append("Linux errno must be an integer")
+        elif old["linux_errno"] != new["linux_errno"]:
             issues.append("Linux errno differs")
-        if old["status"] != new["status"]:
+        if type(old["status"]) is not int or type(new["status"]) is not int:
+            issues.append("NV status must be an integer")
+        elif old["status"] != new["status"]:
             issues.append("NV status differs")
         if kind == 0x2b:
             old_resp = bytes.fromhex(old["response"])

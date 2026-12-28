@@ -47,6 +47,25 @@ class DriverBenchTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_results_tables_replace_stale_entries_after_last_pair_is_removed(self):
+        baseline = capture("nvidia", {"init_us": samples([40] * 5)})
+        candidate = capture("nvidia_rs", {"init_us": samples([20] * 5)})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "pair.json"
+            source.write_text(json.dumps({"schema": 1, "runs": [baseline, candidate]}))
+            args = ["--results-dir", directory, "--combined"]
+            summary, combined = root / "SUMMARY.md", root / "COMBINED.md"
+            self.assertEqual(results_table.main(args), 0)
+            self.assertIn("pair.json", summary.read_text())
+            self.assertIn("pair.json", combined.read_text())
+            source.unlink()
+            self.assertEqual(results_table.main(args), 0)
+            self.assertNotIn("pair.json", summary.read_text())
+            self.assertNotIn("pair.json", combined.read_text())
+            self.assertIn("No benchmark results.", summary.read_text())
+            self.assertIn("No paired stock and nvidia_rs results.", combined.read_text())
+
     def test_stats_nearest_rank(self):
         self.assertIsNone(bench.stats([]))
         self.assertEqual(bench.stats([3]), dict(median=3, p95=3, min=3, max=3))

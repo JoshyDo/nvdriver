@@ -185,12 +185,13 @@ def main():
         for path in head_paths.split("\0") if path
     }
     candidate_matches_head = head_sources == {TABLE: table, LOOKUP: lookup}
+    harness = HARNESS.encode("utf-8")
     with tempfile.TemporaryDirectory(prefix="nvdriver-control-bench-") as tmp:
         work = Path(tmp)
         (work / "control_table.rs").write_bytes(table)
         (work / "control_lookup.rs").write_bytes(lookup)
         (work / "rmapi").mkdir()
-        (work / "bench.rs").write_text(HARNESS)
+        (work / "bench.rs").write_bytes(harness)
         run_in_process_group([
             "rustc", "--edition", "2024", "-C", "opt-level=2",
             "-C", "overflow-checks=yes", "-C", "codegen-units=1",
@@ -222,6 +223,7 @@ def main():
         "baseline": base, "table_sha256": hashlib.sha256(table).hexdigest(),
         "candidate_head": candidate_head, "candidate_matches_head": candidate_matches_head,
         "candidate_sha256": hashlib.sha256(lookup).hexdigest(),
+        "harness_sha256": hashlib.sha256(harness).hexdigest(),
         "architecture": platform.machine(), "cpu_model": cpu_model(), "cpu_affinity": args.cpu,
         "kernel_release": platform.release(),
         "rustc": subprocess.check_output(

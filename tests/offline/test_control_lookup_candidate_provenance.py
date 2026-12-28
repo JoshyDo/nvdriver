@@ -103,16 +103,18 @@ class CandidateProvenanceTests(unittest.TestCase):
             for source in (b"LOOKUP", b"local edit"):
                 with self.subTest(source=source):
                     lookup.write_bytes(source)
+                    harness = bench["HARNESS"] + f"\n// test variant: {source!r}\n"
 
                     def fake_build(command, **kwargs):
                         self.assertEqual((Path(command[-1]).parent / "control_lookup.rs").read_bytes(), source)
+                        self.assertEqual(Path(command[-3]).read_bytes(), harness.encode())
                         lookup.write_bytes(b"later edit")
 
                     out = io.StringIO()
                     with (
                         patch.object(sys, "argv", [str(SCRIPT), head, "--no-affinity"]),
                         patch("subprocess.check_output", side_effect=fake_output),
-                        patch.dict(bench, ROOT=root, linear_baseline=lambda _: True,
+                        patch.dict(bench, ROOT=root, HARNESS=harness, linear_baseline=lambda _: True,
                                    run_in_process_group=fake_build, cpu_model=lambda: "synthetic"),
                         contextlib.redirect_stdout(out),
                     ):
@@ -121,6 +123,7 @@ class CandidateProvenanceTests(unittest.TestCase):
                     self.assertEqual(report["candidate_head"], head)
                     self.assertEqual(report["candidate_matches_head"], source == b"LOOKUP")
                     self.assertEqual(report["candidate_sha256"], hashlib.sha256(source).hexdigest())
+                    self.assertEqual(report["harness_sha256"], hashlib.sha256(harness.encode()).hexdigest())
 
 
 if __name__ == "__main__":

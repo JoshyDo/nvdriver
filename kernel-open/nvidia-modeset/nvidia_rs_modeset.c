@@ -2240,6 +2240,23 @@ static inline u32 nvdisp_head_base(const struct nv_rs_kms_device *dev, u32 head)
 	return NVDISP_CORE_HEAD_BASE + head * (nvdisp_core_is_c9_plus(dev) ? 0x800U : 0x400U);
 }
 
+/* Registers a system memory buffer with RM and creates the ctxdma a display channel uses it through.
+ * Returns the RM status of the step that failed; without a GSP-RM session that is NOT_SUPPORTED (0x56). */
+static u32 kms_register_sysmem_ctxdma(struct nv_rs_kms_device *dev, u32 h_client,
+				      u32 h_mem, u32 h_ctxdma,
+				      const struct nv_rs_modeset_dma_buf *buf)
+{
+	u32 st = nv_rs_modeset_gsp_register_mem(dev->gpu_id, h_client, NV_KMS_H_DEVICE,
+						h_mem, 0x003eU, buf->dma_addr, buf->size,
+						0, 0);
+
+	if (st != 0)
+		return st;
+	return nv_rs_modeset_gsp_alloc_ctxdma(dev->gpu_id, h_client, NV_KMS_H_DEVICE,
+					      NV_KMS_H_SUBDEVICE, h_ctxdma, h_mem, 0, 0,
+					      buf->size - 1);
+}
+
 static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 {
 	u32 h_client = 0;
@@ -2365,19 +2382,20 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 	 * ctxdma targets VRAM, and a completion notification lands in VRAM at the
 	 * buffer's DMA address. It is the target only while kms_core_update_sync()
 	 * asks for a notification; otherwise the handle stays 0. */
-	if (dev->caps.display_present &&
-	    nv_rs_modeset_dma_alloc(dev->gpu_id, NVDISP_NOTIFIER_SIZE, &dev->notify_pb) == 0 &&
-	    nv_rs_modeset_gsp_register_mem(dev->gpu_id, h_client, NV_KMS_H_DEVICE,
-					   NV_KMS_H_SYNC_PB_MEM, 0x003eU,
-					   dev->notify_pb.dma_addr, dev->notify_pb.size,
-					   0, 0) == 0 &&
-	    nv_rs_modeset_gsp_alloc_ctxdma(dev->gpu_id, h_client, NV_KMS_H_DEVICE,
-					   NV_KMS_H_SUBDEVICE, NV_KMS_H_SYNC_PB_CTX,
-					   NV_KMS_H_SYNC_PB_MEM, 0, 0,
-					   dev->notify_pb.size - 1) == 0)
-		dev->notify_ready = true;
-	else if (dev->caps.display_present)
-		pr_warn("nvidia_rs_modeset: display notifier ctxdma setup failed\n");
+	if (dev->caps.display_present) {
+		if (nv_rs_modeset_dma_alloc(dev->gpu_id, NVDISP_NOTIFIER_SIZE,
+					    &dev->notify_pb) != 0) {
+			pr_warn("nvidia_rs_modeset: display notifier DMA alloc failed\n");
+		} else {
+			st = kms_register_sysmem_ctxdma(dev, h_client, NV_KMS_H_SYNC_PB_MEM,
+							NV_KMS_H_SYNC_PB_CTX, &dev->notify_pb);
+			if (st == 0)
+				dev->notify_ready = true;
+			else
+				pr_warn("nvidia_rs_modeset: display notifier ctxdma setup failed rc=0x%x\n",
+					st);
+		}
+	}
 	KMS_MARK("notifier-ctxdma");
 
 	/* Allocate DMA-coherent Core + per-head Window & CursorImm channels on display GPUs. */
@@ -2388,14 +2406,9 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 		struct nvdisp_pio_ch_alloc_params cur_p;
 		bool core_init_ok = false;
 
-		if (nv_rs_modeset_gsp_register_mem(dev->gpu_id, h_client, NV_KMS_H_DEVICE,
-						   NV_KMS_H_CORE_PB_MEM, 0x003eU,
-						   dev->core_pb.dma_addr, dev->core_pb.size,
-						   0, 0) == 0 &&
-		    nv_rs_modeset_gsp_alloc_ctxdma(dev->gpu_id, h_client, NV_KMS_H_DEVICE,
-						   NV_KMS_H_SUBDEVICE, NV_KMS_H_CORE_PB_CTX,
-						   NV_KMS_H_CORE_PB_MEM, 0, 0,
-						   dev->core_pb.size - 1) == 0) {
+		st = kms_register_sysmem_ctxdma(dev, h_client, NV_KMS_H_CORE_PB_MEM,
+						NV_KMS_H_CORE_PB_CTX, &dev->core_pb);
+		if (st == 0) {
 			memset(&ch_p, 0, sizeof(ch_p));
 			ch_p.channel_instance = 0;
 			ch_p.h_object_buffer = NV_KMS_H_CORE_PB_CTX;
@@ -2473,17 +2486,9 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 								    NVDISP_PB_RING_BYTES,
 								    &dev->win_pb[h]) != 0)
 						break;
-					if (nv_rs_modeset_gsp_register_mem(
-						    dev->gpu_id, h_client, NV_KMS_H_DEVICE,
-						    h_pb_mem, 0x003eU,
-						    dev->win_pb[h].dma_addr,
-						    dev->win_pb[h].size, 0, 0) != 0)
-						break;
-					if (nv_rs_modeset_gsp_alloc_ctxdma(
-						    dev->gpu_id, h_client, NV_KMS_H_DEVICE,
-						    NV_KMS_H_SUBDEVICE, h_pb_ctx,
-						    h_pb_mem, 0, 0,
-						    dev->win_pb[h].size - 1) != 0)
+					if (kms_register_sysmem_ctxdma(dev, h_client, h_pb_mem,
+								       h_pb_ctx,
+								       &dev->win_pb[h]) != 0)
 						break;
 					memset(&ch_p, 0, sizeof(ch_p));
 					ch_p.channel_instance = h;
@@ -2542,19 +2547,9 @@ win_crc_notifier:
 
 							memset(dev->heads[h].crc_notifier_buf.cpu_va,
 							       0, dev->heads[h].crc_notifier_buf.size);
-							if (nv_rs_modeset_gsp_register_mem(
-								    dev->gpu_id, h_client,
-								    NV_KMS_H_DEVICE, h_crc_mem,
-								    0x003eU,
-								    dev->heads[h].crc_notifier_buf.dma_addr,
-								    dev->heads[h].crc_notifier_buf.size,
-								    0, 0) == 0 &&
-							    nv_rs_modeset_gsp_alloc_ctxdma(
-								    dev->gpu_id, h_client,
-								    NV_KMS_H_DEVICE,
-								    NV_KMS_H_SUBDEVICE, h_crc_ctx,
-								    h_crc_mem, 0, 0,
-								    dev->heads[h].crc_notifier_buf.size - 1) == 0 &&
+							if (kms_register_sysmem_ctxdma(
+								    dev, h_client, h_crc_mem, h_crc_ctx,
+								    &dev->heads[h].crc_notifier_buf) == 0 &&
 							    nv_rs_modeset_gsp_bind_ctxdma(
 								    dev->gpu_id, h_client,
 								    NV_KMS_H_CORE_CH,
@@ -2590,7 +2585,8 @@ win_crc_notifier:
 				pr_warn("nvidia_rs_modeset: core channel alloc failed rc=0x%x\n", st);
 			}
 		} else {
-			pr_warn("nvidia_rs_modeset: core push buffer setup (register_mem/alloc_ctxdma) failed\n");
+			pr_warn("nvidia_rs_modeset: core push buffer setup (register_mem/alloc_ctxdma) failed rc=0x%x\n",
+				st);
 		}
 	} else if (dev->caps.display_present && dev->caps.core_channel_class != 0 &&
 		   dev->caps.window_channel_class != 0) {

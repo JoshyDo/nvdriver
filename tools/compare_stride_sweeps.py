@@ -34,6 +34,9 @@ def load(path):
     with open(path, newline="") as stream:
         lines = stream.read().splitlines()
     for line in lines:
+        if line.startswith("# label="):
+            header.setdefault("label", line[8:])
+            continue
         if line.startswith("# gpu="):      # the GPU name has spaces
             header.setdefault("gpu", line[6:].split(" compute_capability=")[0])
         if line.startswith("# "):

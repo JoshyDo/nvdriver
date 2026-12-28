@@ -15,6 +15,12 @@ as an example of how to record an installation and its observed results.
   workload results and relevant log excerpts.
 - Document rough edges and untested paths. Identify which results were
   observed on physical hardware and which came from source analysis.
+- For hwmon, report registration and sensor readings separately. The `nvdriver`
+  hwmon node can exist before live samples are available, and reads can return
+  `No data available`. In the [RTX A2000 report (#1344)](https://github.com/nvdriver/nvdriver/issues/1344),
+  opening the device node alone did not produce readings; the sensors populated
+  after RM/NVML requests. Record when readings were taken relative to the first
+  successful RM/NVML query.
 - List the verification performed and the hygiene scan results. Review logs,
   commands, and attachments for hostnames, user names, local paths, GPU
   UUIDs, serials, and network addresses before posting.
@@ -57,6 +63,16 @@ the scrubbed `result.json` at the printed path under
 name includes a short digest of the scrubbed result, so keep the printed name.
 Regenerate the index with `python3 tools/benchmark_results_table.py`.
 [Contribution and privacy details](../benchmarks/results/README.md)
+
+For an inference workload outside `driver_bench.py`, share the harness's raw results after
+reviewing them for private data. Record the harness and engine versions, model hash, prompt and
+generation lengths, KV-cache format, and whether the cache was cold or warm. Report prefill and
+decode rates separately; include time to first token and peak VRAM if measured.
+
+The [GA106 Basalt-Ampere report (#2170)](https://github.com/nvdriver/nvdriver/issues/2170)
+records a successful 250,000-input-token run on an RTX 3060 12 GB. The historical stock
+run used a different model hash, so the timings do not establish a driver-only performance
+difference. For that comparison, repeat both runs with the same model hash and workload settings.
 
 ## Reports
 

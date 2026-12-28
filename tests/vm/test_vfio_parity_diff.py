@@ -2052,6 +2052,49 @@ class LastRoundTests(unittest.TestCase):
             self.assertFalse(self._cmp(log, log)["passed"], line)
         self.assertEqual(vdiff.parse_workload_summary("FAILED to open\n")["counts"]["fail"], 0)  # not a result line
 
+    def test_colon_names_preserve_smoke_failures_and_occurrences(self) -> None:
+        log = "PASS: FAIL x\nSKIP: FAIL y\nPASS x\nFAIL x\nPASS: x#2\nPASS: x%232"
+        checks = vdiff.parse_workload_summary(log)["checks"]
+        self.assertEqual(len(checks), 6)
+        for key in ("PASS", "SKIP", "x#2"):
+            self.assertEqual(checks[key]["status"], "FAIL")
+
+    def test_colon_lines_keep_the_whole_check_name(self) -> None:
+        # Names and details as tools/cuda_dmabuf_uvm_export_test.c prints them.
+        lines = ["PASS: export whole allocation - fd=9 status=0x0 errno=0",
+                 "PASS: dma-buf size - lseek(SEEK_END)=4194304",
+                 "PASS: dma-buf reads what CUDA wrote - 4 MiB match",
+                 "PASS: export 1 MiB sub-range at +1 MiB - fd=10 status=0x0"]
+        self.assertEqual(vdiff.parse_workload_summary("\n".join(lines))["checks"], {
+            "export whole allocation": {"status": "PASS", "detail": "fd=9 status=0x0 errno=0"},
+            "dma-buf size": {"status": "PASS", "detail": "lseek(SEEK_END)=4194304"},
+            "dma-buf reads what CUDA wrote": {"status": "PASS", "detail": "4 MiB match"},
+            "export 1 MiB sub-range at +1 MiB": {"status": "PASS", "detail": "fd=10 status=0x0"},
+        })
+        tele = _smi_block("1 MHz")
+        stock = "\n".join(lines) + "\n" + tele
+        self.assertTrue(self._cmp(stock, stock)["passed"])
+        for index, name in ((0, "export whole allocation"), (3, "export 1 MiB sub-range at +1 MiB")):
+            for rust_line, status in (("", None), (f"SKIP: {name} - no peer", "SKIP")):
+                rust = [*lines[:index], rust_line, *lines[index + 1:]]
+                res = self._cmp(stock, "\n".join(rust) + "\n" + tele)
+                self.assertFalse(res["passed"], rust_line)
+                self.assertEqual(res["check_regressions"], [{"check": name, "stock": "PASS", "rust": status}])
+
+    def test_other_result_line_shapes_keep_their_meaning(self) -> None:
+        for line, checks in (
+            ("PASS export whole - x", {"export": {"status": "PASS", "detail": "whole - x"}}),  # no colon: first word
+            ("SKIP: vulkaninfo not installed", {"vulkaninfo not installed": {"status": "SKIP", "detail": ""}}),
+            ("PASS: a-b +1 -", {"a-b +1": {"status": "PASS", "detail": ""}}),  # an empty detail loses its blank
+            ("FAIL: cuInit(0) -> CUresult=1", {"FAIL_UNPARSED": {"status": "FAIL", "detail": "FAIL: cuInit(0) -> CUresult=1"}}),
+            ("PASS:", {}),
+        ):
+            self.assertEqual(vdiff.parse_workload_summary(line + "\n")["checks"], checks, line)
+        skips = "SKIP: export whole allocation - no peer\n" + _smi_block("1 MHz")
+        res = self._cmp(skips, skips)  # skips alone prove nothing
+        self.assertFalse(res["passed"])
+        self.assertEqual(res["not_exercised"], ["export whole allocation"])
+
     def test_the_smi_gpu_attribute_is_not_overwritten_by_a_child_of_that_name(self) -> None:
         xml = '<nvidia_smi_log><gpu id="{}"><gpu_id>same</gpu_id><x>1</x></gpu></nvidia_smi_log>'
         ids = [vdiff.parse_nvidia_smi_xml(xml.format(i))["gpus"][0]["gpu_id"] for i in ("00:04.0", "00:05.0")]

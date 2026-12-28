@@ -236,6 +236,39 @@ class TestVfioGuestHelpers(unittest.TestCase):
                         "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
                     )
 
+    def test_unresolved_device_minor_checks_every_nvidia_node(self) -> None:
+        """Without the target's minor number, a client on any /dev/nvidia* node must refuse the unbind."""
+        bdf = "0000:01:00.0"
+        for info in (None, "Model: GPU0\n"):
+            for gpus in ([bdf], [bdf, "0000:02:00.0"]):
+                for drm in (False, True):
+                    with self.subTest(info=info, gpus=len(gpus), drm=drm), tempfile.TemporaryDirectory() as td:
+                        root = Path(td)
+                        dev, proc, sysfs = root / "dev", root / "proc", root / "sys"
+                        (dev / "dri").mkdir(parents=True)
+                        for name in ("nvidia0", "nvidia1", "nvidiactl", "dri/card0"):
+                            (dev / name).write_bytes(b"")
+                        for gpu in gpus:
+                            (proc / "driver/nvidia/gpus" / gpu).mkdir(parents=True)
+                        if info is not None:
+                            (proc / "driver/nvidia/gpus" / bdf / "information").write_text(info)
+                        if drm:
+                            (sysfs / "bus/pci/devices" / bdf / "drm/card0").mkdir(parents=True)
+                        held = {str((dev / "nvidia0").resolve())}
+
+                        def fake_fuser(cmd, held=held, **_kwargs):
+                            busy = [n for n in shlex.split(cmd)[2:] if n in held]
+                            return subprocess.CompletedProcess(cmd, 0 if busy else 1, "", " ".join(busy))
+
+                        with mock.patch.object(vfio, "sh", side_effect=fake_fuser):
+                            with self.assertRaisesRegex(RuntimeError, "refusing to unbind"):
+                                vfio.check_no_active_gpu_clients(
+                                    bdf, dev_root=dev, proc_root=proc, sys_root=sysfs)
+                            # Nobody holds a node: the unbind may go on.
+                            held.clear()
+                            vfio.check_no_active_gpu_clients(
+                                bdf, dev_root=dev, proc_root=proc, sys_root=sysfs)
+
     def test_non_utf8_process_name_in_fuser_output_still_refuses_with_the_detail(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             dev = Path(td) / "dev"

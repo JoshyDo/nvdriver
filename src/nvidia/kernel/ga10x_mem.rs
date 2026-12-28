@@ -281,6 +281,8 @@ pub(crate) struct Ga10xMem {
     /// Turing on the 580 GSP-RM path: the stock CPU-RM's total memory is not the client heap extent but its
     /// `memmgrCalcReservedFbSpaceHal_GM107` reservation off the GSP-RM heap (`fb_heap_gmc::turing_total_from_usable`).
     pub turing_580_total: bool,
+    /// R580 RTX 4090 CPU-RM total for reporting only. Zero keeps the client-heap fallback.
+    pub ad102_580_total: u64,
     map: *mut u64,
     pub int_used: u64,
     pub int_peak: u64,
@@ -424,6 +426,28 @@ pub(crate) unsafe fn pci_gone(pci: *mut c_void) -> bool {
 }
 
 impl Ga10xMem {
+    /// R580 RTX 4090 [HW]: the static heap is the usable range before the CPU-RM
+    /// carve and reserved heap. Use the map already queried for pool sizing. The
+    /// extra kernel pool (SD-177) only reduces free memory.
+    pub fn record_ad102_580_total(&mut self, device: u16, gmc: bool, access_map: Option<u64>) {
+        use nv_rs_core::gpu::fb_heap_gmc::{cpu_rm_reserved, PmaRegions};
+        self.ad102_580_total = 0;
+        if device != 0x2684
+            || gmc
+            || self.zero_fb
+            || !self.has_display
+            || self.info.pma != Default::default()
+        {
+            return;
+        }
+        if let (Some(map), Some(region)) = (
+            access_map,
+            PmaRegions::single_region(self.info.heap_base, self.info.heap_limit),
+        ) {
+            self.ad102_580_total = region.total(map, cpu_rm_reserved(self.has_display, false), 0);
+        }
+    }
+
     /// The stock CPU-RM's `HEAP_SIZE` (CUDA's total memory); 0 when no modeled region table is available.
     /// On the 580 Turing path the region table is not decoded: derive the total from the static-info heap
     /// range and the Turing reserved heap (`fb_heap_gmc::turing_total_from_usable`).

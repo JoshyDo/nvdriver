@@ -115,8 +115,8 @@ static bool nv_rs_pci_is_primary_display(struct pci_dev *pdev)
     return vga_default_device() == pdev;
 }
 
-#if !defined(NV_RS_PCI_HOST_FIXTURE)
-#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PCI_IOV)
+#if !defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_SRIOV)
+#ifdef CONFIG_PCI_IOV
 struct nv_rs_vf_bar_snap {
     unsigned long flags;
     resource_size_t size;
@@ -1183,7 +1183,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     if (enable_resizable_bar) {
         bool skip_rebar = false;
         bool sriov_layout_err = false;
-#if !defined(NV_RS_PCI_HOST_FIXTURE)
+#if !defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_SRIOV)
         int reveal_target = nv_rs_sriov_is_verified_reveal_target(pdev);
 
         skip_rebar = pdev->is_physfn || reveal_target > 0;
@@ -1202,7 +1202,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
             /* Layout verification failed transiently on a matched GA10x target;
              * avoid growing BAR1 into bridge window space that VF BARs may need. */
         } else if (skip_rebar) {
-#if !defined(NV_RS_PCI_HOST_FIXTURE)
+#if !defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_SRIOV)
             const int bar1 = nv_rs_pci_bar_index(pdev, 1);
             const int bar3 = nv_rs_pci_bar_index(pdev, 2);
             const int target_bar1_size = 8; /* 256 MiB (1 MiB << 8) */
@@ -1243,6 +1243,13 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                 if (vf_bars_assigned) {
                     dev_info(&pdev->dev,
                              "nvidia_rs: SR-IOV VF BARs already assigned; keeping firmware BAR1 size\n");
+                } else if (reveal_target <= 0) {
+                    /* Stock 580.178.04 nv_resize_pcie_bars() never makes BAR1 smaller than the
+                     * firmware did. Only a GA10x PF opted in through sriov_bdfs, whose SR-IOV
+                     * capability is hidden until then, trades BAR1 for VF BAR space
+                     * (stock divergence SD-3860). */
+                    dev_info(&pdev->dev,
+                             "nvidia_rs: SR-IOV VF BARs not all assigned; keeping firmware BAR1 size\n");
                 } else if (had_bar1 &&
                     old_size > target_bar1_size &&
                     target_supported &&
@@ -2536,7 +2543,16 @@ int nv_rs_pci_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
     return nv_rs_pci_access(p, offset, &value, true);
 }
-int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u32 value)
+int nv_rs_pci_check_bar0_write32(struct nv_rs_pci *p, u64 offset)
+{
+    if (!p || (offset & 3))
+        return -EINVAL;
+    if (p->length < 4 || offset > p->length - 4)
+        return -ERANGE;
+    return 0;
+}
+int nv_rs_pci_write32_after_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u32 value,
+                                                   void (*before_write)(void *), void *ctx)
 {
     int error = 0;
     if (!p || (offset & 3)) return -EINVAL;
@@ -2547,10 +2563,17 @@ int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u3
         error = -EIO;
     else if (p->length < 4 || offset > p->length - 4)
         error = -ERANGE;
-    else
+    else {
+        if (before_write)
+            before_write(ctx);
         writel(value, p->bar0 + offset);
+    }
     mutex_unlock(&p->access);
     return error;
+}
+int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u32 value)
+{
+    return nv_rs_pci_write32_after_unless_suspend_revoked(p, offset, value, NULL, NULL);
 }
 int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *p,
                                           void (*fn)(void *),
@@ -2751,6 +2774,17 @@ int nv_rs_pci_read32_irq(struct nv_rs_pci *p, u64 offset, u32 *value)
 { return nv_rs_pci_irq_access(p, offset, value, false); }
 int nv_rs_pci_write32_irq(struct nv_rs_pci *p, u64 offset, u32 value)
 { return nv_rs_pci_irq_access(p, offset, &value, true); }
+int nv_rs_pci_write32_irq_after(struct nv_rs_pci *p, u64 offset, u32 value,
+                                void (*before_write)(void *), void *ctx)
+{
+    if (!p || (offset & 3)) return -EINVAL;
+    if (nv_rs_pci_is_removed(p)) return -ENODEV;
+    if (p->length < 4 || offset > p->length - 4) return -ERANGE;
+    if (before_write)
+        before_write(ctx);
+    writel(value, p->bar0 + offset);
+    return 0;
+}
 
 unsigned long nv_rs_pci_timer_irq_lock(struct nv_rs_pci *p)
 {

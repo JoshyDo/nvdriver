@@ -37843,6 +37843,91 @@ fn a_tesla_v100_has_a_virtual_head_in_place_of_a_display() {
     }
 }
 
+#[test]
+fn serialized_device_class_list_skips_the_embedded_copy() {
+    use super::{ctrl_ext7::CMD_DEV_0201, server::CONTROL_FLAG_SERIALIZED};
+    let (mut node, call, client, device, _) = pre_gsp_caps_node(0x1320_00a1, 0x1b38_10de);
+    let mut req = [0u8; 32];
+    req[..4].copy_from_slice(&client.to_le_bytes());
+    req[4..8].copy_from_slice(&device.to_le_bytes());
+    req[8..12].copy_from_slice(&CMD_DEV_0201.to_le_bytes());
+    req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    req[24..28].copy_from_slice(&16u32.to_le_bytes());
+    for count in [1u32, 200, 201, 0x4_0000, 0x4_0001, u32::MAX] {
+        let mut params = std::vec![0u8; 16];
+        params[..4].copy_from_slice(&count.to_le_bytes());
+        params[8..].copy_from_slice(&0x2000u64.to_le_bytes());
+        req[12..16].fill(0);
+        let plan = Node::nested_plan(&req, &params);
+        if count <= super::abi::EMBEDDED_WORDS_MAX {
+            let plan = plan.unwrap();
+            assert_eq!(
+                (plan.input, plan.output, plan.len),
+                (0x2000, 0x2000, 4 * count as usize)
+            );
+        } else {
+            assert!(plan.is_none());
+        }
+        req[12..16].copy_from_slice(&CONTROL_FLAG_SERIALIZED.to_le_bytes());
+        assert!(
+            Node::nested_plan(&req, &params).is_none(),
+            "capacity {count}"
+        );
+        let original = params.clone();
+        let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+        assert_eq!((rc, word(&top, 28)), (0, status::LIB_RM_VERSION_MISMATCH.0));
+        assert_eq!(params, original);
+    }
+}
+
+#[test]
+fn device_class_list_v1_uses_the_embedded_copy_limit() {
+    use super::ctrl_ext7::CMD_DEV_0201;
+    let (mut node, call, client, device, _) = pre_gsp_caps_node(0x1320_00a1, 0x1b38_10de);
+    let facts = node.gpus.facts_mut(v100(0).card.gpu_id).unwrap();
+    facts.swept = true;
+    facts.display_fuse = Some(DisplayFuse { jtag: 0, fuse: 1 });
+    let mut top = [0u8; 32];
+    top[8..12].copy_from_slice(&CMD_DEV_0201.to_le_bytes());
+    let mut query = |count: u32, list: u64, object| {
+        let mut params = [0u8; 16];
+        params[..4].copy_from_slice(&count.to_le_bytes());
+        params[8..].copy_from_slice(&list.to_le_bytes());
+        let len = Node::nested_plan(&top, &params).map_or(0, |plan| plan.len);
+        let mut nested = std::vec![0xa5; len];
+        let rc = capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [client, object],
+            CMD_DEV_0201,
+            &mut params,
+            &mut nested,
+        );
+        (nv_rs_abi::NvStatus(rc), word(&params, 0), nested)
+    };
+    let (rc, count, _) = query(0, 0, device);
+    assert_eq!(rc, status::OK);
+    assert!(count > 1 && count <= 200);
+    let (rc, written, exact) = query(count, 0x2000, device);
+    assert_eq!((rc, written), (status::OK, count));
+    for capacity in [200, 201, 0x4_0000] {
+        let (rc, written, list) = query(capacity, 0x2000, device);
+        assert_eq!((rc, written), (status::OK, count), "capacity {capacity}");
+        assert_eq!(list.len(), 4 * capacity as usize);
+        assert_eq!(&list[..exact.len()], &exact);
+        assert!(list[exact.len()..].iter().all(|&b| b == 0xa5));
+    }
+    for (n, ptr) in [(0, 0x2000), (1, 0), (0x4_0001, 0x2000), (u32::MAX, 0x2000)] {
+        for object in [device, 0xbad] {
+            assert_eq!(
+                query(n, ptr, object),
+                (status::INVALID_ARGUMENT, n, Vec::new())
+            );
+        }
+    }
+}
+
 /// Stock's PreInit deletes class 0xa083 unless the board has virtual heads. The GTX 750 Ti and Tesla P40 (greg-a-atkinson,
 /// #2573) rows are from recordings of stock 580.178.04 on the cards, the V100 and TITAN V rows from stock run offline.
 #[test]
@@ -39281,6 +39366,31 @@ fn pascal_video_clock_is_the_live_sys_clock() {
     }
 }
 
+#[test]
+fn gm107_gpc_voltage_part_follows_arch_flag_and_voltage_table() {
+    use crate::gpu::maxwell_clock::GpcVoltagePart;
+
+    let voltage = crate::rmapi::nvml_ctrl::VbiosVoltPwmV50 {
+        min_uv: 600_000,
+        max_uv: 1_200_000,
+        base_uv: 600_000,
+        offset_scale_uv: 600_000,
+    };
+    let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0, 0xa1);
+    facts.vbios_gm107_gpc_volt = Some(true);
+    facts.vbios_volt_pwm = Some(voltage);
+    assert_eq!(facts.gpc_voltage_part(), GpcVoltagePart::Off);
+
+    let mut facts = GpuFacts::new(0x1170_00a2, 0x1380_10de, 0, 0xa2);
+    assert_eq!(facts.gpc_voltage_part(), GpcVoltagePart::Unknown);
+    facts.vbios_gm107_gpc_volt = Some(false);
+    assert_eq!(facts.gpc_voltage_part(), GpcVoltagePart::Off);
+    facts.vbios_gm107_gpc_volt = Some(true);
+    assert_eq!(facts.gpc_voltage_part(), GpcVoltagePart::Unknown);
+    facts.vbios_volt_pwm = Some(voltage);
+    assert_eq!(facts.gpc_voltage_part(), GpcVoltagePart::On(voltage));
+}
+
 /// A GTX 750 Ti (GM107, bit 27 of 0x137198 set) shows the SYS clock as the video clock, 405 MHz
 /// at P8 where NVDCLK is 648 MHz, and keeps its maximum of 1164 MHz. Both are stock's values [O].
 #[test]
@@ -39301,7 +39411,10 @@ fn gm107_video_clock_is_the_sys_clock_when_the_board_names_it() {
         (0x13_7180, 3),
         (0x13_7270, 0x8120_0303),
     ];
-    let clocks = live_core_clocks_khz(|at| p8.iter().find(|w| w.0 == at).map(|w| w.1));
+    let clocks = live_core_clocks_khz(
+        |at| p8.iter().find(|w| w.0 == at).map(|w| w.1),
+        crate::gpu::maxwell_clock::GpcVoltagePart::Off,
+    );
     // "Clocks / Video" and "Max Clocks / Video" in MHz, joined from the replies as NVML does.
     let shown = |(boot0, pci), word: Option<u32>| {
         let mut sub = Gp100Subdevice::with_chip(boot0, pci);
@@ -41104,16 +41217,80 @@ fn tesla_clock_tables_need_every_read() {
     }
 }
 
+fn write_clock_prog_table(
+    rom: &mut [u8],
+    prog_off: usize,
+    sub: (u8, u8, u8, u8),
+    entries: &[(u8, u16)],
+) {
+    use crate::le::idx::{put_u16, put_u32};
+    rom[0x10e] = 0x10; // Widen BIT 'C' v2 token from 12 to 16 bytes for +0x0c clk_prog ptr.
+    put_u32(rom, 0x20c, prog_off as u32);
+    let (ssz, scnt, vfsz, vfcnt) = sub;
+    let stride = 5 + usize::from(ssz) * usize::from(scnt) + usize::from(vfsz) * usize::from(vfcnt);
+    rom[prog_off..prog_off + 8].copy_from_slice(&[
+        0x10,
+        8,
+        5,
+        entries.len() as u8,
+        ssz,
+        scnt,
+        vfsz,
+        vfcnt,
+    ]);
+    for (idx, &(flags, max_mhz)) in entries.iter().enumerate() {
+        let at = prog_off + 8 + idx * stride;
+        rom[at..at + stride].fill(0xff);
+        rom[at] = flags;
+        put_u16(rom, at + 1, max_mhz);
+        rom[at + 3] = 0xff;
+        rom[at + 4] = 0;
+    }
+}
+
+fn assert_tesla_clock_steps(
+    sub: &mut Gp100Subdevice,
+    nafll: &[(u8, u16, u32, u32)],
+    discrete: &[(u8, &[u32])],
+) {
+    use crate::le::idx::{u16 as le_u16, u32 as le_u32};
+    use crate::rmapi::ctrl_ext7::CMD_SUBDEV_901A;
+    let mut ask = |idx: u8, len: usize| {
+        let mut buf = std::vec![0xa5u8; len];
+        if !buf.is_empty() {
+            buf[0] = idx;
+        }
+        let sent = buf.clone();
+        let st = sub.control(CMD_SUBDEV_901A, &mut buf);
+        if st != 0 {
+            assert_eq!(buf, sent, "idx {idx} mutated on error {st:#x}");
+        }
+        (st, buf)
+    };
+    for &(idx, count, first, last) in nafll {
+        let (st, buf) = ask(idx, 2052);
+        assert_eq!(st, 0, "idx {idx}");
+        assert_eq!(le_u16(&buf, 2), count, "idx {idx}");
+        assert_eq!(le_u32(&buf, 4), first, "idx {idx}");
+        assert_eq!(le_u32(&buf, 4 + usize::from(count - 1) * 4), last);
+    }
+    for &(idx, want) in discrete {
+        let (st, buf) = ask(idx, 2052);
+        assert_eq!(st, 0, "idx {idx}");
+        assert_eq!(usize::from(le_u16(&buf, 2)), want.len(), "idx {idx}");
+        let got: Vec<u32> = (0..want.len()).map(|i| le_u32(&buf, 4 + i * 4)).collect();
+        assert_eq!(got, want, "idx {idx}");
+    }
+    for (idx, want) in [(5u8, 0x56u32), (6, 0x56), (9, 0x1f), (10, 0x1f)] {
+        assert_eq!(ask(idx, 2052).0, want, "idx {idx}");
+    }
+    assert_eq!(ask(0, 2051).0, status::INVALID_ARGUMENT.0);
+}
+
 #[test]
 fn tesla_p4_clock_steps_match_stock() {
-    use crate::le::idx::{put_u16, put_u32, u16 as le_u16, u32 as le_u32};
-    use crate::rmapi::ctrl_ext7::CMD_SUBDEV_901A;
     const PROG_OFF: usize = 0xc00;
     let mut rom = P4_ROM.prom();
-    rom[0x10e] = 0x10; // Widen BIT 'C' v2 token from 12 to 16 bytes for +0x0c clk_prog ptr.
-    put_u32(&mut rom, 0x20c, PROG_OFF as u32);
-    // Clock Programming Table 1.0 header + 13 Tesla P4 entries (stride 5 for test fixture).
-    rom[PROG_OFF..PROG_OFF + 8].copy_from_slice(&[0x10, 8, 5, 13, 0, 0, 0, 0]);
     let entries: [(u8, u16); 13] = [
         (0x11, 405), // 0: HOSTCLK
         (0x01, 405), // 1..=4: MCLK
@@ -41129,58 +41306,23 @@ fn tesla_p4_clock_steps_match_stock() {
         (0x22, 3695), // 11: XBAR2CLK (NAFLL)
         (0x22, 3417), // 12: SYS2CLK (NAFLL)
     ];
-    for (idx, (flags, max_mhz)) in entries.into_iter().enumerate() {
-        let at = PROG_OFF + 8 + idx * 5;
-        rom[at] = flags;
-        put_u16(&mut rom, at + 1, max_mhz);
-        rom[at + 3] = 0xff;
-    }
+    write_clock_prog_table(&mut rom, PROG_OFF, (0, 0, 0, 0), &entries);
 
     let mut p4 = tesla_subdevice(P4_IDS.0, P4_IDS.1, &rom);
     assert!(p4
         .facts()
         .tesla_clocks()
         .is_some_and(|c| c.clock_steps_read));
-
-    let mut ask = |idx: u8, len: usize| {
-        let mut buf = std::vec![0xa5u8; len];
-        if !buf.is_empty() {
-            buf[0] = idx;
-        }
-        let sent = buf.clone();
-        let st = p4.control(CMD_SUBDEV_901A, &mut buf);
-        if st != 0 {
-            assert_eq!(buf, sent, "idx {idx} mutated on error {st:#x}");
-        }
-        (st, buf)
-    };
-    for (idx, count, first, last) in [
-        (0u8, 150u16, 50u32, 3822u32),
-        (1, 145, 50, 3695),
-        (3, 134, 50, 3417),
-    ] {
-        let (st, buf) = ask(idx, 2052);
-        assert_eq!(st, 0, "idx {idx}");
-        assert_eq!(le_u16(&buf, 2), count, "idx {idx}");
-        assert_eq!(le_u32(&buf, 4), first, "idx {idx}");
-        assert_eq!(le_u32(&buf, 4 + usize::from(count - 1) * 4), last);
-    }
-    for (idx, want) in [
-        (2u8, &[405u32, 810, 2505, 3003][..]),
-        (4, &[810]),
-        (7, &[405]),
-        (8, &[1, 2, 3]),
-    ] {
-        let (st, buf) = ask(idx, 2052);
-        assert_eq!(st, 0, "idx {idx}");
-        assert_eq!(usize::from(le_u16(&buf, 2)), want.len(), "idx {idx}");
-        let got: Vec<u32> = (0..want.len()).map(|i| le_u32(&buf, 4 + i * 4)).collect();
-        assert_eq!(got, want, "idx {idx}");
-    }
-    for (idx, want) in [(5u8, 0x56u32), (6, 0x56), (9, 0x1f), (10, 0x1f)] {
-        assert_eq!(ask(idx, 2052).0, want, "idx {idx}");
-    }
-    assert_eq!(ask(0, 2051).0, status::INVALID_ARGUMENT.0);
+    assert_tesla_clock_steps(
+        &mut p4,
+        &[(0, 150, 50, 3822), (1, 145, 50, 3695), (3, 134, 50, 3417)],
+        &[
+            (2, &[405, 810, 2505, 3003]),
+            (4, &[810]),
+            (7, &[405]),
+            (8, &[1, 2, 3]),
+        ],
+    );
     // Missing or faulting Clock Programming Table pointer keeps `read` true and `clock_steps_read` false.
     let no_prog = tesla_tables(&P4_ROM.prom());
     assert!(no_prog.read && !no_prog.clock_steps_read);
@@ -41379,6 +41521,129 @@ fn tesla_p4_adc_devices_info_matches_stock_0x208090a0() {
     assert!(tesla_tables(&P4_ROM.prom()).read && tesla_tables(&P4_ROM.prom()).adc_count == 0);
     rom[0xe04] = 0x1a; // unsupported cal_type = 1 (V20)
     assert!(tesla_tables(&rom).read && tesla_tables(&rom).adc_count == 0);
+}
+
+#[test]
+fn tesla_p40_clock_steps_and_parser_edges() {
+    use crate::rmapi::ctrl_ext7::CMD_SUBDEV_901A;
+    const PROG_OFF: usize = 0xc00;
+    // Non-zero subentry/VF stride: bsz(5) + ssz(3)*scnt(2) + vfsz(5)*vfcnt(1) = 16 bytes/entry.
+    const SUB: (u8, u8, u8, u8) = (3, 2, 5, 1);
+    const STRIDE: usize = 16;
+    let mut rom = P40_ROM.prom();
+    let entries: [(u8, u16); 27] = [
+        (0x11, 405), // 0..=6: HOSTCLK
+        (0x11, 540),
+        (0x11, 648),
+        (0x11, 810),
+        (0x11, 945),
+        (0x11, 1080),
+        (0x11, 1325),
+        (0x01, 405), // 7..=11: MCLK
+        (0x01, 810),
+        (0x81, 3003),
+        (0x81, 3615),
+        (0x81, 4513),
+        (0xa0, 3822), // 12: GPC2CLK (NAFLL)
+        (0x12, 810),  // 13..=19: HUB2CLK (duplicates collapsed)
+        (0x12, 810),
+        (0x12, 810),
+        (0x12, 810),
+        (0x12, 810),
+        (0x12, 1080),
+        (0x12, 1296),
+        (0x02, 1), // 20..=24: PCIEGENCLK (trailing duplicates collapsed)
+        (0x02, 2),
+        (0x02, 3),
+        (0x02, 3),
+        (0x02, 3),
+        (0x22, 3695), // 25: XBAR2CLK (NAFLL)
+        (0x22, 3417), // 26: SYS2CLK (NAFLL)
+    ];
+    write_clock_prog_table(&mut rom, PROG_OFF, SUB, &entries);
+
+    let mut p40 = tesla_subdevice(P40_IDS.0, P40_IDS.1, &rom);
+    assert!(p40
+        .facts()
+        .tesla_clocks()
+        .is_some_and(|c| c.clock_steps_read));
+    assert_tesla_clock_steps(
+        &mut p40,
+        &[(0, 150, 50, 3822), (1, 145, 50, 3695), (3, 134, 50, 3417)],
+        &[
+            (2, &[405, 810, 3003, 3615, 4513]),
+            (4, &[810, 1080, 1296]),
+            (7, &[405, 540, 648, 810, 945, 1080, 1325]),
+            (8, &[1, 2, 3]),
+        ],
+    );
+
+    // Faulting a PROM read during entry decoding leaves core `read` true and `clock_steps_read` false.
+    let entry12_addr = 0x30_0000 + (PROG_OFF + 8 + 12 * STRIDE) as u64;
+    let baseline = tesla_tables(&P40_ROM.prom());
+    for failure in [None, Some(0xbad0_0100)] {
+        let mut reader = tesla_try_reader(&rom);
+        let mut faulted = super::nvml_ctrl::VbiosTeslaClocks::EMPTY;
+        super::nvml_ctrl::read_prom_vbios_tesla_clocks(
+            |addr| {
+                if addr == entry12_addr {
+                    failure
+                } else {
+                    reader(addr)
+                }
+            },
+            &mut faulted,
+        );
+        assert!(faulted.read && !faulted.clock_steps_read, "{failure:x?}");
+        assert_eq!(faulted.programming, baseline.programming);
+        assert_eq!(faulted.pstates, baseline.pstates);
+    }
+
+    // Disjoint 8-vs-9 discrete-step HOSTCLK block appended at indices 27..=35 (MCLK 7..=11 intact):
+    // 8 distinct steps succeed; 9 distinct steps fail closed without clearing `read`.
+    let mut extended_entries = entries.to_vec();
+    extended_entries.extend_from_slice(&[
+        (0x11, 405), // 27..=34: 8 distinct HOSTCLK steps
+        (0x11, 540),
+        (0x11, 648),
+        (0x11, 810),
+        (0x11, 945),
+        (0x11, 1080),
+        (0x11, 1325),
+        (0x11, 1400),
+        (0x11, 1500), // 35: 9th distinct HOSTCLK step -> overflow
+    ]);
+    let host_entry = TeslaRom::CLOCKS + 7 + 9 * 7;
+    let mut exact8_rom = P40_ROM.prom();
+    exact8_rom[host_entry + 1] = 27;
+    exact8_rom[host_entry + 2] = 34;
+    write_clock_prog_table(&mut exact8_rom, PROG_OFF, SUB, &extended_entries);
+    let mut exact8_sub = tesla_subdevice(P40_IDS.0, P40_IDS.1, &exact8_rom);
+    assert!(exact8_sub
+        .facts()
+        .tesla_clocks()
+        .is_some_and(|c| c.read && c.clock_steps_read));
+    assert_tesla_clock_steps(
+        &mut exact8_sub,
+        &[(0, 150, 50, 3822), (1, 145, 50, 3695), (3, 134, 50, 3417)],
+        &[
+            (2, &[405, 810, 3003, 3615, 4513]),
+            (4, &[810, 1080, 1296]),
+            (7, &[405, 540, 648, 810, 945, 1080, 1325, 1400]),
+            (8, &[1, 2, 3]),
+        ],
+    );
+
+    let mut overflow_rom = exact8_rom;
+    overflow_rom[host_entry + 2] = 35;
+    let overflow = tesla_tables(&overflow_rom);
+    assert!(overflow.read && !overflow.clock_steps_read);
+    let mut sub = tesla_subdevice(P40_IDS.0, P40_IDS.1, &overflow_rom);
+    let mut buf = std::vec![0xa5u8; 2052];
+    buf[0] = 7;
+    let expected = buf.clone();
+    assert_eq!(sub.control(CMD_SUBDEV_901A, &mut buf), 0x56);
+    assert_eq!(buf, expected);
 }
 
 fn tesla_tables_need_every_read_of(rom: &[u8]) {
@@ -41878,6 +42143,24 @@ fn nvenc_caps_v2_of_gv100_come_from_the_fuse_the_strap_and_the_vbios() {
             &mut [],
         );
         assert_eq!(params[5..], [0xee; 7]);
+        if boot0 < 0x1600_0000 {
+            // R580 converts MSENC_GET_CAPS to the same first-engine V2 request.
+            let mut legacy = [0u8; 16];
+            legacy[0] = 5;
+            legacy[8] = 1;
+            let mut table = [0xee; 5];
+            let st = capability_control(
+                &mut node,
+                &mut super::channel::NoEngine,
+                &call,
+                [owner, device],
+                0x0080_1b01,
+                &mut legacy,
+                &mut table,
+            );
+            assert_eq!(st, rc);
+            assert_eq!(table, params[..5]);
+        }
         (rc, <[u8; 5]>::try_from(&params[..5]).unwrap())
     };
     let ask = |fuse, strap, flags| ask_chip(0x1400_00a1, 0x1db5_10de, fuse, strap, flags);
@@ -44196,9 +44479,15 @@ fn vbios_pwr_devices_match_stock_tesla_p4_0x2080a610() {
         .into_iter()
         .for_each(|(o, v)| put_u32(&mut want, o, v));
     let leaked: &'static VbiosPwrDevices = std::boxed::Box::leak(std::boxed::Box::new(devs));
-    let call = |d| {
+    let call = |d: Option<&'static VbiosPwrDevices>| {
         let (c, p) = (crate::rmapi::ctrl_ext4::CMD_PMGR_A610, std::vec![0xa5; LEN]);
-        subdevice_control_with(0x1340_00a1, 0x1bb3, move |f| f.vbios_pwr_devices = d, c, p)
+        subdevice_control_with(
+            0x1340_00a1,
+            0x1bb3,
+            move |f| f.vbios_pwr_devices = d.map(crate::rmapi::nvml_ctrl::VbiosTableRef::Static),
+            c,
+            p,
+        )
     };
     assert_eq!(call(Some(leaked)), (0, want));
     let (st, untouched) = call(None);
@@ -44250,4 +44539,117 @@ fn vbios_pwr_devices_match_stock_tesla_p4_0x2080a610() {
         copy = devs;
         assert!(!parse_pwr(|a| rd(&bad, a), true, &mut copy) && copy == empty);
     }
+}
+
+#[test]
+fn vbios_volt_policies_match_stock_tesla_p4_0x2080b209() {
+    use crate::le::idx::put_u32;
+    use crate::rmapi::ctrl_ext2::CMD_VOLT_B2_B209 as CMD;
+    use crate::rmapi::nvml_ctrl::{
+        copy_vbios_volt_policies, try_read_prom_vbios_volt_policies_into as read_pol,
+        volt_policies_get_info as info, VbiosTableRef, VbiosVoltPolicies,
+    };
+    let build_prom = |policy_table: &[u8], with_devs: bool| -> [u8; 0x800] {
+        let mut rom = [0u8; 0x800];
+        put_u32(&mut rom, 0x10, 0xbadf_0000); // benign pre-BIT option-ROM payload
+        rom[0x1b0..0x1bb].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1]);
+        rom[0x1bb] = 0u8.wrapping_sub(rom[0x1b0..0x1bb].iter().copied().fold(0, u8::wrapping_add));
+        rom[0x1bc..0x1c2].copy_from_slice(&[b'P', 2, 0x74, 0, 0, 2]);
+        put_u32(&mut rom, 0x268, 0x300);
+        if with_devs {
+            put_u32(&mut rom, 0x26c, 0x340);
+        }
+        put_u32(&mut rom, 0x270, 0x400);
+        rom[0x300..0x305].copy_from_slice(&[0x10, 5, 11, 2, 1]);
+        rom[0x340..0x345].copy_from_slice(&[0x10, 4, 0x18, 1, 2]);
+        rom[0x400..0x400 + policy_table.len()].copy_from_slice(policy_table);
+        rom
+    };
+    let read_at = |rom: &[u8; 0x800], a: u64| {
+        let off = usize::try_from(a.checked_sub(0x30_0000)?).ok()?;
+        Some(crate::le::idx::u32(rom.get(off..off + 4)?, 0))
+    };
+    let decode =
+        |rom: &[u8; 0x800], out: &mut VbiosVoltPolicies| read_pol(true, |a| read_at(rom, a), out);
+
+    // Exact physical Tesla P4 (10de:1bb3, VBIOS 86.04.55.00.01) Voltage Policy Table 1.0 @ 0x4e7e.
+    let p4_rom = build_prom(&[0x10, 5, 9, 1, 0, 3, 0, 1, 0, 1, 0, 0, 0, 0], true);
+    let (mut decoded, mut copied) = (VbiosVoltPolicies::EMPTY, VbiosVoltPolicies::EMPTY);
+    assert!(decode(&p4_rom, &mut decoded));
+    copy_vbios_volt_policies(&mut copied, &decoded);
+    let mut p4 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    let leaked: &'static VbiosVoltPolicies = std::boxed::Box::leak(std::boxed::Box::new(copied));
+    p4.node
+        .gpus
+        .facts_mut(p4.gpu_id)
+        .unwrap()
+        .vbios_volt_policies = Some(VbiosTableRef::Static(leaked));
+    // Stock 580.178.04 [O] Tesla P4 0x2080b209 (524 B): verify all 131 dwords bit-for-bit.
+    let mut out = std::vec![0u8; 0x20c];
+    assert_eq!(p4.control(CMD, &mut out), status::OK.0);
+    let want_nz = [(0, 0xff), (4, 1), (0xc, 0x0303), (0x10, 0x0100), (0x14, 1)];
+    for off in (0..0x20c).step_by(4) {
+        let want = want_nz.iter().find(|x| x.0 == off).map_or(0, |x| x.1);
+        assert_eq!(word(&out, off), want, "diff @ +0x{off:04x}");
+    }
+    // Out-of-mask bit -> INVALID_ARGUMENT untouched; short -> 0x3a.
+    let mut bad = std::vec![0xaau8; 0x20c];
+    put_u32(&mut bad, 4, 2);
+    let before = bad.clone();
+    assert_eq!(p4.control(CMD, &mut bad), status::INVALID_ARGUMENT.0);
+    assert_eq!(bad, before);
+    let mut short = std::vec![0u8; 0x20b];
+    assert_eq!(p4.control(CMD, &mut short), status::INVALID_ARGUMENT.0);
+    let s = info(Some(&decoded), &mut short);
+    assert_eq!(s, status::INVALID_PARAM_STRUCT);
+    // All v1.0 policy types (1, 0 skipped, 2 with 19-byte extended deltas, 4 ramp, 5 mask).
+    let mut tbl = [0u8; 5 + 5 * 19];
+    tbl[..7].copy_from_slice(&[0x10, 5, 19, 5, 2, 1, 2]);
+    tbl[5 + 38..5 + 43].copy_from_slice(&[2, 0, 1, 0x12, 0x34]);
+    tbl[5 + 55..5 + 57].copy_from_slice(&[0x03, 0x04]);
+    tbl[5 + 57..5 + 59].copy_from_slice(&[4, 1]);
+    put_u32(&mut tbl, 5 + 66, 25_000);
+    put_u32(&mut tbl, 5 + 70, 12_500);
+    tbl[5 + 76..5 + 78].copy_from_slice(&[5, 3]);
+    let (multi_rom, mut multi) = (build_prom(&tbl, true), VbiosVoltPolicies::EMPTY);
+    assert!(decode(&multi_rom, &mut multi) && multi.obj_mask == 0b11101);
+    assert_eq!(multi.policy_type[..5], [1, 0, 2, 4, 5]);
+    let pw = |p: &VbiosVoltPolicies, i: usize| {
+        core::array::from_fn::<u32, 3, _>(|j| word(&p.words_le, i * 12 + j * 4))
+    };
+    assert_eq!((pw(&multi, 0), pw(&multi, 4)), ([2, 0, 0], [3, 0, 0]));
+    assert_eq!(pw(&multi, 2), [0x0312_0100, 0x0434, 0]);
+    assert_eq!(pw(&multi, 3), [1, 25_000, 12_500]);
+    let (mut sub_out, mut bad_m) = ([0u8; 0x20c], [0x55u8; 0x20c]);
+    put_u32(&mut sub_out, 4, 0x5);
+    assert_eq!(info(Some(&multi), &mut sub_out), status::OK);
+    assert_eq!((word(&sub_out, 4), word(&sub_out, 0x44)), (0x1d, 25_000));
+    assert_eq!(word(&sub_out, 0x50), 3);
+    put_u32(&mut bad_m, 4, 0x2);
+    let before_m = bad_m;
+    assert_eq!(info(Some(&multi), &mut bad_m), status::INVALID_ARGUMENT);
+    assert_eq!(bad_m, before_m);
+    let mut tmp = VbiosVoltPolicies::EMPTY;
+    let s9 = build_prom(&[0x10, 4, 9, 1, 2, 0, 1, 0xff, 0xff, 0, 0, 0, 0], true);
+    for fault in [None, Some(0xbadf_0100)] {
+        assert!(decode(&s9, &mut tmp) && pw(&tmp, 0) == [0xffff_0100, 0xffff, 0]);
+        let rd = |a| {
+            if a < 0x30_0418 {
+                read_at(&multi_rom, a)
+            } else {
+                fault
+            }
+        };
+        assert!(!read_pol(true, rd, &mut tmp) && tmp == VbiosVoltPolicies::EMPTY);
+    }
+    let no_devs = build_prom(&[0x10, 5, 9, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], false);
+    let mut over32 = [0u8; 4 + 33 * 9];
+    over32[..5].copy_from_slice(&[0x10, 4, 9, 33, 1]);
+    over32[4 + 32 * 9] = 1;
+    for bad in [&no_devs, &build_prom(&over32, true)] {
+        tmp = multi;
+        assert!(!decode(bad, &mut tmp) && tmp == VbiosVoltPolicies::EMPTY);
+    }
+    let mut empty = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    assert_eq!(empty.control(CMD, &mut out), status::NOT_SUPPORTED.0);
 }

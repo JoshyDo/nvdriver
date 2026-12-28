@@ -186,3 +186,110 @@ impl LoadedPack {
         Pack::parse(self.0.bytes()).map_err(Error::Format)
     }
 }
+
+// Derived-from: #332 c299d891 (mstsirkin). Additive raw-firmware handle for the standalone gp107
+// GR modules (`gp107_gr.rs` / `gp107_firmware.rs`), which are not on master yet. master's existing
+// packed-container `LoadedPack` path is left untouched; this only reuses the `FirmwareFile`
+// owner of the same loader to hold one uninterpreted firmware blob. No caller on master references it yet, hence the
+// `dead_code` allow, matching the other not-yet-linked kernel modules in `kernel/lib.rs`.
+/// One NUL-terminated firmware file held by the Linux loader until release, without parsing it as a
+/// packed container. The handle ownership and the release stay in [`FirmwareFile`], which already
+/// does exactly this (AGENTS.md §4); this wrapper only adds the NUL check.
+#[allow(dead_code)]
+pub(crate) struct FirmwareBytes(FirmwareFile);
+
+#[allow(dead_code)]
+impl FirmwareBytes {
+    /// Request one NUL-terminated firmware file through Linux.
+    /// # Safety
+    /// The PCI token must belong to the live owner and the caller must be sleepable.
+    pub(crate) unsafe fn request(pci: *mut c_void, name: &[u8]) -> Result<Self, i32> {
+        if name.last() != Some(&0) {
+            return Err(-22);
+        }
+        // SAFETY: the caller's contract, which is the one of `FirmwareFile::request`.
+        unsafe { FirmwareFile::request(pci, name.as_ptr()) }
+            .map(Self)
+            .map_err(|error| error.errno())
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.0.bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The loader stubs of `tests/kernel-unit/ffi.c`, linked by `tools/test_kernel_unit.sh`.
+    unsafe extern "C" {
+        fn fixture_firmware_set(data: *const u8, size: usize);
+        safe fn fixture_firmware_held() -> u32;
+    }
+
+    /// A name without its terminating NUL is refused before the loader is ever called, so the guard
+    /// is checkable without a live firmware request (`pci` is never dereferenced on this path).
+    #[test]
+    fn firmware_bytes_refuses_a_name_without_its_nul() {
+        // SAFETY: `request` returns on the guard before using `pci` or calling the loader.
+        let refused =
+            unsafe { FirmwareBytes::request(core::ptr::null_mut(), b"nvidia-rs/gp10x.fw") };
+        assert_eq!(refused.err(), Some(-22));
+        // SAFETY: the stub answers -ENOENT with nothing installed.
+        unsafe { fixture_firmware_set(core::ptr::null(), 0) };
+    }
+
+    /// The happy path: the loader's bytes are what `bytes` returns, and the file is released by
+    /// `drop` — the release `FirmwareFile` owns, which `FirmwareBytes` no longer duplicates.
+    #[test]
+    fn firmware_bytes_holds_the_blob_until_it_is_dropped() {
+        // A `static` (not a stack local) so a panicking assertion below cannot leave the
+        // process-global fixture pointing at a dropped stack buffer (review 6533020849).
+        static FIRMWARE: [u8; 5] = [1, 2, 3, 4, 5];
+        // SAFETY: the stub keeps the pointer until the next call, which this test owns.
+        unsafe { fixture_firmware_set(FIRMWARE.as_ptr(), FIRMWARE.len()) };
+        let held = fixture_firmware_held();
+        // SAFETY: the stub ignores `pci` and serves any NUL-terminated name.
+        let blob = unsafe {
+            FirmwareBytes::request(core::ptr::null_mut(), b"nvidia-rs/580.178.04/gp10x.fw\0")
+        }
+        .expect("the fixture serves a name with its NUL");
+        assert_eq!(blob.bytes(), &FIRMWARE[..], "the blob comes back unchanged");
+        assert_eq!(
+            fixture_firmware_held(),
+            held + 1,
+            "the loader holds the file while the owner lives"
+        );
+        drop(blob);
+        assert_eq!(
+            fixture_firmware_held(),
+            held,
+            "`drop` released it exactly once"
+        );
+        // SAFETY: leaves nothing installed for the next test of the process.
+        unsafe { fixture_firmware_set(core::ptr::null(), 0) };
+    }
+
+    /// A failed request gives the loader's errno back and holds nothing.
+    #[test]
+    fn firmware_bytes_propagates_the_loader_errno() {
+        // SAFETY: no fixture file, so the stub answers -ENOENT.
+        unsafe { fixture_firmware_set(core::ptr::null(), 0) };
+        let held = fixture_firmware_held();
+        // SAFETY: the stub ignores `pci`.
+        let refused = unsafe {
+            FirmwareBytes::request(core::ptr::null_mut(), b"nvidia-rs/580.178.04/absent.fw\0")
+        };
+        assert_eq!(
+            refused.err(),
+            Some(-2),
+            "the loader's errno reaches the caller"
+        );
+        assert_eq!(
+            fixture_firmware_held(),
+            held,
+            "a failed request holds nothing"
+        );
+    }
+}

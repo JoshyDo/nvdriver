@@ -56,8 +56,15 @@ defaults to `ga10x_gsp_rm=580`. Installing newer firmware leaves that default
 unchanged. With `ga10x_gsp_rm=auto`, the next module load selects the newest
 compiled-in [profile](DRIVER_PROFILES.md#selecting-a-profile) with both
 `gsp_ga10x.bin` and `ucodes_ga10x.bin` installed. GMCAPI profiles (including
-R620) boot only on AD10x. Keep `580` on GA106. The `gsp_abi` parameter applies
-to the separate `gsp_bringup` path.
+R620) boot only on AD10x and GB20x. Keep `580` on every GA10x GPU. The
+`gsp_abi` parameter applies to the separate `gsp_bringup` path.
+
+On GA10x, installing only R620 firmware leaves the R580 image missing. If
+first open reports `matching release image missing` (`-ENOENT`), check the
+requested release in the firmware loader's log and install its image using the
+procedure below. For example, GA107 on the default configuration (`driver_version=auto`)
+needs an R580 image such as `nvdriver/580.178.04/gsp_ga10x.bin` or
+`nvdriver/580.196.07/gsp_ga10x.bin` when the stock copy is absent.
 
 The [RTX A2000 12GB (GA106GL) field report, #1344](https://github.com/nvdriver/nvdriver/issues/1344)
 observed a successful R580.178.04 boot, NVML telemetry and CUDA smoke test on

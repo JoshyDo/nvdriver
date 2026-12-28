@@ -46,6 +46,9 @@ GSP_INIT_RE = re.compile(r"ga10x:[ \t]*GSP-RM (up|init failed):[^\r\n]*")
 GSP_RESULT_RE = re.compile(r"\bresult[ \t]+([0-9a-fA-F]{1,16})[ \t]+([0-9a-fA-F]{1,8})(?=[ \t]|$)")
 DEVICE_LINE_RE = re.compile(r"^DEVICE:\s+(.+)$")  # name, compute capability, VRAM: must be the same device
 PARITY_LINE_RE = re.compile(r"^\s*(PASS|FAIL|SKIP)\s+([A-Za-z0-9_.:-]+)(?:\s+(.*))?$")
+# `PASS: <name>[ - <detail>]` as cuda_dmabuf_uvm_export_test.c prints it: the name may hold spaces. `FAIL: ...`
+# stays with the unparsed failures, its text is often an expression.
+COLON_LINE_RE = re.compile(r"^\s*(PASS|SKIP):\s+(.+?)(?: -(?: (.*))?)?$")
 
 # driver_version / cuda_version are NOT here: both arms run the same host userspace (580.178.04), so any difference is real.
 VOLATILE_SMI_FIELDS = {
@@ -190,6 +193,8 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
         s = raw_line.strip()
         m = PARITY_LINE_RE.match(s)
         sm = None if m else SMOKE_LINE_RE.match(s)
+        if not (m or sm):
+            m = COLON_LINE_RE.match(s)
         if sm:
             name = sm.group(1) or sm.group(3) or sm.group(4)
             status = "FAIL" if sm.group(2) == "FAIL" or sm.group(4) else "PASS"
@@ -207,7 +212,9 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
             elif unparsed:
                 name, status, detail = "FAIL_UNPARSED", "FAIL", s
             n = occurrences[name] = occurrences.get(name, 0) + 1
-            key = name if n == 1 else f"{name}#{n}"
+            # Reserve # for occurrence suffixes, including in literal colon-form names.
+            escaped = name.replace("%", "%25").replace("#", "%23")
+            key = escaped if n == 1 else f"{escaped}#{n}"
             checks[key] = {"status": status, "detail": detail}
     gsp_match = GSP_INIT_RE.search(log_text)
     # Older logs used "up" even on failure. Require both the success label

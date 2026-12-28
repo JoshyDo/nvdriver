@@ -214,6 +214,8 @@ impl<T, H: Heap> KernelVec<T, H> {
     /// Returns `false` if allocation fails or overflows.
     #[inline(never)]
     pub fn reserve_one(&mut self) -> bool {
+        #[cfg(test)]
+        test_oom::RESERVE_ONE_CALLS.with(|n| n.set(n.get() + 1));
         let Some(required) = self.len.checked_add(1) else {
             return false;
         };
@@ -247,10 +249,12 @@ impl<T, H: Heap> KernelVec<T, H> {
 
     #[inline(never)]
     fn push_slow(&mut self, value: T) -> Option<usize> {
-        if !self.reserve_one() {
+        // Large elements come here even with space. Keep their copy out
+        // of the caller and enter the growth path only for a full slab.
+        if self.len >= self.cap && !self.reserve_one() {
             return None;
         }
-        // SAFETY: `reserve_one` made room.
+        // SAFETY: len < cap on entry or reserve_one made room.
         Some(unsafe { self.append(value) })
     }
 
@@ -557,6 +561,7 @@ pub(crate) mod test_oom {
         static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
         static FREE_COUNT: Cell<usize> = const { Cell::new(0) };
         static ALLOC_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static RESERVE_ONE_CALLS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn reset_attempts() {

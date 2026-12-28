@@ -447,7 +447,7 @@ def audit_uvm(stock_dir: pathlib.Path) -> list[dict]:
             )
             continue
         const_name = aliases.get(sym, "UVM_" + sym[len("uvm_api_") :].upper())
-        if const_name in uvm_rs:
+        if re.search(rf"\b{re.escape(const_name)}\b", uvm_rs):
             status = "PORTED"
             note = f"Handled in src/nvidia/src/uvm/ ({const_name})"
         else:

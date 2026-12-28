@@ -97,11 +97,19 @@ in the same patch. If it also fails on clean `master` with the same inputs,
 refresh the upstream ledger separately. When stock modules are available,
 `tools/validate_all.sh` runs this check first and stops on failure.
 
+The combined check prints a success message and a summary to stdout on
+exit 0. Missing required inputs or a pinned library digest mismatch exit
+2, failed strict checks exit 3, and missing or out-of-date generated
+reports exit 4. These diagnostics go to stderr.
+
 To see what a regenerated ledger actually changes, compare the two JSON files
 with `python3 tools/build_parity_ledger.py --semantic-diff OLD.json NEW.json`.
-It needs no stock inputs. It reports rows whose only change is a moved source
-line (`location_drift`, exit 0) separately from added or removed rows and from
-changed status, verification or evidence (`semantic`, exit 5). Rows of one file
+It needs no stock inputs and prints the comparison as JSON to stdout.
+Identical reports and source-line-only moves (`location_drift`) exit 0.
+Added or removed rows and changes to status, verification, evidence, or
+finding notes are semantic changes (exit 5). Unreadable inputs or inputs
+that fail ledger shape validation produce a diagnostic on stderr and
+exit 2 without a comparison. Rows of one file
 that share a masked id (several loops in that file) cannot be matched to one
 loop from the ledger; a line-only change among them is reported as
 `uncertain_correspondence` (`uncertain`, exit 6), not as drift.

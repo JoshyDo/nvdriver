@@ -142,7 +142,9 @@ GitHub may hold the first workflow run of a first-time contributor until a maint
 
 ## Run the gate locally
 
-The `Build gate` workflow runs these; run them before you push (Python 3.10 or newer):
+The `Build gate` workflow runs these; run them on Linux with Python 3.10 or
+newer before you push. `make check` and the offline Python suite both include
+a scheduler test that reads Linux `/proc/<pid>/stat`.
 
 ```sh
 make check                                           # cargo fmt, clippy, lib tests and generated-file checks

@@ -142,6 +142,11 @@ def main(argv=None):
         return 2
     keys = sorted(ma)
     ratios = {key: mb[key] / ma[key] for key in keys}
+    for (span, stride), ratio in ratios.items():
+        if not math.isfinite(ratio) or ratio <= 0:
+            print(f"error: B/A ratio out of range at span {size(span)}, stride {size(stride)}",
+                  file=sys.stderr)
+            return 2
 
     for name, header, spreads in (("A", ha, sa), ("B", hb, sb)):
         clock = clocks(header)

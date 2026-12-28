@@ -431,8 +431,9 @@ figure is a GV100 value), and stock-matched idle on TU104, TU106, TU116, TU117 o
 
 1. Sampled too early. The 2080 Ti read P0 / 1965 MHz / 68 W seconds after load and P8 when sampled after
    12 to 15 minutes without clients. The time of the change was not recorded.
-2. Different baselines. Compare with stock under `nvidia-smi -pm 1`; without it, stock re-initialises the
-   GPU on every `nvidia-smi` call and reads P0.
+2. Different baselines. Compare with stock under `nvidia-smi -pm 1`. With persistence mode off and no other
+   client holding the GPU open, stock can re-initialise it on each `nvidia-smi` call. The 2080 Ti report
+   read P0 / 1350 MHz / about 28 W that way; other setups may differ.
 3. A client is still open. CUDA and desktop programs can request a clock boost.
 4. Mismatched userspace, which makes telemetry fields return `Invalid Argument` (Section 9). That alone says
    nothing about the P-state.

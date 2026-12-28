@@ -110,8 +110,9 @@ resource management and fault/rollback behavior implemented.
 
 ## 4. Reproduce the host demonstration
 
-With the qualification contribution applied, run these read-only/offline tests with build
-outputs on the development storage device:
+With the qualification contribution applied, run these offline checks from
+the repository root, with build outputs on the development storage device.
+The Python discovery path `tests/offline` is relative to that root:
 
 ```sh
 cargo fmt --all -- --check

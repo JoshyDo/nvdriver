@@ -153,6 +153,10 @@ be combined with either kernel option. Both formats exit successfully when
 a report is printed, even if it lists observed build blockers or warnings.
 Read those findings before building: the report is advisory, not proof of
 driver compatibility.
+
+An explicitly empty `KERNEL_OUTPUT` prevents fallback to another kernel tree.
+Unset it to use the normal fallback, or pass `--kernel-output` to select a
+specific prepared tree.
 The report does not explicitly collect hostnames, GPU UUIDs or absolute user
 paths. Kernel release strings (`running_kernel`, `target_kernel` and
 `kernel_build.configured_release`) are reported verbatim and may contain a

@@ -10,6 +10,7 @@ import stat
 
 R = Path(__file__).resolve().parent.parent
 HANDLE_OFFSETS = {0x2b: (0, 4, 8), 0x2a: (0, 4), 0x29: (0, 4, 8)}
+SUPPORTED_REQUESTS = {0xc0104629, 0xc020462a, 0xc020462b, 0xc030462b}
 
 
 def word(b, offset):
@@ -69,13 +70,16 @@ def compare_records(original, rust):
         issues = []
         req = int(old["request"], 16)
         kind = req & 255
-        if kind not in HANDLE_OFFSETS:
-            issues.append(f"unsupported ioctl kind 0x{kind:02x}")
+        if req not in SUPPORTED_REQUESTS:
+            issues.append(f"unsupported ioctl {req:#x}")
         if req != int(new["request"], 16):
             issues.append("request ioctl differs")
         inp = normalize_top(old["input_top"], kind, mapping)
         command = word(inp, 8) if kind == 0x2a else None
         actual_input = bytearray.fromhex(new["input_top"])
+        wrapper_size = (req >> 16) & 0x3fff  # Linux _IOC_SIZE
+        if len(inp) != wrapper_size or len(actual_input) != wrapper_size:
+            issues.append("request wrapper size differs from ioctl size")
         ptr_offset = 16 if kind in (0x2a, 0x2b) else None
         # Only known Python-backed non-null parameter pointers are normalized. NULL and
         # sentinel/non-backed addresses would remain exact and expose validation gaps.
@@ -122,6 +126,8 @@ def compare_records(original, rust):
                 mapping[expected_obj] = actual_obj
         out = normalize_top(old["response"], kind, mapping)
         actual_out = bytearray.fromhex(new["response"])
+        if len(out) != wrapper_size or len(actual_out) != wrapper_size:
+            issues.append("response wrapper size differs from ioctl size")
         if pointer_pair is not None and ptr_offset + 8 <= len(out):
             oldptr, newptr = pointer_pair
             if int.from_bytes(out[ptr_offset:ptr_offset + 8], "little") == oldptr:

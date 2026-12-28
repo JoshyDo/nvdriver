@@ -40,9 +40,22 @@ class EmptyControlsTests(unittest.TestCase):
         self.assertEqual(output, "previous report\n")
 
     RECORD = {
-        "request": "0x29", "label": "fixture", "input_top": "00" * 12,
-        "linux_errno": 0, "status": 0, "response": "00" * 12,
+        "request": "0xc0104629", "label": "fixture", "input_top": "00" * 16,
+        "linux_errno": 0, "status": 0, "response": "00" * 16,
     }
+
+    def test_matching_foreign_ioctl_is_rejected(self):
+        record = dict(self.RECORD, request="0xc0105829")
+        result, output = self.compare([record])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("unsupported ioctl", json.loads(output)["cases"][0]["issues"][0])
+
+    def test_matching_truncated_wrappers_are_rejected(self):
+        for field in ("input_top", "response"):
+            with self.subTest(field=field):
+                result, output = self.compare([dict(self.RECORD, **{field: "00" * 12})])
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertFalse(json.loads(output)["passed"])
 
     def test_report_cannot_replace_an_input_capture(self):
         for alias in ("direct", "symlink", "hardlink"):

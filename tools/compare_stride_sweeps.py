@@ -191,8 +191,8 @@ def main(argv=None):
                 out.writerow(["span_bytes", "stride_bytes", "distinct_addresses", "a_mreads_per_s", "b_mreads_per_s",
                               "b_over_a", "a_spread", "b_spread"])
                 for key in keys:
-                    out.writerow([key[0], key[1], key[0] // key[1], f"{ma[key]:.4f}", f"{mb[key]:.4f}",
-                                  f"{ratios[key]:.5f}", f"{sa[key]:.5f}", f"{sb[key]:.5f}"])
+                    out.writerow([key[0], key[1], key[0] // key[1], ma[key], mb[key],
+                                  ratios[key], sa[key], sb[key]])
             os.replace(tmp_path, csv_path)
         except OSError as err:
             if tmp_path is not None and os.path.exists(tmp_path):

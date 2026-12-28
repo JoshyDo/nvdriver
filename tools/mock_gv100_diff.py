@@ -5596,7 +5596,7 @@ def main() -> int:
     # Run oracle_rm_multistate.py in an isolated subprocess so its rmapi_binary_emulator
     # Unicorn singleton does not collide with check_rm_controls_unicorn_oracle above.
     results["checks"].extend(check_rm_multistate_subprocess())
-    results["passed"] = all(c.get("passed", True) for c in results["checks"])
+    results["passed"] = all(c.get("passed") is True for c in results["checks"])
     REPORT_OUT.write_text(json.dumps(results, indent=2) + "\n")
     print(json.dumps(results, indent=2))
     return 0 if results["passed"] else 1

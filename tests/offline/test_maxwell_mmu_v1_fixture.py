@@ -44,7 +44,8 @@ def _u64(s):
 
 
 def test_pte_cases_match_documented_bit_layout():
-    fx = load()
+    cases = load()["pte_cases"]
+    assert cases, "Maxwell MMU fixture must contain PTE cases"
     # Constants from src/nvidia/src/uvm/mmu_v1.rs (Maxwell MMU v1).
     VALID = 1 << 0
     READ_ONLY = 1 << 2
@@ -55,7 +56,7 @@ def test_pte_cases_match_documented_bit_layout():
     WRITE_DISABLE = 1 << 63
     KIND_PITCH = 0x00
 
-    for c in fx["pte_cases"]:
+    for c in cases:
         got = _u64(c["expected"])
         assert got & VALID
         # kind field bits 36..43

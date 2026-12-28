@@ -2,6 +2,7 @@
 """Generate the future-GPU contributor map; no driver or network access."""
 import argparse
 from pathlib import Path
+from posixpath import relpath
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -88,8 +89,9 @@ def render(root):
     for domain, role, paths, review, guide in DOMAINS:
         if not (root / guide).is_file():
             raise ValueError(f"missing guide: {guide}")
+        guide_link = relpath(guide, Path(OUTPUT).parent.as_posix())
         lines.extend((f"## {domain}", "", f"Review role: **{role}**.",
-                      "", review, "", f"[Integration guidance]({Path(guide).name})", "",
+                      "", review, "", f"[Integration guidance]({guide_link})", "",
                       "| Source path or module family | Integration note |", "| --- | --- |"))
         for name in paths:
             if name in selectors:

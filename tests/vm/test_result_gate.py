@@ -110,6 +110,10 @@ class ResultGate(unittest.TestCase):
                       '"gpu_parity":false}\r\n')
             serial = f"[    9.1] {result}[    9.2] NV_RS_VM_GP100_CLEAN_UNLOAD\r\n"
             self.assertEqual(validate_gp100_result(serial, iommu), [])
+            failure = "[    9.3] NV_RS_VM_GP100_LOAD_OR_UNLOAD_FAIL\r\n"
+            for contradictory in (serial + failure, failure + serial):
+                self.assertIn("guest reported a GP100 load or unload failure",
+                              validate_gp100_result(contradictory, iommu))
             for modified in (
                 "", serial + result, serial.replace(result, ""),
                 serial.replace(f":{GP100_CHECKS},", f":{GP100_CHECKS - 1},"),

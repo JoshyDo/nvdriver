@@ -124,7 +124,7 @@ def enums(tree: Path) -> "tuple[dict, dict]":
                 die(f"rpc_global_enums.h: conflicting values for {name}")
         return result
 
-    fns = values(r"X\(\w+,\s*(\w+),\s*(0x[0-9a-fA-F]+|\d+)\)")
+    fns = values(r"\bX\(\w+,\s*(\w+),\s*(0x[0-9a-fA-F]+|\d+)\)")
     evs = values(r"\bE\((\w+),\s*(0x[0-9a-fA-F]+|\d+)\)")
     if "NUM_FUNCTIONS" not in fns or "NUM_EVENTS" not in evs:
         die("rpc_global_enums.h: no NUM_FUNCTIONS / NUM_EVENTS")

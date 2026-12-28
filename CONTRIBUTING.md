@@ -69,6 +69,10 @@ python3 tests/kernel-module-gate/test_kernel_archive.py
 For changes that affect the 620.73.04 UVM layouts, also run `make test-620`
 from the repository root. It runs the workspace tests and Clippy with
 `nv_rs_uvm_abi_620` enabled; the default build gate does not select that layout.
+Use a full checkout on Linux with the pinned Rust toolchain, GNU Make, and
+`python3` on `PATH` (Make uses Python to resolve build configuration).
+The active tests use checked-in fixtures; no stock driver, kernel headers,
+or ABI environment override is required.
 
 On a dedicated/disposable test machine where loading experimental kernel modules is acceptable, you can run the full validation suite including live `sudo insmod`/`rmmod` of `nvidia_rs.ko` and `/dev/nvidia-rsctl` smoke tests:
 

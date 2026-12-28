@@ -27,6 +27,9 @@ def main():
     for i in range(a.pairs):
      row={}
      for name in (['baseline','candidate'] if i%2==0 else ['candidate','baseline']):row[name]=list(map(float,subprocess.check_output([str(bins[name]),mode,str(n)],text=True,timeout=BENCH_TIMEOUT).split()))
+     for name, samples in row.items():
+      if any(sample < 0 for sample in samples):
+       raise ValueError(f"{name} {mode} case {n} pair {i + 1}: negative timing")
      pairs.append(row)
     summary={}
     for name in bins:

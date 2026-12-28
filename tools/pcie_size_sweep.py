@@ -189,7 +189,8 @@ def sweep(sizes, repeats, capture, on_record=None):
             if set(phases) != {"h2d", "d2h", "d2d"} or len(e["phases"]) != 3:
                 raise ValueError("invalid phases")
             for _name, p in phases.items():
-                if p["bytes_per_copy"] != size or not p["samples"]:
+                reported_size = p.get("bytes_per_copy")
+                if type(reported_size) is not int or reported_size != size or not p["samples"]:
                     raise ValueError("invalid sample size")
                 for sample in p["samples"]:
                     elapsed = sample["elapsed_s"]

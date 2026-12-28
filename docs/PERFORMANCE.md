@@ -170,3 +170,13 @@ The native CUDA DDP harness stores loss samples on-device and reads the full
 history once per GPU. The worker barriers still order forward and backward work
 before the peer reductions. Use the repository's existing hardware gates for
 live diagnostics.
+
+## Host-side hardware index benchmark
+
+[`tools/bench_hardware_index.py`](../tools/bench_hardware_index.py) compares
+product and PCI admission lookups on the host CPU. It does not measure GPU
+performance. For each case and revision, the script divides each timed batch
+by its lookup count and discards the first batch of each run as warm-up.
+`median_ns` and `p99_batch_mean_ns` summarize those per-batch means in
+nanoseconds per lookup. The latter is not a percentile of individual lookup
+latencies.

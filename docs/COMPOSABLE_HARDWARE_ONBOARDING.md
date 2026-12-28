@@ -54,7 +54,13 @@ is not evidence of absent hardware.
 Inspect the shortlist and actual firmware, register layouts, engine semantics,
 resource ownership and lifecycle evidence before choosing a reference.
 Use the existing `init`, `observe` and `check` workflow with the explicitly
-chosen reference. Ranking never fills reuse decisions, selects providers,
+chosen reference. Pass the ranking report's `baseline_commit` to `init --base`
+and use the same class database for `observe` (compare its SHA-256 with the
+report's `evidence.sha256`). `observe` checks the plan and the database it
+receives; it does not read the ranking report or flag a different baseline
+from the one used for ranking. If the baseline or database changes, rerun
+`rank` before relying on the shortlist.
+Ranking never fills reuse decisions, selects providers,
 renders contracts, changes allowlists or permits GPU operations.
 
 In an offline trial using original source 620.73.04 (source commit

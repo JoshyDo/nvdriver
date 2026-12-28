@@ -44,7 +44,10 @@ def main(argv=None):
             stage = s['stage']
             if not isinstance(stage, str) or not stage:
                 raise ValueError(f"site missing valid string 'stage': {s!r}")
-            sites[int(s['runtime_ip'], 16)] = s
+            ip = int(s['runtime_ip'], 16)
+            if ip in sites:
+                raise ValueError(f"duplicate runtime_ip {hex(ip)}")
+            sites[ip] = s
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
         raise SystemExit(f"invalid sites file {a.sites}: {error}") from error
 

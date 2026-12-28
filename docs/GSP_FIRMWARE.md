@@ -266,7 +266,9 @@ Firmware persistence lets userspace packages update without deleting retained
 GSP images. Userspace compatibility continues to depend on the selected
 RM/UVM profile and its implemented protocol coverage.
 
-Run the offline regression:
+From the repository root, run the offline regression with Python 3, Bash, and
+a C11 compiler available. The test compiles a temporary fixture using `CC`
+(default: `cc`).
 
 ```sh
 python3 tests/offline/test_gsp_firmware_store.py

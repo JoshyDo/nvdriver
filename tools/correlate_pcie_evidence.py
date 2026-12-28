@@ -39,7 +39,11 @@ def interval(row):
 
 def correlate(transfers, profile):
     e = transfers["transfer_evidence"]
-    if e.get("schema") != 1 or profile.get("schema") != 2 or e.get("clock") != CLOCK or profile.get("clock") != CLOCK:
+    transfer_schema = e.get("schema")
+    profile_schema = profile.get("schema")
+    if (type(transfer_schema) is not int or transfer_schema != 1
+            or type(profile_schema) is not int or profile_schema != 2
+            or e.get("clock") != CLOCK or profile.get("clock") != CLOCK):
         raise ValueError("incompatible capture schemas or clocks")
     boot = e.get("boot_id_sha256")
     if not isinstance(boot, str) or not re.fullmatch(r"[0-9a-f]{64}", boot) or boot != profile.get("boot_id_sha256"):

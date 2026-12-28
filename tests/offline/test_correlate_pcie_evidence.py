@@ -24,6 +24,16 @@ def fixture():
 
 
 class CorrelationTest(unittest.TestCase):
+    def test_requires_integer_schema_versions_for_both_inputs(self):
+        for side, version in (("transfer", True), ("transfer", 1.0), ("transfer", 2),
+                              ("profile", 2.0), ("profile", 1)):
+            with self.subTest(side=side, version=version):
+                transfer, profile = fixture()
+                target = transfer["transfer_evidence"] if side == "transfer" else profile
+                target["schema"] = version
+                with self.assertRaisesRegex(ValueError, "incompatible capture schemas or clocks"):
+                    p.correlate(transfer, profile)
+
     def test_overlap_partial_and_complete(self):
         t,l = fixture()
         out = p.correlate(t,l)

@@ -15,12 +15,31 @@ use std::{hint::black_box,time::Instant};
 fn main(){let mode=std::env::args().nth(1).unwrap();let ids:[(u16,u16,u16);5]=[(0x1340,0x103c,0x2b2b),(0x1db5,0x10de,0x1249),(0x25a2,0x1028,0x0b19),(0x13bd,0x10de,0x1160),(0xffff,0,0)];let n=std::env::args().nth(2).unwrap().parse::<usize>().unwrap();let ops=65536;for sample in 0..12{let start=Instant::now();let mut sum=0;for i in 0..ops{let (d,v,s)=if n<5{ids[n]}else{ids[(i+sample)%5]};let d=black_box(d);let v=black_box(v);let s=black_box(s);sum+=if mode=="product"{hardware::product(d,v,s).map_or(0,|p|black_box(p.name.len()))}else{usize::from(hardware::pci_admitted(3,2,0x10de,d,v,s))};}let ns=start.elapsed().as_nanos();black_box(sum);if sample>0{println!("{}",ns as f64/ops as f64);}}}
 '''
 def sha(x):return hashlib.sha256(x).hexdigest()
+
+
+def stage_sources(directory, sources, read_source):
+    hardware = directory / "hardware"
+    hardware.mkdir(parents=True)
+    (directory / "hardware.rs").write_bytes(sources[0])
+    (hardware / "generated.rs").write_bytes(sources[1])
+    if any(line.strip() == b"mod device_names;" for line in sources[0].splitlines()):
+        names = read_source("src/nvidia/src/hardware/device_names.rs")
+        (hardware / "device_names.rs").write_bytes(names)
+        sources.append(names)
+
+
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=15);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();old=[subprocess.check_output(['git','show',f'{base}:{s}'],cwd=ROOT,timeout=GIT_TIMEOUT) for s in SOURCES];new=[(ROOT/s).read_bytes() for s in SOURCES];cpu=min(os.sched_getaffinity(0));os.sched_setaffinity(0,{cpu});cases=[]
  with tempfile.TemporaryDirectory() as tmp:
   bins={}
   for name,src in [('baseline',old),('candidate',new)]:
-   d=Path(tmp)/name;(d/'hardware').mkdir(parents=True);(d/'hardware.rs').write_bytes(src[0]);(d/'hardware/generated.rs').write_bytes(src[1]);(d/'bench.rs').write_text(HARNESS);b=d/'bench';run_in_process_group(['rustc',*FLAGS,'-A','dead_code',str(d/'bench.rs'),'-o',str(b)],timeout=COMPILE_TIMEOUT);bins[name]=b
+   d = Path(tmp) / name
+   if name == "baseline":
+    stage_sources(d, src, lambda path: subprocess.check_output(
+        ["git", "show", f"{base}:{path}"], cwd=ROOT, timeout=GIT_TIMEOUT))
+   else:
+    stage_sources(d, src, lambda path: (ROOT / path).read_bytes())
+   (d/'bench.rs').write_text(HARNESS);b=d/'bench';run_in_process_group(['rustc',*FLAGS,'-A','dead_code',str(d/'bench.rs'),'-o',str(b)],timeout=COMPILE_TIMEOUT);bins[name]=b
   for mode in ['product','admission']:
    for n in range(6):
     pairs=[]

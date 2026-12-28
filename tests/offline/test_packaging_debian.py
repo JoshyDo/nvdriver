@@ -373,8 +373,12 @@ class DebianPackagingTests(unittest.TestCase):
                 else:
                     shutil.copy2(src, dst)
             shutil.copytree(DEB_DIR, src_dir / "debian", symlinks=True)
+            # Read the builder's host architecture after it applies configuration overrides.
             _run(
-                ["dpkg-buildpackage", "-b", "-us", "-uc"],
+                [
+                    "dpkg-buildpackage", "-b", "-us", "-uc",
+                    '--hook-init=echo "$DEB_HOST_ARCH" > ../build-host-arch',
+                ],
                 cwd=src_dir,
                 check=True,
                 capture_output=True,
@@ -382,12 +386,7 @@ class DebianPackagingTests(unittest.TestCase):
             )
             debs = list(build_root.glob("nvdriver-dkms_*.deb"))
             self.assertEqual(len(debs), 1, f"expected one built .deb, got {debs}")
-            host_arch = _run(
-                ["dpkg-architecture", "-qDEB_HOST_ARCH"],
-                check=True,
-                capture_output=True,
-                text=True,
-            ).stdout.strip()
+            host_arch = (build_root / "build-host-arch").read_text(encoding="utf-8").strip()
             package_arch = _run(
                 ["dpkg-deb", "-f", str(debs[0]), "Architecture"],
                 check=True,

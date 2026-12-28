@@ -63,6 +63,29 @@ class TensorPtxTests(unittest.TestCase):
                 expected = 64 * 8 * 512 * 16 * 4 * flops_per_mma / 1e-3 / 1e12
                 self.assertAlmostEqual(report["median_tflops"], expected, places=2)
 
+    def test_best_and_median_throughput_use_event_milliseconds(self):
+        for sm, median, best in ((75, 4.295, 17.180), (80, 8.590, 34.360)):
+            with self.subTest(sm=sm):
+                samples_ms = iter((0.5, 0.125, 1.0))
+
+                def elapsed(out, _start, _stop):
+                    out._obj.value = next(samples_ms)
+                    return 0
+
+                cu = mock.MagicMock()
+                for name in ("cuModuleLoadDataEx", "cuModuleGetFunction", "cuEventCreate", "cuLaunchKernel",
+                             "cuCtxSynchronize", "cuEventRecord", "cuEventSynchronize", "cuModuleUnload"):
+                    getattr(cu, name).return_value = 0
+                cu.cuEventElapsedTime.side_effect = elapsed
+                report, median_s = TOOL["run_kernel"](
+                    cu, b"\x00", ctypes.c_uint64(0), 16, 128, 256, 16, 3, TOOL["mma_k"](sm)
+                )
+                self.assertEqual(report["median_ms"], 0.5)
+                self.assertEqual(report["best_ms"], 0.125)
+                self.assertEqual(median_s, 0.0005)
+                self.assertEqual(report["median_tflops"], median)
+                self.assertEqual(report["best_tflops"], best)
+
     @unittest.skipUnless(shutil.which("ptxas"), "CUDA assembler unavailable")
     def test_assemble_for_supported_devices(self):
         arch_help = subprocess.check_output(["ptxas", "--help"], text=True, timeout=PTXAS_TIMEOUT)

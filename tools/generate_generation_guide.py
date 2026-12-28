@@ -118,7 +118,7 @@ def render(root):
     if set(PENDING_SOURCES) - selectors:
         raise ValueError("optional selector is not mapped")
     for pattern in SCOPE_PATTERNS:
-        for source in root.glob(pattern):
+        for source in sorted(root.glob(pattern)):
             if source.is_file() and source.relative_to(root).as_posix() not in seen:
                 raise ValueError(f"unmapped source: {source.relative_to(root)}")
     return "\n".join(lines)

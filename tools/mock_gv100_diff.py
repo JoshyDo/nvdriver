@@ -167,6 +167,25 @@ def check_sw_method_handlers_unicorn(seed_card: MockGv100Card) -> dict:
     }
 
 
+def _compare_mmu_probe(output, expected):
+    observed, diffs = {}, []
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        key, value = line.split()
+        original = int(value, 16)
+        if key in observed:
+            diffs.append({"case": key, "error": "duplicate probe result"})
+        observed[key] = original
+        if key not in expected:
+            diffs.append({"case": key, "error": "unexpected probe result"})
+        elif original != expected[key]:
+            diffs.append({"case": key, "original": hex(original), "rust": hex(expected[key])})
+    for key in sorted(expected.keys() - observed.keys()):
+        diffs.append({"case": key, "error": "missing probe result"})
+    return observed, diffs
+
+
 def check_uvm_mmu_v2_bit_parity() -> dict:
     """Compile a C reference using the REAL installed 580.178.04 dev_mmu.h headers
     and compare every single 64-bit PDE/PTE bit-for-bit against Rust mmu_v2.rs."""
@@ -224,11 +243,6 @@ int main(void) {
 """
     out = _compile_and_run_c(c_src, ("-O2",), name="ref")
 
-    c_vals = {}
-    for line in out.strip().splitlines():
-        k, v = line.split()
-        c_vals[k] = int(v, 16)
-
     # Exact values asserted by Rust mmu_v2::tests::exact_pascal_volta_pte_encodings
     rust_vals = {
         "sked": 0xCA00000000000001,
@@ -239,11 +253,7 @@ int main(void) {
         "pte_vid_ro_c": 0x0000000007FDF0C1,
         "pte_vid_rwa_c": 0x0000000007FDF001,
     }
-    diffs = []
-    for k, orig in c_vals.items():
-        ours = rust_vals[k]
-        if orig != ours:
-            diffs.append({"case": k, "original": hex(orig), "rust": hex(ours)})
+    c_vals, diffs = _compare_mmu_probe(out, rust_vals)
 
     return {
         "name": "uvm_mmu_v2_bit_parity",
@@ -318,7 +328,6 @@ int main(void) {
 """
     out = _compile_and_run_c(c_src, ("-O2",), name="ref_v1")
 
-    c_vals = {k: int(v, 16) for k, v in (line.split() for line in out.strip().splitlines())}
     rust_vals = {
         "sked": 0x00000CA000000001,
         "poison": 0x800000011BAD0007,
@@ -327,11 +336,7 @@ int main(void) {
         "peer3_rw_c": 0x0000000260800011,
         "pde_dual": 0x0100001E007FFE01,
     }
-    diffs = [
-        {"case": k, "original": hex(orig), "rust": hex(rust_vals[k])}
-        for k, orig in c_vals.items()
-        if orig != rust_vals[k]
-    ]
+    c_vals, diffs = _compare_mmu_probe(out, rust_vals)
     return {
         "name": "uvm_mmu_v1_bit_parity",
         "passed": len(diffs) == 0,
@@ -401,7 +406,6 @@ int main(void) {
 """
     out = _compile_and_run_c(c_src, ("-O2",), name="ref_v3")
 
-    c_vals = {k: int(v, 16) for k, v in (line.split() for line in out.strip().splitlines())}
     rust_vals = {
         "sked": 0x0000000000000F0F,
         "sparse": 0x0000000000000008,
@@ -414,11 +418,7 @@ int main(void) {
         "dual_big": 0x000000010000010C,
         "dual_small": 0x000000007FFE100A,
     }
-    diffs = [
-        {"case": k, "original": hex(orig), "rust": hex(rust_vals[k])}
-        for k, orig in c_vals.items()
-        if orig != rust_vals[k]
-    ]
+    c_vals, diffs = _compare_mmu_probe(out, rust_vals)
     return {
         "name": "uvm_mmu_v3_bit_parity",
         "passed": len(diffs) == 0,

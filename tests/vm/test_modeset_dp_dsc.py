@@ -4426,7 +4426,8 @@ static bool mock_link_train_dsc = false;
 static bool mock_teardown_ok = true;
 static int mock_validate_mode_rc = 0;
 static u32 core_idle_waits, hdmi_packet_calls, audio_enable_calls, audio_enable_idle_waits;
-static u32 core_idle_kicks, core_idle_updates; /* what the core had been sent when the last wait began */
+static u32 core_kick_updates; /* the core UPDATEs queued when the core was last kicked off */
+static u32 core_idle_kicks, core_idle_updates; /* kickoffs, and UPDATEs they covered, when the last wait began */
 static u32 detach_kickoff_calls = 0, link_train_calls = 0, pwr_on_calls = 0, pwr_off_calls = 0, teardown_calls = 0;
 static struct nv_rs_modeset_dma_buf *win_pb_watch;
 static struct {{ u32 m, d, put; }} win_log[32]; /* put: the PUT that covers the method */
@@ -4434,13 +4435,14 @@ static u32 win_log_n = 0;
 static u32 win_room; /* what is left of the last reservation in the window ring */
 static u32 core_room; /* what is left of the reservation in the core ring */
 static struct nv_rs_modeset_dma_buf *core_pb_watch;
+static void *core_ctrl_watch;
 static struct {{ u32 n, d; }} core_log[0x8000 / 4]; /* by method: how often it was sent, and the last value */
 static const void *kick_log[8];
 static u32 kick_log_n;
 static const void *win_ctrl_watch;
 static u32 win_kick_put; /* the last PUT sent to the window */
 static void clear_logs(void) {{
-    win_log_n = kick_log_n = win_kick_put = poll_sleeps = warnings = 0U;
+    win_log_n = kick_log_n = win_kick_put = core_kick_updates = poll_sleeps = warnings = 0U;
     memset(core_log, 0, sizeof(core_log));
 }}
 /* The core was sent a method n times, the last time with d. The count tells a method sent as 0 from one never sent. */
@@ -4532,6 +4534,8 @@ static void nvdisp_pb_kickoff(void *c, u32 put) {{
     detach_kickoff_calls++;
     if (c == win_ctrl_watch)
         win_kick_put = put;
+    if (c == core_ctrl_watch)
+        core_kick_updates = core_log[NVDISP_CORE_UPDATE / 4U].n;
     if (kick_log_n < 8U)
         kick_log[kick_log_n++] = c;
 }}
@@ -4552,7 +4556,7 @@ static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *d) {{
     (void)d;
     core_idle_waits++;
     core_idle_kicks = kick_log_n;
-    core_idle_updates = core_log[NVDISP_CORE_UPDATE / 4U].n;
+    core_idle_updates = core_kick_updates;
     return true;
 }}
 static void kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 head) {{
@@ -5066,6 +5070,7 @@ int main(void) {{
         c.dpy_id = 0x2000U;
         c.audio_eld_len = 20U;
         memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+        core_ctrl_watch = dev.disp_bar0;
         clear_logs();
         core_idle_waits = hdmi_packet_calls = audio_enable_calls = audio_enable_idle_waits = 0U;
         assert(!kms_hw_commit_head(&dev, &c, NULL, NULL));

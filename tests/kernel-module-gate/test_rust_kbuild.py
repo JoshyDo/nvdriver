@@ -2,6 +2,7 @@
 """Exercise the production Rust-object rule with real Kbuild command tracking."""
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -156,6 +157,31 @@ FORCE:
                         os.utime(path, (stamp + delta, stamp + delta))
                     self.build(*args, "tag=changed")
                     self.assertEqual(len(self.log.read_text().splitlines()), 4)
+
+
+class RuntimePmProbeTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("make"), "make required")
+    def test_linux_68_runtime_pm_signatures(self):
+        # Ubuntu 6.8 backported the one-argument declaration from Linux 6.9.
+        with tempfile.TemporaryDirectory() as temporary:
+            header = Path(temporary) / "include/linux/pm_runtime.h"
+            header.parent.mkdir(parents=True)
+            for arguments, expects_flag in (
+                ("struct device *dev, bool ign_usage_count", True),
+                ("struct device *dev", False),
+            ):
+                with self.subTest(arguments=arguments):
+                    header.write_text(f"extern int pm_runtime_get_if_active({arguments});\n")
+                    result = subprocess.run(
+                        ["make", "-rR", "-s", "-f", "-", "print-flags", f"srctree={temporary}"],
+                        input=f"include {KBUILD.with_name('compat_probes.mk')}\n"
+                              "print-flags:\n\t@echo $(ccflags-y)\n",
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    flags = result.stdout.split()
+                    self.assertIn("-DNV_RS_KBUILD_PROBED", flags)
+                    self.assertEqual("-DNV_RS_PM_GET_IF_ACTIVE_HAS_IGN_USAGE" in flags, expects_flag)
 
 
 if __name__ == "__main__":

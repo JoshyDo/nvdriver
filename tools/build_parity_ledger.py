@@ -423,7 +423,8 @@ def audit_uvm(stock_dir: pathlib.Path) -> list[dict]:
             p.read_text()
             for p in (ROOT / "src" / "nvidia" / "src" / "uvm").glob("*.rs")
             if not p.name.endswith("_tests.rs")
-        )
+        ),
+        mask_literals=True,
     )
     aliases = {
         "uvm_api_register_gpu_va_space": "UVM_REGISTER_GPU_VASPACE",

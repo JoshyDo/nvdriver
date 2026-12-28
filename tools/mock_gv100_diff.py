@@ -5512,7 +5512,7 @@ def check_rm_multistate_subprocess() -> list[dict]:
             check=False,
             timeout=ORACLE_SUBPROCESS_TIMEOUT,
         )
-    except subprocess.TimeoutExpired as error:
+    except (OSError, subprocess.TimeoutExpired) as error:
         return [{"name": "oracle_rm_multistate_subprocess", "passed": False,
                  "rc": None, "stderr": str(error)}]
     if proc.returncode == 0 and proc.stdout.strip():

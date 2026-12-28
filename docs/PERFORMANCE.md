@@ -158,6 +158,26 @@ device-resident batches. `train_update` accepts a sum-reduced loss. When
 training with masked labels across DDP ranks, pass the global valid-label count
 divided by world size as `loss_normalizer` on each rank. [PyTorch DDP guidance](https://docs.pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataParallel.html) · [PyTorch AMP examples](https://docs.pytorch.org/docs/stable/notes/amp_examples.html)
 
+## Host-side FIFO and DMA microbenchmarks
+
+[`tools/bench_fifo_bitmap.py`](../tools/bench_fifo_bitmap.py) times a FIFO
+reserve-and-release iteration on the host. For each occupancy and revision,
+`median_ns` is the median of the pooled batch means, in nanoseconds per
+iteration.
+
+[`tools/bench_dma_sync_visit.py`](../tools/bench_dma_sync_visit.py) times a
+DMA ledger visitor iteration on the host, in nanoseconds per iteration.
+For each hit or miss case and revision, `median_ns` is the median of the
+process medians. `paired_speedup` is unitless: it is the exponential of the
+median of the paired log ratios of baseline to candidate process medians.
+Values above 1 favor the candidate. `ci95` is a percentile bootstrap interval
+over those paired log ratios, converted back to the speedup scale. It is
+conditional on the recorded runs.
+
+For both tools, `p99_batch_mean_ns` is the nearest-rank p99 of pooled batch
+means, in nanoseconds per iteration. It does not describe the tail latency of
+individual operations. Neither tool measures GPU execution.
+
 ## CUDA transfer and training diagnostics
 
 `python3 tools/perf_bench.py --queued-transfers` also measures pinned H2D and D2H

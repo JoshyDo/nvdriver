@@ -80,6 +80,18 @@ class InitApiOutcomeTests(unittest.TestCase):
     def test_complete_success(self):
         self.assertIs(self.outcome([ENTER, LEAVE]), True)
 
+    def test_completed_attempt_does_not_hide_an_aborted_retry(self):
+        self.assertIsNone(self.outcome([ENTER, LEAVE, ENTER]))
+
+    def test_multiple_attempts_must_pair_and_all_succeed(self):
+        second_enter = {**ENTER, "tid": 2}
+        second_leave = {**LEAVE, "tid": 2}
+        self.assertIs(self.outcome([ENTER, second_enter, second_leave, LEAVE]), True)
+        self.assertIs(self.outcome([ENTER, {**LEAVE, "result": 7}, ENTER, LEAVE]), False)
+
+    def test_later_entry_does_not_repair_an_early_unpaired_return(self):
+        self.assertIsNone(self.outcome([LEAVE, ENTER, ENTER, LEAVE]))
+
 
 if __name__ == "__main__":
     unittest.main()

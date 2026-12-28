@@ -47,13 +47,6 @@ class DriverBenchTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_single_report_distinguishes_stock_only_from_missing_stock(self):
-        for module, label in (("nvidia", "stock only"), ("nvidia_rs", "no stock baseline")):
-            run = capture(module, {"init_us": samples([40] * 5)})
-            self.assertIn(f"**{label}**", bench.render_tables(run))
-            run["llm"] = {"cuda": {"output_sha256": "a" * 64}}
-            self.assertEqual(next(bench.digest_rows(run))[-1], label)
-
     def test_stats_nearest_rank(self):
         self.assertIsNone(bench.stats([]))
         self.assertEqual(bench.stats([3]), dict(median=3, p95=3, min=3, max=3))
@@ -79,6 +72,13 @@ class DriverBenchTest(unittest.TestCase):
         parsed["schema"] = True
         with self.assertRaises(ValueError):
             bench.validate(parsed)
+
+    def test_single_report_distinguishes_stock_only_from_missing_stock(self):
+        for module, label in (("nvidia", "stock only"), ("nvidia_rs", "no stock baseline")):
+            run = capture(module, {"init_us": samples([40] * 5)})
+            self.assertIn(f"**{label}**", bench.render_tables(run))
+            run["llm"] = {"cuda": {"output_sha256": "a" * 64}}
+            self.assertEqual(next(bench.digest_rows(run))[-1], label)
 
     def test_compare_directions_noise_and_unavailable(self):
         left = capture("nvidia", {

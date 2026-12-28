@@ -654,7 +654,9 @@ class FirmwareStoreTests(unittest.TestCase):
         self.assertEqual(actual, expected)
 
     def test_partial_gsp_archive_rejected_before_installation(self):
-        for image in sorted(installer.GSP_IMAGES):
+        required_images = ("gsp_ga10x.bin", "gsp_tu10x.bin")
+        self.assertEqual(installer.GSP_IMAGES, set(required_images))
+        for image in required_images:
             with self.subTest(image=image):
                 source = self.archive("580.178.04")
                 path = source / "manifest.json"

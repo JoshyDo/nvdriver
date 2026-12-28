@@ -108,7 +108,7 @@ export RUSTC_BOOTSTRAP
 # Content-hashed receipts skip unchanged guest Rust compiles while staying safe
 # under git checkout (backwards mtimes), flag/toolchain changes, and fixture trees
 # without src/ (tests/vm/test_guest_module_build.py).
-RUSTC_VER=$("$RUSTC" -vV 2>/dev/null || true)
+RUSTC_VER=$("$RUSTC" -vV 2>/dev/null) || RUSTC_VER=
 # The archive tools follow AR and NM, as they do in src/nvidia/Makefile. GNU nm cannot list
 # the Rust LTO members of the backing archive when the LLVM plugin it loads is older than
 # rustc's LLVM; NM=llvm-nm (for example the one in rustup's llvm-tools component) can.

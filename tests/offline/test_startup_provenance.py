@@ -67,22 +67,6 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertTrue(all(r["capture_complete"] for r in rows))
 
-    def test_interleaved_devices_report_only_their_own_missing_facts(self):
-        first = [line for line in lines() if " memory (" not in line]
-        second = [
-            line.replace("0d:00.0", "0e:00.0").replace("attempt=10", "attempt=11")
-                .replace(") a ", ") b ")
-            for line in lines() if " bars (" not in line
-        ]
-        records = [line for pair in zip(first, second, strict=True) for line in pair]
-        rows = {(row["bdf"], row["attempt"]): row for row in parse("\n".join(records))}
-        self.assertEqual(
-            {key: (row["capture_complete"], row["missing_or_inconsistent"])
-             for key, row in rows.items()},
-            {("0000:0d:00.0", 10): (False, ["memory"]),
-             ("0000:0e:00.0", 11): (False, ["bars"])},
-        )
-
     def test_v2_duplicate_and_reverse_order_distinct_ids(self):
         first = lines_v2()
         duplicate = [x.replace("0d:00.0", "0e:00.0") for x in first]
@@ -147,6 +131,23 @@ class ProvenanceTests(unittest.TestCase):
         records[2] = records[2].replace("620.73.04", "620.85.02")
         row, = parse("\n".join(records))
         self.assertFalse(row["capture_complete"])
+
+    def test_interleaved_devices_report_only_their_own_missing_facts(self):
+        first = [line for line in lines() if " memory (" not in line]
+        second = [
+            line.replace("0d:00.0", "0e:00.0").replace("attempt=10", "attempt=11")
+                .replace(") a ", ") b ")
+            for line in lines() if " bars (" not in line
+        ]
+        records = [line for pair in zip(first, second, strict=True) for line in pair]
+        rows = {(row["bdf"], row["attempt"]): row for row in parse("\n".join(records))}
+        self.assertEqual(
+            {key: (row["capture_complete"], row["missing_or_inconsistent"])
+             for key, row in rows.items()},
+            {("0000:0d:00.0", 10): (False, ["memory"]),
+             ("0000:0e:00.0", 11): (False, ["bars"])},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,12 +2,28 @@ import contextlib
 import io
 from pathlib import Path
 import runpy
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
 
 class NumberEvidenceTests(unittest.TestCase):
+    def test_conflicting_numeric_records_cannot_replace_missing_evidence(self):
+        script = Path(__file__).resolve().parents[2] / "tools/diff_rm_layouts.py"
+        collect = runpy.run_path(str(script))["collect"]
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            collect.__globals__, probe=lambda _: "", build=lambda *_: None, TYPES=[],
+        ):
+            root = Path(tmp)
+            for first, second in (("undefined", "5"), ("5", "undefined")):
+                reply = subprocess.CompletedProcess([], 0, f"OPTIONAL {first}\nOPTIONAL {second}\n")
+                with self.subTest(first=first), patch.object(subprocess, "run", return_value=reply) as run:
+                    with self.assertRaisesRegex(SystemExit, "580: conflicting numeric probe values for OPTIONAL"):
+                        collect(root, root, "580")
+                    run.assert_called_once()
+
     def test_only_decimal_probe_values_are_measurements(self):
         script = Path(__file__).resolve().parents[2] / "tools/diff_rm_layouts.py"
         main = runpy.run_path(str(script))["main"]

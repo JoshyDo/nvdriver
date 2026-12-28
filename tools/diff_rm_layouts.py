@@ -190,16 +190,17 @@ def collect(root: Path, tmp: Path, tag: str):
     text = probe(rm)
     src.write_text(text)
     build(root, rm, src, exe, tag)
-    numbers = dict(
-        line.split(" ", 1)
-        for line in subprocess.run(
-            [str(exe)],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=PROBE_TIMEOUT,
-        ).stdout.splitlines()
-    )
+    numbers = {}
+    for line in subprocess.run(
+        [str(exe)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=PROBE_TIMEOUT,
+    ).stdout.splitlines():
+        name, value = line.split(" ", 1)
+        if numbers.setdefault(name, value) != value:
+            raise SystemExit(f"{tag}: conflicting numeric probe values for {name}")
     cmd = ["gdb", "-batch", "-nx"]
     for _, t in TYPES:
         cmd += ["-ex", f"echo @@{t}\\n", "-ex", f"ptype /o {t}"]

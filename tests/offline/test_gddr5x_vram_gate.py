@@ -683,7 +683,12 @@ class GateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out.json"
             fake = FakeCuda()
-            with mock.patch.object(gate, "_load_cuda", return_value=fake):
+            with (
+                mock.patch.object(gate, "_load_cuda", return_value=fake),
+                mock.patch.object(gate, "read_hwmon_snapshot", side_effect=[
+                    {"gpc_clock_mhz": None}, {"gpc_clock_mhz": 0},
+                ]),
+            ):
                 rc = gate.main(
                     [
                         "--size-mib",
@@ -705,6 +710,9 @@ class GateTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             data = json.loads(out.read_text())
             self.assertIs(data["passed"], True)
+            self.assertIsNone(data["hwmon_before"]["gpc_clock_mhz"])
+            self.assertIs(type(data["hwmon_after"]["gpc_clock_mhz"]), int)
+            self.assertEqual(data["hwmon_after"]["gpc_clock_mhz"], 0)
 
             corrupt = FakeCuda(corrupt_d2h=True)
             out2 = Path(tmp) / "corrupt.json"

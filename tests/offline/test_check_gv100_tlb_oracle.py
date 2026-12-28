@@ -27,8 +27,12 @@ class UvmSourceResolutionTests(unittest.TestCase):
                 "NV_RS_KERNEL_SRC": str(kernel),
                 "NV_RS_ANALYSIS_ROOT": str(analysis),
             }), mock.patch.object(Path, "is_file", synthetic_is_file):
-                with self.assertRaisesRegex(SystemExit, "Unable to locate uvm_pascal_host.c"):
+                with self.assertRaises(SystemExit) as missing:
                     resolve_uvm_source_dir()
+                self.assertEqual(
+                    str(missing.exception),
+                    "Unable to locate uvm_pascal_host.c; set NV_RS_KERNEL_SRC or NV_RS_ANALYSIS_ROOT.",
+                )
 
                 preferred.mkdir(parents=True)
                 source = preferred / "uvm_pascal_host.c"

@@ -217,7 +217,10 @@ def collect(root: Path, tmp: Path, tag: str):
     layouts = {}
     for chunk in out.split("@@")[1:]:
         name, _, body = chunk.partition("\n")
-        layouts[name.strip()] = "\n".join(" ".join(line.split()) for line in body.splitlines() if line.strip())
+        name = name.strip()
+        layout = "\n".join(" ".join(line.split()) for line in body.splitlines() if line.strip())
+        if layouts.setdefault(name, layout) != layout:
+            raise SystemExit(f"{tag}: conflicting gdb layouts for {name}")
     # a struct ending in a flexible array member comes back from gdb without offsets: measured by the compiler
     flexible = {t: b for t, b in layouts.items()
                 if "total size (bytes)" not in b and re.search(r"\[\];\n\}$", b)}

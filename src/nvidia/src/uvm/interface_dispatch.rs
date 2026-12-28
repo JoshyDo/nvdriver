@@ -114,6 +114,7 @@ impl UvmGpuDescriptor {
             0x1db6 => b"Tesla V100-PCIE-32GB",
             0x1db8 => b"Tesla V100-SXM3-32GB",
             0x1dba => b"Quadro GV100\0\0\0\0\0\0\0\0",
+            0x1df0 => b"Tesla PG500-216\0\0\0\0\0",
             _ if fb_size_bytes <= 16 * 1024 * 1024 * 1024 => b"Tesla V100-SXM2-16GB",
             _ => b"Tesla V100-SXM2-32GB",
         };
@@ -5443,6 +5444,8 @@ mod tests {
         assert!(d16.name.starts_with(b"Tesla V100-SXM2-16GB\0"));
         assert_eq!(d32.fb_size_bytes, 32 * 1024 * 1024 * 1024);
         assert!(d32.name.starts_with(b"Tesla V100-SXM2-32GB\0"));
+        let pg500 = UvmGpuDescriptor::tesla_v100(uuid32, 0x1df0 << 16, 32 * 1024 * 1024 * 1024);
+        assert!(pg500.name.starts_with(b"Tesla PG500-216\0"));
 
         // Sub-1 GiB clamped VRAM limits must be preserved (never expanded to 32 GiB), while
         // fb_size_bytes == 0 retains the 32 GiB unknown-size fallback.

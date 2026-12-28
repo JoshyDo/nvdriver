@@ -13,6 +13,11 @@ def section(kind, offset, size, entry_size):
 
 
 class RegisterOracleSymbolsTest(unittest.TestCase):
+    def test_unnamed_symbols_keep_their_indices(self):
+        raw = struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0)
+        raw += struct.pack("<IBBHQQ", 0, 0, 0, 3, 42, 0)
+        self.assertEqual(load_symbols(raw, [section(2, 0, 48, 24)], 0), [(0, 0), (3, 42)])
+
     def test_direct_and_extended_indices_preserve_symbol_order(self):
         raw = struct.pack("<IBBHQQ", 0, 0, 0, 3, 10, 0)
         raw += struct.pack("<IBBHQQ", 0, 0, 0, 0xFFFF, 20, 0)
@@ -27,5 +32,7 @@ class RegisterOracleSymbolsTest(unittest.TestCase):
             load_symbols(raw, sections[:1], 0)
 
     def test_partial_symbol_record_is_not_silently_discarded(self):
-        with self.assertRaisesRegex(SystemExit, "invalid or truncated ELF symbol table"):
-            load_symbols(bytes(25), [section(2, 0, 25, 24)], 0)
+        for raw_size, declared_size in ((25, 25), (47, 48)):
+            with self.subTest(raw_size=raw_size, declared_size=declared_size):
+                with self.assertRaisesRegex(SystemExit, "invalid or truncated ELF symbol table"):
+                    load_symbols(bytes(raw_size), [section(2, 0, declared_size, 24)], 0)

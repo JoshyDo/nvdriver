@@ -151,14 +151,21 @@ def compare_records(original, rust):
     return cases
 
 
+def read_capture(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise SystemExit(f"{path}:{error.lineno}:{error.colno}: {error.msg}") from None
+
+
 def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--original", type=Path, default=R / "reports/software-controls-replay-original.json")
     p.add_argument("--rust", type=Path, default=R / "reports/software-controls-rust-live.json")
     p.add_argument("--out", type=Path, default=R / "reports/software-controls-live-comparison.json")
     a = p.parse_args(argv)
-    original = json.loads(a.original.read_text())
-    rust = json.loads(a.rust.read_text())
+    original = read_capture(a.original)
+    rust = read_capture(a.rust)
     cases = compare_records(original, rust)
     report = {
         "passed": all(c["passed"] for c in cases),

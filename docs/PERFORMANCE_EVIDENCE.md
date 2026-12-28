@@ -4,6 +4,11 @@
 
 To verify the raw files as part of the comparison, set `artifact_path` on each capture and pass `--artifact-dir /path/to/captures`. Paths are relative to that directory. The tool streams each file through SHA256 and reports `verified_artifact_count` when every digest matches.
 
+The tool writes a JSON report to stdout on exit status `0` (all declared
+checks passed) or `1` (at least one declared check failed). Invalid arguments,
+invalid evidence, or artifact verification errors produce a diagnostic on
+stderr and exit status `2` without a JSON report.
+
 ## Capture contract (schema 1)
 
 Repeat the same set of exercised features in every capture for a given driver. The candidate may exercise additional features consistently. Feature list order has no effect on the comparison.

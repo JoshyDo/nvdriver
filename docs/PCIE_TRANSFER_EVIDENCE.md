@@ -4,6 +4,14 @@ Run `python3 tools/perf_bench.py --transfer-evidence > transfer.json` on an auth
 
 When `tools/pcie_link_profile.py` is available, collect its schema-2 read-only link samples concurrently on the same host and boot, including the actual CUDA PCI BDF. The benchmark records the context's PCI identity when libcuda supports the query; unknown identity is not treated as matched. Sample sufficiently frequently and collect idle and loaded intervals. The ephemeral boot hash correlates clock domains; review/remove identifying metadata before public sharing. It is not proof of authenticity.
 
+The link sampler writes its schema-2 JSON to stdout. With `gpu_bdf` set to
+the full PCI address, save stdout to a fresh `link-profile.json` for offline
+analysis:
+
+```sh
+(set -C; python3 tools/pcie_link_profile.py --pci "$gpu_bdf" > link-profile.json)
+```
+
 After both captures are complete:
 
 ```sh

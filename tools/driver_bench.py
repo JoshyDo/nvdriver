@@ -1720,6 +1720,9 @@ def write_sharing_report(args):
         outputs.append(output / "field-report-benchmark.md")
     if {path.resolve() for path in sources} & {path.resolve() for path in outputs}:
         raise ValueError("--out-dir would overwrite an input capture")
+    for path in outputs:
+        if not path.is_symlink() and path.is_dir():
+            raise ValueError(f"report output is a directory: {path}")
     output.mkdir(parents=True, exist_ok=True)
     save_text(outputs[0], f"# Driver benchmark report\n\n{header}{comparison}")
     save_report(outputs[1], bundle)

@@ -47,6 +47,24 @@ class DriverBenchTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_report_checks_all_output_paths_before_replacing_existing_report(self):
+        run = capture("nvidia_rs", {"init_us": samples([40] * 5)})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "capture.json"
+            source.write_text(json.dumps(run))
+            report = root / "report.md"
+            report.write_text("previous report\n")
+            blocked = root / "result.json"
+            blocked.mkdir()
+            with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+                status = bench.main(["report", str(source), "--out-dir", directory])
+            self.assertEqual(status, 1)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertIn("report output is a directory", stderr.getvalue())
+            self.assertEqual(report.read_text(), "previous report\n")
+            self.assertTrue(blocked.is_dir())
+
     def test_stats_nearest_rank(self):
         self.assertIsNone(bench.stats([]))
         self.assertEqual(bench.stats([3]), dict(median=3, p95=3, min=3, max=3))

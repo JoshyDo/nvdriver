@@ -57,6 +57,7 @@ def _nv_rs_export_dmabuf(ptr, size, flags=0):
     """nv_rs_export_dmabuf() of tools/nv_rs_dmabuf.h: tries each UVM fd with each RM fd of this process (libcuda
     opens nvidiactl several times; only the one owning the memory's client is accepted). Returns the dma-buf fd."""
     last = "no nvidia_rs UVM fd in this process"
+    last_status = None
     for ufd in _char_fds(("nvidia-uvm", "nvidia-rs-uvm")):
         for rfd in _char_fds(("nvidiactl", "nvidia-rs-rmapi-ctl")):
             buf = bytearray(EXPORT_PARAMS.pack(ptr, size, flags, -1, 0, rfd))
@@ -70,8 +71,8 @@ def _nv_rs_export_dmabuf(ptr, size, flags=0):
             _, _, _, fd, status, _ = EXPORT_PARAMS.unpack(bytes(buf))
             if status == 0 and fd >= 0:
                 return fd
-            last = f"NV_STATUS {status:#x}"
-    raise RuntimeError(f"nvidia_rs dma-buf export failed: {last}")
+            last_status = f"NV_STATUS {status:#x}"
+    raise RuntimeError(f"nvidia_rs dma-buf export failed: {last_status or last}")
 CHUNK = 4 * MiB
 
 

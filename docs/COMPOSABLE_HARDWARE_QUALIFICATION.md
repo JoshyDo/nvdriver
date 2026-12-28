@@ -130,6 +130,11 @@ python3 tools/qualification_cargo.py \
   --candidate-commit EXACT_COMMIT
 ```
 
+The runner invokes `cargo test --workspace --locked`. It uses the members
+declared in the candidate's root `Cargo.toml` with their default features;
+it does not enable opt-in features such as `note-ring` or update `Cargo.lock`.
+The candidate must already contain a lockfile that matches its manifests.
+
 This selects a namespace derived from the canonical checkout path, exact
 commit/tree and reported Cargo/Rust toolchain versions. It isolates both
 Cargo target and intermediate build directories, and disables compiler

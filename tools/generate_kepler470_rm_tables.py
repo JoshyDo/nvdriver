@@ -255,7 +255,7 @@ def build_tables(data: dict) -> dict:
 
     for class_index, cls in enumerate(sorted_classes):
         first_method = len(methods)
-        own = sorted(cls["exported_methods"], key=lambda m: m["id"])
+        own = cls["exported_methods"]
         for method in own:
             for key in ("id", "flags", "access", "parameter_size",
                         "handler", "handler_address"):
@@ -263,6 +263,8 @@ def build_tables(data: dict) -> dict:
                     raise GenerationError(
                         f"method missing {key!r} in class "
                         f"{cls['internal_class_id']:#x}: {method!r}")
+            require_u32(method["id"], "method.id")
+        for method in sorted(own, key=lambda m: m["id"]):
             mid = method["id"]
             if mid in seen_ids:
                 raise GenerationError(f"duplicate method id {mid:#x}")

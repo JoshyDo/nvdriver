@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "vm"))
@@ -24,6 +24,19 @@ def never_answers(worker_id, replies):
 
 def exits_without_answer(worker_id, replies):
     sys.exit(3)
+
+
+class MockedContextTests(unittest.TestCase):
+    def test_exit_zero_without_reply_is_an_error(self):
+        spawn = Mock()
+        proc = spawn.Process.return_value
+        proc.is_alive.return_value = False
+        proc.exitcode = 0
+        spawn.Queue.return_value.get.side_effect = held.queue.Empty
+        with patch.object(held.mp, "get_context", return_value=spawn):
+            self.assertEqual(held.run_contexts(1), [
+                (1, "ERR:exited with code 0 and no reply"),
+            ])
 
 
 class RunContextsTests(unittest.TestCase):

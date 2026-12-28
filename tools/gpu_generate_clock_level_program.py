@@ -80,7 +80,8 @@ def op(*v):ops.append(v);return len(ops)-1
 def statement(n):
  if isinstance(n,c_ast.Compound):
   for v in n.block_items or []:statement(v)
- elif isinstance(n,c_ast.Decl):pass
+ elif isinstance(n,c_ast.Decl):
+  if n.init is not None:raise TypeError(f'unsupported declaration initializer: {n.name}')
  elif isinstance(n,c_ast.If):
   branch=op('Branch',expr(n.cond),None,None);then=len(ops);statement(n.iftrue);end=op('Goto',None);otherwise=len(ops)
   if n.iffalse:statement(n.iffalse)

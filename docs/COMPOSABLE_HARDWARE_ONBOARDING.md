@@ -51,6 +51,14 @@ counts, missing inventory coverage, and unknown engine kinds. Baseline
 inventory membership is **not** runtime admission. Missing class coverage
 is not evidence of absent hardware.
 
+An empty `references` list means there was no other extracted identity in
+the baseline inventory to compare. `baseline_discrete_identities_not_in_database`
+counts baseline identities missing from the extraction; zero means complete
+identity coverage, even if there were no other identities to compare.
+Zeros inside a reference entry describe a comparison that actually ran:
+`shared_rows: 0` means no overlap, and zero added and removed rows mean equal
+row multisets. Neither establishes interface compatibility.
+
 Inspect the shortlist and actual firmware, register layouts, engine semantics,
 resource ownership and lifecycle evidence before choosing a reference.
 Use the existing `init`, `observe` and `check` workflow with the explicitly

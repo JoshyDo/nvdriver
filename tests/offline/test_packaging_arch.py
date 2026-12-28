@@ -104,9 +104,9 @@ class ArchArchiveTests(unittest.TestCase):
             timeout=SUBPROCESS_TIMEOUT,
         ).splitlines()
         prefix = f"usr/lib/modules/{ABI}/extramodules/"
-        self.assertEqual(
-            {line for line in listing if line.endswith(".ko.zst")},
-            {prefix + mod + ".ko.zst" for mod in self.modules},
+        self.assertCountEqual(
+            [line for line in listing if line.endswith(".ko.zst")],
+            [prefix + mod + ".ko.zst" for mod in self.modules],
         )
         metadata = subprocess.check_output(
             ["tar", "--zstd", "-xOf", str(self.output / ASSET), "kernel-release.txt"],

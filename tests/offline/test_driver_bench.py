@@ -47,6 +47,28 @@ class DriverBenchTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_results_summary_explains_verdicts_when_stock_is_second(self):
+        baseline = capture("nvidia", {"init_us": samples([40] * 5)})
+        candidate = capture("nvidia_rs", {"init_us": samples([20] * 5)})
+        text = results_table.render(Path("."), [
+            (Path("reversed.json"), [candidate, baseline], 5, None),
+        ])
+        self.assertIn("appear on the second (B) row", text)
+        lines = text.splitlines()
+        header = next(line for line in lines if line.startswith("| GPU |"))
+        stock = next(line for line in lines if "[B]" in line)
+        columns = dict(zip(
+            (cell.strip() for cell in header.strip("|").split("|")),
+            (cell.strip() for cell in stock.strip("|").split("|")),
+            strict=True,
+        ))
+        self.assertEqual(columns["Driver"], "nvidia 580.178.04")
+        self.assertEqual(columns["Result"], "[B](reversed.json)")
+        for column, count in (("Better", "0"), ("Worse", "1"), ("Within noise", "0")):
+            self.assertEqual(columns[column], count)
+        if "Unavailable" in columns:
+            self.assertEqual(columns["Unavailable"], "0")
+
     def test_stats_nearest_rank(self):
         self.assertIsNone(bench.stats([]))
         self.assertEqual(bench.stats([3]), dict(median=3, p95=3, min=3, max=3))
@@ -1194,17 +1216,6 @@ class DriverBenchTest(unittest.TestCase):
                 candidate["driver"]["pci_device_id"] = "10de:2207"
                 saved["hardware_mismatch"] = True
                 check(0)
-
-    def test_results_summary_explains_verdicts_when_stock_is_second(self):
-        baseline = capture("nvidia", {"init_us": samples([40] * 5)})
-        candidate = capture("nvidia_rs", {"init_us": samples([20] * 5)})
-        text = results_table.render(Path("."), [
-            (Path("reversed.json"), [candidate, baseline], 5, None),
-        ])
-        self.assertIn("appear on the second (B) row", text)
-        stock = next(line for line in text.splitlines() if "[B]" in line)
-        self.assertIn("| nvidia 580.178.04 |", stock)
-        self.assertIn("| 0 | 1 | 0 | [B](reversed.json)", stock)
 
     def test_combined_results_include_paired_gpus_and_unavailable_reasons(self):
         good_stock = capture("nvidia", {

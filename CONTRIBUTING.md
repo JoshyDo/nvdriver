@@ -72,6 +72,12 @@ On a dedicated/disposable test machine where loading experimental kernel modules
 sh tools/validate_all.sh
 ```
 
+For a validation failure, start with the current invocation's `FAIL <step>`
+line. Step logs are under `target/validate-logs/` and use the exact step
+name: `modules` writes `modules.log`, and `generation_readiness` writes
+`generation_readiness.log`. `times.txt` records step timings. A run that
+stops early can leave logs from an earlier invocation in that directory.
+
 When modifying kernel C adapters (`kernel-open/`), DMA/IOMMU paths, or PCI/owner lifecycle code, also run the software QEMU EDU guest tests (no physical GPU required):
 
 ```sh

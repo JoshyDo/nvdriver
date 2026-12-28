@@ -248,8 +248,9 @@ when a step fails, the list stops there.
    digest) and write down each difference.
 6. **Desktop (optional, display GPU).** Build the modeset bridge after `prepare`, whose `make clean` removes it:
    `make modeset-bridge NV_RS_MODESET_RELEASE=<release>` with the release's own driver installed, so that its
-   conformance check compares the bridge with the symbols and CRCs of that stock release. Then Stage 1 through
-   `tools/install_desktop_boot.sh`; the scripts need no change. Stage 2 is 580-only.
+   conformance check compares the bridge with the symbols and CRCs of that stock release. Then
+   `tools/install_desktop_boot.sh` adds the entries for Stage 1 and Stage 2; the scripts need no change. Stage 2 does
+   not need the bridge, but a driver profile's install refuses without a matching one.
 7. **Evidence.** Record the run in `docs/PARITY_AND_UNLOCKS.md` next to the GPU's architecture:
    - the release and the GPU;
    - the commit the module was built from, and whether the tree was clean;

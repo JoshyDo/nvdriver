@@ -50,7 +50,6 @@ class EntryWithdrawalTests(unittest.TestCase):
             ("modules", "580", older),
             ("modules", "615", ""),
             ("all", "580", ""),
-            ("stage2", "615", entry(1, "/boot/vmlinuz-6.8.0-45") + entry(1, "/vmlinuz-6.8.0-45+") + unknown),
         ):
             with self.subTest(mode=mode, form=form):
                 result = subprocess.run(

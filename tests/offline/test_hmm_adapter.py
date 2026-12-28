@@ -161,6 +161,9 @@ static inline long PTR_ERR(const void *ptr)
 MOCK_ERRNO_H = r"""
 #ifndef _MOCK_LINUX_ERRNO_H
 #define _MOCK_LINUX_ERRNO_H
+#ifndef EIO
+#define EIO 5
+#endif
 #ifndef ENOMEM
 #define ENOMEM 12
 #endif
@@ -1814,13 +1817,15 @@ static void test_migrate_to_ram_and_evict(void)
     assert(pg_b->refcount == 1 && mock_active_dma_maps == 0);
     mock_copy_ret = 0;
 
-    /* Dead GPU eviction of pg_b skips copy, zeroes destination page, and succeeds. */
+    /* Dead GPU eviction skips copy/clear and leaves pg_b until its mapping goes. */
     nv_rs_hmm_devmem_set_dead(dm);
     mock_copy_calls = 0;
     mock_clear_highpage_calls = 0;
     assert(nv_rs_hmm_devmem_evict(dm, evict_match_all, NULL, true) == 0);
-    assert(mock_copy_calls == 0 && mock_clear_highpage_calls == 1 && pg_b->refcount == 0 &&
-           mock_this_module.refcount == 0 && mock_active_dma_maps == 0);
+    assert(mock_copy_calls == 0 && mock_clear_highpage_calls == 0 && pg_b->refcount == 1 &&
+           mock_this_module.refcount == 1 && mock_active_dma_maps == 0);
+    put_page(pg_b);
+    assert(pg_b->refcount == 0 && mock_this_module.refcount == 0 && mock_active_dma_maps == 0);
 
     u64 roff = 0;
     u32 rhandle = 0;

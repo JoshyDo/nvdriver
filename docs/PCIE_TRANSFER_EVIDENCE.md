@@ -14,8 +14,11 @@ in fresh files. Correlation runs only after both captures succeed:
   link_pid=$!
   transfer_status=0
   python3 tools/perf_bench.py --transfer-evidence > transfer.json || transfer_status=$?
-  wait "$link_pid" && [ "$transfer_status" -eq 0 ] &&
-    python3 tools/correlate_pcie_evidence.py transfer.json link-profile.json
+  link_status=0
+  wait "$link_pid" || link_status=$?
+  if [ "$transfer_status" -ne 0 ]; then exit "$transfer_status"; fi
+  if [ "$link_status" -ne 0 ]; then exit "$link_status"; fi
+  python3 tools/correlate_pcie_evidence.py transfer.json link-profile.json
 )
 ```
 
@@ -25,8 +28,10 @@ Increase `--samples` if benchmark setup or earlier workloads can delay the
 timed transfers beyond that window. Concurrent starts alone do not ensure
 overlap; check the reported contained sample counts before using the results.
 
-If either capture fails, the block skips correlation. A failed capture may
-leave a new partial file; use fresh output names for the next run.
+The block waits for the sampler even if the benchmark fails. It skips
+correlation if either capture fails and returns the benchmark's status if
+both fail. A failed capture may leave a new partial file; use fresh output
+names for the next run.
 
 Pass the benchmark JSON containing `transfer_evidence` first and the
 schema-2 link-profile JSON second. On success, the command emits a JSON

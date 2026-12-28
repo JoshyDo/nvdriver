@@ -210,7 +210,7 @@ What `./install.sh` does automatically:
 
 | Environment Variable | Example | When to use |
 |---|---|---|
-| `AUTOLOAD=1` | `AUTOLOAD=1 ./install.sh` | Run `nvidia_rs` as the machine's only display driver: blacklist stock `nvidia*`, point `char-major-195-*` at `nvidia_rs`, and autoload it from `/etc/modules-load.d/nvdriver.conf`. Off by default, because a reboot after a failed bring-up then comes back black: `nvidia_rs_drm` has no fbdev and the blacklist keeps stock out. |
+| `AUTOLOAD=1` | `AUTOLOAD=1 ./install.sh` | Run `nvidia_rs` as the machine's only display driver: blacklist stock `nvidia*`, point `char-major-195-*` at `nvidia_rs`, and autoload it from `/etc/modules-load.d/nvdriver.conf`. Off by default, because a reboot after a failed bring-up then comes back without a text console: `nvidia_rs_drm` defaults to `fbdev=0` and the blacklist keeps stock out ([how to tell this from a freeze](#boot-messages-stop-freeze-or-lost-console)). |
 | `BUILD_BRIDGES=0` | `BUILD_BRIDGES=0 ./install.sh` | Skip building the stock `nvidia-uvm.ko` / `nvidia-modeset.ko` bridge modules (use `nvidia_rs.ko`'s built-in UVM instead — useful if stock kernel modules aren't installed or have a different ABI). |
 | `SKIP_VOLTA_FOREVER=1` | `SKIP_VOLTA_FOREVER=1 ./install.sh` | Skip automatic `volta-forever` installation on Volta (V100) GPUs. |
 | `MODPROBE_ARGS=...` | `MODPROBE_ARGS="pci_target=* runtime_engines=1 v100_hbm_ndiv=0" ./install.sh` | Pass options to the immediate `modprobe nvidia_rs` load. With the default `CONFIGURE_MODPROBE=1`, the installer also saves them in `/etc/modprobe.d/nvdriver.conf`. Set `CONFIGURE_MODPROBE=0` to leave modprobe configuration untouched. If the initramfs includes the configuration, rebuild it before rebooting (Step 5). |
@@ -573,6 +573,24 @@ echo efi-framebuffer.0 | sudo tee /sys/bus/platform/drivers/efi-framebuffer/unbi
 ```
 
 The device and driver names differ with `simpledrm` (see `/sys/bus/platform/drivers/`).
+
+### Boot messages stop: freeze or lost console
+
+With `modeset=1`, `nvidia_rs_drm` removes the firmware framebuffer of the GPU once it has found the connectors. With `fbdev=0` (the default) it sets up no text console in its place. If the boot console was on a monitor of that GPU, its messages end there until a desktop starts, although the kernel can still be running. The last visible lines then are the ones from the connector probe, such as `nvidia_rs_modeset: dpy 0x... DPCD caps`, or on newer builds:
+
+```text
+nvidia_rs_drm: 0000:10:00.0: removing the firmware framebuffer; no text console follows on this GPU (fbdev=0)
+```
+
+A real freeze at this point looks the same on the screen. Without a visible console, `Ctrl+Alt+F2` shows nothing in either case. To tell them apart:
+
+- **While it is stuck:** connect with `ssh`, or `ping` the machine. An answer means that the kernel runs. No answer proves nothing if the network was not up yet. A Num Lock light that still toggles also means that the kernel runs.
+- **Before you cut the power:** press the power button briefly and wait a minute. A running system can shut down cleanly and save its log.
+- **After the next boot:** run `journalctl --list-boots`, then `journalctl -k -b -1` for the boot before. `nvidia_rs_drm: registered DRM device` or any later line means that the kernel got past the framebuffer removal. If those lines are missing, that does not prove a freeze: the last messages may not have reached the disk.
+
+To get back in, add `modprobe.blacklist=nvidia_rs_drm` to the kernel command line for one boot. This keeps the module from loading at boot, so the firmware framebuffer stays.
+
+If the kernel was running, `nvidia_rs_drm.fbdev=1` on the kernel command line asks for a text console on the GPU. If the machine did freeze, do not repeat the boot with `AUTOLOAD=1`. Report it with the log, the monitor's connector, and which GPU showed the boot messages ([#2288](https://github.com/nvdriver/nvdriver/issues/2288)).
 
 ### GP104 recovery after a Devinit DMA timeout
 

@@ -5728,6 +5728,12 @@ static void nv_rs_drm_remove_conflicting_fb(struct pci_dev *pdev)
 {
 	if (!pdev)
 		return;
+#if defined(NV_RS_HAVE_LINUX_APERTURE_H) || defined(NV_RS_HAVE_DRM_APERTURE_H)
+	/* Printed first: on a console of this GPU nothing later can be seen, and the screen looks like a hang. */
+	pr_info("nvidia_rs_drm: %s: removing the firmware framebuffer; %s\n", pci_name(pdev),
+		fbdev ? "fbdev=1 sets up a new console" :
+			"no text console follows on this GPU (fbdev=0)");
+#endif
 #ifdef NV_RS_HAVE_LINUX_APERTURE_H
 	aperture_remove_conflicting_pci_devices(pdev, nv_rs_drm_driver.name);
 #elif defined(NV_RS_HAVE_DRM_APERTURE_H)

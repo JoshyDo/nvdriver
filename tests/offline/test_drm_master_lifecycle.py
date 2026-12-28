@@ -76,7 +76,8 @@ struct mutex { int dummy; };
 #define READ_ONCE(x) (x)
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
 #define PTR_ERR(p) ((int)(intptr_t)(p))
-#define pr_info(...) do { if (0) printf(__VA_ARGS__); } while (0)
+static char last_info[512];
+#define pr_info(...) ((void)snprintf(last_info, sizeof(last_info), __VA_ARGS__))
 #define pr_warn(...) do { if (0) printf(__VA_ARGS__); } while (0)
 
 static inline void mutex_init(struct mutex *m) { m->dummy = 0; }
@@ -334,7 +335,15 @@ static void drm_kms_helper_poll_fini(struct drm_device *d) { (void)d; }
 static void drm_mode_config_cleanup(struct drm_device *d) { (void)d; }
 static u32 g_connectors = 1, g_firmware_fb_removed;
 static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev) { nv_dev->num_connectors = g_connectors; return 0; }
-static void nv_rs_drm_remove_conflicting_fb(struct pci_dev *pdev) { (void)pdev; g_firmware_fb_removed++; }
+#define NV_RS_HAVE_LINUX_APERTURE_H 1
+#define pci_name(p) ((void)(p), "0000:10:00.0")
+static char info_at_fb_removal[sizeof(last_info)]; /* the last line a firmware console can show (#2288) */
+static int aperture_remove_conflicting_pci_devices(struct pci_dev *pdev, const char *name) {
+    assert(pdev && name);
+    memcpy(info_at_fb_removal, last_info, sizeof(last_info));
+    g_firmware_fb_removed++;
+    return 0;
+}
 static void nv_rs_drm_setup_fbdev(struct drm_device *dev) { (void)dev; }
 """
 
@@ -433,6 +442,25 @@ static void test_firmware_framebuffer_stays_without_connectors(void) {
     modeset = false;
 }
 
+/* The log says that the console goes away while the console can still show it, and that the setup went on. */
+static void test_firmware_framebuffer_removal_is_announced(void) {
+    const u32 GPU_ID = 0x10de0005;
+
+    g_next_open_is_live = true;
+    modeset = true;
+    for (int i = 0; i < 2; i++) {
+        fbdev = i;
+        last_info[0] = info_at_fb_removal[0] = '\0';
+        assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == 0);
+        assert(strstr(info_at_fb_removal, "0000:10:00.0: removing the firmware framebuffer"));
+        assert(strstr(info_at_fb_removal, i ? "fbdev=1 sets up a new console"
+                                            : "no text console follows on this GPU (fbdev=0)"));
+        assert(strstr(last_info, "registered DRM device"));
+        nv_rs_drm_cb_gpu_remove(GPU_ID);
+    }
+    modeset = fbdev = false;
+}
+
 /* The outputs of a dropped master go off, after its record was cleared. */
 static void test_master_drop_turns_outputs_off(void) {
     const u32 GPU_ID = 0x10de0004;
@@ -499,6 +527,7 @@ int main(void) {
     test_removing_blocks_commit_master_and_master_drop_clears();
     test_master_drop_turns_outputs_off();
     test_firmware_framebuffer_stays_without_connectors();
+    test_firmware_framebuffer_removal_is_announced();
     return 0;
 }
 """
@@ -520,6 +549,7 @@ class TestDrmMasterLifecycle(unittest.TestCase):
                 extract_function(source, "static void nv_rs_drm_release("),
                 extract_function(source, "static void nv_rs_drm_unplug_locked("),
                 "static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev);\n",
+                extract_function(source, "static void nv_rs_drm_remove_conflicting_fb("),
                 extract_function(source, "static int nv_rs_drm_register_gpu("),
                 extract_function(source, "static void nv_rs_drm_destroy_device("),
                 extract_function(source, "static void nv_rs_drm_cb_gpu_remove("),

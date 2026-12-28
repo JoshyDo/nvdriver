@@ -52,6 +52,21 @@ class CorrelationTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 p.correlate(t,l)
 
+    def test_foreign_endpoint_sample_is_rejected_inside_matching_profile(self):
+        for address in ("0001:01:00.0", "0000:01:00.1", "0000:01:01.0", "0000:02:00.0"):
+            with self.subTest(address=address), self.assertRaisesRegex(ValueError, "sample endpoint mismatch"):
+                transfers, profile = fixture()
+                profile["samples"][1]["links"][0]["bdf"] = address
+                p.correlate(transfers, profile)
+
+    def test_upstream_address_is_not_mistaken_for_a_foreign_endpoint(self):
+        transfers, profile = fixture()
+        sample = profile["samples"][1]
+        sample["links"].append({"bdf": "0000:00:01.0", "current_encoded_ceiling_GBps": 3.})
+        sample["known_path_ceiling_GBps"] = 3.
+        phase = p.correlate(transfers, profile)["phases"][0]
+        self.assertEqual(phase["observed_complete_ceiling_min_GBps"], 3.)
+
     def test_invalid_claims_and_times_rejected(self):
         for value in (10**400, float("inf"), float("nan"), -1, True):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "invalid timestamp or rate"):

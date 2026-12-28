@@ -85,10 +85,10 @@ def main(argv=None):
                     "a CUDA call failed")
     stdout_msgs = [message for message in messages if message.get("kind") == "stdout"]
     require_capture(
-        all(isinstance(message.get("text", ""), str) for message in stdout_msgs),
-        "stdout message has non-string text field",
+        all(isinstance(message.get("text"), str) for message in stdout_msgs),
+        "stdout message has missing or non-string text field",
     )
-    stdout = "".join(message.get("text", "") for message in stdout_msgs)
+    stdout = "".join(message["text"] for message in stdout_msgs)
     try:
         workload = json.loads(stdout)
     except json.JSONDecodeError as error:

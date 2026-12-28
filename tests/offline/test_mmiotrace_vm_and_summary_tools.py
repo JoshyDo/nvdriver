@@ -146,6 +146,21 @@ class TestSummarizeNativeHello(unittest.TestCase):
                 mod.main([str(null_stdout), str(td_path / "out.json")])
             self.assertIn("non-string text", str(ctx.exception))
 
+            workload = json.dumps({"passed": True, "verified_words": 64, "context_destroyed": True})
+            capture = json.dumps({"normalized_result": {
+                "state": "detached", "messages_truncated": False,
+                "messages": base_leaves + [
+                    {"type": "send", "payload": {"kind": "stdout", "text": workload}},
+                    {"type": "send", "payload": {"kind": "stdout"}},
+                ],
+            }}).encode()
+            from unittest.mock import patch
+            with (patch.object(Path, "read_bytes", return_value=capture),
+                  patch.object(Path, "write_text") as write,
+                  self.assertRaisesRegex(SystemExit, "missing or non-string text")):
+                mod.main(["synthetic.json", "output.json"])
+            write.assert_not_called()
+
             bad_sync_api = td_path / "bad_sync_api.json"
             bad_sync_api.write_text(json.dumps({
                 "normalized_result": {

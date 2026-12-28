@@ -113,8 +113,10 @@ def profile(bdf, count, interval, sysfs=Path("/sys"), *, clock=time.monotonic,
         "boot_id_sha256": boot_hash, "endpoint": paths[0].name.lower(),
         "interval_s": interval, "samples": samples,
         "scope": "Read-only sysfs observations; link rates are encoded upper bounds, "
-                 "not measured DMA bandwidth. Unknown, inaccessible, or unsupported "
-                 "attributes remain null. Idle and loaded samples must be distinguished "
+                 "not measured DMA bandwidth. Raw speed strings use GT/s and raw width "
+                 "strings report lane counts. Unreadable attributes are null; a readable "
+                 "unknown or unsupported value is retained as text and its ceiling is null. "
+                 "Idle and loaded samples must be distinguished "
                  "using benchmark timing; sampling can miss link transitions. "
                  "The minimum known path ceiling is an upper bound from observed links, "
                  "not a complete path estimate when any link is unknown. "

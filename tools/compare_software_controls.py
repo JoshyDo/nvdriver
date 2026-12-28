@@ -156,6 +156,8 @@ def read_capture(path):
         return json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as error:
         raise SystemExit(f"{path}:{error.lineno}:{error.colno}: {error.msg}") from None
+    except UnicodeDecodeError as error:
+        raise SystemExit(f"{path}: invalid UTF-8 at byte offset {error.start}: {error.reason}") from None
 
 
 def main(argv=None):

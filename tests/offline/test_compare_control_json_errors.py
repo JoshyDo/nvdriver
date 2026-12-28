@@ -9,6 +9,24 @@ SCRIPT = Path(__file__).resolve().parents[2] / "tools/compare_software_controls.
 
 
 class ControlJSONErrors(unittest.TestCase):
+    def test_invalid_utf8_identifies_input_and_preserves_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original, rust, report = (root / name for name in ("original.json", "rust.json", "report.json"))
+            original.write_bytes(b'{"records":[]}')
+            rust.write_bytes(b'{"records":["\xff"]}')
+            report.write_bytes(b"previous report\n")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--original", str(original),
+                 "--rust", str(rust), "--out", str(report)],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertIn(f"{rust}: invalid UTF-8 at byte offset 13:", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertEqual(report.read_bytes(), b"previous report\n")
+
     def test_truncated_last_line_identifies_the_input_and_preserves_report(self):
         for malformed_arm in ("original", "rust"):
             with self.subTest(arm=malformed_arm), tempfile.TemporaryDirectory() as tmp:

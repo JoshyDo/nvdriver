@@ -77,10 +77,12 @@ fi
 
 # 5. Replacement hardware execution: first open of nvidia_rs, then restore.
 say "module $(sha256sum "$ROOT/kernel-open/nvidia_rs.ko")"
-FIRST_OPEN_OUT=$(mktemp)
+FIRST_OPEN_OUT=$(mktemp) || fail "could not create first-open output file"
 trap 'rm -f "$FIRST_OPEN_OUT"' EXIT
-sudo python3 "$ROOT/tools/run_hardware_first_open.py" --pci "$PCI" --confirm "$PCI" \
-    --label "b3-$STAMP" --bringup "${BRINGUP:-2}" ${BRINGUP_BAR1:+--bringup-bar1} >"$FIRST_OPEN_OUT" 2>&1
+{
+    sudo python3 "$ROOT/tools/run_hardware_first_open.py" --pci "$PCI" --confirm "$PCI" \
+        --label "b3-$STAMP" --bringup "${BRINGUP:-2}" ${BRINGUP_BAR1:+--bringup-bar1}
+} >"$FIRST_OPEN_OUT" 2>&1
 FIRST_OPEN_RC=$?
 tee -a "$LOG" <"$FIRST_OPEN_OUT"
 rm -f "$FIRST_OPEN_OUT"

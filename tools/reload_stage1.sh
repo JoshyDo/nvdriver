@@ -763,7 +763,7 @@ if [ -r /sys/module/nvidia_rs_modeset/parameters/modeset_sysfs_compat ]; then
 fi
 echo "=== 2. Unloading Stage 1/2 modules ==="
 for mod in nvidia_rs_drm nvidia_rs_modeset nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge; do
-    if lsmod | awk '{print $1}' | grep -qx "${mod}"; then
+    if lsmod | awk -v mod="${mod}" 'NR > 1 && $1 == mod { found = 1 } END { exit !found }'; then
         if ! rmmod "${mod}"; then
             rollback_teardown "teardown failed (rmmod ${mod})"
         fi

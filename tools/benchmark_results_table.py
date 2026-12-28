@@ -70,15 +70,16 @@ def versions_differ(a, b):
 
 def render(root, bundles=None):
     title = "# Community driver benchmark results"
+    has_results = False
     lines = [title, "",
              "Each row is one capture. Values are medians. An em dash indicates a missing measurement.",
              "Verdict counts apply to the B/A comparison and appear on the candidate row.", "",
              "| GPU | Architecture | Driver | " + " | ".join(HEADLINES) +
              " | Better | Worse | Within noise | Result |",
              "| --- | --- | --- |" + " ---: |" * (len(HEADLINES) + 3) + " --- |"]
-    header_length = len(lines)
     cache_note = version_note = False
     for path, runs, effect, context in read_bundles(root) if bundles is None else bundles:
+        has_results = True
         try:
             counts = None
             mismatch = False
@@ -104,12 +105,12 @@ def render(root, bundles=None):
                 lines.append("| " + " | ".join(cells) + " |")
         except (ValueError, KeyError, TypeError) as exc:
             raise ValueError(f"{root / path}: {exc}") from exc
-    if len(lines) == header_length:
-        return f"{title}\n\nNo benchmark results.\n"
     if version_note:
         lines.extend(("", f"† {VERSION_NOTE}"))
     if cache_note:
         lines.extend(("", f"*{bench.escape_md(bench.LLM_LOAD_CACHE_NOTE)}*"))
+    if not has_results:
+        return f"{title}\n\nNo benchmark results.\n"
     return "\n".join(lines) + "\n"
 
 

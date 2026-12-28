@@ -47,6 +47,16 @@ class DriverBenchTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_stats_nearest_rank(self):
+        self.assertIsNone(bench.stats([]))
+        self.assertEqual(bench.stats([3]), dict(median=3, p95=3, min=3, max=3))
+        self.assertEqual(bench.stats(list(range(20, 0, -1))),
+                         dict(median=10.5, p95=19, min=1, max=20))
+        self.assertEqual(bench.stats([5e-324] * 2)["median"], 5e-324)
+        for value in (float("inf"), float("nan"), -1, 0, True, "5"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                bench.stats([value])
+
     def test_results_tables_replace_stale_entries_after_last_pair_is_removed(self):
         baseline = capture("nvidia", {"init_us": samples([40] * 5)})
         candidate = capture("nvidia_rs", {"init_us": samples([20] * 5)})
@@ -65,16 +75,6 @@ class DriverBenchTest(unittest.TestCase):
             self.assertNotIn("pair.json", combined.read_text())
             self.assertIn("No benchmark results.", summary.read_text())
             self.assertIn("No paired stock and nvidia_rs results.", combined.read_text())
-
-    def test_stats_nearest_rank(self):
-        self.assertIsNone(bench.stats([]))
-        self.assertEqual(bench.stats([3]), dict(median=3, p95=3, min=3, max=3))
-        self.assertEqual(bench.stats(list(range(20, 0, -1))),
-                         dict(median=10.5, p95=19, min=1, max=20))
-        self.assertEqual(bench.stats([5e-324] * 2)["median"], 5e-324)
-        for value in (float("inf"), float("nan"), -1, 0, True, "5"):
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                bench.stats([value])
 
     def test_roundtrip_schema_and_failure_counts(self):
         name = "pinned_h2d_gbps"

@@ -94,4 +94,6 @@ while time.monotonic() < end:
     ck(cu.cuCtxSynchronize(), "sync"); n += 1
     if n == 1:  # the load is really on the GPU now: the paired logger waits for this line before it prompts
         print("gpu_load load_ready=1", flush=True)
+if n == 0:
+    sys.exit("no CUDA launches completed")
 print(f"done: {n} launches")

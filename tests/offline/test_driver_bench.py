@@ -1195,6 +1195,17 @@ class DriverBenchTest(unittest.TestCase):
                 saved["hardware_mismatch"] = True
                 check(0)
 
+    def test_results_tables_require_two_known_versions_for_mismatch_note(self):
+        stock = capture("nvidia", {"init_us": samples([40] * 5)})
+        candidate = capture("nvidia_rs", {"init_us": samples([20] * 5)})
+        for version, mismatch in ((None, False), ("580.178.04", False), ("580.190.01", True)):
+            stock["driver"]["nvrm_version"] = version
+            for runs in ([stock, candidate], [candidate, stock]):
+                bundles = [(Path("pair.json"), runs, 5, None)]
+                for text in (results_table.render(Path("."), bundles),
+                             results_table.render_combined(bundles)):
+                    self.assertEqual("different NVIDIA driver versions" in text, mismatch)
+
     def test_combined_results_include_paired_gpus_and_unavailable_reasons(self):
         good_stock = capture("nvidia", {
             "init_us": samples([10_000] * 10),

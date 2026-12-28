@@ -65,7 +65,7 @@ VERSION_NOTE = ("A and B report different NVIDIA driver versions, so they used d
 
 def versions_differ(a, b):
     left, right = (run["driver"].get("nvrm_version") for run in (a, b))
-    return left != right
+    return bool(left and right and left != right)
 
 
 def render(root, bundles=None):

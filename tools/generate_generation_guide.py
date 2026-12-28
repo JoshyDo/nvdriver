@@ -109,7 +109,11 @@ def render(root):
             wildcard = any(c in name for c in "*?[")
             # Keep output stable when matching modules arrive or move within
             # a family. Optional files link to their parent even when absent.
-            target = Path(name).parent.as_posix() if wildcard or name in PENDING_SOURCES else name
+            target = name
+            if wildcard or name in PENDING_SOURCES:
+                target = Path(name).parent.as_posix()
+                if not (root / target).is_dir():
+                    raise ValueError(f"missing source link directory: {target} (selector: {name})")
             note = (f"Optional integration: [{PENDING_SOURCES[name]}](https://github.com/nvdriver/nvdriver/"
                     f"{'issues' if PENDING_SOURCES[name] == '#1034' else 'pull'}/{PENDING_SOURCES[name][1:]})"
                     if name in PENDING_SOURCES else "Required")

@@ -32,6 +32,11 @@ records. Run:
 python3 tools/parse_startup_provenance.py captured-kernel.log > observations.json
 ```
 
+Exit status `0` means the report contains at least one attempt and all attempts
+are capture-complete. Status `1` still produces a JSON report, but it contains
+no attempts or at least one incomplete attempt. Invalid arguments, unreadable
+input, and rejected records produce a diagnostic on stderr and exit status `2`.
+
 The parser correlates device BDF and attempt, validates required staged roles
 and fact fields, preserves digest failures and missing data, and refuses
 duplicates/ambiguous or malformed records with the identifiable nvidia_rs provenance v1/v2 marker. Lines lacking that marker cannot be identified as provenance; a truncated or omitted log is not proof of completeness. The input hash identifies the

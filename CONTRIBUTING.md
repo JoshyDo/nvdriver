@@ -152,15 +152,13 @@ python3 -m unittest discover -s tests/offline
 SHELLCHECK_OPTS='-e SC2012' actionlint               # same shellcheck option as CI
 ```
 
-CI also runs the `ruff` error subset below (the `lint` job in `.github/workflows/build.yml` is the authority for the exclusion list; the 12 `tools/` files in it still fail on master and are a baseline):
+From the repository root, run the same `ruff` error subset as CI. The `lint`
+job in `.github/workflows/build.yml` is the authority for the baseline exclusions:
 
 ```sh
 ruff check --select E9,F63,F7,F82 \
   --extend-exclude reports \
   --extend-exclude analysis \
-  --extend-exclude tools/check_gpu_acr_construct_binary.py \
-  --extend-exclude tools/check_gpu_acr_load_binary.py \
-  --extend-exclude tools/check_gpu_acr_unload_binary.py \
   --extend-exclude tools/check_gpu_bar1_setup_binary.py \
   --extend-exclude tools/check_gpu_falcon_ls_start_binary.py \
   --extend-exclude tools/check_gpu_falcon_vaspace_binary.py \

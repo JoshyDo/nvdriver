@@ -1448,6 +1448,9 @@ def hardware_differs(a, b):
     # Reported VRAM can vary with driver reservations on the same card.
     for key in ("pci_device_id", "compute_capability"):
         left, right = first.get(key), second.get(key)
+        if key == "pci_device_id" and all(share.match(value, r"[0-9a-fA-F]{4}:[0-9a-fA-F]{4}")
+                                          for value in (left, right)):
+            left, right = left.lower(), right.lower()
         if left and right and left != right:
             return True
     return False

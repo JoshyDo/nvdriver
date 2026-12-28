@@ -117,6 +117,16 @@ class DriverBenchTest(unittest.TestCase):
         self.assertIn("1 better / 0 worse / 0 within noise / 0 unavailable", result.stdout)
         self.assertNotIn("different workloads", result.stdout)
 
+    def test_combined_results_compare_equivalent_pci_id_spellings(self):
+        stock = capture("nvidia", {"init_us": samples([40] * 5)})
+        candidate = capture("nvidia_rs", {"init_us": samples([20] * 5)})
+        stock["driver"]["pci_device_id"] = "10de:00ab"
+        candidate["driver"]["pci_device_id"] = "10DE:00AB"
+        bundles = [(Path("pair.json"), [stock, candidate], 5, None)]
+        self.assertIn("0.500× better", results_table.render_combined(bundles))
+        candidate["driver"]["pci_device_id"] = "10DE:00AC"
+        self.assertIn("different workloads", results_table.render_combined(bundles))
+
     def test_compare_rejects_different_pci_device_ids(self):
         measurements = {"init_us": samples([10] * 5)}
         left = capture("nvidia", measurements)

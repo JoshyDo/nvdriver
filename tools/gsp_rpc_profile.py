@@ -116,9 +116,16 @@ def enums(tree: Path) -> "tuple[dict, dict]":
     text = (tree / "src/nvidia/inc/kernel/vgpu/rpc_global_enums.h").read_text(errors="replace")
     # every unit (RM, GSP, UVM): GSP_RM_CONTROL, GSP_RM_ALLOC and GET_GSP_STATIC_INFO are X(GSP, ...); the value
     # must be a number, which leaves out the macro's own definition X(UNIT, RPC, VAL)
-    fns = {m.group(1): int(m.group(2), 0)
-           for m in re.finditer(r"X\(\w+,\s*(\w+),\s*(0x[0-9a-fA-F]+|\d+)\)", text)}
-    evs = {m.group(1): int(m.group(2), 0) for m in re.finditer(r"\bE\((\w+),\s*(0x[0-9a-fA-F]+|\d+)\)", text)}
+    def values(pattern):
+        result = {}
+        for name, raw in re.findall(pattern, text):
+            number = int(raw, 0)
+            if result.setdefault(name, number) != number:
+                die(f"rpc_global_enums.h: conflicting values for {name}")
+        return result
+
+    fns = values(r"X\(\w+,\s*(\w+),\s*(0x[0-9a-fA-F]+|\d+)\)")
+    evs = values(r"\bE\((\w+),\s*(0x[0-9a-fA-F]+|\d+)\)")
     if "NUM_FUNCTIONS" not in fns or "NUM_EVENTS" not in evs:
         die("rpc_global_enums.h: no NUM_FUNCTIONS / NUM_EVENTS")
     return fns, evs

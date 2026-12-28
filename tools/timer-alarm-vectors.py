@@ -10,6 +10,12 @@ KINDS = {"alarm": 0, "schedule": 1, "countdown": 2}
 POLICIES = {"valid": 0, "not_loaded": 1, "inaccessible": 2}
 
 
+def time_u64(value, field):
+    if type(value) is not int or not 0 <= value < 1 << 64:
+        raise ValueError(f"{field} must be an unsigned 64-bit integer: {value!r}")
+    return value
+
+
 def render_vectors(data):
     lines = [
         "use super::Vector;",
@@ -17,12 +23,15 @@ def render_vectors(data):
         "#[rustfmt::skip]",
         "pub(super) const VECTORS: &[Vector] = &[",
     ]
-    for row in data["cases"]:
+    for index, row in enumerate(data["cases"]):
         c = row["input"]
         events = ",".join(
             "&[" + ",".join(map(str, [TAGS[e[0]], *e[1:]])) + "]" for e in row["events"]
         )
-        values = ",".join(map(str, c["times"]))
+        values = ",".join(
+            str(time_u64(value, f"cases[{index}].input.times[{sample}]"))
+            for sample, value in enumerate(c["times"])
+        )
         pending = ",".join(map(str, c["pending"]))
         status = "None" if row["status"] is None else f"Some({row['status']})"
         lines.append(
@@ -30,7 +39,7 @@ def render_vectors(data):
             "times:&[%s],pending:&[%s],events:&[%s],status:%s},"
             % (
                 KINDS[c["kind"]],
-                c["deadline"],
+                time_u64(c["deadline"], f"cases[{index}].input.deadline"),
                 c["flags"],
                 c["gpu908"],
                 c["disabled"],

@@ -68,6 +68,12 @@ def prepare(source: Path, destination: Path, ar: str = "ar", nm: str = "nm") -> 
         shutil.copyfile(source, temporary)
         if remove:
             subprocess.run([ar, "d", str(temporary), *remove], check=True, timeout=TOOL_TIMEOUT)
+            remaining = subprocess.check_output(
+                [ar, "t", str(temporary)], text=True, env=dict(os.environ, LC_ALL="C"), timeout=TOOL_TIMEOUT
+            ).splitlines()
+            removed = set(remove)
+            if remaining != [member for member in members if member not in removed]:
+                raise ValueError("archive members after deletion do not match the expected list")
         temporary.replace(destination)
 
 

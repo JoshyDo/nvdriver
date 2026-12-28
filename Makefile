@@ -183,6 +183,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_timer_delay_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_timer_bindings_binary.py
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_aspm_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_pascal_link_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_register_policy_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_dma_caps_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_check_lpwr108.py --check

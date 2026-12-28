@@ -962,10 +962,11 @@ def render_class_db(version: str, data: dict) -> str:
         "use crate::profile::ChipClasses;",
         "",
     ]
-    # chips with the same database, entry for entry (class, engine, name), share one array, named after the first
+    # Identical databases share an array named after the first chip in canonical order.
+    chip_order = sorted(data["chips"])
     shared, arrays = {}, []
     ids = gmc_class_db.chip_ids(data)
-    for chip in data["chips"]:
+    for chip in chip_order:
         rows = tuple(gmc_class_db.rows(data, chip))
         if rows not in shared:
             shared[rows] = chip
@@ -976,7 +977,7 @@ def render_class_db(version: str, data: dict) -> str:
         lines += [f"    ({value:#x}, {expr}), // {comment}" for value, expr, comment in rows]
         lines.append("];")
     lines += ["", f"pub static CHIPS: [ChipClasses; {len(data['chips'])}] = ["]
-    for chip in data["chips"]:
+    for chip in chip_order:
         array = shared[tuple(gmc_class_db.rows(data, chip))]
         lines.append(f'    ChipClasses {{ name: "{chip}", chip_id: {ids[chip]:#x}, classes: &{array} }},')
     lines += ["];", ""]

@@ -27,15 +27,23 @@ def find_rm_object() -> Path:
 def load_symbols(raw: bytes, sections, sym_idx: int):
     _, h = sections[sym_idx]
     entsize = h[9] or 24
+    if entsize < 24 or h[5] % entsize or h[4] + h[5] > len(raw):
+        raise SystemExit('invalid or truncated ELF symbol table')
+    count = h[5] // entsize
     ext = None
     for _, sh in sections:
         if sh[1] == 18 and sh[6] == sym_idx:
-            ext = struct.unpack_from(f'<{sh[5] // 4}I', raw, sh[4])
-            break
+            if ext is not None:
+                raise SystemExit('multiple ELF extended symbol index tables')
+            if sh[5] != count * 4 or sh[4] + sh[5] > len(raw):
+                raise SystemExit('invalid or truncated ELF extended symbol index table')
+            ext = struct.unpack_from(f'<{count}I', raw, sh[4])
     syms = []
-    for i in range(h[5] // entsize):
+    for i in range(count):
         _st_name, _st_info, _st_other, st_shndx, st_value, _st_size = struct.unpack_from('<IBBHQQ', raw, h[4] + i * entsize)
-        if st_shndx == 0xFFFF and ext is not None and i < len(ext):
+        if st_shndx == 0xFFFF:
+            if ext is None:
+                raise SystemExit('ELF symbol requires a missing extended index table')
             st_shndx = ext[i]
         syms.append((st_shndx, st_value))
     return syms

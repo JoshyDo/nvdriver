@@ -1205,6 +1205,27 @@ class DriverBenchTest(unittest.TestCase):
         self.assertIn("| 0 | 0 | 0 | 1 | [B](pair.json)", text)
         self.assertIn("| — | — | — | — | [A](pair.json)", text)
 
+    def test_results_summary_counts_union_of_recorded_metrics(self):
+        baseline = capture("nvidia", {
+            "init_us": samples([40] * 5),
+            "warm_context_create_us": samples([10] * 5),
+            "warm_context_destroy_us": samples([20] * 5),
+            "empty_kernel_submit_us": samples([30] * 5),
+            "smi_wall_us": samples([40] * 5),
+            "vulkan_wall_us": [failed(1, 5)],
+        })
+        candidate = capture("nvidia_rs", {
+            "init_us": samples([20] * 5),
+            "warm_context_create_us": samples([20] * 5),
+            "warm_context_destroy_us": samples([20] * 5),
+            "smi_wall_us": samples([20] * 4) + [failed(1, 1)],
+            "vulkan_wall_us": [failed(1, 5)],
+        })
+        text = results_table.render(Path("."), [
+            (Path("mixed.json"), [baseline, candidate], 5, None),
+        ])
+        self.assertIn("| 1 | 1 | 1 | 3 | [B](mixed.json)", text)
+
     def test_combined_results_include_paired_gpus_and_unavailable_reasons(self):
         good_stock = capture("nvidia", {
             "init_us": samples([10_000] * 10),

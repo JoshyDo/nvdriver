@@ -102,6 +102,8 @@ def render(root, bundles=None):
                 lines.append("| " + " | ".join(cells) + " |")
         except (ValueError, KeyError, TypeError) as exc:
             raise ValueError(f"{root / path}: {exc}") from exc
+    lines.extend(("", "Verdict counts include each metric recorded in either capture, including skipped metrics.",
+                  "Metrics absent from both captures are not counted."))
     if version_note:
         lines.extend(("", f"† {VERSION_NOTE}"))
     if cache_note:

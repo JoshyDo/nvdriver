@@ -1025,6 +1025,46 @@ class FieldReportCollectorTests(unittest.TestCase):
                     self.assertEqual(parsed["entries"], [expected_entry])
                     self.assertIsNotNone(parsed["mixed_install_warning"])
 
+    def test_collect_report_preserves_other_results_after_dkms_timeout(self) -> None:
+        dkms_cmd = ["/synthetic/dkms", "status", "-m", "nvdriver"]
+        log_line = "nvidia_rs: synthetic probe complete"
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == "git":
+                return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="")
+            if cmd == dkms_cmd:
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            self.assertEqual(cmd, ["dmesg", "--notime"])
+            return subprocess.CompletedProcess(cmd, 0, stdout=log_line + "\n", stderr="")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            missing = root / "missing"
+            etc_root = _make_fake_etc(root)
+            report = collector.collect_report(
+                repo_root=missing,
+                kernel_release="6.12.0-test",
+                kernel_output=missing,
+                sys_root=_make_fake_sys(root),
+                firmware_root=missing,
+                etc_root=etc_root,
+                usr_src_root=missing,
+                policy_roots=[("etc", etc_root)],
+                lib_dirs=(),
+                which=lambda name: dkms_cmd[0] if name == "dkms" else None,
+                include_dmesg=True,
+                redact=False,
+                hostname="synthetic-host",
+                run_cmd=fake_run,
+            )
+
+        self.assertEqual(report["dkms"]["status"], "timeout")
+        self.assertEqual(report["os"]["id"], "fedora")
+        self.assertEqual(report["dmesg"], {"status": "ok", "lines": [log_line]})
+        markdown = collector.format_markdown(report)
+        self.assertIn("`dkms`: status `timeout`", markdown)
+        self.assertIn(log_line, markdown)
+
     def test_dkms_redaction_and_markdown_rendering(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

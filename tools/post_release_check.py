@@ -51,7 +51,10 @@ def check(tag):
         if set(checksums) != required - {"SHA256SUMS"}:
             raise ValueError("checksum entries do not match release artifacts")
         for name, digest in checksums.items():
-            if hashlib.sha256((root / name).read_bytes()).hexdigest() != digest:
+            contents = (root / name).read_bytes()
+            if not contents:
+                raise ValueError(f"empty release artifact: {name}")
+            if hashlib.sha256(contents).hexdigest() != digest:
                 raise ValueError(f"checksum mismatch: {name}")
         for name in sboms:
             if json.loads((root / name).read_text()).get("bomFormat") != "CycloneDX":

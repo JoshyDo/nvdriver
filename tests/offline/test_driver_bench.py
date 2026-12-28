@@ -1195,6 +1195,16 @@ class DriverBenchTest(unittest.TestCase):
                 saved["hardware_mismatch"] = True
                 check(0)
 
+    def test_results_summary_counts_unavailable_comparisons(self):
+        baseline = capture("nvidia", {"init_us": samples([40] * 5)})
+        candidate = capture("nvidia_rs", {"init_us": samples([20] * 5)})
+        bundles = [(Path("pair.json"), [baseline, candidate], 5,
+                    {"hardware_mismatch": True, "llm_mismatches": []})]
+        text = results_table.render(Path("."), bundles)
+        self.assertIn("| Within noise | Unavailable | Result |", text)
+        self.assertIn("| 0 | 0 | 0 | 1 | [B](pair.json)", text)
+        self.assertIn("| — | — | — | — | [A](pair.json)", text)
+
     def test_combined_results_include_paired_gpus_and_unavailable_reasons(self):
         good_stock = capture("nvidia", {
             "init_us": samples([10_000] * 10),

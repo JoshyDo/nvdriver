@@ -73,8 +73,8 @@ def render(root, bundles=None):
              "Each row is one capture. Values are medians. An em dash indicates a missing measurement.",
              "Verdict counts apply to the B/A comparison and appear on the candidate row.", "",
              "| GPU | Architecture | Driver | " + " | ".join(HEADLINES) +
-             " | Better | Worse | Within noise | Result |",
-             "| --- | --- | --- |" + " ---: |" * (len(HEADLINES) + 3) + " --- |"]
+             " | Better | Worse | Within noise | Unavailable | Result |",
+             "| --- | --- | --- |" + " ---: |" * (len(HEADLINES) + 4) + " --- |"]
     cache_note = version_note = False
     for path, runs, effect, context in read_bundles(root) if bundles is None else bundles:
         try:
@@ -97,7 +97,7 @@ def render(root, bundles=None):
                     stats = entry.get("stats")
                     cells.append(bench.human_value(stats["median"], entry["unit"]) if stats else "—")
                 cells.extend(str(counts[key]) if tag == "B" else "—"
-                             for key in ("better", "worse", "within noise"))
+                             for key in ("better", "worse", "within noise", "unavailable"))
                 cells.append(f"[{tag}]({quote(path.as_posix())})" + (" †" if tag == "B" and mismatch else ""))
                 lines.append("| " + " | ".join(cells) + " |")
         except (ValueError, KeyError, TypeError) as exc:

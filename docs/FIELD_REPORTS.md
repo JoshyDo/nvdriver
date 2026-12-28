@@ -209,6 +209,17 @@ and unloaded cleanly (`fwsec-sb` + `booter-unload`, `WPR2 hi=0`). The report als
 edge cases: R620 userspace controls returning `0x1f` against 580.178.04 GSP-RM (`cuInit=100`),
 and `ga10x_gsp=0` + `gsp_abi=620` timing out on `620.73.04/gsp_ga10x.bin`.
 
+## GeForce RTX 4070 SUPER (AD104, `10de:2783`, 12 GiB), bare metal, Ubuntu 26.04.1 kernel 7.0.0-48 (`580.178.04` GSP-RM, `master` `6b5e116c`) — [full report](https://github.com/nvdriver/nvdriver/issues/1616#issuecomment-8048652202)
+
+Community report from [#1364](https://github.com/nvdriver/nvdriver/issues/1364). The stock reference is `580.196.07` on the same machine's normal install, so
+the two sides use different R580 releases. First open, `nvidia-smi`, the CUDA parity suite (37/37, all digests identical
+to stock), two `llama.cpp` models (identical greedy output) and H.264/HEVC/AV1 NVENC/NVDEC (identical streams and frames)
+passed, with speed on par with stock and no Xid. `total_mem` is 11705 MiB against 11871 MiB on stock.
+
+Not tested: display on `nvidia_rs`, Vulkan, suspend/resume, module unload/reload and long load. In
+[another report](https://github.com/nvdriver/nvdriver/issues/1364#issuecomment-7820646186), the same model with `580.196.07` first failed at the BAR1 check
+and reached a desktop only with a stack of local patches on an earlier `master`.
+
 ## RTX 4070 Laptop (AD106M, 8 GiB), Ubuntu kernel 7.0.0-48 — [full report](FIELD-REPORT-rtx-4070-mobile-ad106.md)
 
 Hybrid laptop (`amdgpu` desktop, NVIDIA compute + HDMI), VFIO VM and bare metal, against stock `580.178.04`:

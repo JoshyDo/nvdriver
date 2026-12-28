@@ -133,6 +133,23 @@ class TestSummarizeNativeHello(unittest.TestCase):
                 for name in expected
             ]
 
+            boolean_result = td_path / "boolean_result.json"
+            previous = td_path / "out.json"
+            previous.write_text("previous report")
+            boolean_result.write_text(json.dumps({
+                "normalized_result": {
+                    "state": "detached",
+                    "messages_truncated": False,
+                    "messages": [
+                        {"type": "send", "payload": {**base_leaves[0]["payload"], "result": False}},
+                        *base_leaves[1:],
+                    ],
+                }
+            }))
+            with self.assertRaisesRegex(SystemExit, "a CUDA call failed"):
+                mod.main([str(boolean_result), str(previous)])
+            self.assertEqual(previous.read_text(), "previous report")
+
             null_stdout = td_path / "null_stdout.json"
             null_stdout.write_text(json.dumps({
                 "normalized_result": {

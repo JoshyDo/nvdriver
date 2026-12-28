@@ -81,7 +81,8 @@ def main(argv=None):
     completed = [message for message in messages if message.get("kind") == "cuda_leave"]
     require_capture([message.get("name") for message in completed] == expected,
                     "completed CUDA calls differ from the expected sequence")
-    require_capture(all(message.get("result") == 0 for message in completed),
+    require_capture(all(type(message.get("result")) is int and message["result"] == 0
+                        for message in completed),
                     "a CUDA call failed")
     stdout_msgs = [message for message in messages if message.get("kind") == "stdout"]
     require_capture(

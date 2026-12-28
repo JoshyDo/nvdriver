@@ -37,15 +37,19 @@ def main(argv=None):
     matches = list((analysis_root / 'decompiled/kernel-rm-all/functions').glob('*/*__nv020153rm.c'))
     if not matches:
         raise SystemExit(f'missing __nv020153rm.c under {analysis_root} (set NV_RS_ANALYSIS_ROOT)')
+    if len(matches) != 1:
+        raise SystemExit(f'multiple __nv020153rm.c inputs under {analysis_root}')
     s = matches[0].read_text()
     s = s[:s.index('    lVar11 = *(long *)(param_1 + 0x1ec0);')]
     rows = []
     for index, value in re.findall(r'(?:\*param_5|param_5\[([^]]+)\]) = (0x[0-9a-f]+);', s):
         i = 0 if not index else int(index, 0)
-        assert i % 4 == 0
+        if i % 4:
+            raise SystemExit(f'unaligned cache address index: {i:#x}')
         rows.append((i // 4, int(value, 16)))
     flags = [int(off, 16) // 16 for off in re.findall(r'\*\(undefined1 \*\)\(\(long\)param_5 \+ (0x[0-9a-f]+)\) = 0;', s)]
-    assert [i for i, v in rows] == list(range(66)) + list(range(67, 75)) and flags == list(range(66))
+    if [i for i, _ in rows] != list(range(66)) + list(range(67, 75)) or flags != list(range(66)):
+        raise SystemExit('incomplete or unexpected clock cache rows')
     code = '// Generated from literal original020153 base-level cache prefix.\nconst ADDRESS_STORES: &[(usize,u32)] = &[\n' + ''.join(f'    ({i},0x{v:x}),\n' for i, v in rows) + '];\n'
     code = subprocess.run(
         [find_rustfmt(r), '--edition', '2024'],

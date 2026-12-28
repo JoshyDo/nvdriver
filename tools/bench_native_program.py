@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -33,8 +34,11 @@ def parse_timing_rows(output, label):
  rows=output.splitlines()
  if len(rows)!=11:  # Twelve batches, excluding the warmup.
   raise ValueError(f'{label}: expected 11 timing rows, got {len(rows)}')
- return [[float(ns),int(writes),int(size)] for ns,writes,size in
-         (row.split(',') for row in rows)]
+ samples=[[float(ns),int(writes),int(size)] for ns,writes,size in
+          (row.split(',') for row in rows)]
+ if any(not math.isfinite(ns) or ns<0 for ns,_,_ in samples):
+  raise ValueError(f'{label}: timing values must be finite and nonnegative')
+ return samples
 
 
 def validate_counts(b,c,baseline_writes):

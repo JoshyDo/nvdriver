@@ -10,6 +10,12 @@ class ReviewRegressionTests(unittest.TestCase):
    with self.subTest(count=count),self.assertRaisesRegex(ValueError,'baseline: expected 11 timing rows'):
     mod.parse_timing_rows(row*count,'baseline')
 
+ def test_timing_rows_reject_invalid_durations(self):
+  for duration in ('-1','NaN','inf','-inf'):
+   with self.subTest(duration=duration),self.assertRaisesRegex(ValueError,'finite and nonnegative'):
+    mod.parse_timing_rows(f'{duration},234,1192\n'*11,'baseline')
+  self.assertEqual(mod.parse_timing_rows('0,234,1192\n'*11,'baseline')[0][0],0.0)
+
  def test_counts(self):
   self.assertEqual(mod.validated_counts({(234,1192)}),(234,1192))
   for v in [set(),{(1,1),(2,1)}]:

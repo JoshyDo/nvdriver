@@ -53,6 +53,12 @@ fn main() {
 
 def sha(data): return hashlib.sha256(data).hexdigest()
 
+def parse_timing_samples(output, label):
+ samples=output.split()
+ if len(samples)!=11:  # Twelve batches, excluding the warmup.
+  raise ValueError(f'{label}: expected 11 timing samples, got {len(samples)}')
+ return list(map(float,samples))
+
 def summarize_side(pairs,name):
  samples=[pair[name] for pair in pairs]
  if not samples or any(not x or any(not math.isfinite(y) or y<=0 for y in x) for x in samples):
@@ -82,7 +88,8 @@ def main():
                 for i in range(args.pairs):
                     row={}
                     for name in (['baseline','candidate'] if i%2==0 else ['candidate','baseline']):
-                        row[name]=list(map(float,subprocess.check_output([str(bins[name]),str(n),mode],text=True,timeout=BENCH_TIMEOUT).split()))
+                        output=subprocess.check_output([str(bins[name]),str(n),mode],text=True,timeout=BENCH_TIMEOUT)
+                        row[name]=parse_timing_samples(output,f'{name} {mode} records={n} pair {i+1}')
                     pairs.append(row)
                 summary={}
                 for name in bins:

@@ -54,8 +54,16 @@ def main(argv=None):
         ids = ', '.join(str(rec.get('evidence_id')) for rec in statuses)
         raise SystemExit(f"ambiguous frida_session_status records ({ids}); select one with --frida-evidence-id")
     r = statuses[0]
-    norm = r.get('normalized_result', {})
-    payloads = [x.get('payload', {}) for x in norm.get('messages', []) if isinstance(x, dict)]
+    norm = r.get('normalized_result')
+    if not isinstance(norm, dict):
+        raise SystemExit(f"evidence bundle missing normalized_result object: {bundle_path}")
+    messages = norm.get('messages')
+    if not isinstance(messages, list):
+        raise SystemExit(f"evidence bundle missing messages list: {bundle_path}")
+    for index, message in enumerate(messages, 1):
+        if not isinstance(message, dict):
+            raise SystemExit(f"invalid message {index} in evidence bundle: {bundle_path}")
+    payloads = [x.get('payload', {}) for x in messages]
     api = [x for x in payloads if isinstance(x, dict) and x.get('kind') in ('cuda_enter', 'cuda_leave', 'stdout')]
     labels = {
         '_nv000790rm': 'GPU initialization parent',

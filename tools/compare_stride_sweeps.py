@@ -19,6 +19,7 @@ Exit status: 0 done, 1 an --expect check failed, 2 the files cannot be compared 
 """
 import argparse
 import csv
+from fractions import Fraction
 import math
 import os
 import statistics
@@ -75,6 +76,19 @@ def clocks(header):
 
 def steady(pair):
     return pair is not None and abs(pair[1] - pair[0]) / pair[0] <= STEADY
+
+
+def scale_ratio(value, clock_a, clock_b):
+    product = value * clock_a
+    if not all(map(math.isfinite, (value, clock_a, clock_b))) or (
+        math.isfinite(product) and product >= sys.float_info.min
+    ):
+        return product / clock_b
+    # Avoid losing a representable result in the intermediate multiplication.
+    try:
+        return float(Fraction(value) * Fraction(clock_a) / Fraction(clock_b))
+    except OverflowError:
+        return math.inf
 
 
 def size(n):
@@ -170,7 +184,7 @@ def main(argv=None):
     else:
         for label_a, fa in ([("mean", sum(ca) / 2)] if steady(ca) else [("before", ca[0]), ("after", ca[1])]):
             for label_b, fb in ([("mean", sum(cb) / 2)] if steady(cb) else [("before", cb[0]), ("after", cb[1])]):
-                scaled = {key: value * fa / fb for key, value in ratios.items()}
+                scaled = {key: scale_ratio(value, fa, fb) for key, value in ratios.items()}
                 print(f"  if A ran at its {label_a} reading ({fa:.1f} MHz) and B at its {label_b} reading ({fb:.1f} MHz):")
                 print("  " + "\n  ".join(summary(scaled, tolerances)))
         if not (steady(ca) and steady(cb)):

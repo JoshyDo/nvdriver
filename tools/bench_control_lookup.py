@@ -3,6 +3,25 @@
 """Paired microbenchmark of the RMAPI global control-method fallback.
 
 Run: python3 tools/bench_control_lookup.py BASE_REF
+
+Run from the candidate checkout with Git and a rustc that supports edition
+2024. BASE_REF must contain a recognized linear fallback and a control table
+byte-for-byte identical to the candidate working tree. For the original R580
+table, the parent of the indexed lookup change is a usable example:
+
+    python3 tools/bench_control_lookup.py 'd827dfe4a1^'
+
+The harness times the linear scan and the working-tree lookup against the
+same table. candidate_latency_change_pct is
+100 * (candidate_median_ns / baseline_median_ns - 1); negative means lower
+latency. It is the ratio of the two medians, not a median of pairwise ratios.
+
+On Linux with affinity support, the default is the lowest allowed CPU;
+use --cpu CPU to select another allowed CPU or --no-affinity to disable
+pinning. Save the JSON report and keep the exact candidate sources, including
+local edits: the report hashes the table and lookup but only records a Git
+revision for the baseline.
+
 No GPU access or special host configuration is needed. Linux CPU affinity is
 optional. Results measure only the fallback lookup, not complete RM dispatch.
 """

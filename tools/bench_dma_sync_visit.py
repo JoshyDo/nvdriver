@@ -59,8 +59,10 @@ def summarize_side(pairs,name):
   raise ValueError('invalid timing samples')
  flat=sorted(y for x in samples for y in x)
  return {'median_ns':statistics.median(statistics.median(x) for x in samples),'p99_batch_mean_ns':flat[(99*len(flat)+99)//100-1]}
+MIN_PROCESS_PAIRS = 2
+
 def summarize_pairs(pairs):
- if len(pairs)<2:raise ValueError('need two or more process pairs')
+ if len(pairs)<MIN_PROCESS_PAIRS:raise ValueError('need two or more process pairs')
  for name in ('baseline','candidate'):summarize_side(pairs,name)
  ratios=[math.log(statistics.median(p['baseline']))-math.log(statistics.median(p['candidate'])) for p in pairs]
  rng=random.Random(20261207);draws=sorted(statistics.median(rng.choices(ratios,k=len(ratios))) for _ in range(10000))
@@ -68,6 +70,8 @@ def summarize_pairs(pairs):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__); p.add_argument('base'); p.add_argument('--pairs',type=int,default=9); args=p.parse_args()
+    if args.pairs < MIN_PROCESS_PAIRS:
+        p.error(f'--pairs requires at least {MIN_PROCESS_PAIRS} process pairs')
     base=subprocess.check_output(['git','rev-parse',args.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip()
     old=subprocess.check_output(['git','show',f'{base}:{SRC}'],cwd=ROOT,timeout=GIT_TIMEOUT); new=(ROOT/SRC).read_bytes()
     cpu=min(os.sched_getaffinity(0)); os.sched_setaffinity(0,{cpu}); cases=[]

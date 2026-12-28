@@ -7,8 +7,7 @@ label `duplicate-candidate`; remove it by hand if the pair is not a duplicate.
 
 Overlap is the Jaccard index of the two file sets after dropping filtered
 paths (see tools/pr_labels.py). File lists are verified before comparison.
-The tool refuses to compare when the open PR listing hits its 1000-PR limit,
-because the listing may be incomplete.
+The tool compares up to 1000 open PRs and fetches one extra to detect overflow.
 
   python3 tools/pr_dupes.py                  # table to stdout
   python3 tools/pr_dupes.py --out dupes.md --top 50
@@ -74,10 +73,10 @@ def _gh(args: list[str]) -> str:
 
 
 def fetch_open(repo: str) -> list[dict]:
-    raw = json.loads(_gh(["pr", "list", "-R", repo, "--state", "open", "--limit", str(OPEN_PR_LIMIT),
+    raw = json.loads(_gh(["pr", "list", "-R", repo, "--state", "open", "--limit", str(OPEN_PR_LIMIT + 1),
                           "--json", "number,title,files,changedFiles"]))
-    if len(raw) >= OPEN_PR_LIMIT:
-        raise SystemExit(f"Open PR listing reached {OPEN_PR_LIMIT}; comparison may be incomplete")
+    if len(raw) > OPEN_PR_LIMIT:
+        raise SystemExit(f"Open PR listing exceeds {OPEN_PR_LIMIT}; comparison would be incomplete")
     prs = []
     for pr in raw:
         number = pr["number"]

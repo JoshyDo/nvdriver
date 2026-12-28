@@ -802,6 +802,9 @@ def format_markdown(report: dict[str, Any]) -> str:
     commit_str = git_info.get("commit_short") or git_info.get("status", "unknown")
     if git_info.get("dirty"):
         commit_str = f"{commit_str} (dirty)"
+    git_timeout_note = ""
+    if git_info.get("commit_short") and git_info.get("status") == "timeout":
+        git_timeout_note = " (Git status: `timeout`)"
 
     lines: list[str] = [
         "### GPU model & PCI ID",
@@ -837,7 +840,7 @@ def format_markdown(report: dict[str, Any]) -> str:
         "",
         "### NVIDIA userspace version & nvdriver commit SHA",
         "",
-        f"libcuda: `{userspace_str}`; nvdriver: `{commit_str}`",
+        f"libcuda: `{userspace_str}`; nvdriver: `{commit_str}`{git_timeout_note}",
         "",
         "### Module parameters & launch method",
         "",

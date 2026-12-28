@@ -74,6 +74,41 @@ def _init_git_repo(repo: Path) -> None:
 
 
 class FieldReportCollectorTests(unittest.TestCase):
+    def test_markdown_preserves_git_commit_and_marks_timeout(self) -> None:
+        for action in ("branch", "status", None):
+            with self.subTest(timeout_at=action):
+                def fake_run(cmd, **kwargs):
+                    operation = cmd[cmd.index("-C") + 2]
+                    if operation == action:
+                        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+                    stdout = {"rev-parse": "abc1234\n", "branch": "synthetic\n", "status": ""}[operation]
+                    return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+                with mock.patch.object(collector, "_isolated_git_env", return_value={}):
+                    git_info = collector.collect_git_info(Path("/synthetic"), run_cmd=fake_run)
+                self.assertEqual(git_info, {
+                    "commit_short": "abc1234",
+                    "branch": None if action == "branch" else "synthetic",
+                    "dirty": None if action else False,
+                    "status": "timeout" if action else "ok",
+                })
+                report = {
+                    "preflight": {"kernel_build": {}, "pci": {"nvidia_functions": []}, "secure_boot": {}},
+                    "os": {},
+                    "git": git_info,
+                    "loaded_modules": {"modules": {}},
+                    "userspace": {"libcuda_versions": []},
+                    "dmesg": {"status": "skipped"},
+                    "redacted": True,
+                    "safety": "synthetic",
+                }
+                with mock.patch.object(collector.preflight, "format_summary", return_value="synthetic"):
+                    markdown = collector.format_markdown(report)
+                expected = "libcuda: `not found`; nvdriver: `abc1234`"
+                if action:
+                    expected += " (Git status: `timeout`)"
+                self.assertIn(expected, markdown.splitlines())
+
     def test_collect_report_synthetic_roots_and_git_env_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

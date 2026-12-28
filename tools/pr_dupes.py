@@ -73,9 +73,19 @@ def _gh(args: list[str]) -> str:
 
 def fetch_open(repo: str) -> list[dict]:
     raw = json.loads(_gh(["pr", "list", "-R", repo, "--state", "open", "--limit", "1000",
-                          "--json", "number,title,files"]))
-    return [{"number": p["number"], "title": p["title"],
-             "files": [f["path"] for f in p["files"]]} for p in raw]
+                          "--json", "number,title,files,changedFiles"]))
+    prs = []
+    for pr in raw:
+        number = pr["number"]
+        files = [entry["path"] for entry in pr["files"]]
+        if len(set(files)) != pr["changedFiles"]:
+            pages = json.loads(_gh(["api", "--paginate", "--slurp",
+                                    f"repos/{repo}/pulls/{number}/files?per_page=100"]))
+            files = [entry["filename"] for page in pages for entry in page]
+        if len(files) != pr["changedFiles"] or len(set(files)) != len(files):
+            raise SystemExit(f"PR #{number}: incomplete or duplicate changed-file list")
+        prs.append({"number": number, "title": pr["title"], "files": files})
+    return prs
 
 
 def main(argv: list[str] | None = None) -> int:

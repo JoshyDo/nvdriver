@@ -1,7 +1,9 @@
 import importlib.util
+import json
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))  # pr_dupes imports its sibling pr_labels
@@ -12,6 +14,24 @@ _spec.loader.exec_module(pd)
 
 def pr(n, files, title="t"):
     return {"number": n, "title": title, "files": files}
+
+
+class FetchOpen(unittest.TestCase):
+    def test_paginates_truncated_lists_and_rejects_incomplete_results(self):
+        listing = [{"number": 12, "title": "test", "changedFiles": 2, "files": [{"path": "a"}]}]
+        first, second = [{"filename": "a"}], [{"filename": "b"}]
+        for pages in ([first, second], [first], [first, first]):
+            with self.subTest(pages=pages), patch.object(
+                pd, "_gh", side_effect=[json.dumps(listing), json.dumps(pages)]
+            ) as gh:
+                if pages == [first, second]:
+                    self.assertEqual(pd.fetch_open("example/repo"), [pr(12, ["a", "b"], "test")])
+                else:
+                    with self.assertRaisesRegex(SystemExit, "incomplete or duplicate"):
+                        pd.fetch_open("example/repo")
+                self.assertEqual(gh.call_args.args[0], [
+                    "api", "--paginate", "--slurp", "repos/example/repo/pulls/12/files?per_page=100",
+                ])
 
 
 class Pairs(unittest.TestCase):

@@ -36,6 +36,7 @@ def main(argv=None):
         "no_unparsed_samples": not left["rejected"] and not right["rejected"],
         "same_per_gpu_sequences": left["all_gpu_sequences_identical"] and right["all_gpu_sequences_identical"],
         "same_order_across_repeated_runs": signature(left) == signature(right),
+        "timestamped_groups_present": bool(right["gpu_groups"]),
         "all_timestamped_groups_ordered": all(g["timestamp_ordered"] for g in right["gpu_groups"]),
         "all_same_engine_sets": all(g["same_engine_set_across_locked_preload_load"] for g in right["gpu_groups"]),
         "all_preload_before_load": all(g["all_preload_before_load"] for g in right["gpu_groups"]),
@@ -60,15 +61,19 @@ def main(argv=None):
         len(recorded_hashes) == 1
         and recorded_hashes[0] == hashlib.sha256(dispatch_bytes).hexdigest()
     )
-    checks["all_labeled_callbacks_match_samples"] = all(
+    callbacks = [
+        (obj, stage, callback)
+        for obj in labels["engines"]
+        for stage, callback in obj["callbacks"].items()
+    ]
+    checks["all_labeled_callbacks_match_samples"] = bool(callbacks) and all(
         (e := right["events"][c["sample"]])["callback"]["name"] == c["symbol"]
         and e["callback_address"] == c["callback_address"]
         and e["engine_ordinal"] == obj["engine_ordinal0"]
         and e["engine_owner"] == obj["engine_owner"]
         and e["gpu_owner"] == obj["gpu_owner"]
         and e["stage"] == stage
-        for obj in labels["engines"]
-        for stage, c in obj["callbacks"].items()
+        for obj, stage, c in callbacks
     )
     bundle = json.loads((root / "final-rea-evidence-bundle.json").read_text())
     ids = [

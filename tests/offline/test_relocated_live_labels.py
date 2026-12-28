@@ -76,6 +76,21 @@ class RelocatedLiveLabelsTests(unittest.TestCase):
         self.assertTrue(report["passed"])
         self.assertTrue(report["checks"]["label_input_hash_matches"])
 
+    def test_empty_callbacks_do_not_verify_labels(self):
+        self.engines[0]["callbacks"] = {}
+        _, report = self.validate({RECORDED_NAME: self.recorded_hash})
+        self.assertFalse(report["checks"]["all_labeled_callbacks_match_samples"])
+        self.assertFalse(report["passed"])
+
+    def test_empty_groups_do_not_verify_capture(self):
+        path = self.root / "timestamped-dispatch.json"
+        capture = json.loads(path.read_text())
+        capture["gpu_groups"] = []
+        data = json.dumps(capture).encode()
+        path.write_bytes(data)
+        _, report = self.validate({RECORDED_NAME: sha256(data).hexdigest()})
+        self.assertFalse(report["passed"])
+
     def test_different_content_fails_hash_check(self):
         path = self.root / "timestamped-dispatch.json"
         path.write_text(path.read_text() + "\n")

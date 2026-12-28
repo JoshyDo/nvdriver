@@ -372,6 +372,9 @@ def boot(tree: Path) -> dict:
 def extract(tree: Path) -> dict:
     fns, evs = enums(tree)
     disp, unlocked = dispatch(tree)
+    undefined = sorted(({entry["event"] for entry in disp} | set(unlocked)) - evs.keys())
+    if undefined:
+        die(f"event references without enum definitions: {', '.join(undefined)}")
     lay = Layouts(tree)
     layouts = {}
     for d in disp:

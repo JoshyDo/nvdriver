@@ -79,7 +79,8 @@ def correlate(transfers, profile):
             # D2D may use on-device memory rather than the PCIe link.
             continue
         size = finite(phase["bytes_per_copy"])
-        if size <= 0 or phase.get("traffic_factor") != 1:
+        traffic_factor = phase.get("traffic_factor")
+        if size <= 0 or type(traffic_factor) is not int or traffic_factor != 1:
             raise ValueError("invalid host transfer traffic")
         rate = size * len(intervals) / sum(b-a for a,b in intervals) / 1e9
         if not math.isclose(rate, finite(phase["GBps"]), rel_tol=1e-9):

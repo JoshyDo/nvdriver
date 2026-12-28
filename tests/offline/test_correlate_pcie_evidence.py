@@ -35,6 +35,14 @@ class CorrelationTest(unittest.TestCase):
         self.assertEqual(h["observed_complete_ceiling_min_GBps"], 4.)
         self.assertIsNone(d["observed_complete_ceiling_min_GBps"])
 
+    def test_host_transfer_factor_must_be_an_integer(self):
+        for value in (True, 1.0):
+            with self.subTest(value=value):
+                transfers, profile = fixture()
+                transfers["transfer_evidence"]["phases"][0]["traffic_factor"] = value
+                with self.assertRaisesRegex(ValueError, "invalid host transfer traffic"):
+                    p.correlate(transfers, profile)
+
     def test_half_open_copy_window(self):
         transfers, profile = fixture()
         sample = profile["samples"][0]

@@ -211,7 +211,7 @@ def main():
             ["rustc", "--version"], cwd=ROOT, text=True, timeout=TOOL_TIMEOUT
         ).strip(),
         "operations_per_sample": 250000, "results": results,
-    }, indent=2))
+    }, indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":

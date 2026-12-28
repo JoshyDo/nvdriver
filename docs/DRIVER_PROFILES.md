@@ -220,7 +220,9 @@ when a step fails, the list stops there.
 
 1. **Extract.** `python3 tools/driver_profile.py add` from a clean clone of NVIDIA's tag for the release
    ([Adding a release](#adding-a-release)). Done when `add` ends without `MISSING` and has written
-   `reports/driver-profiles/<release>.md`. A `MISSING` is code to port first (AGENTS.md section 1), then `add` again.
+   `reports/driver-profiles/<release>.md` when there is a comparison base. For the first profile without a base,
+   `add` prints `first profile: no report`; use `python3 tools/driver_profile.py report <release>` to list its
+   review items on stdout. A `MISSING` is code to port first (AGENTS.md section 1), then `add` again.
 2. **GB20x boot files**, only when the release's GSP-RM boots GB20x through the FMC:
    `analysis/driver-profiles/<release>/gb20x-firmware.json`, before `generate`.
 3. **Close the report.** Every item of sections 2 to 8, the inherited ones included, is ported REA-first or found not

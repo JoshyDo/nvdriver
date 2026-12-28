@@ -138,16 +138,20 @@ def decode(path):
         pl = o.ptr(sec, off + 0x18)
         # no relocation: no parent list; a relocation whose target is not a section of the object is a list that
         # cannot be read, not an empty one
-        if pl and (pl[0] is None or pl[0] not in o.secs):
+        if pl and (pl[0] not in o.secs or o.secs[pl[0]]["sh_type"] == "SHT_NOBITS"):
             raise SystemExit(f"resource {ext:#x}: parent list pointer does not resolve ({pl[2] or '?'})")
         if pl:
-            j = 0
-            while True:
-                v = o.u32(pl[0], pl[1] + 4 * j)
+            psec, poff, _ = pl
+            end = len(o.bytes(psec))
+            if poff < 0 or poff + 4 > end:
+                raise SystemExit(f"resource {ext:#x}: parent list pointer outside {psec} ({poff:#x})")
+            for pos in range(poff, end - 3, 4):
+                v = o.u32(psec, pos)
                 if v == 0:
                     break
                 parents.append(v)
-                j += 1
+            else:
+                raise SystemExit(f"resource {ext:#x}: unterminated parent list in {psec}")
         classes.append({"ext": ext, "internal": internal, "param_size": psize, "required": req,
                         "multi_instance": multi, "any_parent": anyp, "flags": flags, "free_priority": freep,
                         "parents": parents, "rights_count": rights, "classdef": o.at.get((csec, coff), f"{csec}+{coff:#x}")})

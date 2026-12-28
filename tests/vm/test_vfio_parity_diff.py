@@ -2038,6 +2038,16 @@ class LastRoundTests(unittest.TestCase):
                          {"status": "FAIL", "detail": "mismatch"})
         self.assertEqual(vdiff.parse_workload_summary("COPY: FAILED")["counts"]["fail"], 0)
 
+    def test_swapped_statuses_for_repeated_name_are_not_parity(self) -> None:
+        telemetry = _smi_block("1 MHz")
+        result = self._cmp("PASS copy\nSKIP copy\n" + telemetry,
+                           "SKIP copy\nPASS copy\n" + telemetry)
+        self.assertFalse(result["passed"])
+        self.assertCountEqual(result["check_regressions"], [
+            {"check": "copy", "stock": "PASS", "rust": "SKIP"},
+            {"check": "copy#2", "stock": "SKIP", "rust": "PASS"},
+        ])
+
     def test_interleaved_repeats_keep_per_name_order(self) -> None:
         log = "DEVICE: card A\nDEVICE_COUNT: OK\nCOPY: FAIL bad\nDEVICE: card B\nCOPY: OK\nFAIL COPY again"
         checks = vdiff.parse_workload_summary(log)["checks"]

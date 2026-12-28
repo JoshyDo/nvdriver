@@ -14,10 +14,16 @@ def normalize_bdf(value):
 
 
 def binding(bdf, root=Path("/sys/bus/pci/devices")):
-    device = root / normalize_bdf(bdf)
+    bdf = normalize_bdf(bdf)
+    device = root / bdf
     driver = (device / "driver").resolve(strict=True).name
-    return {"pci_bdf": normalize_bdf(bdf), "pci_driver": driver,
-            **{k: (device/k).read_text().strip() for k in ("vendor","device","subsystem_vendor","subsystem_device")}}
+    identity = {"pci_bdf": bdf, "pci_driver": driver}
+    for field in ("vendor", "device", "subsystem_vendor", "subsystem_device"):
+        value = (device / field).read_text().strip()
+        if not re.fullmatch(r"0x[0-9a-f]{4}", value, re.I):
+            raise ValueError(f"{bdf}: invalid PCI identity field {field}")
+        identity[field] = value
+    return identity
 
 
 def reported_bdf(stderr):

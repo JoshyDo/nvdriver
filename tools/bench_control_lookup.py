@@ -155,9 +155,13 @@ def main():
         args.cpu = None
     if args.cpu is not None and (allowed is None or args.cpu not in allowed):
         parser.error("--cpu must be within the current process affinity mask")
-    base = subprocess.check_output(
-        ["git", "rev-parse", args.base_ref], cwd=ROOT, text=True, timeout=GIT_TIMEOUT
-    ).strip()
+    try:
+        base = subprocess.check_output(
+            ["git", "rev-parse", "--verify", "--end-of-options", f"{args.base_ref}^{{commit}}"],
+            cwd=ROOT, text=True, stderr=subprocess.PIPE, timeout=GIT_TIMEOUT,
+        ).strip()
+    except subprocess.CalledProcessError:
+        parser.error("baseline must resolve to a commit")
     base_server = subprocess.check_output(
         ["git", "show", f"{base}:{SERVER}"], cwd=ROOT, timeout=GIT_TIMEOUT
     )

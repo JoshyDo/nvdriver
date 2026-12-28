@@ -189,9 +189,6 @@ jobs:
           set -euo pipefail
           ruff check --select E9,F63,F7,F82 \
             --extend-exclude reports --extend-exclude analysis \
-            --extend-exclude tools/check_gpu_acr_construct_binary.py \
-            --extend-exclude tools/check_gpu_acr_load_binary.py \
-            --extend-exclude tools/check_gpu_acr_unload_binary.py \
             --extend-exclude tools/check_gpu_bar1_setup_binary.py \
             --extend-exclude tools/check_gpu_falcon_ls_start_binary.py \
             --extend-exclude tools/check_gpu_falcon_vaspace_binary.py \

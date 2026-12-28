@@ -39,6 +39,21 @@ Readback is outside the timing interval. A mismatch fails the benchmark.
 Compare the one-op times first, then `(50-op − 1-op) / 49` for incremental cost.
 These PyTorch graphs do not measure how many replays llama.cpp uses per token.
 
+### Interpreting GV100 utilization and throughput reports
+
+The [PG503-216 report (#2259)](https://github.com/nvdriver/nvdriver/issues/2259) measured about 80% GPU
+utilization on nvdriver v0.4.0 versus 99.5% on stock. [#2367](https://github.com/nvdriver/nvdriver/pull/2367)
+merged a correction: the GPU activity counter now includes copy-engine work as well as graphics/compute
+work. The corrected counter was not retested on that board in the issue, so it is unknown how much of the
+reported difference it explains. The decode runs also accepted different fractions of draft tokens.
+
+An [equal-clock follow-up](https://github.com/nvdriver/nvdriver/issues/2259#issuecomment-8091595880)
+compared stock `580.178.04` with a Dec 26 development build (`master` plus open GV100 changes) on a
+V100 PCIe 16 GB and a Quadro GV100. With llama.cpp, Llama 2 7B Q4_0 and no draft model, median 4,096-token
+prefill and generation rates were within 1.4% on both cards at 1,290 MHz. This does not resolve the
+original decode gap with a roughly 1M-token prompt on the PG503-216. A comparable retest would use the same card, prompt,
+core and memory clocks, and repeated runs with draft decoding disabled on both drivers.
+
 ## Bare-Metal Multi-GPU Tesla V100 Scaling & Production Runs (8× SXM2-32GB & 4× SXM2-16GB)
 
 | Workload | Measured on `nvidia_rs.ko` |

@@ -36,7 +36,21 @@ unsafe extern "C" {
     fn nv_rs_gsp_strict_enabled() -> bool;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_write32_irq_after(
+        pci: *mut c_void,
+        offset: u64,
+        value: u32,
+        before_write: Option<unsafe extern "C" fn(*mut c_void)>,
+        ctx: *mut c_void,
+    ) -> i32;
     fn nv_rs_pci_write32_unless_suspend_revoked(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_write32_after_unless_suspend_revoked(
+        pci: *mut c_void,
+        offset: u64,
+        value: u32,
+        before_write: Option<unsafe extern "C" fn(*mut c_void)>,
+        ctx: *mut c_void,
+    ) -> i32;
     fn nv_rs_pci_widen_dma(pci: *mut c_void, bits: u32) -> i32;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_sleep_us(microseconds: u32);
@@ -111,6 +125,7 @@ unsafe extern "C" {
     ) -> bool;
     fn nv_rs_rmapi_engine_events_later();
     fn nv_rs_rmapi_lock_is_contended() -> bool;
+    fn nv_rs_pci_check_bar0_write32(pci: *mut c_void, offset: u64) -> i32;
 }
 
 /// Thin `RegisterIo` adapter over the PCI IRQ-safe MMIO helpers for core `gsp_boot` routines.
@@ -127,6 +142,40 @@ impl PciRegIo<'_> {
             rc
         } else {
             unsafe { nv_rs_pci_write32_irq(self.0, offset, value) }
+        }
+    }
+
+    fn write_after<F: FnOnce()>(&self, offset: u32, value: u32, before_write: F) -> i32 {
+        unsafe extern "C" fn invoke<F: FnOnce()>(ctx: *mut c_void) {
+            // SAFETY: `ctx` points to the live stack-allocated `Option<F>` in `write_after`,
+            // invoked at most once synchronously before `write_after` returns.
+            if let Some(cb) = unsafe { (*(ctx as *mut Option<F>)).take() } {
+                cb();
+            }
+        }
+        let mut cb = Some(before_write);
+        let ctx = (&mut cb as *mut Option<F>).cast::<c_void>();
+        let offset = u64::from(offset);
+        if let Some(failed) = self.1 {
+            // SAFETY: `self.0` is the live PCI lease for this GPU session, and `ctx` remains
+            // valid for the synchronous duration of the C helper call.
+            let rc = unsafe {
+                nv_rs_pci_write32_after_unless_suspend_revoked(
+                    self.0,
+                    offset,
+                    value,
+                    Some(invoke::<F>),
+                    ctx,
+                )
+            };
+            if rc != 0 {
+                failed.set(true);
+            }
+            rc
+        } else {
+            // SAFETY: `self.0` is the live PCI lease for this GPU session, and `ctx` remains
+            // valid for the synchronous duration of the C helper call.
+            unsafe { nv_rs_pci_write32_irq_after(self.0, offset, value, Some(invoke::<F>), ctx) }
         }
     }
 }
@@ -785,11 +834,16 @@ impl msgq_gmc::Regs for PciRegIo<'_> {
     fn read(&mut self, reg: u32) -> u32 {
         Regs(self.0).rd(reg)
     }
-    fn write(&mut self, reg: u32, value: u32) {
-        let _ = PciRegIo::write(self, reg, value);
-    }
-    fn try_write(&mut self, reg: u32, value: u32) -> bool {
-        PciRegIo::write(self, reg, value) == 0
+    fn write_checked(
+        &mut self,
+        reg: u32,
+        value: u32,
+        before_write: impl FnOnce(),
+    ) -> Result<(), i32> {
+        match PciRegIo::write_after(self, reg, value, before_write) {
+            0 => Ok(()),
+            rc => Err(rc),
+        }
     }
 }
 
@@ -2119,7 +2173,12 @@ impl Ga10xGsp {
             }
             Err(gsp_image::FirmwareProbeError::Request(failure)) => {
                 let err = failure.errno();
-                self.error(b"gsp firmware: request_firmware\0", err as u64, 0, 0, 0);
+                let message: &'static [u8] = if err == -2 {
+                    b"gsp firmware: matching release image missing; install under nvdriver/<release>/\0"
+                } else {
+                    b"gsp firmware: request_firmware\0"
+                };
+                self.error(message, err as u64, 0, 0, 0);
                 return Err(err);
             }
         };
@@ -6086,15 +6145,17 @@ impl Ga10xGsp {
             fn read(&mut self, reg: u32) -> u32 {
                 msgq_gmc::Regs::read(&mut self.inner, reg)
             }
-            fn write(&mut self, reg: u32, value: u32) {
-                msgq_gmc::Regs::write(&mut self.inner, reg, value);
-            }
-            fn try_write(&mut self, reg: u32, value: u32) -> bool {
+            fn write_checked(
+                &mut self,
+                reg: u32,
+                value: u32,
+                before_write: impl FnOnce(),
+            ) -> Result<(), i32> {
                 if self.deadline.is_some_and(|d| now_ns() > d) {
                     self.expired = true;
-                    return false;
+                    return Err(ETIMEDOUT);
                 }
-                msgq_gmc::Regs::try_write(&mut self.inner, reg, value)
+                msgq_gmc::Regs::write_checked(&mut self.inner, reg, value, before_write)
             }
         }
         if deadline.is_some_and(|d| now_ns() > d) {
@@ -6147,7 +6208,7 @@ impl Ga10xGsp {
             },
         );
         if let Err(e) = r {
-            if e == msgq_gmc::QueueError::RegWrite && regs.expired {
+            if matches!(e, msgq_gmc::QueueError::Register(_)) && regs.expired {
                 self.error(
                     b"gmc: command queue: rpc deadline expired before publish (nvdm type, bytes)\0",
                     u64::from(nvdm_type),
@@ -6165,7 +6226,7 @@ impl Ga10xGsp {
                     0,
                     0,
                 );
-            } else if e == msgq_gmc::QueueError::RegWrite {
+            } else if matches!(e, msgq_gmc::QueueError::Register(_)) {
                 self.error(
                     b"gmc: command queue: head register write refused (nvdm type, bytes)\0",
                     u64::from(nvdm_type),
@@ -6187,7 +6248,7 @@ impl Ga10xGsp {
                 msgq_gmc::QueueError::BusyRetry => ETIMEDOUT,
                 msgq_gmc::QueueError::InvalidParamStruct => E2BIG,
                 msgq_gmc::QueueError::Memory => EFAULT,
-                msgq_gmc::QueueError::RegWrite => ENODEV,
+                msgq_gmc::QueueError::Register(_) => ENODEV,
                 _ => EIO,
             });
         }
@@ -6207,8 +6268,55 @@ impl Ga10xGsp {
             cmd,
             stat,
         };
-        let r = msgq_gmc::receive_status_whole(&mut self.mq, &mut PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed)), &mut mem, elem);
+        struct DrainRegs<'a>(PciRegIo<'a>);
+        impl msgq_gmc::Regs for DrainRegs<'_> {
+            fn read(&mut self, reg: u32) -> u32 {
+                msgq_gmc::Regs::read(&mut self.0, reg)
+            }
+            fn write_checked(
+                &mut self,
+                reg: u32,
+                value: u32,
+                before_write: impl FnOnce(),
+            ) -> Result<(), i32> {
+                // Validate the target register offset before running the RX seen-mark callback
+                // so `-EINVAL`/`-ERANGE` returns never stamp `MCTP_MAGIC_SEEN` on an unread
+                // status record. Run `before_write()` before `PciRegIo::write` (outside the
+                // PCI access mutex) so `ShmMem::write_status_u32`'s sleepable DMA context
+                // mutex never nests inside a non-sleeping PCI callback, while still retiring
+                // already-buffered sysmem records when BAR0 is removed or suspend-revoked
+                // (`ENODEV` / `EIO`).
+                // SAFETY: `self.0.0` is the live PCI lease for this GPU session (or null in
+                // host unit tests, which the fixture handles explicitly).
+                let check = unsafe { nv_rs_pci_check_bar0_write32(self.0.0, u64::from(reg)) };
+                if check != 0 {
+                    return Err(check);
+                }
+                before_write();
+                match PciRegIo::write(&self.0, reg, value) {
+                    0 | ENODEV | EIO => Ok(()),
+                    rc => Err(rc),
+                }
+            }
+        }
+        let mut seen_ignores = msgq_gmc::MAX_STALE_STATUS_RECORDS;
+        let r = loop {
+            match msgq_gmc::receive_status_whole(
+                &mut self.mq,
+                &mut DrainRegs(PciRegIo(
+                    self.pci,
+                    self.tearing_down.then_some(&self.teardown_write_failed),
+                )),
+                &mut mem,
+                elem,
+            ) {
+                Ok(msgq_gmc::Received::Stale) if seen_ignores != 0 => seen_ignores -= 1,
+                Ok(msgq_gmc::Received::Stale) => break Err(msgq_gmc::QueueError::InvalidData),
+                result => break result,
+            }
+        };
         match r {
+            Ok(msgq_gmc::Received::Stale) => unreachable!(),
             Ok(msgq_gmc::Received::Record(t)) => {
                 self.gmc_rx_stalls = 0;
                 Ok(GmcRx::Record(t))
@@ -6247,7 +6355,10 @@ impl Ga10xGsp {
             }
             Err(e) => {
                 // a failed retirement may leave the head record queued: it counts against the deferred passes
-                if e == msgq_gmc::QueueError::Generic {
+                if matches!(
+                    e,
+                    msgq_gmc::QueueError::Generic | msgq_gmc::QueueError::Register(_)
+                ) {
                     self.gmc_rx_stalls = self.gmc_rx_stalls.saturating_add(1);
                 }
                 self.error(
@@ -7820,6 +7931,99 @@ fn a_reply_that_is_there_when_the_gpu_goes_is_taken() {
         test_pci_remove(gsp.pci);
         assert_eq!(wait(gsp, 2), Ok(16));
         assert_eq!(wait(gsp, 3), Err(ENODEV));
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn pci_reg_io_write_checked_skips_before_write_when_refused() {
+    with_test_gmc_pci(&[], |gsp| {
+        let failed = Cell::new(false);
+        {
+            let _lost = TestDmaRevoked::now();
+            let mut regs = PciRegIo(gsp.pci, Some(&failed));
+            let mut called = false;
+            assert_eq!(
+                msgq_gmc::Regs::write_checked(&mut regs, msgq_gmc::gsp_queue_head(0), 0, || {
+                    called = true;
+                }),
+                Err(EIO)
+            );
+            assert!(!called);
+            assert!(failed.get());
+            let mut mq = msgq_gmc::Msgq::new();
+            let tx = mq.prepare_tx(0x2000, 0x1000, 3, 12).unwrap();
+            assert_eq!(
+                tx.link(&mut regs, msgq_gmc::gsp_queue_head(0), msgq_gmc::gsp_queue_tail(0)),
+                Err(EIO)
+            );
+            assert!(!mq.tx_linked());
+        }
+        test_pci_remove(gsp.pci);
+        let mut regs = PciRegIo(gsp.pci, None);
+        let mut called = false;
+        assert_eq!(
+            msgq_gmc::Regs::write_checked(&mut regs, msgq_gmc::gsp_queue_head(0), 0, || {
+                called = true;
+            }),
+            Err(ENODEV)
+        );
+        assert!(!called);
+        let mut mq = msgq_gmc::Msgq::new();
+        let tx = mq.prepare_tx(0x2000, 0x1000, 3, 12).unwrap();
+        assert_eq!(
+            tx.link(&mut regs, msgq_gmc::gsp_queue_head(0), msgq_gmc::gsp_queue_tail(0)),
+            Err(ENODEV)
+        );
+        assert!(!mq.tx_linked());
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn recv_gmc_skips_up_to_max_stale_records_and_rejects_overflow() {
+    use nv_rs_core::gpu::gsp_rpc::{MCTP_MAGIC_SEEN, NVDM_TYPE_RM_RPC as RM_RPC, RpcHeader};
+
+    let mut rpc = [0u8; 32].to_vec();
+    RpcHeader::request(function::FREE, 0, 1, 0)
+        .encode(&mut rpc)
+        .unwrap();
+    fw::wr32(&mut rpc, 16, 0).unwrap();
+    let stale_limit = msgq_gmc::MAX_STALE_STATUS_RECORDS as usize;
+
+    // Exactly MAX_STALE_STATUS_RECORDS (16) stale records followed by 1 fresh record succeeds.
+    let mut ok_records: std::vec::Vec<(u8, &[u8])> = std::vec::Vec::with_capacity(stale_limit + 1);
+    for _ in 0..=stale_limit {
+        ok_records.push((RM_RPC, &rpc));
+    }
+    with_test_gmc_pci(&ok_records, |gsp| {
+        let (_, stat) = Ga10xGsp::stat_queue_offset_gmc();
+        let mut regs = PciRegIo(gsp.pci, None);
+        for i in 0..stale_limit {
+            let off = gsp.mq.rx_read_buffer(&mut regs, i as u32).unwrap();
+            gsp.shm
+                .wr32(&gsp.dma, stat + u64::from(off), MCTP_MAGIC_SEEN)
+                .unwrap();
+        }
+        assert!(matches!(gsp.recv_gmc(), Ok(GmcRx::Record(RM_RPC))));
+    });
+
+    // MAX_STALE_STATUS_RECORDS + 1 (17) stale records fails closed with EIO (InvalidData).
+    let mut overflow_records: std::vec::Vec<(u8, &[u8])> =
+        std::vec::Vec::with_capacity(stale_limit + 1);
+    for _ in 0..=stale_limit {
+        overflow_records.push((RM_RPC, &rpc));
+    }
+    with_test_gmc_pci(&overflow_records, |gsp| {
+        let (_, stat) = Ga10xGsp::stat_queue_offset_gmc();
+        let mut regs = PciRegIo(gsp.pci, None);
+        for i in 0..=stale_limit {
+            let off = gsp.mq.rx_read_buffer(&mut regs, i as u32).unwrap();
+            gsp.shm
+                .wr32(&gsp.dma, stat + u64::from(off), MCTP_MAGIC_SEEN)
+                .unwrap();
+        }
+        assert!(matches!(gsp.recv_gmc(), Err(EIO)));
     });
 }
 

@@ -22,6 +22,13 @@ import zlib
 REPO = Path(__file__).resolve().parents[2]
 HANG_TIMEOUT = 60  # seconds; only ends a hung script: validate_all.sh runs these tests next to compilers
 BIND_HOST_PATHS = re.compile(r"/run/\.containerenv|/\.dockerenv|/(?:dev|sys|proc)/")
+RELOAD_HOST_PATHS = re.compile(r"/(?:dev|sys|proc|run)/")
+CAPTURE_HOST_PATHS = re.compile(r"/(?:dev|sys|proc)/")
+
+
+def sandboxed_paths(source: str, root: Path, paths: re.Pattern[str]) -> str:
+    """Prefix only original host paths, even when TMPDIR itself contains /dev/ or /run/."""
+    return paths.sub(lambda m: f"{root}{m.group(0)}", source)
 
 
 def sandboxed_bind_script(root: Path) -> str:
@@ -32,7 +39,7 @@ def sandboxed_bind_script(root: Path) -> str:
     One pass, so a fixture root whose own path holds one of these tokens is not rewritten again.
     """
     source = (REPO / "tools/bind_dev_nodes.sh").read_text()
-    return BIND_HOST_PATHS.sub(lambda m: f"{root}{m.group(0)}", source)
+    return sandboxed_paths(source, root, BIND_HOST_PATHS)
 
 
 STOCK_OBJ = Path("/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary")
@@ -152,6 +159,16 @@ def build_minimal_ko(
 
 
 class TestDevLoopScripts(unittest.TestCase):
+    def test_sandbox_paths_do_not_rewrite_the_fixture_root(self):
+        source = "/sys/module /proc/modules /dev/nvidia0 /run/lock"
+        for root in (Path("/dev/shm/fixture"), Path("/run/user/1000/fixture")):
+            with self.subTest(root=root):
+                common = f"{root}/sys/module {root}/proc/modules {root}/dev/nvidia0"
+                self.assertEqual(sandboxed_paths(source, root, RELOAD_HOST_PATHS),
+                                 f"{common} {root}/run/lock")
+                self.assertEqual(sandboxed_paths(source, root, CAPTURE_HOST_PATHS),
+                                 f"{common} /run/lock")
+
     def test_shell_syntax_valid(self):
         for rel in ("tools/dev_mode.sh", "tools/dev_health.sh", "tools/dev_reload.sh"):
             proc = subprocess.run(["sh", "-n", str(REPO / rel)], check=False, capture_output=True, text=True)
@@ -293,8 +310,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 'fi\n'
                 '[ "$1" != post ] || exit "$TEST_HEALTH_STATUS"\n')
             source = (REPO / "tools/dev_reload.sh").read_text()
-            for name in ("sys", "proc", "dev", "run"):
-                source = source.replace(f"/{name}/", f"{root}/{name}/")
+            source = sandboxed_paths(source, root, RELOAD_HOST_PATHS)
             if mutate_between_stage:
                 # Simulate a concurrent build overwriting driver.ko right after driver.ko is
                 # copied and before dependent modules are copied.
@@ -1169,8 +1185,7 @@ class TestDevLoopScripts(unittest.TestCase):
                         module.mkdir(parents=True)
                         (module / "initstate").write_text(state + "\n")
                     source = (REPO / "tools/ioctl_capture/capture_stock.sh").read_text()
-                    for name in ("sys", "proc", "dev"):
-                        source = source.replace(f"/{name}/", f"{root}/{name}/")
+                    source = sandboxed_paths(source, root, CAPTURE_HOST_PATHS)
                     script = root / "tools/ioctl_capture/capture_stock.sh"
                     script.write_text(source)
                     (root / "tools/dev_reload.sh").write_text(f"exit {reload_rc}\n")

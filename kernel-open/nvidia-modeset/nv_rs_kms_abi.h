@@ -347,12 +347,15 @@ struct nv_rs_kms_ops {
 	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
 			       struct nv_rs_kms_memory *mem);
 	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
+	/* 0 and the caps (os_device_ptr set) of a GPU that nvidia_rs has bound and whose removal has not begun, without
+	 * opening it; else -ENODEV. An open_device() error does not tell whether the GPU is there. */
+	int (*query_bound_gpu)(u32 gpu_id, struct nv_rs_kms_gpu_caps *out_caps);
 };
 
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      7U
+#define NV_RS_KMS_ABI_VERSION      8U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);

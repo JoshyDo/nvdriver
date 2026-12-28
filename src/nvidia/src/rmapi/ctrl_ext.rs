@@ -90,8 +90,8 @@ pub const CMD_INTERNAL_NVLINK_GET_306D0: u32 = 0x2080_0a29;
 /// nvdriver's in-kernel callers get here, with the GV100 answer on every pre-GSP chip (stock divergence SD-246).
 pub const CMD_INTERNAL_PERF_CHECK_1FF8: u32 = 0x2080_0a45;
 /// NV2080_CTRL_CMD_INTERNAL_DISPLAY_GET_IP_VERSION, `_nv057595rm` (4 B): `disp (gpu+0x1f70) == 0` on headless GV100
-/// -> `NOT_SUPPORTED`; with a display object `ipVersion` is the display HAL's (`disp` vtable +0x6e0) and `OK`
-/// (INTERNAL: see [`CMD_INTERNAL_DISP_0A01`]).
+/// -> `NOT_SUPPORTED`; with a display object `ipVersion` is the GPU HAL's (`gpu+0x6e0`: display register `0x610018`,
+/// 0xffffffff if the display is fused off, 0 on GM108) and `OK` (INTERNAL: see [`CMD_INTERNAL_DISP_0A01`]).
 pub const CMD_INTERNAL_DISP_0A4B: u32 = 0x2080_0a4b;
 /// `_nv058146rm` (6 B): exact u16 ID lookup table -> writes `0x0301` or `0x0201` at `[4..6]`, returns `OK`.
 pub const CMD_INTERNAL_LOOKUP_DEVID_0A55: u32 = 0x2080_0a55;

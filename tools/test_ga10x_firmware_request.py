@@ -256,6 +256,7 @@ struct State {
     replies: VecDeque<Reply>,
     live_handles: HashSet<usize>,
     events: Vec<Event>,
+    last_error: Option<&'static [u8]>,
     copy_result: Result<(), i32>,
     observations: Vec<usize>,
     booter_failure: Option<(u8, i32)>,
@@ -275,7 +276,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             auto: true, version_locked: false, replies: VecDeque::new(),
-            live_handles: HashSet::new(), events: Vec::new(),
+            live_handles: HashSet::new(), events: Vec::new(), last_error: None,
             copy_result: Ok(()), observations: Vec::new(), booter_failure: None,
             map_failure: None, write_failure: None, heap_failure: false,
             missing_booters: false, bad_booter: None,
@@ -513,7 +514,9 @@ impl Ga10xGsp {
         }
     }
 
-    fn error(&self, _what: &[u8], _a: u64, _b: u64, _c: u64, _d: u64) {}
+    fn error(&self, what: &'static [u8], _a: u64, _b: u64, _c: u64, _d: u64) {
+        STATE.with(|cell| cell.borrow_mut().last_error = Some(what));
+    }
     // The GMCAPI (615.71.09) loader is outside this fixture; `gmc` stays false here.
     fn gsprm_load_gmc(&mut self) -> Result<(), i32> {
         panic!("GMC GSP-RM load is outside this firmware-request fixture")
@@ -820,7 +823,11 @@ fn auto_missing_firmware_selects_other_r580_with_matching_booters() {
         let mut gpu = Ga10xGsp::new(first, Family::Ga10x);
         assert_eq!(gpu.gsprm_load(), Ok(()));
         assert_eq!(gpu.release, other);
-        STATE.with(|cell| assert_eq!(cell.borrow().observations, [2]));
+        STATE.with(|cell| {
+            let state = cell.borrow();
+            assert_eq!(state.observations, [2]);
+            assert_eq!(state.last_error, None);
+        });
         assert_eq!(events(), vec![
             Event::Request(first_path.into()), Event::Release(1),
             Event::Request(other_path.into()),
@@ -864,6 +871,12 @@ fn second_request_error_is_preserved_and_both_handles_are_released() {
         assert_eq!(gpu.gsprm_load(), Err(error));
         assert_eq!(events(), vec![Event::Request(P178.into()), Event::Release(1), Event::Request(P196.into()), Event::Release(2)]);
         assert_eq!(gpu.release, Release::V580_178_04);
+        let expected: &[u8] = if error == -2 {
+            b"gsp firmware: matching release image missing; install under nvdriver/<release>/\0"
+        } else {
+            b"gsp firmware: request_firmware\0"
+        };
+        STATE.with(|cell| assert_eq!(cell.borrow().last_error, Some(expected)));
     }
 }
 

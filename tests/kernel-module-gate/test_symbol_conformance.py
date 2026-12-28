@@ -212,6 +212,24 @@ class TestSymbolConformance(unittest.TestCase):
         self.assertEqual(report["exact_crc_match_count"], 0)
         self.assertEqual(report["bridge_exported_count"], 76)
 
+    def test_explicit_r620_passes_with_all_79_crcs_and_access_bits_backing(self) -> None:
+        data = self._uvm_base_inputs()
+        data["expected_symbol_count"] = 79
+        access_bits = uvm_check.R620_ACCESS_BITS_SYMBOLS
+        handlers = uvm_check.R620_ACCESS_BITS_HANDLERS
+        for key in ("stock_uvm_und", "stock_nv_def", "bridge_def"):
+            data[key].update(access_bits)
+        for key in ("stock_uvm_crcs", "bridge_symvers"):
+            data[key].update(dict.fromkeys(access_bits, "0x87654321"))
+        for key in ("bridge_und", "rust_def"):
+            data[key].update(handlers)
+        for key in ("bridge_modvers", "nv_rs_symvers"):
+            data[key].update(dict.fromkeys(handlers, "0xabcdef01"))
+
+        report = uvm_check.evaluate_conformance(**data)
+        self.assertTrue(report["passed"], report["checks"])
+        self.assertEqual(report["exact_crc_match_count"], 79)
+
     def test_explicit_r620_detects_missing_access_bits_backing(self) -> None:
         data = self._uvm_base_inputs()
         data["expected_symbol_count"] = 79

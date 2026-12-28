@@ -43,3 +43,17 @@ Each build is checked against the stock symbol versions (`tools/check_modeset_sy
 `tools/check_uvm_symbol_conformance.py`). Without a target ABI the exact stock symbol/CRC check is skipped when the
 installed `nvidia.ko` is not the reference release (`580.178.04`); set `TARGET_STOCK_ABI=580|620|<release>` to make
 it mandatory ([docs/KERNEL_COMPAT.md](KERNEL_COMPAT.md)).
+
+## SteamVR direct-mode troubleshooting
+
+The [RTX 5090 field report (#3246)](https://github.com/nvdriver/nvdriver/issues/3246) tested a Valve Index
+with Hyprland and Stage 1 on `620.85.02`. It records two distinct symptoms:
+
+- **`VRInitError_Compositor_CannotDRMLeaseDisplay`:** on the reporter's dual-GPU setup, `DRI_PRIME=1`
+  selected the iGPU after the DRM card order changed. Select the GPU connected to the headset by PCI
+  address instead: `DRI_PRIME=pci-0000_01_00_0` worked for their `0000:01:00.0` GPU. Substitute your
+  headset GPU's address.
+- **Lease succeeds, but SteamVR runs at about 1 FPS:** the reporter saw 90 Hz vblank notifications
+  while `GET_VBLANK_COUNTER` stayed fixed, with `Aborting WaitForPresent after 1 s` in SteamVR.
+  The reporter recovered 90 Hz with the [vblank counter patch (#3245)](https://github.com/nvdriver/nvdriver/pull/3245)
+  applied. Check whether your build includes that fix.

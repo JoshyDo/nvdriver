@@ -1256,13 +1256,10 @@ pub fn with_factory_oc(
 }
 
 fn prom_pstate50_clock(rd: &mut impl FnMut(u64) -> u32, at: u32) -> [u16; 3] {
-    let nominal = prom_u16(rd, at) & 0x3fff;
+    let nominal = prom_u16(rd, at);
     let range = prom_u32(rd, at + 2);
-    [
-        (range & 0x3fff) as u16,
-        ((range >> 14) & 0x3fff) as u16,
-        nominal,
-    ]
+    let clocks = crate::gpu::gp100_perf_tables::ClockBounds::from_pstate_words(nominal, range);
+    [clocks.min_mhz, clocks.max_mhz, clocks.nominal_mhz]
 }
 
 /// Reads per-board `(base_gpc_khz, boost_gpc_khz, p0_mclk_khz)` from PROM VBIOS tables
@@ -8366,6 +8363,39 @@ pub fn read_prom_vbios_volt_pwm_v50(mut rd32: impl FnMut(u64) -> u32) -> Option<
     None
 }
 
+/// Whether 580.178.04 adds the voltage part to the GPC PLL of a GM107: byte 4 of the noise-aware
+/// PLL table (BIT 'C' version 1, word at byte 14; `_nv000300rm`, `_nv020657rm`). `None` when it
+/// cannot be read.
+pub fn try_read_prom_gm107_gpc_volt_flag(
+    pri: bool,
+    mut rd32: impl FnMut(u64) -> Option<u32>,
+) -> Option<bool> {
+    let mut status = PromReadStatus::default();
+    let header = status.find_bit(&mut rd32, pri, true)?;
+    let mut rd = status.pri(pri, rd32);
+    let result = (|| {
+        let (token, size) = prom_token_in_header(&mut rd, header, (BitTokenId::Clock, 1), 0)?;
+        if size < 16 {
+            return Some(false);
+        }
+        let table = u32::from(prom_u16(&mut rd, token + 14));
+        if table == 0 {
+            return Some(false);
+        }
+        if table.checked_add(5)? > PROM_BYTES {
+            return None;
+        }
+        let version = prom_u8(&mut rd, table);
+        let header_size = prom_u8(&mut rd, table + 1);
+        if version > 0x20 || header_size < 0x0b {
+            return Some(false);
+        }
+        Some(prom_u8(&mut rd, table + 4) != 0)
+    })();
+    drop(rd);
+    status.finish(result)
+}
+
 /// Whether 580.178.04 builds its VOLT 3.x rail, device and policy objects from this VBIOS.
 ///
 /// The volt load `_nv060807rm` calls `_nv060808rm`, which builds the three groups in turn
@@ -8391,34 +8421,191 @@ pub fn read_prom_vbios_volt_pwm_v50(mut rd32: impl FnMut(u64) -> u32) -> Option<
 /// REA records: `reports/vbios-voltage-map-rea/` for the legacy path. Hardware: stock
 /// 580.196.07 answers the VOLT 3.x rail and device controls `0x2080b202`/`0x2080b205` on a
 /// V100, so it built these groups there (`HANDOFF.md`, section 0-Z).
-#[inline(never)]
-pub fn read_prom_vbios_volt3x_built(mut rd32: impl FnMut(u64) -> u32) -> Option<bool> {
+/// Shared `_nv060808rm` VOLT 3.x 3-group chain (`BIT 'P'` v2 dwords 26..=28).
+fn volt3x_policy_table_in(
+    rd32: &mut impl FnMut(u64) -> u32,
+    header: BitDirHeader,
+) -> Option<Option<PerfGroupTable>> {
     // `_nv037435rm` reads BIT 'P' v2 dwords 26.. only with its `29d` format (token > 0x73 bytes).
-    const MIN_TOKEN_BYTES: u32 = 0x74;
-    const RAIL_SLOT: u32 = 26 * 4;
-    const DEVICE_SLOT: u32 = 27 * 4;
-    const POLICY_SLOT: u32 = 28 * 4;
-
-    let Some(locate) = prom_bit_perf_group(&mut rd32, MIN_TOKEN_BYTES)? else {
-        return Some(false);
+    let Some(loc) = prom_bit_perf_group_in(rd32, header, 0x74)? else {
+        return Some(None);
     };
-    // Stock order: rails, then devices, then policies; the first empty group ends the chain.
-    let Some(rails) = PerfGroupTable::at_slot(&mut rd32, locate, RAIL_SLOT)? else {
-        return Some(false);
+    let Some(rails) = PerfGroupTable::at_slot(rd32, loc, 26 * 4)? else {
+        return Some(None);
     };
     if !rails.rails_built()? {
-        return Some(false);
+        return Some(None);
     }
-    let Some(devices) = PerfGroupTable::at_slot(&mut rd32, locate, DEVICE_SLOT)? else {
-        return Some(false);
+    let Some(devs) = PerfGroupTable::at_slot(rd32, loc, 27 * 4)? else {
+        return Some(None);
     };
-    if !devices.devices_built(&mut rd32)? {
-        return Some(false);
+    if !devs.devices_built(rd32)? {
+        return Some(None);
     }
-    let Some(policies) = PerfGroupTable::at_slot(&mut rd32, locate, POLICY_SLOT)? else {
-        return Some(false);
+    PerfGroupTable::at_slot(rd32, loc, 28 * 4)
+}
+
+#[inline(never)]
+pub fn read_prom_vbios_volt3x_built(mut rd32: impl FnMut(u64) -> u32) -> Option<bool> {
+    let header = prom_bit_scan(&mut rd32, true)?;
+    match volt3x_policy_table_in(&mut rd32, header)? {
+        Some(policies) => policies.policies_built(&mut rd32),
+        None => Some(false),
+    }
+}
+
+/// Maximum VOLT 3.x policy slots (`BOARDOBJGRP_E32`, `_nv016605rm` `0x9d4148`).
+pub const MAX_VBIOS_VOLT_POLICIES: usize = 32;
+
+/// Decoded VBIOS Voltage Policy Table 1.0 (`BIT 'P'` v2 slot `0x70`) for `0x2080b209` (`_nv058689rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosVoltPolicies {
+    pub obj_mask: u32,
+    pub policy_type: [u8; MAX_VBIOS_VOLT_POLICIES],
+    pub words_le: [u8; MAX_VBIOS_VOLT_POLICIES * 12],
+}
+
+impl VbiosVoltPolicies {
+    pub const EMPTY: Self = Self {
+        obj_mask: 0,
+        policy_type: [0; MAX_VBIOS_VOLT_POLICIES],
+        words_le: [0; MAX_VBIOS_VOLT_POLICIES * 12],
     };
-    policies.policies_built(&mut rd32)
+}
+
+#[inline(never)]
+pub fn reset_vbios_volt_policies(out: &mut VbiosVoltPolicies) {
+    out.obj_mask = 0;
+    crate::le::idx::zero(&mut out.policy_type);
+    crate::le::idx::zero(&mut out.words_le);
+}
+
+#[inline(never)]
+pub fn copy_vbios_volt_policies(dst: &mut VbiosVoltPolicies, src: &VbiosVoltPolicies) {
+    dst.obj_mask = src.obj_mask;
+    crate::le::idx::copy(&mut dst.policy_type, &src.policy_type);
+    crate::le::idx::copy(&mut dst.words_le, &src.words_le);
+}
+
+/// Decodes VBIOS Voltage Policy Table 1.0 (`_nv000276rm` + `_nv060945rm`) after verifying the
+/// `_nv060808rm` rail/device/policy chain; resets `out` and fails closed on any read/PRI fault.
+#[inline(never)]
+pub fn try_read_prom_vbios_volt_policies_into(
+    pri: bool,
+    mut rd: impl FnMut(u64) -> Option<u32>,
+    out: &mut VbiosVoltPolicies,
+) -> bool {
+    reset_vbios_volt_policies(out);
+    let mut s = PromReadStatus::default();
+    let Some(header) = s.find_bit(&mut rd, pri, true) else {
+        return false;
+    };
+    {
+        let mut r = s.pri(pri, &mut rd);
+        let Some(Some(t)) = volt3x_policy_table_in(&mut r, header) else {
+            return false;
+        };
+        let fits = crate::gpu::rom_bit::table_extent_fits(
+            PROM_BYTES as usize,
+            t.ptr as usize,
+            t.header_size as usize,
+            t.entry_size as usize,
+            t.count as usize,
+        );
+        if t.version & 0xf0 != 0x10
+            || t.header_size < 4
+            || t.entry_size < 9
+            || t.count == 0
+            || !fits
+        {
+            return false;
+        }
+        for idx in 0..t.count as usize {
+            let off = t.ptr + t.header_size + (idx as u32) * t.entry_size;
+            let raw_type = prom_u8(&mut r, off);
+            if !(1..=5).contains(&raw_type) {
+                continue;
+            }
+            if idx >= MAX_VBIOS_VOLT_POLICIES {
+                reset_vbios_volt_policies(out);
+                return false;
+            }
+            let p0 = prom_u32(&mut r, off + 1);
+            let w = match raw_type {
+                1 => [p0 & 0xff, 0, 0],
+                2 | 3 => {
+                    let (lo0, lo1) = ((p0 >> 16) & 0xff, (p0 >> 24) & 0xff);
+                    let (dmin, dmax) = if t.entry_size > 0x12 {
+                        let e = u32::from(prom_u16(&mut r, off + 17));
+                        (lo0 | ((e & 0xff) << 8), lo1 | (e & 0xff00))
+                    } else {
+                        let x = |v| if v == 0xff { 0xffff } else { v };
+                        (x(lo0), x(lo1))
+                    };
+                    [(p0 & 0xffff) | (dmin << 16), dmax, 0]
+                }
+                4 if t.entry_size > 0x10 => [
+                    p0 & 0xff,
+                    prom_u32(&mut r, off + 9),
+                    prom_u32(&mut r, off + 13),
+                ],
+                4 => [p0 & 0xff, 0, 0],
+                _ => [p0, 0, 0],
+            };
+            for (j, &val) in w.iter().enumerate() {
+                put(&mut out.words_le, idx * 12 + j * 4, val);
+            }
+            out.policy_type[idx] = raw_type;
+            out.obj_mask |= 1u32 << idx;
+        }
+    }
+    if s.failed || out.obj_mask == 0 {
+        reset_vbios_volt_policies(out);
+        return false;
+    }
+    true
+}
+
+/// `0x2080b209` (`NV2080_CTRL_CMD_VOLT_VOLT_POLICIES_GET_INFO`, 524 B, `_nv058689rm`).
+/// `_nv018068rm`/`_nv018056rm` returns `INVALID_ARGUMENT` (`0x1f`) untouched on any invalid mask
+/// bit; `_nv000276rm` (`0x2aa5d9..0x2aa5f0`) always leaves `perfCoreVfSeqPolicyIdx` (`+0x08`) 0.
+#[inline(never)]
+pub fn volt_policies_get_info(policies: Option<&VbiosVoltPolicies>, params: &mut [u8]) -> NvStatus {
+    if params.len() < 0x20c {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(p) = policies.filter(|p| p.obj_mask != 0) else {
+        return status::NOT_SUPPORTED;
+    };
+    let caller_mask = crate::le::idx::u32(params, 4);
+    if (caller_mask & p.obj_mask) != caller_mask {
+        return status::INVALID_ARGUMENT;
+    }
+    zero_slice(params);
+    params[0] = 0xff;
+    put(params, 4, p.obj_mask);
+    for idx in 0..MAX_VBIOS_VOLT_POLICIES {
+        if (p.obj_mask & (1u32 << idx)) != 0 {
+            let base = 0x0c + idx * 0x10;
+            params[base] = p.policy_type[idx];
+            params[base + 1] = p.policy_type[idx];
+            let b = idx * 12;
+            crate::le::idx::copy(&mut params[base + 4..base + 16], &p.words_le[b..b + 12]);
+        }
+    }
+    status::OK
+}
+
+/// `0x2080b209` dispatched from `GpuFacts::vbios_volt_policies`.
+#[inline(never)]
+pub fn volt_policies_get_info_for_gpu(
+    gpu: &crate::rmapi::gpu::GpuFacts,
+    params: &mut [u8],
+) -> NvStatus {
+    match gpu.vbios_volt_policies {
+        Some(h) => h.with_table(|t| volt_policies_get_info(t, params)),
+        None => volt_policies_get_info(None, params),
+    }
 }
 
 /// Decoded VBIOS Voltage Device Table 1.0 (`BIT 'P'` v2 slot `0x6c`) for `0x2080b205` (`_nv058682rm`).
@@ -9350,6 +9537,21 @@ impl VbiosPwrDevices {
     }
 }
 
+/// Resets a [`VbiosPwrDevices`] slot in place without synthesizing `memset`.
+#[inline(never)]
+pub fn reset_vbios_pwr_devices(dst: &mut VbiosPwrDevices) {
+    dst.reset();
+}
+
+/// Copies a [`VbiosPwrDevices`] table into `dst` without synthesizing `memcpy`.
+#[inline(never)]
+pub fn copy_vbios_pwr_devices(dst: &mut VbiosPwrDevices, src: &VbiosPwrDevices) {
+    (dst.read, dst.dev_mask) = (src.read, src.dev_mask);
+    for (d, s) in dst.entries.iter_mut().zip(src.entries.iter()) {
+        crate::le::idx::copy(d, s);
+    }
+}
+
 /// Decodes VBIOS Power Sensors Table 2.0 (`BIT 'P'` `+0x28`, `_nv013043rm`) into `out` for
 /// `0x2080a610`. Resets `out` and returns `false` on any PROM/PRI fault or unsupported entry.
 #[inline(never)]
@@ -9495,7 +9697,9 @@ pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbios
     let ports_hsz = u32::from(prom_u8(&mut rd32, i2c_ports + 1));
     let ports_cnt = u32::from(prom_u8(&mut rd32, i2c_ports + 2));
     let ports_esz = u32::from(prom_u8(&mut rd32, i2c_ports + 3));
-    if ports_hsz < 6
+    // The header is 5 bytes up to version 0x40 and 6 bytes from 0x41 on.
+    let ports_v41 = ports_ver > 0x40;
+    if ports_hsz < if ports_v41 { 6 } else { 5 }
         || ports_esz < 4
         || ports_cnt == 0
         || ports_cnt > 32
@@ -9503,10 +9707,17 @@ pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbios
     {
         return None;
     }
-    // DCB 4.x I2C port table header +4/+5 carry the primary and secondary logical I2C ports
-    // selected by bit 20 of each DCB I2C Devices entry (`_nv060134rm` `0x25a8f2..0x25a915`).
-    let primary_i2c_port = u32::from(prom_u8(&mut rd32, i2c_ports + 4) & 0x0f);
-    let secondary_i2c_port = u32::from(prom_u8(&mut rd32, i2c_ports + 5) & 0x0f);
+    // The I2C port table header carries the primary and secondary logical I2C ports selected by bit
+    // 20 of each DCB I2C Devices entry (`_nv060134rm` `0x25a8f2..0x25a915`). Up to version 0x40
+    // both are in +4, bits 3:0 and 7:4 (`_nv059935rm` `0x25fbd6..0x25fc0f`); from 0x41 on they are
+    // the bytes +4 and +5 (`0x25fdc0..0x25fe10`).
+    let port_byte = prom_u8(&mut rd32, i2c_ports + 4);
+    let primary_i2c_port = u32::from(port_byte & 0x0f);
+    let secondary_i2c_port = u32::from(if ports_v41 {
+        prom_u8(&mut rd32, i2c_ports + 5) & 0x0f
+    } else {
+        port_byte >> 4
+    });
 
     // 2. Locate Power Sensors / Devices Table v2.0 at `BIT 'P'` slot `0x28`.
     if let Some(tok) = prom_bit_perf_v2_token(&mut rd32, PWR_SENSORS_SLOT + 4) {
@@ -13140,6 +13351,68 @@ mod tests {
         assert_eq!(uv, Some(1_000_000));
     }
 
+    fn gm107_gpc_volt_prom(token_size: u8, table: u16) -> std::vec::Vec<u8> {
+        let mut prom = std::vec![0u8; 0x10000];
+        prom[0x1b0..0x1b6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
+        prom[0x1b8..0x1bb].copy_from_slice(&[12, 6, 1]);
+        prom[0x1bc..0x1c2].copy_from_slice(&[b'C', 1, token_size, 0, 0x80, 0x02]);
+        prom[0x28e..0x290].copy_from_slice(&table.to_le_bytes());
+        let sum = prom[0x1b0..0x1bb]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        prom[0x1bb] = sum.wrapping_neg();
+        prom
+    }
+
+    #[test]
+    fn gm107_gpc_volt_enable_uses_clock_token_and_table_header() {
+        let mut prom = gm107_gpc_volt_prom(16, 0x913d);
+        prom[0x913d..0x915d].copy_from_slice(&[
+            0x10, 0x0b, 0x07, 0x03, 0x01, 0x07, 0x52, 0xd8, 0x27, 0x05, 0x05, 0x00, 0x01, 0x00,
+            0x3b, 0x0f, 0x24, 0x03, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ]);
+        let classify =
+            |image: &[u8]| try_read_prom_gm107_gpc_volt_flag(true, try_prom_reader(image));
+        assert_eq!(classify(&prom), Some(true));
+        // Stock's own code gives "off" for each of these one-byte changes.
+        for (at, value) in [(4, 0), (0, 0x30), (1, 0x0a)] {
+            let mut changed = prom.clone();
+            changed[0x913d + at] = value;
+            assert_eq!(classify(&changed), Some(false), "byte {at}");
+        }
+        for image in [gm107_gpc_volt_prom(16, 0), gm107_gpc_volt_prom(15, 0x913d)] {
+            assert_eq!(classify(&image), Some(false));
+        }
+        assert_eq!(try_read_prom_gm107_gpc_volt_flag(true, |_| None), None);
+        let bad_before_header = |addr| {
+            if addr == PROM_BASE + 0x100 {
+                Some(0xbad0_1234)
+            } else {
+                Some(prom_reader(&prom)(addr))
+            }
+        };
+        assert_eq!(
+            try_read_prom_gm107_gpc_volt_flag(true, bad_before_header),
+            Some(true)
+        );
+        let mut bad_table = gm107_gpc_volt_prom(16, 0x9140);
+        bad_table[0x9140..0x9144].copy_from_slice(&0xbad0_1234u32.to_le_bytes());
+        assert_eq!(
+            try_read_prom_gm107_gpc_volt_flag(true, try_prom_reader(&bad_table)),
+            None
+        );
+        let outside = gm107_gpc_volt_prom(16, 0xffff);
+        assert_eq!(
+            try_read_prom_gm107_gpc_volt_flag(true, |addr| {
+                let off = usize::try_from(addr.checked_sub(PROM_BASE)?).ok()?;
+                let bytes = outside.get(off..off.checked_add(4)?)?;
+                Some(u32::from_le_bytes(bytes.try_into().ok()?))
+            }),
+            None
+        );
+    }
+
     #[test]
     fn read_prom_vbios_volt_pwm_v50_parses_gm107_and_decodes_stock_vid_duties() {
         // EVGA GeForce GTX 750 Ti (GM107, 10de:1380, subsystem 3842:3751, VBIOS 82.07.32.00.50).
@@ -14680,6 +14953,32 @@ mod tests {
         prom[0x286] = 0x90;
         assert_eq!(read_prom_vbios_ina3221(prom_reader(&prom)), None);
         prom[0x286] = 0x80;
+
+        // Tesla M10 (GM107, 10de:13bd): I2C port table 4.0 with a 5-byte header, both ports in +4
+        // (primary=2, secondary=1), and sensor entry[0] with shunts [10, 10, 5] mOhm.
+        prom[0x240..0x251].copy_from_slice(&[
+            0x40, 0x05, 0x03, 0x04, 0x12, 0x80, 0x00, 0x00, 0x05, 0x81, 0x00, 0x00, 0xff, 0x82,
+            0x00, 0x00, 0x05,
+        ]);
+        prom[0x408..0x41d].copy_from_slice(&[
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x0a, 0x00, 0x05, 0x00, 0x07, 0x76, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        let m10 = Some(VbiosIna3221 {
+            port: 2,
+            addr_7bit: 0x40,
+            shunts_fxp8_8: [0x0a00, 0x0a00, 0x0500],
+        });
+        assert_eq!(read_prom_vbios_ina3221(prom_reader(&prom)), m10);
+        // With the ports swapped, only the secondary one reaches the sensor.
+        prom[0x244] = 0x21;
+        assert_eq!(read_prom_vbios_ina3221(prom_reader(&prom)), None);
+        prom[0x287] = 0x10;
+        assert_eq!(read_prom_vbios_ina3221(prom_reader(&prom)), m10);
+        // A 4.1 table needs the sixth header byte.
+        prom[0x240] = 0x41;
+        assert_eq!(read_prom_vbios_ina3221(prom_reader(&prom)), None);
+        prom[0x240] = 0x40;
 
         // Corrupt DCB signature -> None.
         prom[0x206] = 0x00;

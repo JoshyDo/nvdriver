@@ -3480,7 +3480,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             || (request.cmd == crate::rmapi::gpu::CMD_PCI_INFO_V2
                 && object.class == crate::rmapi::gpu::CLASS_SUBDEVICE
                 && request.params_size == 28)
-            || (request.cmd == 0x80_1b01
+            || (request.cmd == crate::rmapi::gpu::CMD_MSENC_GET_CAPS
                 && object.class == crate::rmapi::gpu::CLASS_DEVICE
                 && request.params_size == 16)
             || (request.cmd == 0x80_1c01
@@ -3605,9 +3605,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         {
             return status::INVALID_ARGUMENT;
         }
-        // It checks the lists of these three at the same place, for the same callers. Each row has the place of the
-        // count and the bytes of an entry.
+        // Check embedded lists at the same point. Each row gives the count offset and entry size.
         let list = match request.cmd {
+            // Serialized GET_CLASSLIST bytes are opaque. The admission check handles them.
+            crate::rmapi::ctrl_ext7::CMD_DEV_0201
+                if request.flags & CONTROL_FLAG_SERIALIZED == 0 =>
+            {
+                Some((0, 4))
+            }
             ctrl_ext3::CMD_GPU_0123 => Some((0, 4)),
             ctrl_ext3::CMD_GPU_0124 => Some((4, 4)),
             ctrl_ext3::CMD_GPU_016E => Some((0, 32)),
@@ -3616,14 +3621,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if let (Some((count, entry_bytes)), 16) = (list, params.len()) {
             let count = crate::le::idx::u32(params, count);
             let list = crate::le::idx::u64(params, 8);
-            let refused = if caller.is_kernel() || request.flags & CONTROL_FLAG_SERIALIZED != 0 {
-                // stock divergence SD-124: `Node::nested_plan` does not map a longer list of words. The list of
-                // encoder sessions is never mapped.
-                entry_bytes == 4 && list != 0 && count > abi::EMBEDDED_WORDS_MAX
-            } else {
-                abi::embedded_entries_refused(count, list, entry_bytes)
-            };
-            if refused {
+            let skip_copy = caller.is_kernel() || request.flags & CONTROL_FLAG_SERIALIZED != 0;
+            if abi::control_list_refused(count, list, entry_bytes, skip_copy) {
                 return status::INVALID_ARGUMENT;
             }
         }

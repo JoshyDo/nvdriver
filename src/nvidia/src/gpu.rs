@@ -287,6 +287,7 @@ pub mod thermal_vbios_table;
 pub mod thread_timeout;
 pub mod timeout;
 pub mod timer;
+pub mod tpc_partition;
 pub mod uvm_kchan;
 pub mod uvm_push;
 pub mod vbios_devinit;

@@ -66,6 +66,10 @@ NV_RS_KERNEL_IBT=1 python3 -m unittest tests/kernel-module-gate/test_gate_cases.
 python3 tests/kernel-module-gate/test_kernel_archive.py
 ```
 
+For changes that affect the 620.73.04 UVM layouts, also run `make test-620`
+from the repository root. It runs the workspace tests and Clippy with
+`nv_rs_uvm_abi_620` enabled; the default build gate does not select that layout.
+
 On a dedicated/disposable test machine where loading experimental kernel modules is acceptable, you can run the full validation suite including live `sudo insmod`/`rmmod` of `nvidia_rs.ko` and `/dev/nvidia-rsctl` smoke tests:
 
 ```sh

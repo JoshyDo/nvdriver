@@ -327,7 +327,8 @@ def sizes(original):
 
 def survey_row_incomplete(observed):
     """A missing worker context/record is incomplete, even without a worker-state marker."""
-    return bool(observed.get("incomplete") or
+    return bool(type(observed.get("completed")) is not bool or
+                observed.get("incomplete") or
                 observed.get("earlier_callbacks_context") is None or
                 observed.get("worker_result_state") in
                     ("timeout", "harness_error", "missing_identity"))

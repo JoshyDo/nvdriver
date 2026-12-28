@@ -32,6 +32,15 @@ class OracleReportTests(unittest.TestCase):
         with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
                 [], 0, json.dumps([coverage, parity]), "")):
             self.assertEqual(ns[function.name](), [coverage, parity])
+        for passed in (False, True):
+            with self.subTest(parity_passed=passed), patch.object(
+                    subprocess, "run", return_value=subprocess.CompletedProcess(
+                        [], 1, json.dumps([coverage, {**parity, "passed": passed}]), "failure")):
+                self.assertEqual(ns[function.name](), [
+                    coverage, {**parity, "passed": passed},
+                    {"name": "oracle_rm_multistate_subprocess", "passed": False,
+                     "rc": 1, "stderr": "failure"},
+                ])
 
     def test_timeout_keeps_completed_checks_and_writes_report(self):
         # Run the real report path with synthetic checks: this must not run a stock oracle.

@@ -5515,7 +5515,7 @@ def check_rm_multistate_subprocess() -> list[dict]:
     except subprocess.TimeoutExpired as error:
         return [{"name": "oracle_rm_multistate_subprocess", "passed": False,
                  "rc": None, "stderr": str(error)}]
-    if proc.returncode == 0:
+    if proc.returncode in (0, 1):
         try:
             checks = json.loads(proc.stdout)
         except json.JSONDecodeError:
@@ -5525,9 +5525,13 @@ def check_rm_multistate_subprocess() -> list[dict]:
                 and all(isinstance(check, dict) and isinstance(check.get("name"), str)
                         and isinstance(check.get("passed"), bool) for check in checks)
                 and {check["name"] for check in checks} == expected):
-            return checks
-        return [{"name": "oracle_rm_multistate_subprocess", "passed": False,
-                 "rc": proc.returncode, "stderr": "Missing or invalid RM multistate check results"}]
+            if proc.returncode == 0:
+                return checks
+            return [*checks, {"name": "oracle_rm_multistate_subprocess", "passed": False,
+                              "rc": proc.returncode, "stderr": proc.stderr[-1000:]}]
+        if proc.returncode == 0:
+            return [{"name": "oracle_rm_multistate_subprocess", "passed": False,
+                     "rc": proc.returncode, "stderr": "Missing or invalid RM multistate check results"}]
     return [{"name": "oracle_rm_multistate_subprocess", "passed": False,
              "rc": proc.returncode, "stderr": proc.stderr[-1000:]}]
 

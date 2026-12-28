@@ -58,7 +58,10 @@ nonzero and emits no fragment on stdout. Preserve any failed original
 captures and report their blockers rather than modifying evidence to pass.
 
 After receiving fragments from at least two distinct architectures on the
-same exact candidate commit, the coordinator runs:
+same exact candidate commit, the coordinator runs the following commands.
+Each input fragment must contain exactly one entry in its `architectures`
+array. An already combined multi-row matrix is not a fragment; pass it
+directly to `qualify_composable_hardware.py` instead.
 
 ```sh
 python3 tools/assemble_qualification_evidence.py \

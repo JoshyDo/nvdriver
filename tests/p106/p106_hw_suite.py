@@ -546,7 +546,8 @@ def cmd_offline(args) -> int:
     directives = re.sub(r"//[^\n]*|/\*[\s\S]*?\*/", " ", ptx_text)
     targets = re.findall(r"(?m)^[ \t]*\.target[ \t]+([^,\s]+)", directives)
     ptx["ok"] = targets == ["sm_61"] and bool(re.search(
-        r"(?m)^[ \t]*(?:\.visible[ \t]+)?\.entry[ \t]+native_hello\s*\(", directives,
+        r"(?m)^[ \t]*(?:\.visible[ \t]+)?\.entry[ \t]+native_hello\s*\([^()]*\)\s*\{",
+        directives,
     ))
     ptx["sha256"] = sha256_file(NATIVE_PTX)
     report["native_ptx"] = ptx

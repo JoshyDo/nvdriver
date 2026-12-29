@@ -34,3 +34,8 @@
 
    Add `--combined` to also write `COMBINED.md` with median measurements,
    stock-to-nvdriver comparisons, and notes for unavailable values.
+
+To preview the tables without rewriting the repository index, use
+`python3 tools/benchmark_results_table.py --results-dir share --combined`.
+Use an existing directory containing only the scrubbed result bundles you
+want to index. The command writes both Markdown tables into that directory.

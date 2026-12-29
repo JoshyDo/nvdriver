@@ -15,6 +15,12 @@ That build predates [#1932](https://github.com/nvdriver/nvdriver/pull/1932), whi
 added opt-in coarse-grained runtime suspend (`rtd3_enable`, off by default).
 There is no follow-up result with it enabled on that laptop.
 
+The `/proc/driver/nvidia/gpus/<bdf>/power` label `Enabled (coarse-grained)` reports
+the configured policy, not the current PCI power state. Likewise, sysfs
+`power/runtime_status=suspended` does not distinguish D3hot from D3cold. See
+[SD-83](STOCK_DIVERGENCES.md#sd-83-runtime-d3-is-opt-in-and-works-only-while-no-client-has-the-gpu-open)
+for the open-client restrictions and how the PCI core selects the state.
+
 ## Laptop power limits: requested versus enforced
 
 On the RTX 4060 Laptop GPU (`10de:28e0`) in [#2042](https://github.com/nvdriver/nvdriver/issues/2042),
@@ -23,12 +29,6 @@ override requests while NVML continued to report a 115 W enforced limit.
 The later [NVPCF notification fix (#2136)](https://github.com/nvdriver/nvdriver/pull/2136)
 addresses live platform-profile changes with `nvidia-powerd`; that is separate
 from whether a manual TGP override takes effect.
-
-The `/proc/driver/nvidia/gpus/<bdf>/power` label `Enabled (coarse-grained)` reports
-the configured policy, not the current PCI power state. Likewise, sysfs
-`power/runtime_status=suspended` does not distinguish D3hot from D3cold. See
-[SD-83](STOCK_DIVERGENCES.md#sd-83-runtime-d3-is-opt-in-and-works-only-while-no-client-has-the-gpu-open)
-for the open-client restrictions and how the PCI core selects the state.
 
 ## Performance vs. NVIDIA's Official Driver (RTX 4060)
 

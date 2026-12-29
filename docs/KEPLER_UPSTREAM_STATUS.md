@@ -83,9 +83,9 @@ silicon check is the NVS 510 (GK107) report linked from the
 | PR / issue | Status | What it does |
 |---|---|---|
 | #1337 | open issue | Coordinates the current GM10x/GM20x Maxwell series; #1749 is one merged MMU slice |
-| #1493 | OPEN | Maxwell2 ACR/PMU/FECS/GPCCS, MMU-v1, golden context, and semsurf stack |
-| #1623 | OPEN | Maxwell MMU-v1 page tree and live CUDA work, stacked on #1493 |
-| #1633 | OPEN | Per-GPU Maxwell MMU page geometry (GM10x 128 KiB, GM20x 64 KiB) |
+| #1493 | CLOSED (unmerged) | Maxwell2 ACR/PMU/FECS/GPCCS, MMU-v1, golden context, and semsurf stack |
+| #1623 | CLOSED (unmerged) | Maxwell MMU-v1 page tree and live CUDA work, stacked on #1493 |
+| #1633 | MERGED | Per-GPU Maxwell MMU page geometry (GM10x 128 KiB, GM20x 64 KiB) |
 | #643 / #645 | OPEN, idle | Older Maxwell MMU/FIFO and netlist/FECS/GPCCS proposals, superseded as the active landing path by the #1337 series |
 | #1668 | merged | Maxwell MMU-v1 index-bit geometry and PDE/PTE encoder fixture only; not a stock oracle, page-tree-operation test, or hardware qualification |
 | #1653 | merged | Read-only legacy hardware inventory for Maxwell/Pascal |
@@ -214,8 +214,8 @@ MMU/FIFO/PMU register set"*. Concretely, against the current codebase:
    reused. Kepler needs an `Abi::R470`-style legacy-RM variant.
 3. **The pre-Maxwell FIFO/PMU and older-generation register work.** Kepler
    shares Maxwell1's V1 page-table encoding and geometry, including matching
-   PDE/PTE construction. The current #1337/#1493/#1623/#1633 Maxwell series is
-   the reusable implementation precedent; merged #1668 pins its V1 index-bit
+   PDE/PTE construction. The Maxwell work tracked under #1337 is a reusable precedent: #1493 and
+   #1623 closed without merge, and #1633 merged the per-GPU page geometry; merged #1668 pins its V1 index-bit
    geometry and PDE/PTE encoders, not page-tree operations. The register-level
    work still differs: Kepler's FIFO runlist format, channel/CCSR layout, and
    PMU/ACR plan are not ported.  #2404/#2411/#2437 now provide the GK10x
@@ -246,7 +246,7 @@ MMU/FIFO/PMU register set"*. Concretely, against the current codebase:
    GK106/107, K1000M) is already visible there. A Kepler target that does not
    have maintainer alignment is likely to be a large unreviewed effort.
 2. **Propose Kepler against the current Maxwell work, not against 580.** The
-   relevant precedent is the #1337/#1493/#1623/#1633 series plus merged #1732
+   relevant precedent is the Maxwell work tracked in #1337 plus merged #1732
    legacy PCI-device/BAR0 plumbing: MMU-v1 geometry, ACR/PMU/FECS/GPCCS, FIFO
    runlists, and golden context. Kepler is the generation *before* Maxwell, so
    it should reuse the same pre-GSP scaffolding (`legacy_hal.rs`,
@@ -285,9 +285,9 @@ The canonical `nvdriver/nvdriver` issue and PR lists were checked on
 | #2437 | merged 2026-12-23 | Offline GK10x RAMFC builder; nothing calls it |
 | #1951 | open, conflicting | GK107M VRAM sizing and pre-GSP KMS display bring-up; rebase and split requested; overlaps #2092 in recognition/VRAM sizing |
 | #1719 | merged | Refreshed Kepler status documentation only |
-| #972 | open and conflicting | Independent GK208 identity/control-smoke implementation reference, not landed |
+| #972 | merged | GK208 identity in saved inventories and offline control-smoke checks; no runtime path |
 | #659 | open and conflicting | Partial, unmerged GK208M-specific work: product recognition, graphics classes, component VRAM sizing, and offline gates; not an upstream admission or runtime path |
-| #1493 / #1623 / #1633 | open | Current Maxwell/Pascal implementation series |
+| #1493 / #1623 / #1633 | mixed | #1493 and #1623 closed without merge; #1633 merged Maxwell allocation page geometry |
 | #1668 | merged | Maxwell MMU-v1 index-bit geometry and PDE/PTE encoder fixture only |
 | #1653 | merged | Read-only Maxwell/Pascal hardware inventory |
 | #1588 | merged | GP107 cold-POST precedent; no Kepler arm |

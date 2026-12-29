@@ -9,6 +9,11 @@ with patch.object(sys, "path", [str(Path(__file__).resolve().parents[2] / "tools
 
 
 class PhaseTest(unittest.TestCase):
+    def test_batch_rejects_equal_clock_readings(self):
+        with patch.object(perf.time, "perf_counter", return_value=42.):
+            with self.assertRaisesRegex(RuntimeError, "nonpositive transfer interval"):
+                perf.measure(lambda: None, lambda: None, 0, 1, 4096)
+
     def test_synchronized_samples_and_units(self):
         calls = []
         ticks = iter([10., 10.25, 11., 11.5])

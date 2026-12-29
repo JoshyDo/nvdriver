@@ -67,7 +67,10 @@ def measure(copy, synchronize, warmup, iterations, traffic_bytes, *, after_warmu
     for _ in range(iterations):
         copy()
     synchronize()
-    return round(traffic_bytes * iterations / (time.perf_counter() - started) / 1e9, 2)
+    elapsed = time.perf_counter() - started
+    if elapsed <= 0:
+        raise RuntimeError("nonpositive transfer interval")
+    return round(traffic_bytes * iterations / elapsed / 1e9, 2)
 
 
 def measure_phase(name, byte_count, iterations, copy, sync, *, traffic_factor=1, clock=time.monotonic):

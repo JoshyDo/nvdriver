@@ -3328,6 +3328,16 @@ TEST_HARNESS_C = textwrap.dedent(
         M.vblank_send_calls = 0;
         M.sent_event = NULL;
 
+        /* A successful vblank get must arm, rather than send, a fresh event. */
+        struct drm_pending_vblank_event next_event = {0};
+        unsigned int prior_commits = M.commit_head_calls;
+        cs.event = &next_event;
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.vblank_get_calls == 1 && M.vblank_arm_calls == 1 && M.vblank_send_calls == 0);
+        assert(cs.event == NULL);
+
+        /* Count the disable independently of the extra flush above. */
+        M.commit_head_calls = prior_commits;
         crtc->helper_private->atomic_disable(crtc, &st);
         assert(M.commit_head_calls == 2);
         assert(M.last_commit_head == 0 && M.last_commit_enable == 0);

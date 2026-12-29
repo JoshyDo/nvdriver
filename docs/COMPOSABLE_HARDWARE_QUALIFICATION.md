@@ -29,7 +29,10 @@ of writing the qualification matrix by hand. Keep raw performance artifacts
 and all reports. Agree on an artifact root and unique tester subdirectory
 names before capture: all report and raw-artifact paths are relative to
 the shared root, not to the JSON file's directory. Keep that root outside
-the candidate checkout. Preserve that layout
+the candidate checkout. The positional `matrix.json` passed to the checker
+is different: a relative matrix filename is resolved from the shell's
+working directory. Moving the matrix does not change the base for paths
+inside it or inside its build receipts and performance manifests. Preserve that layout
 when copying bundles. Review the evidence for sensitive data before sharing.
 
 The following command is a template, not a hardware test invocation.

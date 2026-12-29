@@ -26,15 +26,26 @@ def git_blob(revision,path):
  return subprocess.check_output(['git','show',f'{revision}:{path}'],cwd=ROOT)
 
 def validate_query_coverage(output):
+ fixed_names=(b'".fwimage"', b'".fw"', b'".ignored000"', b'".shstrtab"',
+              b'".fwimage\\0"', b'""', b'"\\0"', b'"missing"')
  queries={}
  for line in output.splitlines():
   case, separator, result=line.partition(b':')
   if not separator:
    raise ValueError('invalid GSP oracle record')
   queries.setdefault(case, []).append(result)
+ seed=19
  for case, results in queries.items():
-  if results != [b'parse-failed'] and (len(results) != 12 or b'parse-failed' in results):
-   raise ValueError(f'GSP oracle case {case.decode(errors="replace")}: expected one parse failure or 12 query results')
+  if results == [b'parse-failed']:
+   continue
+  # Match the harness sequence, including legitimate repeated lookup names.
+  expected=list(fixed_names)
+  for _ in range(4):
+   seed=(seed*6364136223846793005+1) & ((1<<64)-1)
+   expected.append(f'.ignored{(seed >> 32) % 126:03d}'.encode())
+  names=tuple(result.partition(b':')[0] for result in results)
+  if names != tuple(expected) or any(b':' not in result for result in results):
+   raise ValueError(f'GSP oracle case {case.decode(errors="replace")}: invalid query sequence')
 
 def staged_source_hash(root,revision):
  raw=(root/SRC).read_bytes()

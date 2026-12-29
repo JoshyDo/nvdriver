@@ -28,11 +28,22 @@ import tempfile
 STEADY = 0.005   # readings within 0.5 % of each other count as one clock
 
 
+def csv_rows(path, lines, rows):
+    try:
+        yield from rows
+    except csv.Error as error:
+        # DictReader only updates its own line_num after a successful read.
+        physical_lines = [number for number, line in enumerate(lines, 1)
+                          if line and not line.startswith("#")]
+        number = physical_lines[rows.reader.line_num - 1]
+        raise csv.Error(f"{path}:{number}: {error}") from error
+
+
 def load(path):
     """(header, {(span, stride): median}, {(span, stride): spread}) for the sweep section."""
     header, samples = {}, {}
     with open(path, newline="") as stream:
-        lines = stream.read().splitlines()
+        lines = [line.rstrip("\r\n") for line in stream]
     for line in lines:
         if line.startswith("# gpu="):      # the GPU name has spaces
             header.setdefault("gpu", line[6:].split(" compute_capability=")[0])
@@ -42,7 +53,7 @@ def load(path):
                 if sep:
                     header.setdefault(key, value)
     data = [line for line in lines if line and not line.startswith("#")]
-    for row in csv.DictReader(data, strict=True):
+    for row in csv_rows(path, lines, csv.DictReader(data, strict=True)):
         if row.get("section") != "sweep":
             continue
         try:

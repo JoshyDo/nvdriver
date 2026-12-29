@@ -4060,7 +4060,9 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             if "NV_RS_VFIO_RUN_END rc=" in s_:
                 tail = s_.split("NV_RS_VFIO_RUN_END rc=", 1)[1].split()  # empty when the stream was cut at "rc="
                 try:
-                    run_rc = int(tail[0]) if tail else None
+                    # A second marker must not erase a recorded workload failure.
+                    if tail and run_rc in (None, 0):
+                        run_rc = int(tail[0])
                 except ValueError:
                     pass
         rejected_suites: List[int] = []

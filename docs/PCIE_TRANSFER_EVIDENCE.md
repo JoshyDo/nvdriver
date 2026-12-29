@@ -18,7 +18,7 @@ On an authorized dedicated GPU, run `python3 tools/pcie_size_sweep.py --device 0
 
 Sizes must be positive word-aligned integers representable in both native `size_t` and Python host buffer lengths; this does not guarantee available device/host memory. The final JSON is published atomically without replacing another result. If interrupted, retain the `.partial.jsonl` journal and any orphan `.pcie-summary-*` temporary file as incomplete evidence, and use a new output name for a new run. Do not combine interrupted and complete captures as if they were one matched run.
 
-Final output names may not end in `.partial.jsonl` or begin with `.pcie-summary-`; those namespaces are reserved for journals and staging. A cleanup warning after publication means the final JSON was committed, not that the capture failed. Preserve the orphan temporary file until its identity is checked.
+Final output names may not end in `.partial.jsonl` or begin with `.pcie-summary-` or `.pcie-reservation-`; those namespaces are reserved for journals, staging files and locks. A cleanup warning after publication means the final JSON was committed, not that the capture failed. Preserve the orphan temporary file until its identity is checked.
 
 Capture runs also retain a persistent `.pcie-reservation-*` lock file for each output name. Do not remove or replace that inode as part of recovery. The journal and final publication are checked against the original directory and reservation, and a competing capture cannot reclaim the same name while the writer holds its lock. An operator must preserve incomplete evidence and use a new output name rather than remove live journals.
 

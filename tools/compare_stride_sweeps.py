@@ -57,6 +57,8 @@ def load(path):
         rate_field = row.get("mreads_per_s")
         if rate_field is None:
             raise ValueError(f"{path}: sweep row is missing mreads_per_s for pair {key}")
+        if rate_field == "":
+            raise ValueError(f"{path}: sweep row has empty mreads_per_s for pair {key}")
         rate = float(rate_field)
         # A zero stride or rate would divide by zero later; NaN would pass every --expect check.
         if key[0] <= 0 or key[1] <= 0 or not math.isfinite(rate) or rate <= 0:

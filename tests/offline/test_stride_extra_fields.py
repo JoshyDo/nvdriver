@@ -11,6 +11,23 @@ main = runpy.run_path(str(SCRIPT))["main"]
 
 
 class ExtraFieldsTests(unittest.TestCase):
+    def test_explicitly_empty_rate_names_file_and_pair(self):
+        load = main.__globals__["load"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sweep.csv"
+            for field in ("", '""'):
+                with self.subTest(field=field):
+                    path.write_text(
+                        f"section,span_bytes,stride_bytes,mreads_per_s\nsweep,1024,64,{field}\n",
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ValueError) as raised:
+                        load(path)
+                    self.assertEqual(
+                        str(raised.exception),
+                        f"{path}: sweep row has empty mreads_per_s for pair (1024, 64)",
+                    )
+
     def test_missing_last_rate_after_multiline_record_names_file_and_pair(self):
         prefix = (
             "section,span_bytes,stride_bytes,note,mreads_per_s\n"

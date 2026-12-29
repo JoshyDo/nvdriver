@@ -74,10 +74,16 @@ class TestArchGate(unittest.TestCase):
     def test_boot42_kepler_arch_decodes_to_kepler(self):
         # PMC_BOOT_42 = 0x10800000: the GK208 word the 470 dispatcher
         # `_nv026030rm` selects chip-table row 22 for.
-        res = self.mod.from_inventory({"000a00": "10800000"}, expect_arch=0x10)
-        self.assertTrue(res["passed"])
-        self.assertEqual(res["family"], "Kepler")
-        self.assertEqual(res["implementation"], 8)
+        # Also cover the GK104 capture in docs/KEPLER_UPSTREAM_STATUS.md and
+        # the GK110 architecture documented in chip_arch.rs.
+        for word, arch, implementation in (
+            ("10800000", 0x10, 8), ("0e4a2027", 0x0e, 4), ("0f000000", 0x0f, 0),
+        ):
+            with self.subTest(word=word):
+                res = self.mod.from_inventory({"000a00": word}, expect_arch=arch)
+                self.assertTrue(res["passed"])
+                self.assertEqual(res["family"], "Kepler")
+                self.assertEqual(res["implementation"], implementation)
 
     def test_boot0_kepler_chipset_identifies_gk208(self):
         # This host's card: nouveau logs `NVIDIA GK208 (108120a1)`; register word

@@ -18,7 +18,8 @@ from pathlib import Path
 
 # PMC_BOOT_42 architecture values. The 470 chip table `_nv014453rm` row 22
 # identifies GK208 as Kepler (architecture 0x10, implementation 0x8).
-FAMILIES = {0x10: "Kepler", 0x11: "Maxwell1", 0x12: "Maxwell2", 0x13: "Pascal",
+FAMILIES = {0x0e: "Kepler", 0x0f: "Kepler", 0x10: "Kepler",
+            0x11: "Maxwell1", 0x12: "Maxwell2", 0x13: "Pascal",
             0x14: "Volta", 0x16: "Turing", 0x17: "Ampere", 0x18: "Hopper",
             0x19: "Ada", 0x1a: "Blackwell1", 0x1b: "Blackwell2", 0x1c: "Rubin"}
 

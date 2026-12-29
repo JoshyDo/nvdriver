@@ -61,7 +61,8 @@ def combine(directory, commit, fragments):
                 f"mixed fragment schemas: {name!r} has schema {fragment['schema']}, expected {schema}")
         schema = fragment["schema"]
         entries = fragment.get("architectures")
-        require(isinstance(entries, list) and len(entries) == 1, "each fragment must contain exactly one row")
+        require(isinstance(entries, list) and len(entries) == 1,
+                f"{name!r}: each fragment must contain exactly one row")
         rows.append(entries[0])
     matrix = {"schema": schema, "candidate_commit": commit, "architectures": rows}
     return matrix, qualify(matrix, root)

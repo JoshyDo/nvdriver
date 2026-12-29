@@ -77,8 +77,9 @@ class AssemblyTests(unittest.TestCase):
         for rows in ([], a["architectures"] + b["architectures"]):
             with self.subTest(count=len(rows)):
                 a["architectures"] = rows
-                with self.assertRaisesRegex(ValueError, "exactly one row"):
-                    combine(self.root, COMMIT, [self.save("bad.json", a)])
+                names = [self.save("valid.json", b), self.save("bad.json", a)]
+                with self.assertRaisesRegex(ValueError, r"'bad\.json': each fragment must contain exactly one row"):
+                    combine(self.root, COMMIT, names)
 
     def test_operator_attestation_mismatch(self):
         _, v = self.row(0x17, host_id="other")

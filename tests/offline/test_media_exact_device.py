@@ -102,7 +102,7 @@ class MediaSelectionTests(unittest.TestCase):
             env['PRESET_TEST'] = '1'
         for name in flags:
             env[name] = '1'
-        return _run([str(self.bin), *args], env=env, capture_output=True, text=True, timeout=5)
+        return _run([str(self.bin), *args], env=env, capture_output=True, encoding="utf-8", timeout=5)
 
     def test_decoder_sequence_matches_the_encoded_format(self):
         with tempfile.TemporaryDirectory() as td:

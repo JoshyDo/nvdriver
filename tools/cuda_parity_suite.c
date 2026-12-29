@@ -727,8 +727,8 @@ int main(int argc, char **argv) {
 
     int is_integrated = 0;
     int concurrent_managed = 1;
-    (void)cuDeviceGetAttribute(&is_integrated, 18 /* CU_DEVICE_ATTRIBUTE_INTEGRATED */, dev);
-    (void)cuDeviceGetAttribute(&concurrent_managed, 89 /* CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS */, dev);
+    CHECK(cuDeviceGetAttribute(&is_integrated, 18 /* CU_DEVICE_ATTRIBUTE_INTEGRATED */, dev));
+    CHECK(cuDeviceGetAttribute(&concurrent_managed, 89 /* CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS */, dev));
 
     char name[128] = {0};
     CHECK(cuDeviceGetName(name, sizeof(name), dev));

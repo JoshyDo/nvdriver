@@ -133,6 +133,14 @@ class CudaParitySuiteArchTests(unittest.TestCase):
             )
             self.assertEqual(build.returncode, 0, build.stderr)
 
+    def test_capability_queries_use_failure_check(self) -> None:
+        text = SUITE.read_text(encoding="utf-8")
+        for variable, attribute in (("is_integrated", 18), ("concurrent_managed", 89)):
+            with self.subTest(variable=variable):
+                self.assertRegex(
+                    text, rf"CHECK\(cuDeviceGetAttribute\(&{variable}, {attribute} /\* [A-Z_]+ \*/, dev\)\);"
+                )
+
     def test_wmma_and_nvrtc_follow_device_arch(self) -> None:
         text = SUITE.read_text(encoding="utf-8")
         self.assertIn("const int wmma_skipped = cc_major < 7;", text)

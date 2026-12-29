@@ -1527,6 +1527,10 @@ static void test_runtime_pm_suspend_resume(void)
     M.runtime_suspend_decision = -EAGAIN;
     assert(pm->runtime_suspend(&pdev.dev) == -EAGAIN);
     assert(M.diag_unlock_calls == 1);
+    assert(!M.is_runtime_suspended && pdev.current_state == PCI_D0);
+    assert(M.set_power_state_calls == 0 && M.runtime_stop_calls == 0);
+    assert(M.clear_master_calls == 0 && M.pci_revoke_calls == 0);
+    assert(M.pci_advance_gen_calls == 0 && M.revoke_userd_calls == 0);
 
     /* Alive runtime suspend leaves state_saved=false and skips pci_set_power_state(D3hot)
      * so the PCI core chooses D3cold or D3hot. */

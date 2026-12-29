@@ -2387,7 +2387,13 @@ class ConcurrentSuite(unittest.TestSuite):
         tests.sort(key=lambda test: rank.get(test._testMethodName, len(rank)))
         pool = ThreadPoolExecutor(min(8, 4 * (os.cpu_count() or 1)))
         try:
-            futures = [pool.submit(run_recorded, test, result.failfast) for test in tests]
+            futures = []
+            for test in tests:
+                if result.shouldStop:
+                    for queued in futures:
+                        queued.cancel()
+                    break
+                futures.append(pool.submit(run_recorded, test, result.failfast))
             for future in as_completed(futures):
                 if future.cancelled():
                     continue

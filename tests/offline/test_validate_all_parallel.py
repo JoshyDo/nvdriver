@@ -159,10 +159,10 @@ read() {
                 run = subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 self.wait_for_pids(run, pids, 1)
                 hanging = target = int(pids.read_text())
-                for _ in range(levels):
-                    target = int(Path(f"/proc/{target}/stat").read_text().rsplit(")", 1)[1].split()[1])
-                self.assertNotEqual(target, run.pid)
                 try:
+                    for _ in range(levels):
+                        target = int(Path(f"/proc/{target}/stat").read_text().rsplit(")", 1)[1].split()[1])
+                    self.assertNotEqual(target, run.pid)
                     os.kill(target, signal.SIGKILL)
                     self.assertEqual(run.wait(timeout=60), status)
                     with self.assertRaises(ProcessLookupError):

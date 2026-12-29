@@ -30,6 +30,10 @@ Compare each size, client count and cold or warm path in its own manifest. With 
 
 `failure_counts` reports incomplete captures, captures with unverified output and captures with errors (or no error count) for each driver. A capture can count in several of these.
 
+If every pair is incomplete, the report has an empty `metrics` object and
+a `no completed pairs` blocker for each requested metric. This is a failed
+comparison, even if the manifest contains the required number of pairs.
+
 ## Structured capture content (schema 2)
 
 Schema 1 checks opaque capture file digests, not whether the reported

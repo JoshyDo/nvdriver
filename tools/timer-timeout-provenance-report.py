@@ -70,14 +70,19 @@ def main():
     }
     destination = ROOT / 'reports/timer-timeout-provenance.json'
     text = json.dumps(report, indent=2) + '\n'
-    with tempfile.NamedTemporaryFile(mode='w', dir=destination.parent, encoding='utf-8', delete=False) as stream:
-        pending = Path(stream.name)
-        try:
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', dir=destination.parent, encoding='utf-8', delete=False) as stream:
+            pending = Path(stream.name)
             stream.write(text)
-            stream.close()
-            pending.replace(destination)
-        finally:
-            pending.unlink(missing_ok=True)
+        pending.replace(destination)
+    except BaseException as error:
+        if pending is not None:
+            try:
+                pending.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                raise error from cleanup_error
+        raise
     print(json.dumps({'evidence_assertions': len(checks), 'rea_functions': len(records), 'report': 'reports/timer-timeout-provenance.json'}))
 
 

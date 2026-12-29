@@ -687,15 +687,29 @@ static bool mock_defer_dma_unmap = false;
 static int mock_unmap_pci_dma_calls = 0;
 
 int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *p, u32 boot0, struct nv_rs_gpu_owner *o)
-{ (void)p; (void)boot0; (void)o; return 0; }
+{
+    (void)boot0;
+    assert(o && o->lease && o->lease->pdev == p);
+    return 0;
+}
 int nv_rs_rmapi_node_gpu_reader(struct pci_dev *p, int (*r)(void *, u64, u32 *), void (*rel)(void *), void *c)
-{ (void)p; (void)r; mock_reader_release = rel; mock_reader_cookie = c; return 0; }
-int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *p, struct nv_rs_gpu_owner *o) { (void)p; (void)o; return 0; }
+{
+    (void)r;
+    assert(c && ((struct nv_rs_pci *)c)->pdev == p);
+    mock_reader_release = rel;
+    mock_reader_cookie = c;
+    return 0;
+}
+int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *p, struct nv_rs_gpu_owner *o)
+{
+    assert(o && o->lease && o->lease->pdev == p);
+    return 0;
+}
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *p)
 {
-    (void)p;
     mock_rmapi_gpu_remove_calls++;
     if (mock_reader_release) {
+        assert(mock_reader_cookie && ((struct nv_rs_pci *)mock_reader_cookie)->pdev == p);
         mock_reader_release(mock_reader_cookie);
         mock_reader_release = NULL;
         mock_reader_cookie = NULL;

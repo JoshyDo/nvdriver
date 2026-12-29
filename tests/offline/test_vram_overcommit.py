@@ -29,6 +29,7 @@ class VramOvercommit(unittest.TestCase):
         replies = [listing, "Example, 580, 8000, 0, 0, 8000, 4, 16", "BAR1 Memory Usage\nTotal : 256 MiB"]
         with patch.object(runner, "output", side_effect=replies) as smi, patch.object(Path, "read_text", return_value="580"):
             self.assertEqual(runner.environment()["uuid"], self.gpu)
+            self.assertEqual(smi.call_count, len(replies))
             for call in smi.call_args_list[1:]:
                 self.assertEqual(call.args[1:3], ("-i", self.gpu))
 

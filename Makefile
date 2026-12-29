@@ -144,6 +144,7 @@ check:
 	cd $(ROOT) && python3 tests/offline/test_vbios_clock_offset_range.py
 	cd $(ROOT) && python3 tests/vm/test_cc_helper.py
 	cd $(ROOT) && python3 tests/vm/test_connector_edid.py
+	cd $(ROOT) && python3 -m unittest tests/vm/test_cuda12_workload_availability.py
 	cd $(ROOT) && python3 tests/vm/test_cuda12_workload_matrix.py
 	cd $(ROOT) && python3 tests/vm/test_desktop_crc.py
 	cd $(ROOT) && python3 tests/vm/test_desktop_guest_shutdown.py

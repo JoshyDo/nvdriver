@@ -989,7 +989,18 @@ int main(int argc, char **argv) {
         passed = 0;
     }
 
-    printf("{\"passed\":%s,\"codec\":\"%s\",\"device\":\"%s\",\"pci_bdf\":\"%s\",\"selection\":\"%s\","
+    printf("{\"passed\":%s,\"codec\":\"%s\",\"device\":\"", passed ? "true" : "false", codec_name);
+    for (const unsigned char *p = (const unsigned char *)dev_name; *p; ++p) {
+        if (*p == '"' || *p == '\\') {
+            putchar('\\');
+            putchar(*p);
+        } else if (*p < 0x20) {
+            printf("\\u%04x", (unsigned int)*p);
+        } else {
+            putchar(*p);
+        }
+    }
+    printf("\",\"pci_bdf\":\"%s\",\"selection\":\"%s\","
            "\"context_destroy_rc\":%d,"
            "\"nvenc\":{\"open_rc\":%u,\"preset_rc\":%u,\"init_rc\":%u,\"inbuf_rc\":%u,\"bsbuf_rc\":%u,"
            "\"err_rc\":%u,\"frames\":%u,\"bitstream_bytes\":%zu,\"bitstream_hash\":\"%016llx\"},"
@@ -998,7 +1009,7 @@ int main(int argc, char **argv) {
            "\"seq_count\":%d,\"dec_count\":%d,\"disp_count\":%d,\"w\":%u,\"h\":%u,"
            "\"yuv_bytes\":%llu,\"yuv_hash\":\"%016llx\","
            "\"first_y\":[%u,%u,%u,%u,%u,%u,%u,%u]}}\n",
-           passed ? "true" : "false", codec_name, dev_name, observed_bdf, requested_bdf ? "explicit_bdf" : "ordinal_zero",
+           observed_bdf, requested_bdf ? "explicit_bdf" : "ordinal_zero",
            context_destroy_rc, enc_open_rc, enc_preset_rc, enc_init_rc, enc_inbuf_rc, enc_bsbuf_rc,
            enc_err_rc, enc_frames, bs_len, (unsigned long long)bs_hash,
            parser_create_rc, parse_rc, parse_eos_rc, dst.last_err,

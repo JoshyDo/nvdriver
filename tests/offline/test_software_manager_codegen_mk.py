@@ -1,3 +1,4 @@
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -69,6 +70,20 @@ class TestSoftwareManagerCodegenMk(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(Path(recorded.read_text().strip()).resolve(), ROOT.resolve())
             self.assertIn(f'"{fake_bin}/fake-rustc"', proc.stdout)
+
+            output_args = set()
+            for line in proc.stdout.splitlines():
+                if " -o " in line or " --report " in line:
+                    args = shlex.split(line)
+                    output_args.update(zip(args, args[1:]))
+            out = ROOT / "target/software-manager/codegen"
+            for name in ("libnv_rs_abi.rlib", "libnv_rs_core.rlib", "audit.a", "audit.o"):
+                with self.subTest(output=name):
+                    self.assertIn(("-o", str(out / name)), output_args)
+            self.assertIn(
+                ("--report", str(ROOT / "reports/software-manager-production-codegen.json")),
+                output_args,
+            )
 
     def test_uses_toolchain_vars_and_quotes_rustc(self):
         text = MK.read_text()

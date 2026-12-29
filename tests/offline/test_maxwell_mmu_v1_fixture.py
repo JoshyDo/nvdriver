@@ -45,7 +45,9 @@ def _u64(s):
 
 def test_pte_cases_match_documented_bit_layout():
     cases = load()["pte_cases"]
-    assert cases, "Maxwell MMU fixture must contain PTE cases"
+    assert {c["aperture"] for c in cases} == {"Video", "SystemCoherent", "Peer"}
+    assert {c["prot"] for c in cases} == {"ReadOnly", "ReadWrite", "ReadWriteAtomic"}
+    assert {c["cached"] for c in cases} == {True, False}
     # Constants from src/nvidia/src/uvm/mmu_v1.rs (Maxwell MMU v1).
     VALID = 1 << 0
     READ_ONLY = 1 << 2

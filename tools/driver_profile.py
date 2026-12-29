@@ -1021,7 +1021,7 @@ def invariant_items(facts: dict) -> list:
     """The fixed invariants the release breaks: they need no earlier profile to compare with."""
     return [item("invariant", f"invariant:{k}",
                  f"`{k}` is {d['release']} (nvdriver's GMCAPI code is written for {d['nvdriver']})", True)
-            for k, d in facts.get("invariant_diffs", {}).items()]
+            for k, d in sorted(facts.get("invariant_diffs", {}).items())]
 
 
 def open_items(version: str) -> list:

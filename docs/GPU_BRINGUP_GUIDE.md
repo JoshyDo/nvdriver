@@ -144,6 +144,13 @@ To save the machine-readable result at a known location, add `--out-dir DIR`
 with a new directory path that satisfies the output-directory rules above.
 Read `DIR/parity.json`; stdout also includes the `run directory:` line.
 
+Invalid archive inputs, such as a missing `serial.log` or reports for
+different GPUs, exit with status `2` before creating the output directory.
+There is no new `parity.json` in that case. A completed comparison that
+fails because of a difference exits with status `1` and writes `parity.json`
+with `state: failed` and `passed: false`. A passing comparison writes the
+report and exits with status `0`.
+
 `vfio_parity_diff.py --compare-only` accepts up to 128
 nested JSON objects or arrays in `report.json`. The report itself uses one level, leaving
 127 for a suite summary. Suite JSON must also use unique keys and finite numbers.

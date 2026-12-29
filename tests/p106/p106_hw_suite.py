@@ -43,7 +43,8 @@ NATIVE_PTX = HERE / "native_hello.sm61.ptx"
 PARITY_SUITE_SRC = ROOT / "tools/cuda_parity_suite.c"
 PARITY_SUITE_BIN = ROOT / "target/hardware-hello/cuda-parity-suite"
 PROBE_MANIFEST = ROOT / "src/tools/nv-rs-rmapi-probe/Cargo.toml"
-PROBE_BIN = ROOT / "target/debug/nv-rs-rmapi-probe"
+PROBE_TARGET_DIR = ROOT / "target"
+PROBE_BIN = PROBE_TARGET_DIR / "debug/nv-rs-rmapi-probe"
 REPORT_ROOT = ROOT / "target/p106-hw"
 
 # Linux taint flags (kernel.h). OOT/UNSIGNED are expected while nvidia modules
@@ -551,7 +552,10 @@ def cmd_offline(args) -> int:
 
     probe = {"manifest": str(PROBE_MANIFEST), "ok": None}
     if PROBE_MANIFEST.is_file():
-        build = run_cmd(["cargo", "build", "-p", "nv-rs-rmapi-probe"], timeout=args.probe_timeout)
+        build = run_cmd(
+            ["cargo", "build", "-p", "nv-rs-rmapi-probe", "--target-dir", str(PROBE_TARGET_DIR)],
+            timeout=args.probe_timeout,
+        )
         probe.update({"rc": build["rc"], "timed_out": build["timed_out"],
                       "stderr": build["stderr"][-2000:], "binary": str(PROBE_BIN),
                       "ok": build["rc"] == 0 and PROBE_BIN.is_file()})

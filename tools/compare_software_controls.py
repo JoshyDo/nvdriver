@@ -65,7 +65,11 @@ def compare_records(original, rust):
 
     mapping = {}
     cases = []
-    for old, new in zip(orig_records, rust_records, strict=True):
+    for index, (old, new) in enumerate(zip(orig_records, rust_records, strict=True), start=1):
+        if not isinstance(old, dict):
+            raise SystemExit(f"Original capture record {index} must be a JSON object")
+        if not isinstance(new, dict):
+            raise SystemExit(f"Rust capture record {index} must be a JSON object")
         issues = []
         req = int(old["request"], 16)
         kind = req & 255

@@ -3,6 +3,11 @@
 How to run the display stack on `nvidia_rs.ko`, and how to go back to the stock driver. Moved from the README.
 Install the driver first: [INSTALL.md](INSTALL.md).
 
+Seamless GPU reset and driver replacement while a desktop session keeps
+running are tracked in [#2273](https://github.com/nvdriver/nvdriver/issues/2273).
+The opt-in CUDA suspend and hibernation results in #2647 and #2663 do not
+validate either operation.
+
 ## Stage 1 and Stage 2
 
 - **Stage 1:** `nvidia_rs.ko` + modeset bridge + the stock `nvidia-modeset.ko`/`nvidia-drm.ko`.

@@ -225,7 +225,11 @@ def main(argv=None) -> int:
     flt = re.compile(args.filter) if args.filter else None
     counts, errors = collections.Counter(), collections.Counter()
     for path in args.captures:
-        for rec in read_capture(path):
+        try:
+            records = read_capture(path)
+        except UnicodeDecodeError as exc:
+            raise SystemExit(f"{path}: invalid UTF-8: {exc.reason}") from None
+        for rec in records:
             if not args.all and (int(rec["request"], 16) >> 8) & 0xFF != ord("d"):
                 continue
             d = decode(rec, layout)

@@ -75,6 +75,14 @@ unsafe extern "C" {
     fn nv_rs_kcb_lock_acquire() -> c_ulong;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_kcb_lock_release(flags: c_ulong);
+    fn nv_rs_current_thread_token() -> u64;
+}
+
+#[inline(always)]
+fn current_thread_token() -> u64 {
+    // SAFETY: `nv_rs_current_thread_token` is provided by `thread_adapter.c` (and the
+    // kernel-unit C shim) and only reads the calling thread's identity pointer (`current`).
+    unsafe { nv_rs_current_thread_token() }
 }
 
 struct DispIrqGuard {
@@ -188,6 +196,31 @@ pub(crate) struct PendingKernelCb {
 
 const KERNEL_CB_RING: usize = 512;
 const SEMSURF_CB_RING: usize = 1024;
+
+/// RAII guard for a single reserved slot in a [`KcbQueue`].
+///
+/// Dropping the guard without calling [`Self::commit`] releases the reservation via
+/// [`KcbQueue::release_reserve`]. Calling [`Self::commit`] atomically consumes the
+/// reservation and enqueues the callback via [`KcbQueue::queue_reserved`].
+#[allow(dead_code)]
+pub(crate) struct KernelCbReservation<'a, const N: usize = KERNEL_CB_RING>(&'a KcbQueue<N>);
+
+impl<const N: usize> KernelCbReservation<'_, N> {
+    /// Consumes this reservation and queues `cb` atomically via [`KcbQueue::queue_reserved`].
+    /// Returns `true` if `cb` was queued, or `false` if the queue was stopped.
+    #[allow(dead_code)]
+    pub(crate) fn commit(self, cb: PendingKernelCb) -> bool {
+        let queue = self.0;
+        core::mem::forget(self);
+        queue.queue_reserved(cb)
+    }
+}
+
+impl<const N: usize> Drop for KernelCbReservation<'_, N> {
+    fn drop(&mut self) {
+        self.0.release_reserve();
+    }
+}
 
 fn rd(pci: *mut c_void, a: u32) -> u32 {
     let mut v = u32::MAX;
@@ -908,6 +941,13 @@ pub(crate) struct KcbQueue<const N: usize> {
     exec_gpu: AtomicU32,
     exec_client: AtomicU32,
     exec_handle: AtomicU32,
+    /// Non-zero token identifying the thread currently executing the active `0x78`/`0x7e`
+    /// callback (`0` when idle), so a callback freeing its own event skips self-joining.
+    exec_thread: AtomicU64,
+    /// Monotonically incremented whenever a `0x78`/`0x7e` callback finishes executing so
+    /// deferred cancel-join waiters outside `nv_rs_rmapi_node_lock` can join that specific
+    /// callback execution without deadlocking if the callback re-enters RMAPI.
+    exec_seq: AtomicU32,
 }
 
 unsafe impl<const N: usize> Sync for KcbQueue<N> {}
@@ -962,6 +1002,8 @@ impl<const N: usize> KcbQueue<N> {
             exec_gpu: AtomicU32::new(0),
             exec_client: AtomicU32::new(0),
             exec_handle: AtomicU32::new(0),
+            exec_thread: AtomicU64::new(0),
+            exec_seq: AtomicU32::new(0),
         }
     }
 
@@ -1043,6 +1085,13 @@ impl<const N: usize> KcbQueue<N> {
         }
     }
 
+    /// Reserves one slot without holding the ring lock across RM waiter updates.
+    /// The caller holds the RM node lock through commit or drop, which serializes GPU teardown.
+    #[allow(dead_code)]
+    pub(crate) fn reserve_slot(&self) -> Option<KernelCbReservation<'_, N>> {
+        self.try_reserve(0).then(|| KernelCbReservation(self))
+    }
+
     /// Consumes a previously reserved slot and queues `cb` atomically (`reserved -= 1`, `used += 1`),
     /// preserving `used + reserved <= N` so delivery cannot fail on a full ring.
     pub(crate) fn queue_reserved(&self, cb: PendingKernelCb) -> bool {
@@ -1115,6 +1164,73 @@ impl<const N: usize> KcbQueue<N> {
     }
 
     /// Cancels all queued `0x78`/`0x7e` callbacks for `(client, h_event)` (or all callbacks for
+    /// `client` when `h_event == 0`) without blocking. If a matching callback is currently
+    /// executing on another thread, returns `Some(seq)` so the caller can pin the slot and join
+    /// that execution via [`Self::wait_exec`] strictly outside `nv_rs_rmapi_node_lock`.
+    /// If the matching callback is executing on the calling thread (e.g. a callback freeing its
+    /// own event through RMAPI), returns `None` to avoid self-deadlocking while still cancelling
+    /// any queued duplicate entries.
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub(crate) fn cancel_queued(&self, client: u32, h_event: u32) -> Option<u32> {
+        self.cancel_matching(client, h_event, |_| true)
+    }
+
+    fn executing_elsewhere(
+        &self,
+        client: u32,
+        h_event: u32,
+        gpu_matches: impl Fn(u32) -> bool,
+    ) -> bool {
+        self.exec_active.load(Ordering::Acquire)
+            && self.exec_client.load(Ordering::Relaxed) == client
+            && (h_event == 0 || self.exec_handle.load(Ordering::Relaxed) == h_event)
+            && gpu_matches(self.exec_gpu.load(Ordering::Relaxed))
+            && {
+                let exec_thread = self.exec_thread.load(Ordering::Relaxed);
+                exec_thread == 0 || exec_thread != current_thread_token()
+            }
+    }
+
+    fn cancel_matching(
+        &self,
+        client: u32,
+        h_event: u32,
+        gpu_matches: impl Fn(u32) -> bool,
+    ) -> Option<u32> {
+        let _guard = self.lock_kcb();
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Relaxed);
+        let mut idx = head;
+        while idx != tail {
+            // SAFETY: every access to a slot between `head` and `tail` holds `lock_kcb`.
+            let entry = unsafe { &mut *self.ring[(idx as usize) % N].get() };
+            if entry.client == client
+                && (h_event == 0 || entry.h_event == h_event)
+                && gpu_matches(entry.gpu)
+            {
+                entry.callback_fn = 0;
+            }
+            idx = idx.wrapping_add(1);
+        }
+        let wait = self.executing_elsewhere(client, h_event, gpu_matches);
+        wait.then(|| self.exec_seq.load(Ordering::Acquire))
+    }
+
+
+    /// Waits until the callback execution observed at `seq` by [`Self::cancel_queued`]
+    /// has returned. Caller must NOT hold `nv_rs_rmapi_node_lock` (a running callback may
+    /// re-enter RMAPI) and must keep `self` alive until this returns.
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub(crate) fn wait_exec(&self, seq: u32) {
+        let mut spins = 0u32;
+        while self.exec_seq.load(Ordering::Acquire) == seq {
+            spin_then_sleep_pause(&mut spins);
+        }
+    }
+
+    /// Cancels all queued `0x78`/`0x7e` callbacks for `(client, h_event)` (or all callbacks for
     /// `client` when `h_event == 0`) and waits until any currently executing matching callback
     /// returns so the caller can safely free callback state.
     pub(crate) fn cancel(&self, client: u32, h_event: u32) {
@@ -1131,33 +1247,12 @@ impl<const N: usize> KcbQueue<N> {
                 Some(list) => list.iter().any(|&g| g == gpu),
             }
         };
-        let guard = self.lock_kcb();
-        let head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Relaxed);
-        let mut idx = head;
-        while idx != tail {
-            let entry = unsafe { &mut *self.ring[(idx as usize) % N].get() };
-            if entry.client == client
-                && (h_event == 0 || entry.h_event == h_event)
-                && gpu_matches(entry.gpu)
-            {
-                entry.callback_fn = 0;
-            }
-            idx = idx.wrapping_add(1);
-        }
-        let mut wait = self.exec_active.load(Ordering::Acquire)
-            && self.exec_client.load(Ordering::Relaxed) == client
-            && (h_event == 0 || self.exec_handle.load(Ordering::Relaxed) == h_event)
-            && gpu_matches(self.exec_gpu.load(Ordering::Relaxed));
-        drop(guard);
+        let mut wait = self.cancel_matching(client, h_event, gpu_matches).is_some();
         let mut spins = 0u32;
         while wait {
             spin_then_sleep_pause(&mut spins);
             let guard = self.lock_kcb();
-            wait = self.exec_active.load(Ordering::Acquire)
-                && self.exec_client.load(Ordering::Relaxed) == client
-                && (h_event == 0 || self.exec_handle.load(Ordering::Relaxed) == h_event)
-                && gpu_matches(self.exec_gpu.load(Ordering::Relaxed));
+            wait = self.executing_elsewhere(client, h_event, gpu_matches);
             drop(guard);
         }
     }
@@ -1165,6 +1260,13 @@ impl<const N: usize> KcbQueue<N> {
     pub(crate) fn has_pending(&self) -> bool {
         !self.stopped.load(Ordering::Acquire)
             && self.head.load(Ordering::Acquire) != self.tail.load(Ordering::Acquire)
+    }
+
+    /// Prevents any further `0x78`/`0x7e` kernel callback execution and discards queued items.
+    #[allow(dead_code)]
+    pub(crate) fn cancel_pending(&self) {
+        self.stop_begin();
+        self.discard_queued();
     }
 
     /// Invokes any queued `0x78`/`0x7e` kernel callbacks strictly outside RM locks.
@@ -1201,6 +1303,8 @@ impl<const N: usize> KcbQueue<N> {
                 self.exec_gpu.store(cb.gpu, Ordering::Relaxed);
                 self.exec_client.store(cb.client, Ordering::Relaxed);
                 self.exec_handle.store(cb.h_event, Ordering::Relaxed);
+                self.exec_thread
+                    .store(current_thread_token(), Ordering::Relaxed);
                 self.exec_active.store(true, Ordering::Release);
                 drop(guard);
                 unsafe {
@@ -1230,7 +1334,12 @@ impl<const N: usize> KcbQueue<N> {
                         );
                     }
                 }
-                self.exec_active.store(false, Ordering::Release);
+                {
+                    let _guard = self.lock_kcb();
+                    self.exec_active.store(false, Ordering::Release);
+                    self.exec_thread.store(0, Ordering::Relaxed);
+                    self.exec_seq.fetch_add(1, Ordering::AcqRel);
+                }
             }
             self.draining.store(false, Ordering::Release);
             // Re-check after releasing `draining` to eliminate the 2-CPU lost-wakeup race
@@ -1249,12 +1358,15 @@ impl<const N: usize> KcbQueue<N> {
         self.stopped.store(true, Ordering::Release);
     }
 
-    pub(crate) fn stop_drain(&self) {
-        let guard = self.lock_kcb();
+    fn discard_queued(&self) {
+        let _guard = self.lock_kcb();
         let tail = self.tail.load(Ordering::Relaxed);
         self.head.store(tail, Ordering::Release);
         self.reserved.store(0, Ordering::Relaxed);
-        drop(guard);
+    }
+
+    pub(crate) fn stop_drain(&self) {
+        self.discard_queued();
         let mut spins = 0u32;
         while self.draining.load(Ordering::Acquire) || self.exec_active.load(Ordering::Acquire) {
             spin_then_sleep_pause(&mut spins);
@@ -1286,6 +1398,28 @@ impl Events {
         self.kcb.queue(cb)
     }
 
+    /// Reserves one slot in this GPU's deferred kernel-callback ring.
+    #[allow(dead_code)]
+    pub(crate) fn reserve_kernel_cb(&self) -> Option<KernelCbReservation<'_, KERNEL_CB_RING>> {
+        self.kcb.reserve_slot()
+    }
+
+    /// Cancels all queued `0x78`/`0x7e` callbacks for `(client, h_event)` (or all callbacks for
+    /// `client` when `h_event == 0`) without blocking. If a matching callback is currently
+    /// executing on another thread, returns `Some(seq)` so the caller can pin the slot and join
+    /// that execution via [`Self::wait_kernel_cb_exec`] strictly outside `nv_rs_rmapi_node_lock`.
+    #[allow(dead_code)]
+    pub(crate) fn cancel_queued_kernel_cb(&self, client: u32, h_event: u32) -> Option<u32> {
+        self.kcb.cancel_queued(client, h_event)
+    }
+
+    /// Waits until the callback execution observed at `seq` by [`Self::cancel_queued_kernel_cb`]
+    /// has returned. Caller must NOT hold `nv_rs_rmapi_node_lock`.
+    #[allow(dead_code)]
+    pub(crate) fn wait_kernel_cb_exec(&self, seq: u32) {
+        self.kcb.wait_exec(seq);
+    }
+
     /// Cancels all queued `0x78`/`0x7e` callbacks for `(client, h_event)` (or all callbacks for
     /// `client` when `h_event == 0`) and waits until any currently executing matching callback
     /// returns so the caller can safely free callback state.
@@ -1295,6 +1429,12 @@ impl Events {
 
     pub(crate) fn has_pending_kcb(&self) -> bool {
         self.kcb.has_pending()
+    }
+
+    /// Prevents any further `0x78`/`0x7e` kernel callback execution and discards queued items.
+    #[allow(dead_code)]
+    pub(crate) fn cancel_pending_kcbs(&self) {
+        self.kcb.cancel_pending();
     }
 
     /// Invokes any queued `0x78`/`0x7e` kernel callbacks strictly outside RM locks.
@@ -3262,6 +3402,308 @@ pub(crate) unsafe fn gv100_alone(owner: *mut c_void, pci: *mut c_void, gpu: u32)
             0,
         );
         rc
+    }
+}
+
+#[cfg(test)]
+mod kcb_cancel_tests {
+    use super::*;
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    struct SyncEvents(Events);
+    // SAFETY: tests synchronize all shared `Events` accesses through atomic `KcbQueue` methods.
+    unsafe impl Send for SyncEvents {}
+    // SAFETY: tests synchronize all shared `Events` accesses through atomic `KcbQueue` methods.
+    unsafe impl Sync for SyncEvents {}
+
+    fn make_cb(client: u32, h_event: u32, callback_fn: extern "C" fn(*mut c_void), arg: usize) -> PendingKernelCb {
+        PendingKernelCb {
+            gpu: 0,
+            client,
+            h_event,
+            class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+            callback_fn: callback_fn as *const () as usize as u64,
+            callback_arg: arg as u64,
+            data: 0,
+            status: 0,
+            ev_data_words: 0,
+            ev_data: [0; 2],
+        }
+    }
+
+    #[test]
+    fn cancel_queued_kernel_cb_serializes_completion_seq_with_active_state() {
+        struct Handshake {
+            entered: std::sync::mpsc::Sender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+
+        extern "C" fn synchronized_kcb(arg: *mut c_void) {
+            // SAFETY: the dispatcher owns the handshake throughout synchronous dispatch.
+            let ctx = unsafe { &*arg.cast::<Handshake>() };
+            if ctx.entered.send(()).is_ok() {
+                let _ = ctx.release.recv();
+            }
+        }
+
+        let ev = std::sync::Arc::new(SyncEvents(GSP_EVENT_EMPTY.into_inner()));
+        let client = 0xc1d0_0001u32;
+        let h_event = 0xe000_0001u32;
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        let (advance_tx, advance_rx) = std::sync::mpsc::channel();
+        let ev_disp = std::sync::Arc::clone(&ev);
+        let dispatcher = std::thread::spawn(move || {
+            let ctx = Handshake { entered, release };
+            let arg = &ctx as *const Handshake as usize;
+            for _ in 0..2_000 {
+                let cb = make_cb(client, h_event, synchronized_kcb, arg);
+                assert!(ev_disp.0.queue_kernel_cb(cb));
+                ev_disp.0.dispatch_kernel_cbs();
+                advance_rx.recv().unwrap();
+            }
+        });
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let canceller = std::thread::spawn(move || {
+            for seq in 0..2_000 {
+                entered_rx.recv().unwrap();
+                assert_eq!(ev.0.cancel_queued_kernel_cb(client, h_event), Some(seq));
+                release_tx.send(()).unwrap();
+                ev.0.wait_kernel_cb_exec(seq);
+                assert_eq!(ev.0.cancel_queued_kernel_cb(client, h_event), None);
+                advance_tx.send(()).unwrap();
+                done_tx.send(()).unwrap();
+            }
+        });
+
+        for _ in 0..2_000 {
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("canceller did not join callback completion");
+        }
+        dispatcher.join().unwrap();
+        canceller.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_queued_and_cancel_skip_self_join_on_executing_thread() {
+        struct SelfCancelCtx {
+            ev: *const Events,
+            client: u32,
+            h_event: u32,
+            calls: AtomicU32,
+            cancel_seq_was_none: AtomicBool,
+        }
+
+        extern "C" fn self_cancel_kcb(arg: *mut c_void) {
+            // SAFETY: `arg` points to the stack-pinned `SelfCancelCtx` owned by this test
+            // for the entire synchronous `dispatch_kernel_cbs` call.
+            let ctx = unsafe { &*(arg.cast::<SelfCancelCtx>()) };
+            ctx.calls.fetch_add(1, Ordering::AcqRel);
+            // SAFETY: `ctx.ev` points to the test's `Events` which outlives `dispatch_kernel_cbs`.
+            let ev = unsafe { &*ctx.ev };
+            let seq = ev.cancel_queued_kernel_cb(ctx.client, ctx.h_event);
+            ctx.cancel_seq_was_none.store(seq.is_none(), Ordering::Release);
+            // Blocking `cancel_kernel_cb` from the executing thread must also skip self-join.
+            ev.cancel_kernel_cb(ctx.client, ctx.h_event);
+        }
+
+        let ev = GSP_EVENT_EMPTY.into_inner();
+        let client = 0xc1d0_0002u32;
+        let h_event = 0xe000_0002u32;
+        let ctx = SelfCancelCtx {
+            ev: &ev as *const Events,
+            client,
+            h_event,
+            calls: AtomicU32::new(0),
+            cancel_seq_was_none: AtomicBool::new(false),
+        };
+        let arg = (&ctx as *const SelfCancelCtx) as usize;
+        // Queue two identical callbacks; the first cancels the second without deadlocking.
+        assert!(ev.queue_kernel_cb(make_cb(client, h_event, self_cancel_kcb, arg)));
+        assert!(ev.queue_kernel_cb(make_cb(client, h_event, self_cancel_kcb, arg)));
+        ev.dispatch_kernel_cbs();
+        assert_eq!(ctx.calls.load(Ordering::Acquire), 1);
+        assert!(ctx.cancel_seq_was_none.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn cancel_queued_returns_seq_for_other_thread_and_wait_exec_joins() {
+        struct BarrierCtx {
+            entered_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            finished: AtomicBool,
+        }
+
+        extern "C" fn blocking_kcb(arg: *mut c_void) {
+            // SAFETY: the dispatcher owns an Arc to this BarrierCtx throughout dispatch.
+            let ctx = unsafe { &*(arg.cast::<BarrierCtx>()) };
+            if let Some(tx) = ctx.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = ctx.release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            ctx.finished.store(true, Ordering::Release);
+        }
+
+        let ev = std::sync::Arc::new(SyncEvents(GSP_EVENT_EMPTY.into_inner()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let ctx = std::sync::Arc::new(BarrierCtx {
+            entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+            release_rx: std::sync::Mutex::new(Some(release_rx)),
+            finished: AtomicBool::new(false),
+        });
+        let client = 0xc1d0_0003u32;
+        let h_event = 0xe000_0003u32;
+        let arg = std::sync::Arc::as_ptr(&ctx) as usize;
+        assert!(ev.0.queue_kernel_cb(make_cb(client, h_event, blocking_kcb, arg)));
+
+        let ev_disp = std::sync::Arc::clone(&ev);
+        let ctx_disp = std::sync::Arc::clone(&ctx);
+        let dispatcher = std::thread::spawn(move || {
+            ev_disp.0.dispatch_kernel_cbs();
+            drop(ctx_disp);
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("callback did not start");
+
+        let seq = ev
+            .0
+            .cancel_queued_kernel_cb(client, h_event)
+            .expect("cross-thread active callback must return a join sequence");
+
+        let ev_wait = std::sync::Arc::clone(&ev);
+        let (joined_tx, joined_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            ev_wait.0.wait_kernel_cb_exec(seq);
+            let _ = joined_tx.send(());
+        });
+
+        assert!(
+            joined_rx
+                .recv_timeout(std::time::Duration::from_millis(20))
+                .is_err(),
+            "wait_kernel_cb_exec returned before callback finished"
+        );
+        let _ = release_tx.send(());
+        joined_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("wait_kernel_cb_exec did not observe callback completion");
+        waiter.join().unwrap();
+        dispatcher.join().unwrap();
+        assert!(ctx.finished.load(Ordering::Acquire));
+        assert_eq!(ev.0.cancel_queued_kernel_cb(client, h_event), None);
+    }
+
+    #[test]
+    fn cancel_pending_stops_queue_and_discards_queued_callbacks() {
+        extern "C" fn count_kcb(arg: *mut c_void) {
+            // SAFETY: `arg` points to the test's `AtomicU32` counter.
+            let counter = unsafe { &*(arg.cast::<AtomicU32>()) };
+            counter.fetch_add(1, Ordering::AcqRel);
+        }
+
+        let ev = GSP_EVENT_EMPTY.into_inner();
+        let calls = AtomicU32::new(0);
+        let arg = (&calls as *const AtomicU32) as usize;
+        assert!(ev.queue_kernel_cb(make_cb(0x10, 0x20, count_kcb, arg)));
+        assert!(ev.has_pending_kcb());
+
+        ev.cancel_pending_kcbs();
+        assert!(ev.kcb_is_stopped());
+        assert!(!ev.has_pending_kcb());
+        assert!(!ev.queue_kernel_cb(make_cb(0x10, 0x20, count_kcb, arg)));
+        ev.kcb.start();
+        assert!(!ev.has_pending_kcb());
+        ev.dispatch_kernel_cbs();
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn kernel_cb_reservation_commit_and_drop_release() {
+        extern "C" fn count_kcb(arg: *mut c_void) {
+            // SAFETY: `arg` points to the stack-pinned `AtomicU32` owned by this test
+            // for the entire synchronous `dispatch_kernel_cbs` call.
+            let counter = unsafe { &*arg.cast::<AtomicU32>() };
+            counter.fetch_add(1, Ordering::AcqRel);
+        }
+
+        let ev = std::sync::Arc::new(SyncEvents(GSP_EVENT_EMPTY.into_inner()));
+        for _ in 0..KERNEL_CB_RING - 2 {
+            assert!(ev.0.queue_kernel_cb(PendingKernelCb::default()));
+        }
+        assert_eq!(ev.0.kcb.free_slots(), 2);
+
+        let reservation = ev
+            .0
+            .reserve_kernel_cb()
+            .expect("reservation should succeed with 2 free slots");
+        assert_eq!(ev.0.kcb.free_slots(), 1);
+
+        // Concurrent producer can take the last unreserved slot, but cannot steal the reserved one.
+        let ev_other = std::sync::Arc::clone(&ev);
+        std::thread::spawn(move || {
+            assert!(ev_other.0.queue_kernel_cb(PendingKernelCb::default()));
+            assert!(!ev_other.0.queue_kernel_cb(PendingKernelCb::default()));
+        })
+        .join()
+        .unwrap();
+        assert_eq!(ev.0.kcb.free_slots(), 0);
+        assert!(ev.0.reserve_kernel_cb().is_none());
+
+        // Committing the reservation succeeds even when unreserved capacity is 0 and delivers once.
+        let delivered = AtomicU32::new(0);
+        let arg = (&raw const delivered) as usize;
+        assert!(reservation.commit(make_cb(0x10, 0x20, count_kcb, arg)));
+        assert!(!ev.0.queue_kernel_cb(PendingKernelCb::default()));
+        ev.0.dispatch_kernel_cbs();
+        ev.0.dispatch_kernel_cbs();
+        assert_eq!(delivered.load(Ordering::Acquire), 1);
+        assert_eq!(ev.0.kcb.free_slots(), KERNEL_CB_RING);
+
+        // Dropping an uncommitted reservation releases its slot back to unreserved capacity.
+        for _ in 0..KERNEL_CB_RING - 1 {
+            assert!(ev.0.queue_kernel_cb(PendingKernelCb::default()));
+        }
+        let reservation = ev
+            .0
+            .reserve_kernel_cb()
+            .expect("reservation should succeed for final slot");
+        assert_eq!(ev.0.kcb.free_slots(), 0);
+        assert!(!ev.0.queue_kernel_cb(PendingKernelCb::default()));
+        drop(reservation);
+        assert_eq!(ev.0.kcb.free_slots(), 1);
+        assert!(ev.0.queue_kernel_cb(PendingKernelCb::default()));
+        assert_eq!(ev.0.kcb.free_slots(), 0);
+        ev.0.dispatch_kernel_cbs();
+        assert_eq!(ev.0.kcb.free_slots(), KERNEL_CB_RING);
+    }
+
+    #[test]
+    fn kernel_cb_reservation_rejects_stopped_queue_and_releases_on_stop() {
+        let ev = Events::new_stopped_for_test();
+        assert!(ev.reserve_kernel_cb().is_none());
+
+        // Verify a failed reserve_slot on a full/stopped queue does not decrement another live reservation.
+        let q: KcbQueue<2> = KcbQueue::new();
+        let r1 = q.reserve_slot().expect("first reservation");
+        let r2 = q.reserve_slot().expect("second reservation");
+        assert_eq!(q.free_slots(), 0);
+        assert!(q.reserve_slot().is_none());
+        assert_eq!(q.free_slots(), 0);
+
+        // Stopping the queue causes subsequent commit to return false and release its reservation.
+        q.cancel_pending();
+        assert!(q.reserve_slot().is_none());
+        assert!(!r1.commit(PendingKernelCb::default()));
+        drop(r2);
+        q.start();
+        assert_eq!(q.free_slots(), 2);
+        assert!(!q.has_pending());
     }
 }
 

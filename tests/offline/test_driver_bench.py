@@ -1085,7 +1085,7 @@ class DriverBenchTest(unittest.TestCase):
             self.assertEqual(results_table.main(["--results-dir", str(destination.parent)]), 0)
             summary = (destination.parent / "SUMMARY.md").read_text()
             self.assertEqual(summary.count("| RTX 500 Ada Laptop GPU | ada |"), 3)
-            self.assertIn("| 0 | 1 | 0 | [B](ada/paired.json) |", summary)
+            self.assertIn("| 0 | 1 | 0 | 1 | [B](ada/paired.json) |", summary)
             self.assertIn("| [single](ada/single.json) |", summary)
             self.assertFalse((destination.parent / "COMBINED.md").exists())
 
@@ -1172,7 +1172,7 @@ class DriverBenchTest(unittest.TestCase):
                 self.assertEqual(new["llm"]["cuda"][key], value)
             bundles = [(Path("result.json"), *results_table.read_bundle(root / "result.json"))]
             summary = results_table.render(root, bundles)
-            self.assertIn("| 1 | 0 | 0 | [B](result.json) |", summary)
+            self.assertIn("| 1 | 0 | 0 | 1 | [B](result.json) |", summary)
             self.assertIn(bench.LLM_LOAD_CACHE_NOTE, summary)
             combined = results_table.render_combined(bundles)
             self.assertIn(f"<th>{load}</th><td>100 ms</td><td>250 ms</td>"
@@ -1208,7 +1208,10 @@ class DriverBenchTest(unittest.TestCase):
             def check(better):
                 path.write_text(json.dumps(bundle))
                 bundles = list(results_table.read_bundles(root))
-                self.assertIn(f"| {better} | 0 | 0 | [B](pair.json) |", results_table.render(root, bundles))
+                # Both metrics are either better or different workloads (unavailable).
+                unavailable = 2 - better
+                self.assertIn(f"| {better} | 0 | 0 | {unavailable} | [B](pair.json) |",
+                              results_table.render(root, bundles))
                 combined = results_table.render_combined(bundles)
                 self.assertEqual(combined.count("× better"), better)
                 if better < 2:

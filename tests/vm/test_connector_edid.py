@@ -40,6 +40,13 @@ struct nv_rs_drm_connector {
 #define to_nv_drm_dev(d) (d)
 
 static int marker = 42, mode_count = 3, read_error, alloc_fails, preferred_fallback;
+static int fallback_mode_count = 2, modes_added;
+
+static int add_modes(int count)
+{
+    modes_added += count;
+    return count;
+}
 enum {
     EDID_BLOCK_BYTES = 128,
     EDID_EXTENSION_COUNT = 0x7e,
@@ -115,7 +122,7 @@ static int drm_edid_connector_update(struct drm_connector *c, const struct drm_e
 {
     return update_edid_blob(c, e ? e->bytes : NULL, e ? e->size : 0);
 }
-#define drm_edid_connector_add_modes(c) mode_count
+#define drm_edid_connector_add_modes(c) add_modes(mode_count)
 #define drm_edid_free(e) ((void)(e))
 #else
 static int drm_connector_update_edid_property(struct drm_connector *c, const struct edid *e)
@@ -128,9 +135,9 @@ static int drm_connector_update_edid_property(struct drm_connector *c, const str
     blocks = 1U + (size_t)bytes[EDID_EXTENSION_COUNT];
     return update_edid_blob(c, bytes, blocks * EDID_BLOCK_BYTES);
 }
-#define drm_add_edid_modes(c, e) mode_count
+#define drm_add_edid_modes(c, e) add_modes(mode_count)
 #endif
-#define drm_add_modes_noedid(c, w, h) ((w) == 1920 && (h) == 1080 ? 2 : 0)
+#define drm_add_modes_noedid(c, w, h) add_modes((w) == 1920 && (h) == 1080 ? fallback_mode_count : 0)
 #define drm_set_preferred_mode(c, w, h) (preferred_fallback = (w) == 1920 && (h) == 1080)
 struct nv_rs_kms_device;
 static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *d, int *idx) { *idx = 0; return d->kms_dev; }
@@ -142,7 +149,9 @@ static void check(struct drm_connector *c, int modes, int blob_marker, int updat
                   int fallback, bool has_audio)
 {
     preferred_fallback = 0;
+    modes_added = 0;
     assert(nv_rs_conn_get_modes(c) == modes);
+    assert(modes_added == modes);
     assert((c->edid_size ? c->edid_bytes[0] : 0) == blob_marker);
     if (c->edid_size >= 2 * EDID_BLOCK_BYTES && length >= 2 * EDID_BLOCK_BYTES)
         assert((c->edid_bytes[CTA_FLAGS] & CTA_BASIC_AUDIO) == (audio_edid ? CTA_BASIC_AUDIO : 0));
@@ -201,6 +210,8 @@ int main(void)
     check(c, 3, 43, 11, 0, true);
     dev.kms_dev = NULL;
     check(c, 2, 0, 12, 1, false);
+    fallback_mode_count = 4;
+    check(c, 4, 0, 12, 1, false);
     return 0;
 }
 """

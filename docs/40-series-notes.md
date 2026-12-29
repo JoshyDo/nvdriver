@@ -53,7 +53,7 @@ Even without touching any hardware fuses, `nvidia_rs.ko` removes NVIDIA's softwa
 
 1. **NVENC Software Session Cap Removed (On by Default: `unlock_nvenc_sessions=1`)**
    - In the RTX 4060 test, stock `580.196.07` rejected the ninth encoding session with `incompatible client key (21)`. With `nvidia_rs.ko`, **12 simultaneous 720p `h264_nvenc` streams** completed in each of two batches with zero errors, versus **8/12** on stock.
-   - Removing the software cap does not guarantee that any number of encoders will initialise or encode frames. The [GA106 follow-up in #3292](https://github.com/nvdriver/nvdriver/issues/3292#issuecomment-8132650917) counted successful session opens and encoder initialisations; it did not submit frames. Its counts are not concurrent encode results.
+   - Removing the software cap does not guarantee that any number of encoders will initialise or encode frames. The [GA106 follow-up in #3292](https://github.com/nvdriver/nvdriver/issues/3292#issuecomment-8132650917) counted sessions only after opening, initialising the encoder and allocating all requested input and bitstream buffers. At 1280×720 with 64 buffer pairs requested per session, it counted 60: the 61st encoder initialised, but input-buffer allocation failed. The test did not submit frames.
    - Also unlocked by default: full **PCIe / BAR1 peer-to-peer (P2P)** across multiple GeForce cards/VFIO VMs and **Resizable BAR1** (`enable_resizable_bar=1`).
 
 2. **Disable CUDA "Force-P2" Memory Downclocking (Opt-In: `disable_cuda_p2=1`)**

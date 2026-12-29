@@ -65,11 +65,13 @@ class FirstOpenReportTests(unittest.TestCase):
                       bdf="0000:01:00.0", arguments=SimpleNamespace(bringup=0, label="fake", bringup_bar1=False),
                       driver=lambda: "nvidia", Path=lambda _: root / "not-loaded")
             with patch.object(subprocess, "run", side_effect=timeout) as run, \
-                    redirect_stdout(StringIO()), self.assertRaises(SystemExit):
+                    redirect_stdout(StringIO()) as stdout, self.assertRaises(SystemExit):
                 exec(code, ns)
             report = json.loads((root / "reports/hardware-first-open-fake.json").read_text())
         self.assertEqual(report["error"], "earlier failure")
         self.assertEqual(report["steps"], steps)
         self.assertIn("timed out", report["kernel_log_error"])
         self.assertEqual(report["kernel_log"], [])
+        self.assertIn("static comparison skipped", stdout.getvalue())
+        self.assertNotIn("static mismatches 0", stdout.getvalue())
         self.assertEqual(run.call_args.kwargs["timeout"], 30)

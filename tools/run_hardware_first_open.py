@@ -1233,7 +1233,8 @@ out.write_text(json.dumps(report, indent=2) + "\n")
 print(json.dumps({key: report[key] for key in (
     "passed", "error", "first_open", "driver_after_load", "driver_final",
     "module_loaded_final") if key in report}, indent=2))
-print(f"{len(inventory)} inventory words; static mismatches "
-      f"{len(report.get('static_register_mismatches', {}))}; notes {report['bringup_notes']}; "
+static_summary = (f"static mismatches {len(report['static_register_mismatches'])}"
+                  if "static_register_mismatches" in report else "static comparison skipped")
+print(f"{len(inventory)} inventory words; {static_summary}; notes {report['bringup_notes']}; "
       f"report {out}")
 raise SystemExit(0 if report["passed"] else 1)

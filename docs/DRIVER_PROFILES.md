@@ -141,8 +141,7 @@ The report lists, per section, what changed:
    file. `--base` instead reads the fixed `analysis/gsp-rpc/580.178.04.json`
    and renders Rust; it does not consume JSON from stdin or use `--out` as
    its input. Review any refreshed extraction before updating that baseline.
-   Run extraction separately if stdout must contain only JSON: `--base`
-   can also print a status line.
+   When extraction writes JSON to stdout, any `--base` status goes to stderr.
 
 The first profile (615.71.09) has no earlier profile, so it has no report: its open items are the invariants and
 section 8 against the 580.178.04 RPC interface built into nvdriver (`analysis/gsp-rpc/580.178.04.json`), closed in

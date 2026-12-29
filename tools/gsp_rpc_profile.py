@@ -451,6 +451,7 @@ def main() -> int:
     ap.add_argument("--base", action="store_true", help="render gsp_event_base.rs from the 580.178.04 JSON")
     ap.add_argument("--check", action="store_true", help="with --base: fail if the file is not current")
     a = ap.parse_args()
+    status_stream = sys.stderr if a.root and not a.out else sys.stdout
     if a.root:
         data = extract(Path(a.root))
         text = json.dumps(data, indent=1, sort_keys=True) + "\n"
@@ -477,10 +478,10 @@ def main() -> int:
         if a.check:
             if have != want:
                 die(f"{BASE_RS.relative_to(ROOT)} is not current; run tools/gsp_rpc_profile.py --base")
-            print(f"ok {BASE_RS.relative_to(ROOT)}")
+            print(f"ok {BASE_RS.relative_to(ROOT)}", file=status_stream)
         elif have != want:
             BASE_RS.write_text(want)
-            print(f"wrote {BASE_RS.relative_to(ROOT)}")
+            print(f"wrote {BASE_RS.relative_to(ROOT)}", file=status_stream)
     if not a.root and not a.base:
         ap.error("--root or --base")
     return 0

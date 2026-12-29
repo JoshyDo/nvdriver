@@ -9,16 +9,29 @@ from run_desktop_drm_guest import read_smoke_result
 
 
 class DesktopSmokeResultTests(unittest.TestCase):
+    def test_passing_result_requires_atomic_modeset_vblank(self):
+        for fields in ({}, {"checks": {}}, {"checks": {"atomic_modeset_vblank": False}},
+                       {"checks": {"atomic_modeset_vblank": 1}}):
+            with self.subTest(fields=fields):
+                errors = []
+                serial = "NV_RS_DESKTOP_JSON " + json.dumps({"passed": True, **fields})
+                read_smoke_result(serial, errors)
+                self.assertEqual(errors, [
+                    "passing desktop smoke result requires checks.atomic_modeset_vblank=true",
+                ])
+
     def test_printk_can_interrupt_the_result_prefix_or_payload(self):
         serial = (
             'NV_RS_DESK[    0.901338]     TERM=linux\n'
-            'TOP_JSON {"passed":tr[    1.153489] fb0: switching to drm\nue}\n'
+            'TOP_JSON {"passed":tr[    1.153489] fb0: switching to drm\nue,'
+            '"checks":{"atomic_modeset_vblank":true}}\n'
         )
         errors = []
-        self.assertEqual(read_smoke_result(serial, errors), {"passed": True})
+        self.assertEqual(read_smoke_result(serial, errors),
+                         {"passed": True, "checks": {"atomic_modeset_vblank": True}})
         self.assertEqual(errors, [])
         for invalid in (
-            serial.replace("ue}", "e}"),
+            serial.replace("ue,", "e,"),
             'NV_RS_DESKTOP_JSON {"passed":false}\n' + serial,
             '[    1.153489] driver: NV_RS_DESKTOP_JSON {"passed":true}\n',
         ):
@@ -47,7 +60,8 @@ class DesktopSmokeResultTests(unittest.TestCase):
         return f"NV_RS_DESKTOP_ROUTE {name} {rc} {json.dumps(report)}\n"
 
     def test_each_connected_output_must_pass_its_own_drm_probe(self):
-        result = {"passed": True, "counts": {"crtcs": 2, "encoders": 2, "connectors": 2}}
+        result = {"passed": True, "checks": {"atomic_modeset_vblank": True},
+                  "counts": {"crtcs": 2, "encoders": 2, "connectors": 2}}
         serial = "NV_RS_DESKTOP_JSON " + json.dumps(result) + "\n"
         serial += "NV_RS_DESKTOP_OUTPUT card0-DP-1 connected 1920x1080\n"
         serial += "NV_RS_DESKTOP_OUTPUT card0-DP-2 connected 1920x1080\n"
@@ -69,7 +83,8 @@ class DesktopSmokeResultTests(unittest.TestCase):
     def test_every_virtual_connector_must_be_connected_with_a_mode(self):
         # The bare probe modesets only the first usable connector. All three DRM
         # resource counts still match if another connector is disconnected.
-        result = {"passed": True, "counts": {"crtcs": 3, "encoders": 3, "connectors": 3}}
+        result = {"passed": True, "checks": {"atomic_modeset_vblank": True},
+                  "counts": {"crtcs": 3, "encoders": 3, "connectors": 3}}
         serial = "NV_RS_DESKTOP_JSON " + json.dumps(result) + "\n"
         serial += "NV_RS_DESKTOP_OUTPUT card0-DP-1 connected 1920x1080\n"
         serial += "NV_RS_DESKTOP_OUTPUT card0-DP-2 connected 1920x1080\n"
@@ -97,7 +112,9 @@ class DesktopSmokeResultTests(unittest.TestCase):
             ({"crtcs": 3, "encoders": 3}, False),
         ):
             with self.subTest(counts=counts):
-                serial = "NV_RS_DESKTOP_JSON " + json.dumps({"passed": True, "counts": counts})
+                serial = "NV_RS_DESKTOP_JSON " + json.dumps({
+                    "passed": True, "checks": {"atomic_modeset_vblank": True}, "counts": counts,
+                })
                 errors = []
                 for index in range(1, 4):
                     serial += f"\nNV_RS_DESKTOP_OUTPUT card0-DP-{index} connected 1920x1080"
@@ -109,10 +126,12 @@ class DesktopSmokeResultTests(unittest.TestCase):
         for passed in ("true", "false"):
             with self.subTest(passed=passed):
                 errors = []
-                result = read_smoke_result(f'NV_RS_DESKTOP_JSON {{"passed":{passed},"checks":19}}\n', errors)
+                checks = {"atomic_modeset_vblank": passed == "true"}
+                serial = "NV_RS_DESKTOP_JSON " + json.dumps({"passed": passed == "true", "checks": checks})
+                result = read_smoke_result(serial, errors)
                 self.assertEqual(errors, [])
                 self.assertIs(result["passed"], passed == "true")
-                self.assertEqual(result["checks"], 19)
+                self.assertEqual(result["checks"], checks)
 
 
 if __name__ == "__main__":

@@ -393,6 +393,11 @@ def read_smoke_result(
     if not isinstance(result, dict) or type(result.get("passed")) is not bool:
         errors.append("desktop smoke result must contain a boolean passed field")
         return None
+    checks = result.get("checks")
+    if result["passed"] and (
+        not isinstance(checks, dict) or checks.get("atomic_modeset_vblank") is not True
+    ):
+        errors.append("passing desktop smoke result requires checks.atomic_modeset_vblank=true")
     if expected_heads is not None:
         counts = result.get("counts")
         for resource in ("crtcs", "encoders", "connectors"):

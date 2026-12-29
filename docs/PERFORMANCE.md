@@ -98,6 +98,12 @@ Measured on the same physical RTX 4060 (`10de:2882`, `8 GiB` GDDR6, 115 W limit)
 
 See [docs/PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md) for the full 43-chip architecture matrix, verified workload digests, and unlocked-restriction disassembly notes.
 
+The [RTX 3090 Ti report (#627)](https://github.com/nvdriver/nvdriver/issues/627)
+records stock `llama-bench` rates of 2,990.98 tok/s (`pp512`) and
+62.27 tok/s (`tg128`) with Qwen2.5-14B Q4_K_M. The nvdriver run hung before
+producing a result. These are stock-only measurements; no throughput
+delta can be calculated for that run.
+
 ## GGUF model loading
 
 `tools/llama_cpp_load.py` checks local GGUF metadata and shard numbering before launching

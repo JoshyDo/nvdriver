@@ -1,5 +1,6 @@
 """Synthetic report fragments; no hardware operation or qualification claim."""
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -65,7 +66,9 @@ class AssemblyTests(unittest.TestCase):
         names = [self.save("a.json", a), self.save("b.json", b)]
         for fragments in (names, names[::-1]):
             with self.subTest(fragments=fragments):
-                with self.assertRaisesRegex(ValueError, "mixed fragment schemas"):
+                with self.assertRaisesRegex(
+                    ValueError, rf"mixed fragment schemas: {re.escape(repr(fragments[-1]))} has schema"
+                ):
                     combine(self.root, COMMIT, fragments)
 
     def test_combine_refuses_fragments_without_exactly_one_row(self):

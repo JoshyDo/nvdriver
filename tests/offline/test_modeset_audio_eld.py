@@ -988,7 +988,8 @@ int main(void)
     assert(kms_wait_core_idle_gsp(&dev) && polls == 4U);
     polls = 0; idle_after = ~0U;
     assert(!kms_wait_core_idle_gsp(&dev) && polls == 250U);
-    polls = 0; status = 0x56U;
+    /* A failed query must not accept an idle value in its output buffer. */
+    polls = 0; idle_after = 0; status = 0x56U;
     assert(!kms_wait_core_idle_gsp(&dev) && polls == 1U);
 
     status = 0;

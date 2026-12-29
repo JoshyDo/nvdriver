@@ -66,6 +66,14 @@ core and memory clocks, and repeated runs with draft decoding disabled on both d
 | **4× V100-SXM2-16GB Multi-Replica LLM (`12× llama-server`)** | **3 concurrent replicas/GPU** (`15,246 MiB`/GPU, `92–94%` util, `190–243 W`), hidden-BAR2 fault method buffers, 0 faults, clean P8 idle return |
 | **4× V100-SXM2-16GB Audio/AI (`faster_whisper` + Applio RVC)** | **`97–98%` sustained util** at `300 W` live TDP governor (`1200–1425 MHz` stepping), 0 faults |
 
+### Long-prompt stalls on a separate four-GPU V100 host
+
+In [#1794](https://github.com/nvdriver/nvdriver/issues/1794), long prompts
+stalled at layer handoff on a PLX-switched V100 using `v0.3.2` (`2294243b`),
+even with both PLX cards at stock HBM clocks. Stock `580.196.07` completed
+all ten runs on the same host. The later no-Xid-32 result on `1ba64b00`
+used one V100 and a different workload; it did not retest the four-GPU stall.
+
 ## GeForce RTX 4060 (`AD107`, Ada Lovelace) — Head-to-Head vs. Proprietary `580.196.07` & Stage 2 Desktop
 
 Measured on the same physical RTX 4060 (`10de:2882`, `8 GiB` GDDR6, 115 W limit) inside identical disposable VFIO VMs ([docs/40-series-notes.md](40-series-notes.md), [docs/PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md), [Stage 2 desktop/video/audio report](FIELD-REPORT-rtx-4060-ad107-desktop-video.md)):

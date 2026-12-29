@@ -125,8 +125,12 @@ def main():
         state = "baseline" if finding in baseline else "allowed" if finding in allowlist else "FAIL"
         print(f"{state}: {finding}")
     stale = (set(baseline) | set(allowlist)) - findings
-    for finding in sorted(stale):
-        print(f"stale exception: {finding}")
+    for filename, entries in (
+        ("workflow-policy-baseline.json", baseline),
+        ("workflow-policy-allowlist.json", allowlist),
+    ):
+        for finding in sorted(stale.intersection(entries)):
+            print(f"stale exception in {filename}: {finding}")
     return int(bool(findings - set(baseline) - set(allowlist) or stale))
 
 

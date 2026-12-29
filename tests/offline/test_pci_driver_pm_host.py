@@ -1556,10 +1556,12 @@ static void test_runtime_pm_suspend_resume(void)
     init_test_pdev(&pdev, &bus);
     pci_set_drvdata(&pdev, &M.owner_obj);
     M.verify_alive_ret = -EIO;
+    M.is_runtime_suspended = true;
     assert(pm->runtime_resume(&pdev.dev) == -EIO);
+    assert(M.is_runtime_suspended && M.runtime_resume_finish_calls == 0);
+    assert(pdev.current_state == PCI_D3hot && M.clear_master_calls > 0 && M.pci_bus_master_calls == 0);
     assert(M.pci_pm_err_schedule_calls == 1);
     assert(M.pci_pm_err_can_retry != NULL);
-    M.is_runtime_suspended = true;
     assert(M.pci_pm_err_can_retry(&pdev) == true);
     M.quarantine_state = 2u;
     assert(M.pci_pm_err_can_retry(&pdev) == false);

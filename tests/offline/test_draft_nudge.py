@@ -1,7 +1,9 @@
 import importlib.util
+import json
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("draft_nudge", ROOT / "tools/draft_nudge.py")
@@ -53,6 +55,14 @@ class Fake:
 
 
 class Nudge(unittest.TestCase):
+    def test_overlapping_pages_do_not_nudge_a_draft_twice(self):
+        f = Fake([pr(1), pr(2)])
+        pages = "\n".join(json.dumps(row) for row in (pr(1), pr(1), pr(2)))
+        with patch.object(dn, "_gh", return_value=pages):
+            dn.run("o/r", 21, 2, False, now=NOW, fetch=dn.open_prs,
+                   fetch_comments=f.comments, do_post=f.post)
+        self.assertEqual(f.posted, [1, 2])
+
     def test_fresh_draft_skipped(self):
         f = Fake([pr(1, "2027-01-25T00:00:00Z")])
         f.run()

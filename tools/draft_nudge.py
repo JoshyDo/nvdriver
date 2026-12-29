@@ -84,7 +84,8 @@ def open_prs(repo: str) -> list[dict]:
         f"repos/{repo}/pulls?state=open&per_page=100",
         ".[] | {number, author: .user.login, isDraft: .draft, updatedAt: .updated_at, labels: [.labels[].name]}",
     )
-    return rows
+    # A changing pull list can return the same PR on consecutive pages.
+    return list({row["number"]: row for row in rows}.values())
 
 
 def comments(repo: str, pr: int) -> list[dict]:

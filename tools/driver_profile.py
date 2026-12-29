@@ -1921,7 +1921,11 @@ def cmd_r580_heap(args) -> int:
     text = json.dumps(data, indent=1, sort_keys=True) + "\n"
     rel = R580_FW_HEAP_JSON.relative_to(ROOT)
     if args.check:
-        if R580_FW_HEAP_JSON.read_text() != text:
+        try:
+            existing = R580_FW_HEAP_JSON.read_text()
+        except FileNotFoundError:
+            die(f"{rel} is missing: run without --check")
+        if existing != text:
             die(f"{rel} differs from {tree}: run without --check")
         print(f"{rel}: current")
         return 0

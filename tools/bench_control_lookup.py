@@ -192,7 +192,7 @@ def main():
     for name, rep, old, new, digest in csv.reader(io.StringIO(raw)):
         baseline_ns, candidate_ns = float(old), float(new)
         if not all(math.isfinite(value) and value > 0 for value in (baseline_ns, candidate_ns)):
-            raise ValueError(f"invalid timing: {name} pair {rep}")
+            raise ValueError(f"invalid timing: {name} pair {rep}: measured latencies must be finite and positive")
         groups.setdefault(name, []).append({
             "pair": int(rep), "baseline_ns": baseline_ns,
             "candidate_ns": candidate_ns, "checksum": int(digest),

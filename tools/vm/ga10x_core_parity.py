@@ -31,6 +31,7 @@ import argparse
 import array
 import ctypes
 import glob
+import math
 import os
 import re
 import struct
@@ -457,8 +458,10 @@ def check_streams_pinned(g):
         c.call("cuMemcpyDtoHAsync_v2", pin_big, big, sz(nb * S), final)
         for st in streams + [final]:
             c.call("cuStreamSynchronize", st)
-        ms = ctypes.c_float()
+        ms = ctypes.c_float(float("nan"))
         c.call("cuEventElapsedTime", ctypes.byref(ms), evs[0], evs[S - 1])
+        if not math.isfinite(ms.value):
+            raise RuntimeError(f"invalid stream event elapsed time: {ms.value} ms")
         allw = struct.unpack(f"<{n * S}I", ctypes.string_at(pin_big, nb * S))
         for s in range(S):
             want = [i + s * 1000 + 1 for i in range(n)]

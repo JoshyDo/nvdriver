@@ -857,6 +857,25 @@ class VfioParityDiffTests(unittest.TestCase):
         self.assertEqual(same["perf_delta"]["reserved_vram_mib_diff"], 0.0)
         self.assertEqual(same["perf_delta"]["power_draw_w_diff"], 0.0)
 
+    def test_wrapped_default_smoke_requires_every_check_in_both_arms(self) -> None:
+        cmd = vdiff.build_guest_probe_command(vdiff.resolve_default_workload_cmd())
+        report = {"state": "passed", "passed": True, "config": {**_CFG, "cmd": cmd}}
+        smoke = (
+            "VEC_ADD_D2D_EVENT: OK\nATOMIC_SUM: OK\nPINNED_HOST_ASYNC: OK\n"
+            "UVM_MANAGED: OK\nCUDA_GRAPH: OK\nCUDA_VMM: OK\n"
+            "MULTIPROC_2X: OK [(1, 'OK'), (2, 'OK')]\nGA10X_CUDA_SMOKE_PASS\n"
+        )
+        log = smoke + self._smi_tele()
+        complete = _compare(report, log, report, log)
+        self.assertTrue(complete["passed"], complete["strict_diffs"])
+
+        log = log.replace("CUDA_VMM: OK\n", "")
+        incomplete = _compare(report, log, report, log)
+        self.assertFalse(incomplete["passed"])
+        fields = {diff["field"] for diff in incomplete["strict_diffs"]}
+        self.assertIn("workload_evidence.stock.CUDA_VMM", fields)
+        self.assertIn("workload_evidence.rust.CUDA_VMM", fields)
+
     def test_stock_uvm_missing_or_unknown_is_never_a_plain_pass(self) -> None:
         ok = {"state": "passed", "passed": True}
         log = "PASS a\n" + self._smi_tele()

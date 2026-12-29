@@ -92,7 +92,7 @@ static struct nv_rs_kms_device old, successor, other, *drm_ref;
 #define GPU 0x100U
 #define OTHER_GPU 0x200U
 static struct nv_rs_modeset_file a, b;
-static u32 drm_probes, step, owner_released, waiters_cancelled;
+static u32 drm_probes, step, owner_released[2], waiters_cancelled[2];
 
 static void kms_close_device(struct nv_rs_kms_device *dev)
 {
@@ -109,15 +109,16 @@ static void kms_revoke_bar1(u32 gpu_id, bool include_static)
 static void nv_rs_modeset_release_owner_locked(struct nv_rs_modeset_file *f, u32 handle, bool all)
 {
     assert(nv_rs_modeset_owner_lock.held && f->lock.held && handle && !all);
-    assert(!(handle & (handle - 1U)) && !(owner_released & handle));
-    owner_released |= handle;
+    assert(f == &a || f == &b);
+    assert(!(handle & (handle - 1U)) && !(owner_released[f == &b] & handle));
+    owner_released[f == &b] |= handle;
 }
 static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *dev, struct nv_rs_modeset_file *f, u32 handle, bool all)
 {
     assert(!locks_held && dev->refcount > 0 && f && handle && !all);
-    assert(step == 2U && f == (handle == 0x1U || handle == 0x4U ? &a : &b));
-    assert(!(handle & (handle - 1U)) && !(waiters_cancelled & handle));
-    waiters_cancelled |= handle;
+    assert(step == 2U && (f == &a || f == &b));
+    assert(!(handle & (handle - 1U)) && !(waiters_cancelled[f == &b] & handle));
+    waiters_cancelled[f == &b] |= handle;
 }
 /* #2000 also ends the display session in the removal callback; that is not under test here. */
 __attribute__((unused)) static void kms_teardown_gpu_display(u32 gpu_id) { (void)gpu_id; assert(!locks_held); }
@@ -159,7 +160,9 @@ static void check_free(const struct nv_rs_kms_device_slot *s)
 }
 static void remove_gpu(void)
 {
-    step = owner_released = waiters_cancelled = 0;
+    step = 0;
+    owner_released[0] = owner_released[1] = 0;
+    waiters_cancelled[0] = waiters_cancelled[1] = 0;
     nv_rs_ms_cb_remove(GPU);
     assert(step == 2U && !drm_ref && !locks_held);
 }
@@ -179,7 +182,7 @@ int main(void)
     hold(&a, 0, &old, 0x1U);
     hold(&a, 1, &other, 0x2U);
     hold(&a, 3, &old, 0x4U);
-    hold(&b, 2, &old, 0x8U);
+    hold(&b, 2, &old, 0x1U); /* Handles are local to the open file. */
     ioctl_ref = get(&old); /* an ioctl that is still running */
     assert(old.refcount == 5U);
 
@@ -189,7 +192,8 @@ int main(void)
     mutex_unlock(&nv_rs_kms_lock);
 
     remove_gpu();
-    assert(old.refcount == 1U && owner_released == 0xdU && waiters_cancelled == 0xdU);
+    assert(old.refcount == 1U && owner_released[0] == 0x5U && waiters_cancelled[0] == 0x5U);
+    assert(owner_released[1] == 0x1U && waiters_cancelled[1] == 0x1U);
     check_free(&a.devices[0]);
     check_free(&a.devices[3]);
     check_free(&b.devices[2]);
@@ -205,7 +209,7 @@ int main(void)
     assert(!get(&old) && old.refcount == 1U);
     open_dev(&successor, GPU);
     drm_ref = &successor;
-    hold(&b, 0, &successor, 0x10U);
+    hold(&b, 0, &successor, 0x8U);
 
     /* The late last reference closes the old device, not its successor. */
     kms_close_device(ioctl_ref);
@@ -213,7 +217,8 @@ int main(void)
 
     /* The next removal finds the successor. */
     remove_gpu();
-    assert(successor.refcount == 0 && owner_released == 0x10U && waiters_cancelled == 0x10U);
+    assert(successor.refcount == 0 && owner_released[0] == 0U && waiters_cancelled[0] == 0U);
+    assert(owner_released[1] == 0x8U && waiters_cancelled[1] == 0x8U);
     check_free(&b.devices[0]);
     assert(other.refcount == 2U && get(&other) == &other);
     kms_close_device(&other);

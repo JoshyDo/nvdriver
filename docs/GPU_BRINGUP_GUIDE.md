@@ -140,6 +140,10 @@ python3 tools/vm/vfio_parity_diff.py --compare-only \
 ```
 
 The comparison uses the archived files and does not launch QEMU.
+To save the machine-readable result at a known location, add `--out-dir DIR`
+with a new directory path that satisfies the output-directory rules above.
+Read `DIR/parity.json`; stdout also includes the `run directory:` line.
+
 `vfio_parity_diff.py --compare-only` accepts up to 128
 nested JSON objects or arrays in `report.json`. The report itself uses one level, leaving
 127 for a suite summary. Suite JSON must also use unique keys and finite numbers.

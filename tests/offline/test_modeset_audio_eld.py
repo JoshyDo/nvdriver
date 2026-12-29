@@ -954,9 +954,10 @@ typedef uint32_t u32;
 #define NV0073_CMD_SPECIFIC_SET_OD_PACKET 0x00730288U
 #define NVC370_CMD_GET_CHANNEL_INFO 0xc3700104U
 #define pr_warn_ratelimited(fmt, head, avi, gcp) (warnings++, warned[0] = (head), warned[1] = (avi), warned[2] = (gcp))
-#define usleep_range(a, b) ((void)0)
+#define usleep_range(a, b) ((void)++poll_delays)
 struct nv_rs_kms_device { u32 h_client; struct { u32 core_channel_class; } caps; };
 static u32 warnings, warned[3], polls, idle_after, status, npkt;
+static u32 poll_delays;
 static u32 pkt_status[2]; /* RM status of the AVI and the GCP packet */
 static u8 pkt[2][60];
 static u32 kms_rm_control(u32 client, u32 object, u32 cmd, void *params, u32 size)
@@ -989,8 +990,8 @@ int main(void)
     polls = 0; idle_after = ~0U;
     assert(!kms_wait_core_idle_gsp(&dev) && polls == 250U);
     /* A failed query must not accept an idle value in its output buffer. */
-    polls = 0; idle_after = 0; status = 0x56U;
-    assert(!kms_wait_core_idle_gsp(&dev) && polls == 1U);
+    polls = 0; poll_delays = 0; idle_after = 0; status = 0x56U;
+    assert(!kms_wait_core_idle_gsp(&dev) && polls == 1U && poll_delays == 0U);
 
     status = 0;
     kms_send_hdmi_packets_gsp(&dev, 0x400U, 2U);

@@ -2381,7 +2381,8 @@ class ConcurrentSuite(unittest.TestSuite):
         if result.shouldStop:
             return result
         tests = list(self)
-        if debug or not tests or not all(isinstance(test, TestDevLoopScripts) for test in tests):
+        # unittest's -b redirects process-wide stdout/stderr during each test.
+        if debug or result.buffer or not tests or not all(isinstance(test, TestDevLoopScripts) for test in tests):
             return super().run(result, debug)
         rank = {name: i for i, name in enumerate(SLOWEST_FIRST)}
         tests.sort(key=lambda test: rank.get(test._testMethodName, len(rank)))

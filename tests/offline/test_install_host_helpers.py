@@ -322,6 +322,36 @@ if nvdriver_finish_udev rollback; then echo accepted; else echo refused; fi
             self.assertEqual(self.run_policy(
                 'nvdriver_detach_install_nodes "$1" 0 0', tmp), [])
 
+    def test_trial_install_verification_requires_explicit_target_binding(self):
+        source = (ROOT / "install.sh").read_text()
+        success = 'echo "nvdriver installed and verified."'
+        start = source.index('echo "== verify =="')
+        end = source.index(success, start) + len(success)
+        verify = source[start:end]
+        fakes = """
+set -eu
+UNLOAD_STOCK=1
+nvdriver_modprobe_args=(pci_target=0000:01:00.0)
+modinfo() { echo matching-build; }
+cat() { echo matching-build; }
+nvdriver_effective_pci_target() { printf '%s\\n' "${1#pci_target=}"; }
+nvdriver_verify_target() { [[ "$2" == 0000:01:00.0 && "$1" == /sys/bus/pci && "$bound" == 1 ]]; }
+bound=$1
+"""
+        for bound in ("0", "1"):
+            with self.subTest(bound=bound):
+                result = subprocess.run(
+                    ["bash", "--noprofile", "--norc", "-c", fakes + verify, "verify", bound],
+                    capture_output=True, text=True, timeout=5,
+                )
+                if bound == "1":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("installed and verified", result.stdout)
+                else:
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn("0000:01:00.0 is not bound to nvidia_rs", result.stderr)
+                    self.assertNotIn("installed and verified", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -972,8 +972,9 @@ read -r signal
                                     str(self.initramfs_dropin()), str(copied)],
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True)
-        lock_fd = os.open(self.dest / STORE_LOCK, os.O_RDONLY | os.O_NOFOLLOW)
+        lock_fd = None
         try:
+            lock_fd = os.open(self.dest / STORE_LOCK, os.O_RDONLY | os.O_NOFOLLOW)
             for expected in ("ready 3\n", "copied\n"):
                 ready, _, _ = select.select([process.stdout], [], [], 10)
                 self.assertTrue(ready, "initramfs reader did not reach " + expected.strip())
@@ -993,7 +994,8 @@ read -r signal
             if process.poll() is None:
                 process.kill()
             process.communicate(timeout=10)
-            os.close(lock_fd)
+            if lock_fd is not None:
+                os.close(lock_fd)
 
     def test_interrupted_publication_blocks_initramfs_until_affected_release_reinstalled(self):
         first = self.archive("580.178.04")

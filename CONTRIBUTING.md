@@ -148,6 +148,7 @@ The `Build gate` workflow runs these; run them before you push (Python 3.10 or n
 make check                                           # cargo fmt, clippy, lib tests and generated-file checks
 make modules KERNEL_OUTPUT=/path/to/kernel/headers   # builds nvidia_rs.ko; needs Linux kernel headers
 pip install -r requirements-ci.txt                   # pinned ruff, actionlint and pyyaml
+python3 tools/check_workflow_policy.py               # policy checks for .yml and .yaml workflows
 python3 -m unittest discover -s tests/offline
 SHELLCHECK_OPTS='-e SC2012' actionlint               # same shellcheck option as CI
 ```

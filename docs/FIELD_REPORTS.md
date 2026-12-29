@@ -334,7 +334,7 @@ Follow-up bare-metal Run `098` on the stacked Wave 19 R13.2 integration branch (
 Single card in a Proxmox VFIO guest on bare `master` `c27a1d48` (no PRs stacked), compared against the stock open
 kernel module on the same VM and card for both GSP-RM releases. Cold and warm bring-up, 10/10 warm reloads, hard-stop
 recovery via FLR, and clean `rmmod` every time. **`25/25`** CUDA Parity Suite digests match stock on both releases,
-H.264/HEVC NVENC/NVDEC bitstream parity passes, and compute and memory bandwidth are at parity with launch latency
+H.264/HEVC NVENC/NVDEC functional checks pass on both drivers, and compute and memory bandwidth are at parity with launch latency
 `7–10%` higher. Rough edges: CPU maps above the 256 MiB BAR1 window are refused (`RM_MAP_MEMORY` `0x1f`), which
 fails a 3rd `cuCtxCreate` in one process (on master `ac1dd0bb` the 2nd fails for about 3 s after a large `cuMemFree`, #1577),
 and a single NVENC session once another process holds 100 MiB; fresh `cuMemAlloc` ran about `14 s/GiB` under the global RM lock until

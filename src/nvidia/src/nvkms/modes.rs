@@ -3295,7 +3295,9 @@ mod tests {
             [1024, 1025, 1028, 1066]
         );
         assert_eq!(mode.flags, MODE_FLAG_PHSYNC | MODE_FLAG_PVSYNC);
+        let last_mode = mode;
         assert_eq!(validate_mode_index_from_edid(&edid, 1, &mut mode), 1);
+        assert_eq!(mode, last_mode);
 
         // The DMT 0x10 standard code and established bit describe one identical mode.
         edid[38..40].copy_from_slice(&[0x61, 0x40]);

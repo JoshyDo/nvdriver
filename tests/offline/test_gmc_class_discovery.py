@@ -1,5 +1,7 @@
 """Offline coverage for source-defined generation discovery."""
 import copy
+from contextlib import redirect_stderr
+from io import StringIO
 import json
 import hashlib
 from unittest.mock import patch
@@ -132,6 +134,39 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(target.read_text(), "original")
         self.assertFalse(new_target.exists())
         self.assertFalse(failed_target.exists())
+
+    def test_failed_restore_does_not_stop_remaining_rollback(self):
+        restored = self.root / "restored.json"
+        stranded = self.root / "stranded.json"
+        staged = self.root / "staged.json"
+        for dst in (restored, stranded):
+            dst.write_text("original")
+        staged.write_text("candidate")
+        failed = self.root / "failed.json"
+        failure = OSError("simulated publication failure")
+        publish = profile.publish
+
+        def publish_or_fail(src, dst):
+            if dst == failed:
+                raise failure
+            if dst == stranded and src != staged:
+                raise OSError("simulated restore failure")
+            publish(src, dst)
+
+        diagnostic = StringIO()
+        with (patch.object(profile, "DATA", self.root),
+              patch.object(profile, "ROOT", self.root),
+              patch.object(profile, "generation_signature", return_value={}),
+              patch.object(profile, "publish", side_effect=publish_or_fail),
+              redirect_stderr(diagnostic), self.assertRaises(OSError) as raised):
+            profile.publish_all(
+                [(staged, dst) for dst in (restored, stranded, failed)],
+                self.root / "rollback", "2.0.0", {},
+            )
+        self.assertIs(raised.exception, failure)
+        self.assertIn("stranded.json: simulated restore failure", diagnostic.getvalue())
+        self.assertEqual(restored.read_text(), "original")
+        self.assertEqual(stranded.read_text(), "candidate")
 
     def test_review_only_never_rendered_and_legacy_identity_preserved(self):
         data = {"chips":{"AD102":[]},"engine_types":{}}

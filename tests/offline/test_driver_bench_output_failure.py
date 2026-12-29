@@ -9,6 +9,16 @@ import driver_bench as bench
 
 
 class BenchmarkOutputFailureTests(unittest.TestCase):
+    def test_json_write_error_names_destination(self):
+        destination = Path("reports/result.json")
+        failure = OSError(errno.ENOSPC, "simulated write failure", "reports/pending")
+        with (patch.object(bench, "save_text", side_effect=failure),
+              self.assertRaises(OSError) as raised):
+            bench.save_report(destination, {})
+        self.assertEqual(raised.exception.filename, destination)
+        self.assertEqual(raised.exception.errno, errno.ENOSPC)
+        self.assertIs(raised.exception.__cause__, failure)
+
     def test_failed_publish_cleans_up_only_the_pending_file(self):
         self.check_failed_publish(None)
 

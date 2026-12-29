@@ -1865,7 +1865,10 @@ def parse_args(argv):
 
 
 def save_report(path, report):
-    save_text(path, json.dumps(report, indent=2, allow_nan=False) + "\n")
+    try:
+        save_text(path, json.dumps(report, indent=2, allow_nan=False) + "\n")
+    except OSError as exc:
+        raise OSError(exc.errno, exc.strerror or str(exc), path) from exc
 
 
 def save_text(path, text):

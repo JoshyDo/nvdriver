@@ -39,3 +39,11 @@ Notes:
   ([#1243](https://github.com/nvdriver/nvdriver/pull/1243)).
 - "Observed" means the listed step completed on physical hardware. It does not
   imply CUDA or display parity with stock; check `docs/PARITY_AND_UNLOCKS.md`.
+
+### RTX 5070 DisplayPort on bare metal
+
+[#2230](https://github.com/nvdriver/nvdriver/issues/2230) reports a visible
+Plasma sign-in screen on one boot of `6772dd1d` with `580.178.04` firmware
+and userspace. GSP-RM initialized on both subsequent boots, but DisplayPort
+training was refused and flips failed. The report does not establish a
+kernel freeze or a cause for the display failure.

@@ -63,6 +63,11 @@ MIN_PROCESS_PAIRS = 2
 
 def summarize_pairs(pairs):
  if len(pairs)<MIN_PROCESS_PAIRS:raise ValueError('need two or more process pairs')
+ for index, pair in enumerate(pairs, start=1):
+  if 'baseline' not in pair or 'candidate' not in pair:
+   raise ValueError(f'pair {index}: missing baseline or candidate samples')
+  if len(pair['baseline']) != len(pair['candidate']):
+   raise ValueError(f'pair {index}: baseline and candidate sample counts differ')
  for name in ('baseline','candidate'):summarize_side(pairs,name)
  ratios=[math.log(statistics.median(p['baseline']))-math.log(statistics.median(p['candidate'])) for p in pairs]
  rng=random.Random(20261207);draws=sorted(statistics.median(rng.choices(ratios,k=len(ratios))) for _ in range(10000))

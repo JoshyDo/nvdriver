@@ -324,7 +324,10 @@ def verify_artifacts(manifest, directory):
             if digest.hexdigest() != capture["artifact_sha256"]:
                 raise ValueError(f"{name}: artifact digest differs from the manifest")
             if manifest["schema"] in STRUCTURED:
-                actual = load_evidence(raw)
+                try:
+                    actual = load_evidence(raw)
+                except ValueError as exc:
+                    raise ValueError(f"{name}: invalid structured capture: {exc}") from exc
                 expected = {"schema": 1, "pair_id": pair["id"], "order": pair["order"],
                             "role": role, "capture": {k:v for k,v in capture.items()
                                 if k not in ("artifact_path", "artifact_sha256")}}

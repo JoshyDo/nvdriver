@@ -21,6 +21,12 @@ The matrix rejects a first-open diagnostic that returned ENOTSUP even if the dia
 
 For the proposed component interfaces and synthetic integration example, see [hardware onboarding](COMPOSABLE_HARDWARE_ONBOARDING.md).
 
+An out-of-range or non-integer architecture tuple is an input error (exit
+`2`). An in-range tuple whose inventory does not establish a known
+architecture blocks qualification. The checker retains that row in the
+JSON verdict; `combine` reports the blocked verdict on stderr and emits
+no matrix on stdout. Both return `1` for the blocked verdict.
+
 ## External tester handoff
 
 After authorized isolated testing, a tester can assemble one row from the

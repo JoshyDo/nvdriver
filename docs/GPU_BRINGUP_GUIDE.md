@@ -455,6 +455,10 @@ driver revisions, record the tested commit, repetition number, `WORK` path and
 terminal `VERDICT` together for each run. Keep that run's `verdict.txt` and
 `dmesg.window` if present. A full kernel log saved once per revision provides
 context but does not identify which verdict belongs to which repetition.
+For [#3914](https://github.com/nvdriver/nvdriver/issues/3914), keep
+`dmesg-master.txt` for the comparison revision and `dmesg-test.txt` for the
+test revision. Repeating the comparison log redirection with the same filename
+would overwrite the baseline. Use a fresh artifact directory for each comparison.
 
 During `--modeset`, DPCD/AUX probe failures reported for other `DP-*` connectors
 are ignored once `display.log` maps their dpyIds and the connector being

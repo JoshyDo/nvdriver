@@ -268,9 +268,13 @@ when a step fails, the list stops there.
 ```sh
 python3 tools/driver_profile.py generate            # re-render every profile from analysis/driver-profiles/*
 python3 tools/driver_profile.py generate --check    # fail when a rendered file is stale (also run by make check)
-python3 tools/driver_profile.py report <release> [--base <release>]
-python3 tools/driver_profile.py r580-heap --ogkm <ogkm-580.178.04> [--check]
+python3 tools/driver_profile.py report 620.85.02 --base 615.71.09
+python3 tools/driver_profile.py r580-heap --ogkm "/path/to/ogkm-580.178.04"
 ```
+
+For `report`, omit `--base` to use the previous profile. Replace the example
+checkout path with your local 580.178.04 source tree. Add `--check` to the
+`r580-heap` command to compare against the existing JSON without rewriting it.
 
 `r580-heap` writes `analysis/r580_fw_heap.json`, the 580.178.04 `gsp_fw_heap.h` inputs of the no-profile heap
 (`R580_FW_HEAP`), compiled from that header alone: 580 has no GMCAPI headers for a full `add`.

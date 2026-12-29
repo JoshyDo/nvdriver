@@ -34,3 +34,28 @@ class ReplayReportInputTests(unittest.TestCase):
                     self.assertIn("--json-report would overwrite input", errors.getvalue())
                     self.assertEqual(golden.read_bytes(), golden_bytes)
                     self.assertEqual(candidate.read_bytes(), candidate_bytes)
+
+    def test_identity_check_permission_error_aborts_before_writing(self):
+        main = runpy.run_path(str(SCRIPT))["main"]
+        metrics = {"payload_checked_steps": 0, "status_match_rate_pct": 100}
+        with TemporaryDirectory() as tmp:
+            golden, candidate, report = (Path(tmp) / name for name in ("golden", "candidate", "report"))
+            golden.write_text(json.dumps({"workloads": {"sample": []}}))
+            candidate.write_text("synthetic capture")
+            report.write_bytes(b"previous report")
+            for args in (["diff", str(golden), "sample", str(candidate)],
+                         ["score", str(golden), f"sample:{candidate}"]):
+                with (self.subTest(mode=args[0]),
+                      patch.dict(main.__globals__, load_raw=lambda *a, **k: [],
+                                 load_field_masks=lambda _: {},
+                                 analyze_workload=lambda *a, **k: ([], metrics)),
+                      patch.object(Path, "samefile", side_effect=PermissionError("synthetic stat denial")),
+                      patch.object(Path, "write_text") as write,
+                      redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors):
+                    self.assertEqual(main([*args, "--json-report", str(report)]), 2)
+                    write.assert_not_called()
+                    self.assertEqual(
+                        errors.getvalue(),
+                        f"error: cannot verify --json-report destination {report}: synthetic stat denial\n",
+                    )
+                self.assertEqual(report.read_bytes(), b"previous report")

@@ -422,12 +422,20 @@ def format_rate(rate):
 
 
 def report_aliases_input(report, inputs):
-    output = Path(report).resolve()
-    for path in inputs:
-        source = Path(path).resolve()
-        if output == source or (output.exists() and source.exists() and output.samefile(source)):
-            print(f"error: --json-report would overwrite input {path}", file=sys.stderr)
-            return True
+    try:
+        output = Path(report).resolve()
+        for path in inputs:
+            source = Path(path).resolve()
+            try:
+                aliases = output == source or output.samefile(source)
+            except FileNotFoundError:
+                continue
+            if aliases:
+                print(f"error: --json-report would overwrite input {path}", file=sys.stderr)
+                return True
+    except OSError as exc:
+        print(f"error: cannot verify --json-report destination {report}: {exc}", file=sys.stderr)
+        return True
     return False
 
 

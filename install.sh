@@ -268,10 +268,27 @@ HAS_NVDRIVER_TUNE_BIN=0
 NVDRIVER_TUNE_BIN="${CARGO_TARGET_DIR:-target}/release/nvdriver-tune"
 if [ "$AUTO_TUNE" = "1" ] && [ -f src/tools/nvdriver-tune/Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
   echo "== build nvdriver-tune =="
-  cargo build --release --manifest-path src/tools/nvdriver-tune/Cargo.toml
-  if [ -x "$NVDRIVER_TUNE_BIN" ]; then
-    HAS_NVDRIVER_TUNE_BIN=1
+  tune_build=$(cargo build --release --message-format=json-render-diagnostics \
+    --manifest-path src/tools/nvdriver-tune/Cargo.toml)
+  if [ ! -x "$NVDRIVER_TUNE_BIN" ] || ! python3 -c '
+import json
+from pathlib import Path
+import sys
+
+expected = Path(sys.argv[1]).resolve()
+for line in sys.stdin:
+    if not line.startswith("{"):
+        continue
+    message = json.loads(line)
+    if message.get("reason") == "compiler-artifact" and message.get("executable"):
+        if Path(message["executable"]).resolve() == expected:
+            sys.exit(0)
+sys.exit(1)
+' "$NVDRIVER_TUNE_BIN" <<< "$tune_build"; then
+    echo "ERROR: Cargo did not report $NVDRIVER_TUNE_BIN; use the default host target for nvdriver-tune (check CARGO_BUILD_TARGET and build.target)." >&2
+    exit 1
   fi
+  HAS_NVDRIVER_TUNE_BIN=1
 fi
 
 if sb_enabled; then

@@ -841,9 +841,11 @@ Each GSP-RM ABI has its own `NvP64` list: `NVP64_CONTROLS_620` for `gsp_abi=620`
 
 ```sh
 cargo test -p nv-rs-core --lib gsp_pointer_controls
-python3 tools/check_pointer_controls.py <open-gpu-kernel-modules 620 tree> <580 tree>
+python3 tools/check_pointer_controls.py \
+  "/path/to/open-gpu-kernel-modules-620" "/path/to/open-gpu-kernel-modules-580"
 ```
 
+Replace both example paths with the roots of the corresponding source trees.
 The script reads the release from each tree's `version.mk` and checks the matching list. Without
 an argument it checks only a 620 tree, found through `NV_RS_OGKM_620`, `OPEN_GPU_ROOT` or
 `target/ref/ogkm`.

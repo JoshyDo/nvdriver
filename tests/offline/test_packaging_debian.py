@@ -2,8 +2,8 @@
 """Offline validation tests for packaging/debian/ DKMS packaging."""
 from __future__ import annotations
 
-import io
 import os
+from io import BytesIO
 from pathlib import Path
 import re
 import shutil
@@ -95,7 +95,7 @@ def _render_installer_udev_rules() -> str:
 
 class DebianPackagingTests(unittest.TestCase):
     def assert_control_postinst(self, control_archive: bytes, package_name: str) -> None:
-        with tarfile.open(fileobj=io.BytesIO(control_archive), mode="r:") as control_files:
+        with tarfile.open(fileobj=BytesIO(control_archive), mode="r:") as control_files:
             postinst = next(
                 (
                     member
@@ -117,18 +117,18 @@ class DebianPackagingTests(unittest.TestCase):
     def test_control_postinst_payload_across_tar_block_boundaries(self) -> None:
         for size in (511, 512, 513):
             with self.subTest(size=size):
-                archive_bytes = io.BytesIO()
+                archive_bytes = BytesIO()
                 with tarfile.open(fileobj=archive_bytes, mode="w") as archive:
                     archive.addfile(tarfile.TarInfo("./control"))
                     postinst = tarfile.TarInfo("./postinst")
                     postinst.mode = 0o755
                     postinst.size = size
-                    archive.addfile(postinst, io.BytesIO(b"x" * size))
+                    archive.addfile(postinst, BytesIO(b"x" * size))
                     archive.addfile(tarfile.TarInfo("./prerm"))
 
                 control_archive = archive_bytes.getvalue()
                 self.assert_control_postinst(control_archive, "fixture.deb")
-                with tarfile.open(fileobj=io.BytesIO(control_archive), mode="r:") as archive:
+                with tarfile.open(fileobj=BytesIO(control_archive), mode="r:") as archive:
                     payload_end = archive.getmember("./postinst").offset_data + size
                 with self.assertRaisesRegex(AssertionError, r"truncated postinst.*fixture\.deb"):
                     self.assert_control_postinst(control_archive[:payload_end - 1], "fixture.deb")

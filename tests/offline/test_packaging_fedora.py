@@ -139,6 +139,7 @@ class FedoraPackagingTests(unittest.TestCase):
 
         changelog_sec = _extract_spec_section(spec_text, "changelog")
         first_entry = changelog_sec.splitlines()[0]
+        self.assertTrue(fields["Release"].endswith("%{?dist}"), "Release must preserve the optional dist suffix")
         release = fields["Release"].removesuffix("%{?dist}")
         self.assertTrue(first_entry.endswith(f"- {expected_version}-{release}"))
 

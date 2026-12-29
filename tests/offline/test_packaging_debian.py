@@ -141,8 +141,9 @@ class DebianPackagingTests(unittest.TestCase):
         self.assertEqual(len(paragraphs), 2)
         src, pkg = paragraphs
         self.assertEqual(src["Source"], "nvdriver")
-        self.assertIn("dh-sequence-dkms", src["Build-Depends"])
-        self.assertIn("debhelper-compat (= 13)", src["Build-Depends"])
+        build_dependencies = {" ".join(clause.split()) for clause in src["Build-Depends"].split(",")}
+        self.assertIn("dh-sequence-dkms", build_dependencies)
+        self.assertIn("debhelper-compat (= 13)", build_dependencies)
         self.assertEqual(pkg["Package"], "nvdriver-dkms")
         archs = pkg["Architecture"].split()
         self.assertIn("amd64", archs)

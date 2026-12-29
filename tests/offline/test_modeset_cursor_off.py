@@ -244,12 +244,14 @@ int main(void) {
     g_dev.cursor_ready[1] = true;
     payload[2] = 1U;
     g_dev.caps.core_channel_class = 0xc67dU;
+    payload[12] = 0xdeadbeefU;
     assert(nv_rs_modeset_set_cursor_image(&f, &p) == 0);
-    assert(g_last_hbase == 0x2400U);
+    assert(payload[12] == 0U && g_last_hbase == 0x2400U);
 
     g_dev.caps.core_channel_class = 0xc97dU;
+    payload[12] = 0xdeadbeefU;
     assert(nv_rs_modeset_set_cursor_image(&f, &p) == 0);
-    assert(g_last_hbase == 0x2800U);
+    assert(payload[12] == 0U && g_last_hbase == 0x2800U);
 
     /* Step 6: GPU-removal early admission cutoff under commit_lock. */
     g_dev.removing = true;

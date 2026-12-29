@@ -54,6 +54,29 @@ def _extract_spec_section(spec_text: str, section: str) -> str:
     return match.group(1)
 
 
+def _active_license_entries(spec_text: str) -> list[list[str]]:
+    # Only %license lines in %files that are not inside any %if block count as active.
+    # Conditionals opened before %files also count, so depth is tracked over the whole spec.
+    headers = "description|prep|build|install|check|clean|pre|post|preun|postun|files|changelog"
+    depth = 0
+    in_files = False
+    entries: list[list[str]] = []
+    for raw in spec_text.splitlines():
+        words = raw.split()
+        if not words:
+            continue
+        head = words[0]
+        if head.startswith("%if"):
+            depth += 1
+        elif head == "%endif":
+            depth -= 1
+        elif re.match(rf"^%(?:{headers})\b", raw):
+            in_files = head == "%files"
+        elif in_files and depth == 0 and head == "%license":
+            entries.append(words)
+    return entries
+
+
 def _render_installer_udev_rules() -> str:
     return _run(
         ["bash", "-euo", "pipefail", "-c", "source tools/install_host_helpers.sh; nvdriver_udev_rules 1"],
@@ -146,12 +169,27 @@ class FedoraPackagingTests(unittest.TestCase):
         self.assertIn("%{_usrsrc}/nvdriver-%{version}", files_sec)
         self.assertIn("%{_udevrulesdir}/70-nvdriver.rules", files_sec)
         self.assertIn("%config(noreplace) %{_sysconfdir}/modprobe.d/nvdriver.conf", files_sec)
-        self.assertIn(["%license", "LICENSE"], [line.split() for line in files_sec.splitlines()])
+        self.assertIn(["%license", "LICENSE"], _active_license_entries(spec_text))
         license_source = REPO_ROOT / "LICENSE"
         self.assertTrue(
             license_source.is_file() and license_source.read_text(encoding="utf-8").strip(),
             "missing or empty RPM license source: LICENSE",
         )
+
+    def test_license_entry_check_rejects_inactive_mutations(self) -> None:
+        self.assertIn(
+            ["%license", "LICENSE"],
+            _active_license_entries("%files\n%license LICENSE\n"),
+        )
+        mutations = {
+            "lookalike file": "%files\n%license LICENSE.old\n",
+            "commented entry": "%files\n# %license LICENSE\n",
+            "disabled in files": "%files\n%if 0\n%license LICENSE\n%endif\n",
+            "disabled by enclosing if": "%if 0\n%files\n%license LICENSE\n%endif\n",
+        }
+        for name, text in mutations.items():
+            with self.subTest(name=name):
+                self.assertNotIn(["%license", "LICENSE"], _active_license_entries(text))
 
     def test_install_section_copies_required_dkms_sources(self) -> None:
         install_sec = _extract_spec_section(SPEC_PATH.read_text(encoding="utf-8"), "install")

@@ -289,6 +289,8 @@ def main() -> int:
     ap.add_argument("--iters", type=int, default=512)
     ap.add_argument("--repeats", type=int, default=3)
     args = ap.parse_args()
+    if not 0 <= args.device <= 0x7FFFFFFF:
+        ap.error("--device must be between 0 and 2147483647")
     if args.iters < 1 or args.iters > 0xFFFFFFFF:
         raise ValueError("--iters must be between 1 and 4294967295 (u32)")
     if args.repeats < 1:

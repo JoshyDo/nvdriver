@@ -361,8 +361,8 @@ def _validate_args(args) -> tuple[int, int, int, int, int, list[str]]:
     passes = int(getattr(args, "passes", 3))
     d2d_iters = int(getattr(args, "d2d_iters", 20))
     patterns = _patterns_from_arg(getattr(args, "patterns", list(SUPPORTED_PATTERNS)))
-    if device < 0:
-        raise GateError("--device must be non-negative")
+    if not 0 <= device <= 0x7FFFFFFF:
+        raise GateError("--device must be between 0 and 2147483647")
     if chunk_mib <= 0:
         raise GateError("--chunk-mib must be positive")
     if size_mib < chunk_mib:

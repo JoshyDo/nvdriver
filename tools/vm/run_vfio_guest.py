@@ -3859,7 +3859,11 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
                         f"mkdir -p {qmp}",
                         f"mount -t ext4 -o ro,noload /dev/vd{chr(ord('a') + block_index)} {qmp}"]
         block_index += 1
-    mount_block = "\n".join(mount_lines)
+    mount_block = "\n".join(
+        line + ' || { mark "NV_RS_VFIO_ERROR requested_mount_failed"; poweroff -f; exit 1; }'
+        if line.startswith("mount ") else line
+        for line in mount_lines
+    )
 
     hole64_gb = hole64_gb_for(bdfs)
     if cpu_override is None:

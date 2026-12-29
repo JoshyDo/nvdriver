@@ -79,6 +79,32 @@ class ResourceOutputPublicationTests(unittest.TestCase):
                 self.assertEqual(self.report.read_bytes(), b"old report")
                 self.assert_no_staging()
 
+    def test_failed_rollback_retains_backup_and_primary_error(self):
+        self.rust.write_bytes(b"old Rust")
+        replace = os.replace
+        failure = OSError("report replacement failed")
+        recovery_error = PermissionError("Rust restoration denied")
+
+        def fail_publication_and_restore(source, destination):
+            if destination == self.report:
+                raise failure
+            if destination == self.rust and source.name == "previous":
+                raise recovery_error
+            replace(source, destination)
+
+        with patch("os.replace", side_effect=fail_publication_and_restore), self.assertRaises(OSError) as raised:
+            self.generate()
+
+        self.assertIs(raised.exception, failure)
+        recovery, = self.root.rglob(".resources-*")
+        self.assertEqual((recovery / "previous").read_bytes(), b"old Rust")
+        self.assertEqual(self.rust.read_bytes(), b"new rust")
+        self.assertEqual(self.report.read_bytes(), b"old report")
+        self.assertIn(
+            f"Could not restore {self.rust}: {recovery_error}; recovery directory: {recovery}",
+            failure.__notes__,
+        )
+
     def test_cleanup_error_does_not_mask_publication_error(self):
         failure = OSError("publication failed")
         with (patch("os.replace", side_effect=failure),

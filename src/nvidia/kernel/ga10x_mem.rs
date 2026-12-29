@@ -3979,6 +3979,11 @@ impl Ga10xMem {
         }
     }
 
+    /// Check the raw report before exposure policy can hide its only engine.
+    pub fn has_engine_report(&self) -> bool {
+        self.info.engine_caps.iter().any(|&word| word != 0)
+    }
+
     /// `GspStaticConfigInfo.engineCaps` by `NV2080_ENGINE_TYPE` (on an RTX 3090: GR0 1, COPY0..4 9..0xd, NVDEC0
     /// 0x13, NVENC0 0x1b, SW 0x22, SEC2 0x26, OFA 0x33). On the RTX 3090 NVIDIA's kernel side exposes all but SEC2 and
     /// COPY4 (its GET_ENGINES_V2 and CE_GET_ALL_CAPS answers on that card; CE4 work faults with RC 71 when a client

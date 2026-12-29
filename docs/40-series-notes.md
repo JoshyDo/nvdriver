@@ -37,6 +37,9 @@ All comparisons were run on the **exact same physical RTX 4060** inside identica
   - **1080p NVDEC video decoding** (300 frames, H.264 / HEVC / AV1): `266.7–339.0 fps` vs. `107.2–118.3 fps` (**2.49×–2.87× faster**)
   - **Full mixed workflow wall time** (compute + parity + 3-codec video): `16.52 s` vs. `31.35 s` (**1.90× faster**)
 
+The NVDEC results cover the tested input streams. They do not establish
+support for other profiles, bit depths, or chroma formats of those codecs.
+
 ### 2. Long-Running / Steady-State Speed (Default Clocks): **Tied on Bandwidth, Faster on Launch Latency**
 
 When NVIDIA's official driver is kept warm (by holding `/dev/nvidia0` open in the background), both drivers run at essentially the same hardware speed at default clocks:

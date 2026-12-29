@@ -345,7 +345,10 @@ def main():
     parser.add_argument("--artifact-dir", type=Path, help="verify each capture's artifact_path and SHA256 under this directory")
     args = parser.parse_args()
     try:
-        manifest = load_evidence(args.manifest.read_text(encoding="utf-8"))
+        try:
+            manifest = load_evidence(args.manifest.read_text(encoding="utf-8"))
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{args.manifest}: invalid UTF-8 at byte offset {exc.start}") from exc
         result = compare(manifest)
         if manifest["schema"] in STRUCTURED and args.artifact_dir is None:
             raise ValueError("schemas 2 and 3 require --artifact-dir")

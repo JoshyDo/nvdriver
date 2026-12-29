@@ -114,6 +114,13 @@ class ArchArchiveTests(unittest.TestCase):
             timeout=SUBPROCESS_TIMEOUT,
         )
         self.assertEqual(metadata, f"linux_package_version=7.3.6.arch1-2\nkernel_release={ABI}\n")
+        modules_root = "usr/lib/modules/"
+        kernel_trees = {
+            entry.removeprefix(modules_root).split("/", 1)[0]
+            for entry in listing
+            if entry.startswith(modules_root) and entry != modules_root
+        }
+        self.assertEqual(kernel_trees, {ABI})
         self.assertIn("LICENSE", listing)
         self.assertIn("NOTICE.txt", listing)
         for license_file in sorted((ROOT / "licenses").glob("*.txt")):

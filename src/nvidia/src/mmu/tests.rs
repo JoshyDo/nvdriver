@@ -2,6 +2,8 @@ use super::*;
 #[rustfmt::skip]mod oracle_vectors { include!("oracle_vectors.rs"); }
 #[test]
 fn actual_c_differential() {
+    let mut mapped = [false; 5];
+    let mut unmapped = [false; 5];
     for &(arch, ap, prot, flags, address, expected) in oracle_vectors::VECTORS {
         let a = [
             Architecture::Maxwell,
@@ -12,6 +14,7 @@ fn actual_c_differential() {
         ][arch as usize];
         if ap == 255 {
             assert_eq!(unmapped_pte(a, address), Ok(expected));
+            unmapped[arch as usize] = true;
             continue;
         }
         let p = Pte {
@@ -33,7 +36,10 @@ fn actual_c_differential() {
         assert_eq!(encode_pte(a, p, K4), Ok(expected), "{a:?} {p:?}");
         let decoded = decode_pte(a, expected, K4).unwrap();
         assert_eq!(encode_pte(a, decoded, K4), Ok(expected));
+        mapped[arch as usize] = true;
     }
+    assert_eq!(mapped, [true; 5], "missing mapped PTE architecture");
+    assert_eq!(unmapped, [true; 5], "missing unmapped PTE architecture");
 }
 #[test]
 fn invalid_bits_alignment_width() {

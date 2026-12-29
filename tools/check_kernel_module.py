@@ -77,7 +77,7 @@ _re_a64_ins=re.compile(r'^\s*([0-9a-f]+):\s+(?:(?:[0-9a-f]{2}\s+){4}|[0-9a-f]{8}
 _re_a64_strip=re.compile(r'\b[0-9a-f]+\s+<[^>]+>|<[^>]+>|//.*')
 _re_a64_branch=re.compile(r'^(?:b(?:\.[a-z]+)?|bl|cbn?z|tbn?z|adrp?)$')
 _re_a64_reg=re.compile(r'\b[vqdsbh](?:[0-9]|[12][0-9]|3[01])\b')
-_re_a64_sub=re.compile(r'\bsub\s+sp,\s*sp,\s*#0x([0-9a-f]+)')
+_re_a64_sub=re.compile(r'\bsub\s+sp,\s*sp,\s*#(0x[0-9a-f]+|[0-9]+)(?:,\s*lsl\s*#(12|0xc)\b)?')
 # x18 is reserved under SCS. Accept only the ABI push/pop, including
 # objdump aliases for the link register and decimal/hex immediates.
 _re_scs_access=re.compile(r'(?:str\s+(?:x30|lr),\s*\[x18\],\s*#(?:8|0x8)|ldr\s+(?:x30|lr),\s*\[x18,\s*#-(?:8|0x8)\]!)')
@@ -123,7 +123,7 @@ for line in assembly.splitlines():
   if m:frames[fn]=frames.get(fn,0)+int(m[1],16)
   if aarch64:
    m=_re_a64_sub.search(line)
-   if m:frames[fn]=frames.get(fn,0)+int(m[1],16)
+   if m:frames[fn]=frames.get(fn,0)+(int(m[1],0) << (12 if m[2] else 0))
  if 'push' in line and _re_push.search(line):frames[fn]=frames.get(fn,0)+8
 if prev_was_ret:unhardened_sls_ret.add(fn)
 data_relocs=[];unresolved=[];ambiguous_targets=[]

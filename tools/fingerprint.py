@@ -204,6 +204,9 @@ def run(repo: str, run_id: int, dry: bool) -> int:
                            "url,headSha,jobs"]))
     jobs = [j["name"] for j in info["jobs"] if j.get("conclusion") == "failure"]
     log = _gh(["run", "view", str(run_id), "-R", repo, "--log-failed"])
+    if not log.strip():
+        print(f"run {run_id}: no failed-job log; skipping fingerprint", file=sys.stderr)
+        return 1
     fp = fingerprint(log, jobs)
     print(f"fingerprint {fp} jobs {jobs}")
     existing = all_labeled_issues(repo)

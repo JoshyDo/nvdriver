@@ -40,6 +40,12 @@ record from the capture producer, with exactly these fields:
     {"schema": 1, "pair_id": "...", "order": "stock-first",
      "role": "stock", "capture": { ... }}
 
+With schema 3, each artifact's `capture` also includes its `conditions`
+and `unlock_state`. Changing a load parameter in even one artifact fails
+verification against that capture's manifest entry, even if its digest is
+updated. Declaring the changed condition in the manifest instead fails the
+matched-conditions check if the other captures use the original condition.
+
 The capture object contains the manifest capture's fields except
 artifact_path and artifact_sha256 (including frame_ms or metrics, driver,
 environment, features and attestations). Keep original benchmark output

@@ -23,5 +23,7 @@ python3 tools/post_release_check.py v<version>
 
 Configure Git with the independently authenticated maintainer signing key
 before `git tag -v`. The read-only script downloads assets to a temporary
-directory, checks all SBOMs and checksums, and verifies each artifact's
-attestation; it does not verify the tag signature or install or load a driver.
+directory, checks the published `.cdx.json` files and checksums, and verifies
+each artifact's attestation. It requires at least one SBOM and does not
+compare SBOM filenames or count against Cargo workspace membership. It does
+not verify the tag signature or install or load a driver.

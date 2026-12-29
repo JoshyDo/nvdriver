@@ -164,6 +164,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--days", type=int, default=21)
     ap.add_argument("--limit", type=int, default=20)
     a = ap.parse_args(argv)
+    if a.limit < 0:
+        ap.error("--limit must be nonnegative")
     try:
         return run(a.repo, a.days, a.limit, dry=os.environ.get("DRY") == "1")
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:

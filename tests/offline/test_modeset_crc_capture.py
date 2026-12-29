@@ -132,6 +132,7 @@ static struct mutex nv_rs_modeset_owner_lock;
 static struct nv_rs_kms_device kms;
 static struct nv_rs_kms_device_slot slot = { 3, 1 };
 static bool owner, sub_owner; static int captures;
+static int capture_rc;
 static int copy_from_user(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
 static int copy_to_user(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
 static int nv_rs_nvkms_validate_query_dpy_crc32(u64 a, u32 s, u32 d, u32 i, u32 h) { (void)a; (void)s; (void)d; (void)i; (void)h; return 0; }
@@ -151,7 +152,7 @@ static struct nv_rs_modeset_file file;
 static int kms_get_crc32(struct nv_rs_kms_device *d, u32 h, u32 *c, u32 *r, u32 *o) {
     (void)d; (void)h; captures++;
     assert(!nv_rs_modeset_owner_lock.locked && !file.lock.locked); /* it waits for seconds */
-    *c = 1; *r = 2; *o = 3; return 0;
+    *c = 1; *r = 2; *o = 3; return capture_rc;
 }
 """
 
@@ -166,6 +167,10 @@ int main(void) {
     assert(buf[3] == 1 && buf[5] == 2 && buf[7] == 3);
     owner = false; sub_owner = true;
     assert(nv_rs_modeset_query_dpy_crc32(&file, &p) == 0 && captures == 2 && kms.refs == 0);
+    /* A timed-out capture must overwrite the previous reply with unsupported sources. */
+    capture_rc = -ETIMEDOUT;
+    assert(nv_rs_modeset_query_dpy_crc32(&file, &p) == 0 && captures == 3 && kms.refs == 0);
+    assert(memcmp(buf + 3, (u32[6]){ 0 }, 24) == 0);
     return 0;
 }
 """

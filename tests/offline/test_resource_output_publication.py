@@ -36,7 +36,8 @@ class ResourceOutputPublicationTests(unittest.TestCase):
         MAIN(["--input", str(self.input)])
 
     def assert_no_staging(self):
-        self.assertEqual(list(self.root.rglob(".resources-*")), [])
+        self.assertEqual(list(self.root.rglob(".resources.rs-*")), [])
+        self.assertEqual(list(self.root.rglob(".resource-metadata-provenance.json-*")), [])
 
     def test_second_staging_write_leaves_previous_pair(self):
         self.rust.write_bytes(b"old Rust")
@@ -96,7 +97,7 @@ class ResourceOutputPublicationTests(unittest.TestCase):
             self.generate()
 
         self.assertIs(raised.exception, failure)
-        recovery, = self.root.rglob(".resources-*")
+        recovery, = self.root.rglob(".resources.rs-*")
         self.assertEqual((recovery / "previous").read_bytes(), b"old Rust")
         self.assertEqual(self.rust.read_bytes(), b"new rust")
         self.assertEqual(self.report.read_bytes(), b"old report")

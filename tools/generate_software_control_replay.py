@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import runpy
 
 R = Path(__file__).resolve().parent.parent
 
@@ -50,10 +51,8 @@ def main(argv=None) -> None:
         if not fixture_path.is_file() or fixture_path.read_text(encoding='utf-8') != fixture_text:
             raise SystemExit(f'stale {fixture_path}')
     else:
-        replay_path.parent.mkdir(parents=True, exist_ok=True)
-        fixture_path.parent.mkdir(parents=True, exist_ok=True)
-        replay_path.write_text(replay_json, encoding='utf-8')
-        fixture_path.write_text(fixture_text, encoding='utf-8')
+        publish_outputs = runpy.run_path(str(Path(__file__).with_name('generator_publication.py')))['publish_outputs']
+        publish_outputs(R, ((replay_path, replay_json), (fixture_path, fixture_text)))
     print('Generated', len(rows), 'original control records')
 
 

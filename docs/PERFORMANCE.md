@@ -158,6 +158,13 @@ device-resident batches. `train_update` accepts a sum-reduced loss. When
 training with masked labels across DDP ranks, pass the global valid-label count
 divided by world size as `loss_normalizer` on each rank. [PyTorch DDP guidance](https://docs.pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataParallel.html) · [PyTorch AMP examples](https://docs.pytorch.org/docs/stable/notes/amp_examples.html)
 
+## Experimental GA102 allocation latency
+
+The [already-zeroed VRAM pool proposal (#1864)](https://github.com/nvdriver/nvdriver/issues/1864)
+reports mean Discord heap-control time dropping from about 932 µs to 393 µs
+on one RTX 3090. The comparison used two local builds, not the stock driver
+or unmodified `master`.
+
 ## CUDA transfer and training diagnostics
 
 `python3 tools/perf_bench.py --queued-transfers` also measures pinned H2D and D2H

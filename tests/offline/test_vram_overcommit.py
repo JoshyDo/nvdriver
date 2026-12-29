@@ -71,6 +71,15 @@ class VramOvercommit(unittest.TestCase):
             self.assertEqual(result["error"], "helper exited")
             helper.stop.assert_called_once_with()
 
+    def test_zero_chunks_do_not_establish_data_integrity(self):
+        for chunks in (0, 1):
+            with self.subTest(chunks=chunks), patch.object(runner, "Program") as program:
+                report = {"chunks": chunks, "held_mib": 2 * chunks, "bad_chunks": 0, "exit": 0}
+                program.return_value.finish.return_value = report
+                result = runner.together("helper", ["cuda"], gpu=self.gpu)
+                self.assertEqual(result["programs"], [report])
+                self.assertEqual(result.get("error"), "helper checked no test chunks" if not chunks else None)
+
     def test_beside_timeout_kills_sigterm_ignoring_descendant(self):
         with tempfile.TemporaryDirectory() as tmp:
             pid_file = Path(tmp) / "child.pid"

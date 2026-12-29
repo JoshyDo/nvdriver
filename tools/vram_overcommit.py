@@ -120,6 +120,8 @@ def together(binary, apis, limit=None, beside=None, *, gpu):
         for p in programs:
             p.check()
         result["programs"] = [p.finish() for p in programs]
+        if any(p.get("chunks") == 0 for p in result["programs"]):
+            result.setdefault("error", "helper checked no test chunks")
         return result
     except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
         return {**result, "error": str(e), "programs": [p.result for p in programs]}

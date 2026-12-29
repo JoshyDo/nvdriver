@@ -156,6 +156,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--self-test", action="store_true", help="validate the embedded PTX targets sm_61 and exit")
     args = ap.parse_args(argv)
     if args.self_test:
+        # Keep this PTX check local so this command works without p106_hw_suite.py.
         directives = re.sub(rb"//[^\n]*|/\*[\s\S]*?\*/", b" ", PTX_FMA_SM61)
         targets = re.findall(rb"^[ \t]*\.target[ \t]+([^,\s]+)", directives, re.M)
         ok = targets == [b"sm_61"] and bool(re.search(

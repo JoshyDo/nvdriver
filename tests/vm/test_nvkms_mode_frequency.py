@@ -22,7 +22,13 @@ typedef uint8_t u8;
 #define div_u64(n, d) ((n) / (d))
 #define div64_u64(n, d) ((n) / (d))
 struct nv_rs_nvkms_mode_timing { u32 pixel_clock_khz, htotal, vtotal, flags, refresh_mhz; };
-#define nv_rs_nvkms_mode_validate(mt, w, h, clock) ((mt)->htotal && (mt)->pixel_clock_khz <= (clock) ? 0 : -1)
+static int nv_rs_nvkms_mode_validate(const struct nv_rs_nvkms_mode_timing *mt,
+                                    u32 w, u32 h, u32 clock) {
+    (void)w;
+    (void)h;
+    assert(mt->htotal && mt->vtotal); /* The caller must reject zero totals first. */
+    return mt->pixel_clock_khz <= clock ? 0 : -1;
+}
 struct ranges { u32 source, count; struct { u32 high, low; } range[8]; };
 struct params { u8 verbose[4]; u32 stereo, overrides, ignore_edid; struct ranges h, v; u32 dsc, bpp, rest[2]; };
 '''
@@ -46,6 +52,9 @@ int main(void) {
     p.overrides |= 1u << 3; /* bypass V as well */
     assert(nv_rs_modeset_check_mode_validation((u8 *)&p, &m));
     m.htotal = 0;
+    assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, &m));
+    m.htotal = 800;
+    m.vtotal = 0;
     assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, &m));
 }
 '''

@@ -65,9 +65,11 @@ def main():
    for name,src in [('baseline',old),('candidate',ROOT)]:
     target=d/f'target-{name}'
     example=src/'src/nvidia/examples/bench_native_program.rs';example.parent.mkdir(exist_ok=True)
-    if example.exists():raise RuntimeError('benchmark example path already exists')
-    example.write_bytes(HARNESS.read_bytes())
+    harness = HARNESS.read_bytes()
+    stream = example.open('xb')
     try:
+     with stream:
+      stream.write(harness)
      _run_cargo_build(['cargo','build','-p','nv-rs-core','--release','--example','bench_native_program','--target-dir',str(target)],cwd=src)
      b=d/name if name!='baseline' else d/'baseline-bin'
      shutil.copy2(target/'release/examples/bench_native_program',b);bins[name]=b

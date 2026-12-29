@@ -1,9 +1,12 @@
 """Desktop GLX acceptance without a running display or a GPU."""
 import ctypes
 import importlib.util
+import io
 import os
+import runpy
 import subprocess
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -109,6 +112,21 @@ class GlxProbeTests(unittest.TestCase):
         self.gl.glGetString.side_effect = [b"Mesa", b"NVIDIA Test"]
         with self.assertRaisesRegex(RuntimeError, "Mesa"):
             self.probe.probe(self.x, self.gl)
+
+    def test_cli_rejects_missing_or_incomplete_glx_strings(self):
+        for vendor, renderer in ((None, None), (None, b"NVIDIA Test"),
+                                 (b"NVIDIA Corporation", None), (b"NVIDIA Corporation", b"")):
+            with self.subTest(vendor=vendor, renderer=renderer):
+                self.gl.glGetString.side_effect = [vendor, renderer]
+                stdout = io.StringIO()
+                with (patch.dict(os.environ, {"DISPLAY": ":mock"}),
+                      patch.object(ctypes, "CDLL", side_effect=[self.x, self.gl]),
+                      redirect_stdout(stdout), self.assertRaises(SystemExit) as failure):
+                    runpy.run_path(str(ROOT / "tools/probe_desktop_glx.py"), run_name="__main__")
+                # A string passed to sys.exit is printed to stderr with exit status 1.
+                self.assertEqual(failure.exception.code,
+                                 f"expected NVIDIA GLX, got vendor={vendor!r} renderer={renderer!r}")
+                self.assertEqual(stdout.getvalue(), "")
 
     def test_failed_x_or_gl_calls_cannot_pass(self):
         for call in ("XOpenDisplay", "glXChooseFBConfig", "glXCreatePbuffer", "glXMakeContextCurrent", "glGetError"):

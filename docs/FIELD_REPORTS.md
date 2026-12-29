@@ -79,6 +79,13 @@ difference. For that comparison, repeat both runs with the same model hash and w
 Independent installs on real hardware: environment, measurements, and the rough edges hit
 along the way. Host identifiers redacted.
 
+## GeForce RTX 4070 Ti SUPER (AD102, `10de:2689`, 16 GiB), Fedora 43 — [full report](FIELD-REPORT-rtx-4070-ti-super-ad102-fedora.md)
+
+Trial install next to RPM Fusion's 580.178.04 on kernel 7.2.11, with the two Fedora-specific steps it needed.
+NVIDIA Container Toolkit 1.20.1 on `nvidia_rs`: Docker with `--gpus`, the `nvidia` runtime and CDI devices, and
+rootless Podman, each with CUDA in the container. In a VFIO guest both drivers pass the CUDA smoke suite and
+`ga10x_core_parity.py`; the report lists the `nvidia-smi` differences and an idle, load and fan time series.
+
 ## GeForce RTX 5070 Ti (GB203, `10de:2c05`, 16 GiB), Nobara — [full report](FIELD-REPORT-gb203-5070ti.md)
 
 GSP-RM booted on December 10. A later clean-state run completed NVML queries
@@ -224,6 +231,19 @@ GSP-RM booted in 1.75 s (`20470 MiB` FB, `nvidia-smi`, `hwmon`, and CUDA Driver 
 and unloaded cleanly (`fwsec-sb` + `booter-unload`, `WPR2 hi=0`). The report also documents two
 edge cases: R620 userspace controls returning `0x1f` against 580.178.04 GSP-RM (`cuInit=100`),
 and `ga10x_gsp=0` + `gsp_abi=620` timing out on `620.73.04/gsp_ga10x.bin`.
+
+<a id="rtx-4070-super-ad104"></a>
+
+## GeForce RTX 4070 SUPER (AD104, `10de:2783`, 12 GiB), bare metal, Ubuntu 26.04.1 kernel 7.0.0-48 (`580.178.04` GSP-RM, `master` `6b5e116c`) — [full report](https://github.com/nvdriver/nvdriver/issues/1616#issuecomment-8048652202)
+
+Community report from [#1364](https://github.com/nvdriver/nvdriver/issues/1364). The stock reference is `580.196.07` on the same machine's normal install, so
+the two sides use different R580 releases. First open, `nvidia-smi`, the CUDA parity suite (37/37, all digests identical
+to stock), two `llama.cpp` models (identical greedy output) and H.264/HEVC/AV1 NVENC/NVDEC (identical streams and frames)
+passed, with speed on par with stock and no Xid. `total_mem` is 11705 MiB against 11871 MiB on stock.
+
+Not tested: display on `nvidia_rs`, Vulkan, suspend/resume, module unload/reload and long load. In
+[another report](https://github.com/nvdriver/nvdriver/issues/1364#issuecomment-7820646186), the same model with `580.196.07` first failed at the BAR1 check
+and reached a desktop only with a stack of local patches on an earlier `master`.
 
 ## RTX 4070 Laptop (AD106M, 8 GiB), Ubuntu kernel 7.0.0-48 — [full report](FIELD-REPORT-rtx-4070-mobile-ad106.md)
 

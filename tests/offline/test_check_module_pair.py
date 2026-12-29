@@ -41,6 +41,27 @@ def provider(*exports, absolute=False):
     return "\n".join(lines) + "\n"
 
 
+class ProviderMetadataTests(unittest.TestCase):
+    def test_truncated_crc_word_is_not_a_valid_crc(self):
+        sections = "  [ 3] crc PROGBITS 00000000 000004 000008"
+        symbols = (
+            "  1: 00000000 0 NOTYPE LOCAL DEFAULT 3 __ksymtab_nv_rs_example\n"
+            "  2: 00000004 0 NOTYPE LOCAL DEFAULT 3 __crc_nv_rs_example\n"
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(sys.modules),
+            mock.patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]),
+        ):
+            import check_module_pair
+
+            path = Path(tmp) / "provider.o"
+            path.write_bytes(bytes(8) + b"\x34\x12")
+            with mock.patch.object(check_module_pair, "run", side_effect=[sections, symbols]):
+                with self.assertRaisesRegex(ValueError, "truncated CRC"):
+                    check_module_pair.provider_exports(path)
+
+
 @unittest.skipUnless(shutil.which("as") and shutil.which("readelf"), "requires GNU as and readelf")
 class ModulePairTests(unittest.TestCase):
     def check(self, consumer_src, provider_src, *more_providers):
@@ -169,6 +190,24 @@ class ModulePairTests(unittest.TestCase):
                                     capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("cannot read the modules", result.stderr)
+
+    def test_timeout_returns_read_error_status_2(self):
+        with (
+            mock.patch.dict(sys.modules),
+            mock.patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]),
+        ):
+            sys.modules.pop("check_module_pair", None)
+            import check_module_pair
+
+            with (
+                mock.patch.object(sys, "argv", ["check_module_pair.py", "a.ko", "b.ko"]),
+                mock.patch.object(
+                    check_module_pair,
+                    "pair_problems",
+                    side_effect=subprocess.TimeoutExpired(["readelf"], 60),
+                ),
+            ):
+                self.assertEqual(check_module_pair.main(), 2)
 
 
 if __name__ == "__main__":

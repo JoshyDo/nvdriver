@@ -93,6 +93,7 @@ class DpSinkCaps(unittest.TestCase):
                 [*cc_cmd(), "-std=c11", "-Wall", "-Werror",
                  f"-I{HEADER.parent}", "-o", str(exe), str(src)],
                 check=True,
+                timeout=60,
             )
             run_probe(exe, "dp_sink_caps", cwd=tmp)
 

@@ -28,9 +28,10 @@ Notes:
 - The **580.178.04** GSP-RM path is the primary, hardware-verified baseline. **580.196.07** is selected on the
   same R580 path with `driver_version=580.196.07`; it was compared against stock on the TU117 card above.
   On TU102 the field-report arm tested `580.178.04` only.
-- Laptop and MX Turing parts may hit open issue [#1252](https://github.com/nvdriver/nvdriver/issues/1252)
-  (cold `booter-load` halting with `mbox0 = 0xb`, reported on TU117M/TU116/TU106M); the desktop GTX 1650 in
-  the TU117 report boots cold.
+- Open issue [#1252](https://github.com/nvdriver/nvdriver/issues/1252) tracks `booter-load` halting
+  with `mbox0 = 0xb` on TU117M and TU106M laptops and on a
+  [desktop TU116 GTX 1650 (`10de:2188`)](https://github.com/nvdriver/nvdriver/issues/1252#issuecomment-7639335133).
+  The separate desktop GTX 1650 in the TU117 report booted cold.
 - **Quadro RTX 5000 Mobile** (TU104, `10de:1eb5`, 16 GiB), user report [#2142](https://github.com/nvdriver/nvdriver/issues/2142): on `master`
   `87e819b4` with `580.178.04` firmware and `620.85.02` userspace, on a bare-metal laptop whose Intel iGPU
   drives the display. First open, `nvidia-smi -L`, a 64-byte CUDA copy check and `qwen2.5:14b` inference
@@ -530,7 +531,7 @@ reaches P8, look at the GSP-RM boot parameters and the forwarded perf/power cont
 | `rmmod nvidia_rs` reports the module is in use | A process still holds `/dev/nvidia*` (CUDA, `nvidia-smi`, containers, or a session node). A loaded companion module (`nvidia_rs_drm`, `nvidia_rs_modeset`, a bridge) also holds it. Stop the processes, then follow the unload order in Section 4: device aliases, companion modules, GPU unbind, `rmmod nvidia_rs`. |
 | First open with `ga10x_gsp=0 gsp_abi=620` stops after stage 2 with `ETIMEDOUT`; or `ga10x_gsp_rm=615` is refused | The `gsp_bringup` 620 arm is not wired and GMCAPI profiles are AD10x-only on `master`. Use the default `ga10x_gsp=1 ga10x_gsp_rm=580` with a 580 GSP-RM image; the unmerged #1818 stack uses `ga10x_gsp=1 ga10x_gsp_rm=620.73.04` instead (Section 2). |
 | `RM_MAP_MEMORY ... status=0x1f` during a second context or concurrent encoder | On earlier trees a video object was placed above the 256 MiB static BAR1 window. Current `master` enables hybrid dynamic BAR1 on non-ReBAR MMU v2 GSP-RM GPUs ([#1913](https://github.com/nvdriver/nvdriver/pull/1913)); check dmesg for a BAR1 fallback, and note that one context per process works. See Section 8. |
-| Cold boot halts with `booter-load ... mbox0 = 0xb` on a laptop/MX Turing part | Open issue [#1252](https://github.com/nvdriver/nvdriver/issues/1252) (reported on TU117M/TU116/TU106M). Desktop cards did not show it in the TU117 report. |
+| Turing boot halts with `booter-load ... mbox0 = 0xb` | See [#1252](https://github.com/nvdriver/nvdriver/issues/1252) for reports on TU117M and TU106M laptops and a desktop TU116 GTX 1650 (`10de:2188`). |
 | Any `Xid`, `Oops`, `BUG:` or hang | Stop the load, save `dmesg`, unload or reboot the guest, and report with the details from [docs/GPU_BRINGUP_GUIDE.md](GPU_BRINGUP_GUIDE.md) Section 6 (GPU PCI ID, kernel, userspace version, driver commit, logs). |
 
 ---

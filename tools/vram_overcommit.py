@@ -45,8 +45,13 @@ def environment():
     gpu = match[1]
     row = output("nvidia-smi", "-i", gpu, f"--query-gpu={','.join(SMI)}", "--format=csv,noheader,nounits")
     env = dict(zip(SMI, (v.strip() for v in row.split(",")), strict=True), uuid=gpu)
-    bar1 = output("nvidia-smi", "-i", gpu, "-q", "-d", "MEMORY").split("BAR1 Memory Usage", 1)[1]
-    env["bar1_total"] = bar1.split("Total", 1)[1].splitlines()[0].strip(" :")
+    try:
+        memory = output("nvidia-smi", "-i", gpu, "-q", "-d", "MEMORY")
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        memory = ""
+    bar1 = re.search(r"^[ \t]*BAR1 Memory Usage[ \t]*\r?\n[ \t]*Total[ \t]*:[ \t]*(\d+ MiB)[ \t]*\r?$",
+                     memory, re.MULTILINE)
+    env["bar1_total"] = bar1[1] if bar1 else None
     env["module"] = pathlib.Path("/proc/driver/nvidia/version").read_text().splitlines()[0]
     env["kernel"] = os.uname().release
     return env

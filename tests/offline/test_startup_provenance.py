@@ -75,7 +75,7 @@ class ProvenanceTests(unittest.TestCase):
         distinct = [x.replace("attempt=10", "attempt=11").replace(") a ", ") b ")
                     for x in duplicate]
         rows = parse("\n".join([distinct[0], first[0], *first[1:], *distinct[1:]]))
-        self.assertEqual({r["attempt"] for r in rows}, {10, 11})
+        self.assertCountEqual([r["attempt"] for r in rows], [10, 11])
         self.assertTrue(all(r["capture_complete"] for r in rows))
 
     def test_bad_values_and_unknown_record(self):

@@ -1,14 +1,26 @@
 from pathlib import Path
 import runpy
 import unittest
+from unittest.mock import patch
 
 
-parse_samples = runpy.run_path(
+benchmark = runpy.run_path(
     str(Path(__file__).resolve().parents[2] / "tools/bench_rmapi_cache.py")
-)["parse_samples"]
+)
+parse_samples = benchmark["parse_samples"]
 
 
 class CacheSamplesTests(unittest.TestCase):
+    def test_cpu_model_matches_pinned_processor(self):
+        cpuinfo = "processor : 3\nmodel name : Model A\n\nprocessor : 11\nmodel name : Model B\n"
+        with patch.object(Path, "read_text", return_value=cpuinfo):
+            self.assertEqual(benchmark["cpu_model"](3), "Model A")
+            self.assertEqual(benchmark["cpu_model"](11), "Model B")
+            self.assertEqual(benchmark["cpu_model"](7), "unavailable")
+        with patch.object(Path, "read_text") as read:
+            self.assertEqual(benchmark["cpu_model"](None), "unavailable")
+            read.assert_not_called()
+
     def test_requires_complete_consistent_measurements(self):
         rows = [f"{name},{pair},2.5,2,42" for name in ("first", "middle", "last", "miss", "mixed")
                 for pair in range(9)]

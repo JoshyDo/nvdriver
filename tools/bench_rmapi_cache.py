@@ -5,6 +5,7 @@
 Run from any directory: python3 tools/bench_rmapi_cache.py BASE_REF
 Requires git, Python 3 and the pinned Rust toolchain. No GPU access.
 Linux CPU affinity is used when available; no CPU or GPU model is required.
+The report names the pinned CPU's model when it can be identified.
 Results are nanoseconds per cache call, not end-to-end driver measurements.
 """
 import argparse
@@ -16,6 +17,7 @@ import math
 import os
 import platform
 from pathlib import Path
+import re
 import statistics
 import subprocess
 import sys
@@ -84,17 +86,22 @@ fn main() {
 }
 '''
 
-def cpu_model():
-    """Best-effort CPU identity without hostnames or hardware serial numbers."""
+def cpu_model(cpu):
+    if cpu is None:
+        return "unavailable"
     try:
-        for line in Path("/proc/cpuinfo").read_text().splitlines():
-            key, sep, value = line.partition(":")
-            if sep and key.strip().lower() in {"model name", "hardware", "cpu model"}:
-                if value.strip():
-                    return value.strip()
+        for block in re.split(r"\n[ \t]*\n", Path("/proc/cpuinfo").read_text()):
+            fields = {}
+            for line in block.splitlines():
+                key, sep, value = line.partition(":")
+                if sep:
+                    fields[key.strip().lower()] = value.strip()
+            if fields.get("processor") == str(cpu):
+                return next((fields[key] for key in ("model name", "cpu model", "hardware")
+                             if fields.get(key)), "unavailable")
     except OSError:
         pass
-    return platform.processor() or "unavailable"
+    return "unavailable"
 
 
 def parse_samples(raw):
@@ -182,7 +189,7 @@ def main():
         "invocation": ["python3", "tools/bench_rmapi_cache.py", *sys.argv[1:]],
         "rustc_flags": RUSTC_FLAGS,
         "architecture": platform.machine(),
-        "cpu_model": cpu_model(),
+        "cpu_model": cpu_model(args.cpu),
         "cpu_affinity": args.cpu,
         "kernel_release": platform.release(),
         "rustc": subprocess.check_output(

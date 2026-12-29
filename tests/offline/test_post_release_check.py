@@ -88,13 +88,15 @@ class ReleaseCheckTests(unittest.TestCase):
             post_release_check.check("../bad")
 
     def test_invalid_sbom_fails(self):
-        self.assets["core.cdx.json"] = b'{"bomFormat":"wrong"}'
-        self.assets["SHA256SUMS"] = "".join(
-            f"{hashlib.sha256(data).hexdigest()}  {name}\n"
-            for name, data in self.assets.items() if name != "SHA256SUMS"
-        ).encode()
-        with self.assertRaisesRegex(ValueError, "not a CycloneDX"):
-            self.check()
+        for invalid in (b'{"bomFormat":"wrong"}', b"[]"):
+            with self.subTest(invalid=invalid):
+                self.assets["core.cdx.json"] = invalid
+                self.assets["SHA256SUMS"] = "".join(
+                    f"{hashlib.sha256(data).hexdigest()}  {name}\n"
+                    for name, data in self.assets.items() if name != "SHA256SUMS"
+                ).encode()
+                with self.assertRaisesRegex(ValueError, "not a CycloneDX SBOM: core.cdx.json"):
+                    self.check()
 
     def test_attestation_failure_propagates(self):
         def fail_attestation(*args):

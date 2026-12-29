@@ -76,6 +76,12 @@ Note: `v3` (`b5f61368`, compute-only with `580.178.04` userspace) is included to
 | 24 | Production | `Ollama qwen3:8b Q4_K_M` (warm, 37/37 GPU) | `52.45` (`49.5–55.4`) | `62.72` | `62.07` (`61.30–62.83`) | `tok/s` | ↑ | **118.34%** |
 | 25 | Production | `Jellyfin 4K HDR10 tonemap_cuda -> h264_nvenc` (150f) | `0.73` | `0.715` | `0.75` (`0.72–0.78`) | `s` | ↓ | 97.33% (below) |
 
+The earlier Ollama summary's `+13% to +27%` can be reproduced by comparing
+the `v3` rate of `62.72 tok/s` with the ends of the Stock range (`55.4` and
+`49.5 tok/s`). The report does not identify matched individual trials, so
+this is a comparison against Stock endpoints, not a paired improvement
+range for `v4`.
+
 ### Additional `v4` (`fc485e85`) Compute, VMM, Media & Stress Observations `[O]`
 
 | Workload / Metric | Observed on `fc485e85` | Notes |

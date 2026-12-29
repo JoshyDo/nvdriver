@@ -11,6 +11,7 @@ if [ ! -d "$OPEN_GPU_DOC_COMPUTE" ]; then
     exit 2
 fi
 . ./tools/host_rlib_env.sh
-cc -fPIC -std=c11 -Wall -Wextra -Werror -I"$OPEN_GPU_DOC_COMPUTE" -c tests/native-compute/oracle.c -o "$TASK_OUT/oracle.o"
-"$RUSTC" --edition=2024 --test tests/native-compute/fixture.rs --extern nv_rs_core="$HOST_RLIB_DIR/libnv_rs_core.rlib" --extern nv_rs_abi="$HOST_RLIB_DIR/libnv_rs_abi.rlib" -L dependency="$HOST_RLIB_DIR" -C link-arg="$TASK_OUT/oracle.o" -o "$TASK_OUT/fixture"
-"$TASK_OUT/fixture"
+# Exit 2 is reserved for the missing-header skip, not tool or fixture failures.
+cc -fPIC -std=c11 -Wall -Wextra -Werror -I"$OPEN_GPU_DOC_COMPUTE" -c tests/native-compute/oracle.c -o "$TASK_OUT/oracle.o" || exit 1
+"$RUSTC" --edition=2024 --test tests/native-compute/fixture.rs --extern nv_rs_core="$HOST_RLIB_DIR/libnv_rs_core.rlib" --extern nv_rs_abi="$HOST_RLIB_DIR/libnv_rs_abi.rlib" -L dependency="$HOST_RLIB_DIR" -C link-arg="$TASK_OUT/oracle.o" -o "$TASK_OUT/fixture" || exit 1
+"$TASK_OUT/fixture" || exit 1

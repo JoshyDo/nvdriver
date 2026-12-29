@@ -5,7 +5,7 @@ Host-only tests that need no GPU and no loaded module. They run as part of `carg
 ## Fake GSP (page-ring transport)
 
 ```sh
-cd src/nvidia && cargo test -p nv-rs-core --lib fake_gsp
+cd src/nvidia && cargo test -p nv-rs-core --lib gpu::fake_gsp::tests::
 ```
 
 Code: `src/nvidia/src/gpu/fake_gsp.rs` (model) and `fake_gsp/tests.rs` (tests), `#[cfg(test)]` only.

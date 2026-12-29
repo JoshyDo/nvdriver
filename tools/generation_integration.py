@@ -10,6 +10,7 @@ import sys
 import os
 import tempfile
 from collections import Counter
+from contextlib import contextmanager
 from evidence_json import loads as load_evidence
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/offline"))
@@ -58,8 +59,17 @@ def identity(value):
     return a, i
 
 
-def table(raw, key):
-    obj = json.loads(raw)
+@contextmanager
+def json_source(source):
+    try:
+        yield
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{source}: {exc}") from exc
+
+
+def table(raw, key, source):
+    with json_source(source):
+        obj = json.loads(raw)
     return obj[key] if key else obj
 
 
@@ -79,7 +89,8 @@ def create(root, commit, source, target):
     a, i = identity(source)
     identity(target)
     require(source != target, "source and target must differ")
-    chips = table(git(root, "show", commit + ":abi/hardware/chip-tuples.json"), "tuples") if COMMIT.fullmatch(commit) else []
+    chip_source = commit + ":abi/hardware/chip-tuples.json"
+    chips = table(git(root, "show", chip_source), "tuples", chip_source) if COMMIT.fullmatch(commit) else []
     require(any(c["architecture"] == a and c["implementation"] == i and c["soc_combined"] == 0
                 for c in chips), "source not in baseline discrete chip inventory")
     return {"schema": 1, "baseline_commit": commit, "baseline_sha256": baseline(root, commit),
@@ -117,7 +128,8 @@ def evidence(root, ref):
 
 def class_database(root, ref):
     """Validate exact identity mapping and parse the same pinned bytes."""
-    data = load_evidence(evidence(root, ref))
+    with json_source(ref["path"]):
+        data = load_evidence(evidence(root, ref))
     # Historical Ada profiles predate the explicit source-derived ID field.
     from gmc_class_db import CHIPS
     ids = data.get("chip_ids")
@@ -176,8 +188,9 @@ def rank_references(root, commit, target, database):
     target_name = by_id[target_id]
     target_rows = data["chips"][target_name]
     target_counts = row_counts(target_rows)
+    chip_source = commit + ":abi/hardware/chip-tuples.json"
     known = {c["architecture"] << 4 | c["implementation"]
-             for c in table(git(root, "show", commit + ":abi/hardware/chip-tuples.json"), "tuples")
+             for c in table(git(root, "show", chip_source), "tuples", chip_source)
              if c["soc_combined"] == 0 and 0 < c["architecture"] <= 0x3f
              and 0 <= c["implementation"] <= 0xf}
     unknown = {}
@@ -274,8 +287,9 @@ def check(root, plan):
         remaining = {k: deps.difference(ready) for k, deps in remaining.items() if k not in ready}
     changes = []
     for path, key in TABLES.items():
-        old = table(git(root, "show", plan["baseline_commit"] + ":" + path), key)
-        new = table((root / path).read_bytes(), key)
+        old_source = plan["baseline_commit"] + ":" + path
+        old = table(git(root, "show", old_source), key, old_source)
+        new = table((root / path).read_bytes(), key, path)
         # Retain ordered baseline prefix, including duplicates and precedence.
         # JSON numbers and booleans compare equal in Python (0 == False).
         # Compare canonical JSON so types, order and values all remain exact.
@@ -444,15 +458,17 @@ def main():
         if args.action == "rank":
             print(json.dumps(rank_references(ROOT, args.base, args.target, args.database), indent=2))
             return 0
+        if args.action != "init":
+            with json_source(args.plan):
+                plan = json.loads(args.plan.read_text())
         if args.action in ("verify", "observe"):
-            plan = json.loads(args.plan.read_text())
             result = verify(ROOT, plan) if args.action == "verify" else observe(ROOT, plan, args.database)
             print(json.dumps(result, indent=2))
             return 0
         if args.action == "render":
-            print(render(ROOT, json.loads(args.plan.read_text())), end="")
+            print(render(ROOT, plan), end="")
             return 0
-        result = create(ROOT, args.base, args.reference, args.target) if args.action == "init" else check(ROOT, json.loads(args.plan.read_text()))
+        result = create(ROOT, args.base, args.reference, args.target) if args.action == "init" else check(ROOT, plan)
         print(json.dumps(result, indent=2))
         return 1 if args.action == "check" and not result["planning_complete"] else 0
     except subprocess.CalledProcessError as exc:

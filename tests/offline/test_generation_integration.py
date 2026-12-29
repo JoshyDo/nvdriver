@@ -1,6 +1,8 @@
 """Host-only integration plan acceptance tests."""
 import copy
 import hashlib
+import io
+import json
 from pathlib import Path
 import signal
 import subprocess
@@ -16,6 +18,33 @@ import verify_generation_readiness as readiness
 
 
 class GenerationProcessTests(unittest.TestCase):
+    def test_invalid_utf8_names_the_input(self):
+        commit = "a" * 40
+        plan = dict(schema=1, baseline_commit=commit, baseline_sha256={},
+                    reference_chip="17:2", target_chip="3f:1", components=[])
+        table = "abi/hardware/chip-tuples.json"
+        invalid = b'"\xff"'
+        valid = b'{"tuples":[]}'
+        for action in ("check", "render"):
+            for source in ("plan.json", table, f"{commit}:{table}"):
+                with self.subTest(action=action, source=source):
+                    with (
+                        patch.object(sys, "argv", ["generation_integration", action, "plan.json"]),
+                        patch.object(g, "DOMAINS", ()),
+                        patch.object(g, "TABLES", {table: "tuples"}),
+                        patch.object(g, "create", return_value=plan),
+                        patch.object(g, "git", return_value=invalid if ":" in source else valid),
+                        patch.object(Path, "read_bytes", return_value=invalid if source == table else valid),
+                        patch.object(Path, "read_text", return_value=json.dumps(plan),
+                                     side_effect=UnicodeDecodeError("utf-8", invalid, 1, 2, "invalid byte")
+                                     if source == "plan.json" else None),
+                        patch.object(sys, "stderr", new_callable=io.StringIO) as stderr,
+                        self.assertRaises(SystemExit) as raised,
+                    ):
+                        g.main()
+                    self.assertEqual(raised.exception.code, 2)
+                    self.assertIn(f"error: {source}:", stderr.getvalue())
+
     def test_cargo_captures_failure_output(self):
         cmd = [sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr); sys.exit(7)"]
         with self.assertRaises(subprocess.CalledProcessError) as raised:

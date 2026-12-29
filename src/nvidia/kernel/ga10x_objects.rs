@@ -4435,7 +4435,7 @@ pub(crate) fn bind_channel(
 /// and their capabilities).
 #[inline(never)]
 pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
-    if g.mem.info.engine_caps[0] == 0 {
+    if !g.mem.has_engine_report() {
         return;
     }
     if cmd == 0x2080_0170 && p.len() >= 4 {

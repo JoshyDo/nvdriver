@@ -97,7 +97,7 @@ def cpu_model(cpu):
                 if sep:
                     fields[key.strip().lower()] = value.strip()
             if fields.get("processor") == str(cpu):
-                return next((fields[key] for key in ("model name", "cpu model", "hardware")
+                return next((fields[key] for key in ("model name", "cpu model")
                              if fields.get(key)), "unavailable")
     except OSError:
         pass

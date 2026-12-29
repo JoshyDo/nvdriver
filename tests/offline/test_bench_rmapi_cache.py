@@ -17,6 +17,11 @@ class CacheSamplesTests(unittest.TestCase):
             self.assertEqual(benchmark["cpu_model"](3), "Model A")
             self.assertEqual(benchmark["cpu_model"](11), "Model B")
             self.assertEqual(benchmark["cpu_model"](7), "unavailable")
+        blocks = ("processor : 3\nmodel name : Model A", "processor : 11\nHardware : Board XYZ")
+        for sections in (blocks, blocks[::-1]):
+            with patch.object(Path, "read_text", return_value="\n\n".join(sections)):
+                self.assertEqual(benchmark["cpu_model"](3), "Model A")
+                self.assertEqual(benchmark["cpu_model"](11), "unavailable")
         with patch.object(Path, "read_text") as read:
             self.assertEqual(benchmark["cpu_model"](None), "unavailable")
             read.assert_not_called()

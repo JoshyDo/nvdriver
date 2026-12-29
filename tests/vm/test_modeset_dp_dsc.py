@@ -7073,6 +7073,7 @@ int main(void) {{
         auth_fn = extract_function(source, "static int nv_rs_modeset_authorize_disp_head_locked(")
         set_cursor_fn = extract_function(source, "static long nv_rs_modeset_set_cursor_image(")
         set_lut_fn = extract_function(source, "static long nv_rs_modeset_set_lut(")
+        win_commit_bytes = extract_block(source, "#define NVDISP_WIN_COMMIT_BYTES", "\n")
         harness = f"""
 #include <assert.h>
 #include <errno.h>
@@ -7347,7 +7348,7 @@ static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u3
 #define BIT(n) (1U << (n))
 #define msleep(ms) ((void)(ms))
 static bool ca_multi, ca_rgb8;
-{extract_block(source, "#define NVDISP_WIN_COMMIT_BYTES", "\n")}
+{win_commit_bytes}
 {extract_function(source, "static bool kms_hw_window_usable(")}
 {extract_function(source, "static void kms_hw_push_window_off(")}
 {extract_function(source, "static void kms_hw_kick_window_update(")}

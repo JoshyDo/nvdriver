@@ -143,9 +143,23 @@ def open_capture(path):
         raise CaptureOpenError(f"cannot open capture {path}: {exc.strerror or exc}") from exc
 
 
+class CaptureRecordError(ValueError):
+    pass
+
+
+def decode_capture_record(path, number, line):
+    try:
+        return json.loads(line)
+    except json.JSONDecodeError as exc:
+        raise CaptureRecordError(f"{path}:{number}: invalid JSON: {exc.msg}") from exc
+
+
 def load_raw(path, *, keep_payload=False):
     with open_capture(path) as f:
-        return [step_of(json.loads(line), keep_payload=keep_payload) for line in f if line.strip()]
+        return [
+            step_of(decode_capture_record(path, number, line), keep_payload=keep_payload)
+            for number, line in enumerate(f, 1) if line.strip()
+        ]
 
 
 def cmd_golden(a):
@@ -582,7 +596,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     try:
         return a.fn(a) or 0
-    except CaptureOpenError as exc:
+    except (CaptureOpenError, CaptureRecordError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

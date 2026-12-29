@@ -76,6 +76,12 @@ options nvidia_rs pci_target=* runtime_engines=1 v100_hbm_ndiv=82
 
 ## Sibling `GV100` Cards & Remaining Items
 
+**Mixed RTX 3060 Ti / RTX 4060 / V100 PCIe host ([#1838](https://github.com/nvdriver/nvdriver/issues/1838)):**
+`llama-bench` hung with all three GPUs, and the reporter reproduced the hang with the
+V100-PCIE-16GB alone. The V100-only workload later completed with lower fabric clocks
+on that card. The report does not establish that the mixed three-GPU run was fixed
+or that peer transfers caused the hang.
+
 **Diagnosing newer CUDA on Volta ([#129](https://github.com/nvdriver/nvdriver/issues/129)):**
 Record the exact `libcuda.so.1` path and version loaded by the application, the
 CUDA toolkit version, and whether the workload contains code for `sm_70`.

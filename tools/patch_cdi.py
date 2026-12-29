@@ -151,10 +151,13 @@ def patch_file(path):
         if file_identity(path.lstat()) != file_identity(original):
             raise ValueError("the CDI spec changed while it was being read")
         os.replace(temporary, path)
-        temporary = None
-    finally:
+    except BaseException as error:
         if temporary is not None:
-            temporary.unlink()
+            try:
+                temporary.unlink()
+            except OSError as cleanup_error:
+                raise error from cleanup_error
+        raise
 
 
 def main():

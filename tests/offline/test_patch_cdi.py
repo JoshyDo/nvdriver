@@ -149,6 +149,18 @@ containerEdits:
                     self.assertIn("nvdriver-cdi-patch", result.stderr)
                     self.assertEqual(spec.read_bytes(), original)
 
+    def test_failed_cleanup_preserves_replace_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = Path(tmp) / "nvidia.yaml"
+            original = DEVICE_FIRST.encode("utf-8")
+            spec.write_bytes(original)
+            with patch.object(cdi.os, "replace", side_effect=OSError("cannot publish CDI spec")), \
+                    patch.object(Path, "unlink", side_effect=PermissionError("cannot remove temporary file")):
+                with self.assertRaisesRegex(OSError, "cannot publish CDI spec") as failure:
+                    cdi.patch_file(spec)
+            self.assertIsInstance(failure.exception.__cause__, PermissionError)
+            self.assertEqual(spec.read_bytes(), original)
+
     def test_updates_atomically_and_second_run_does_not_replace(self):
         with tempfile.TemporaryDirectory() as tmp:
             spec = Path(tmp) / "nvidia.yaml"

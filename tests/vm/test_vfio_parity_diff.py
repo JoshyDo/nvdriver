@@ -876,6 +876,21 @@ class VfioParityDiffTests(unittest.TestCase):
         self.assertIn("workload_evidence.stock.CUDA_VMM", fields)
         self.assertIn("workload_evidence.rust.CUDA_VMM", fields)
 
+    def test_default_smoke_check_does_not_need_local_script(self) -> None:
+        cmd = vdiff.GA10X_SMOKE_CMD
+        report = {"state": "passed", "passed": True, "config": {**_CFG, "cmd": cmd}}
+        log = (
+            "VEC_ADD_D2D_EVENT: OK\nATOMIC_SUM: OK\nPINNED_HOST_ASYNC: OK\n"
+            "UVM_MANAGED: OK\nCUDA_GRAPH: OK\nMULTIPROC_2X: OK [(1, 'OK'), (2, 'OK')]\n"
+            "GA10X_CUDA_SMOKE_PASS\n" + self._smi_tele()
+        )
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(vdiff, "ROOT", Path(td)):
+            incomplete = _compare(report, log, report, log)
+        self.assertFalse(incomplete["passed"])
+        fields = {diff["field"] for diff in incomplete["strict_diffs"]}
+        self.assertIn("workload_evidence.stock.CUDA_VMM", fields)
+        self.assertIn("workload_evidence.rust.CUDA_VMM", fields)
+
     def test_stock_uvm_missing_or_unknown_is_never_a_plain_pass(self) -> None:
         ok = {"state": "passed", "passed": True}
         log = "PASS a\n" + self._smi_tele()

@@ -11,6 +11,21 @@ main = runpy.run_path(str(SCRIPT))["main"]
 
 
 class ExtraFieldsTests(unittest.TestCase):
+    def test_unparseable_rate_names_file_and_pair(self):
+        load = main.__globals__["load"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sweep.csv"
+            path.write_text(
+                "section,span_bytes,stride_bytes,mreads_per_s\nsweep,1024,64,not-a-rate\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as raised:
+                load(path)
+            self.assertEqual(
+                str(raised.exception),
+                f"{path}: sweep row has invalid mreads_per_s 'not-a-rate' for pair (1024, 64)",
+            )
+
     def test_explicitly_empty_rate_names_file_and_pair(self):
         load = main.__globals__["load"]
         with tempfile.TemporaryDirectory() as tmp:

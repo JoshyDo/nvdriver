@@ -1,9 +1,10 @@
 # Read-only stock board reference (epic #1034)
 
-On a stock-bound NVIDIA GPU, run:
+On a stock-bound NVIDIA GPU, use a fresh output filename for each capture
+so a failed retry cannot overwrite a previously reviewed reference:
 
 ```sh
-python3 tools/capture_board_reference.py --pci 0000:0d:00.0 > board-reference.json
+(set -C; python3 tools/capture_board_reference.py --pci 0000:0d:00.0 > board-reference.json)
 ```
 
 The exact BDF, PCI product/subsystem/revision and stock driver binding are

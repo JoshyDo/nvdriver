@@ -61,6 +61,8 @@ def load(path):
         raise ValueError(f"{path} has no sweep rows")
     medians = {key: statistics.median(values) for key, values in samples.items()}
     spreads = {key: (max(v) - min(v)) / medians[key] for key, v in samples.items()}
+    if sum(line.startswith("# tool=cuda_stride_sweep ") for line in lines) > 1:
+        raise ValueError(f"{path}: expected one stride sweep capture, found multiple run headers")
     return header, medians, spreads
 
 

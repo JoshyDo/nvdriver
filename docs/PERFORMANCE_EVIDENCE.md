@@ -18,9 +18,14 @@ Repeat the same set of exercised features in every capture for a given driver. T
 The tool reports each pair and median/min/max ratios (higher always better), adverse-pair counts, and blockers for mismatches, failures, lost features, unverified quality, nonphysical data or material regressions. It is an initial consistency gate, not a significance test. Examine variance, every adverse pair, stress and lifecycle tests, and architecture-specific limitations before accepting a change. Do not use a successful comparison as evidence for unrelated workloads or other chips.
 
 For prompt-driven GGUF comparisons, record the digest of the actual prompt
-bytes in the shared `environment.settings` string. A filename can be reused
-for different content. The comparator rejects different settings, but it does
-not open the prompt or independently verify its digest.
+file bytes handed to the runtime in the shared `environment.settings` string.
+Hash the file as bytes without normalizing line endings or re-encoding text.
+`llama_cpp_load.py` passes the file via `--file`; with prompt caching it
+passes a byte-for-byte snapshot. This digest identifies the runtime input
+file, not the tokens after backend decoding or preprocessing, and is not
+the prompt cache key. Keep the runtime and prompt-processing settings matched.
+The comparator rejects different settings but does not open the prompt or
+independently verify its digest.
 
 ## Latency samples, unlock state and run conditions
 

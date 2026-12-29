@@ -62,6 +62,12 @@ on `b2e8705d` plus #2295 versus 0.018 ms on stock, with `580.178.04`
 firmware and userspace. This measures allocation before first touch, not
 GPU memory bandwidth or the behavior of later builds.
 
+A [separate GA102 retest](https://github.com/nvdriver/nvdriver/issues/2297#issuecomment-7999132957)
+reported 15.0 ms for the 64 MiB allocation on RTX 3090 hardware with
+`master` `0dbf61fa` after #2257. The allocation was still mapped up front.
+That report gives no matching stock managed-allocation time for this run;
+it does not update the Quadro RTX 6000 comparison above.
+
 ## Bare-Metal Multi-GPU Tesla V100 Scaling & Production Runs (8× SXM2-32GB & 4× SXM2-16GB)
 
 | Workload | Measured on `nvidia_rs.ko` |

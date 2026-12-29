@@ -1,4 +1,4 @@
-from contextlib import redirect_stderr
+from contextlib import contextmanager, redirect_stderr
 from io import StringIO
 from pathlib import Path
 import runpy
@@ -11,6 +11,37 @@ SCRIPT = Path(__file__).resolve().parents[2] / "tools/ioctl_capture/replay_diff.
 
 
 class ReplayMissingInputTests(unittest.TestCase):
+    def test_read_error_after_valid_record_preserves_report(self):
+        main = runpy.run_path(str(SCRIPT))["main"]
+        open_capture = main.__globals__["open_capture"]
+        with TemporaryDirectory() as tmp:
+            golden, candidate, report = (Path(tmp) / name for name in ("golden", "candidate", "report"))
+            golden.write_text('{"workloads":{"sample":[]}}', encoding="utf-8")
+            candidate.write_bytes(b"{}\n")
+            report.write_bytes(b"previous")
+
+            def failing_lines(stream):
+                yield next(stream)
+                raise OSError("synthetic read failure")
+
+            @contextmanager
+            def open_with_read_failure(path, mode="r"):
+                with open_capture(path, mode) as stream:
+                    yield failing_lines(stream) if Path(path) == candidate else stream
+
+            for args in (["diff", str(golden), "sample", str(candidate)],
+                         ["score", str(golden), f"sample:{candidate}"]):
+                with (self.subTest(mode=args[0]),
+                      patch.dict(main.__globals__, open_capture=open_with_read_failure,
+                                 load_field_masks=lambda _: {}),
+                      patch.dict(main.__globals__, step_of=lambda *_a, **_kw: {}),
+                      patch.object(Path, "write_text") as write,
+                      redirect_stderr(StringIO()) as errors):
+                    self.assertEqual(main([*args, "--json-report", str(report)]), 2)
+                    self.assertEqual(errors.getvalue(), f"error: cannot read capture {candidate}: synthetic read failure\n")
+                    write.assert_not_called()
+                    self.assertEqual(report.read_bytes(), b"previous")
+
     def test_invalid_utf8_reports_actual_line_and_preserves_report(self):
         main = runpy.run_path(str(SCRIPT))["main"]
         with TemporaryDirectory() as tmp:

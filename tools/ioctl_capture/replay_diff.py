@@ -147,6 +147,17 @@ class CaptureRecordError(ValueError):
     pass
 
 
+class CaptureReadError(OSError):
+    pass
+
+
+def capture_lines(path, stream):
+    try:
+        yield from stream
+    except OSError as exc:
+        raise CaptureReadError(f"cannot read capture {path}: {exc.strerror or exc}") from exc
+
+
 def decode_capture_record(path, number, line):
     try:
         return json.loads(line.decode("utf-8"))
@@ -160,7 +171,7 @@ def load_raw(path, *, keep_payload=False):
     with open_capture(path, "rb") as f:
         return [
             step_of(decode_capture_record(path, number, line), keep_payload=keep_payload)
-            for number, line in enumerate(f, 1) if line.strip()
+            for number, line in enumerate(capture_lines(path, f), 1) if line.strip()
         ]
 
 
@@ -598,7 +609,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     try:
         return a.fn(a) or 0
-    except (CaptureOpenError, CaptureRecordError) as exc:
+    except (CaptureOpenError, CaptureReadError, CaptureRecordError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

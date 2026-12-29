@@ -92,7 +92,9 @@ class AgentPythonEnvironmentTests(unittest.TestCase):
                     env=dict(env, NODE_OK=str(ok)), text=True, capture_output=True, check=False,
                 )
 
-            self.assertNotEqual(run(0).returncode, 0)
+            rejected = run(0)
+            self.assertEqual(rejected.returncode, 1, rejected.stderr)
+            self.assertIn("Node.js 20 or newer is required for GitNexus", rejected.stderr)
             self.assertFalse((root / "installs").exists())
             self.assertEqual(run(1).returncode, 0)
             self.assertEqual(run(1).returncode, 0)

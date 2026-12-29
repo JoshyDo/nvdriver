@@ -31,7 +31,10 @@ def check(tag):
                              "--json", "tagName,isPrerelease,assets"))
     if release["tagName"] != tag:
         raise ValueError(f"release tag mismatch: requested {tag!r}, received {release['tagName']!r}")
-    if release["isPrerelease"] != ("-rc" in tag):
+    prerelease = release.get("isPrerelease")
+    if type(prerelease) is not bool:
+        raise ValueError(f"release {tag!r}: isPrerelease must be a JSON boolean")
+    if prerelease != ("-rc" in tag):
         raise ValueError(f"release prerelease flag mismatch for {tag!r}")
     names = [asset["name"] for asset in release["assets"]]
     archive = f"nvdriver-dkms-{tag[1:]}.tar.gz"

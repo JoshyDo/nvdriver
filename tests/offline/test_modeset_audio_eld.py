@@ -966,6 +966,7 @@ static u32 kms_rm_control(u32 client, u32 object, u32 cmd, void *params, u32 siz
     assert(client == 7U);
     if (cmd == NVC370_CMD_GET_CHANNEL_INFO) {
         assert(object == NV_KMS_H_NVDISPLAY && size == 20U && w[1] == 0xc77dU);
+        assert(poll_delays == polls); /* Each preceding busy reply needs one delay. */
         w[4] = ++polls > idle_after ? 1U : 2U;
     } else {
         assert(object == NV_KMS_H_DISP_COMMON && cmd == NV0073_CMD_SPECIFIC_SET_OD_PACKET);
@@ -986,8 +987,8 @@ int main(void)
     u8 sum = 0;
 
     idle_after = 3U;
-    assert(kms_wait_core_idle_gsp(&dev) && polls == 4U);
-    polls = 0; idle_after = ~0U;
+    assert(kms_wait_core_idle_gsp(&dev) && polls == 4U && poll_delays == 3U);
+    polls = 0; poll_delays = 0; idle_after = ~0U;
     assert(!kms_wait_core_idle_gsp(&dev) && polls == 250U);
     /* A failed query must not accept an idle value in its output buffer. */
     polls = 0; poll_delays = 0; idle_after = 0; status = 0x56U;

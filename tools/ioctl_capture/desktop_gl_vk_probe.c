@@ -595,6 +595,7 @@ static int run_egl_gles_on_display(void *libegl, void *libgles, EGLDisplay dpy,
     eglChooseConfig_fn p_eglChooseConfig = dlsym(libegl, "eglChooseConfig");
     eglCreatePbufferSurface_fn p_eglCreatePbufferSurface = dlsym(libegl, "eglCreatePbufferSurface");
     eglCreateContext_fn p_eglCreateContext = dlsym(libegl, "eglCreateContext");
+    EGLint (*p_eglGetError)(void) = dlsym(libegl, "eglGetError");
     eglMakeCurrent_fn p_eglMakeCurrent = dlsym(libegl, "eglMakeCurrent");
     eglDestroyContext_fn p_eglDestroyContext = dlsym(libegl, "eglDestroyContext");
     eglDestroySurface_fn p_eglDestroySurface = dlsym(libegl, "eglDestroySurface");
@@ -609,7 +610,7 @@ static int run_egl_gles_on_display(void *libegl, void *libgles, EGLDisplay dpy,
     glGetString_fn p_glGetString = dlsym(libgles, "glGetString");
     if (!p_eglInitialize || !p_eglTerminate || !p_eglQueryString || !p_eglBindAPI ||
         !p_eglChooseConfig || !p_eglCreatePbufferSurface || !p_eglCreateContext ||
-        !p_eglMakeCurrent || !p_eglDestroyContext || !p_eglDestroySurface ||
+        !p_eglGetError || !p_eglMakeCurrent || !p_eglDestroyContext || !p_eglDestroySurface ||
         !p_glClearColor || !p_glClear || !p_glFinish || !p_glReadPixels || !p_glGetString) {
         fprintf(stderr, "dlsym(libEGL/libGLESv2) missing core symbols\n");
         return 4;
@@ -642,13 +643,19 @@ static int run_egl_gles_on_display(void *libegl, void *libgles, EGLDisplay dpy,
     }
     const EGLint pb_attrs[] = { EGL_WIDTH, 64, EGL_HEIGHT, 64, EGL_NONE };
     EGLSurface surf = p_eglCreatePbufferSurface(dpy, cfg, pb_attrs);
+    if (surf == EGL_NO_SURFACE) {
+        fprintf(stderr, "eglCreatePbufferSurface failed: EGL error 0x%04x\n", (unsigned)p_eglGetError());
+        rc = 6;
+        goto out_egl;
+    }
     const EGLint ctx_attrs[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
     EGLContext ctx = p_eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctx_attrs);
-    if (surf == EGL_NO_SURFACE || ctx == EGL_NO_CONTEXT ||
-        !p_eglMakeCurrent(dpy, surf, surf, ctx)) {
-        fprintf(stderr, "eglMakeCurrent failed\n");
+    if (ctx == EGL_NO_CONTEXT || !p_eglMakeCurrent(dpy, surf, surf, ctx)) {
+        fprintf(stderr, "%s failed: EGL error 0x%04x\n",
+                ctx == EGL_NO_CONTEXT ? "eglCreateContext" : "eglMakeCurrent",
+                (unsigned)p_eglGetError());
         if (ctx != EGL_NO_CONTEXT) p_eglDestroyContext(dpy, ctx);
-        if (surf != EGL_NO_SURFACE) p_eglDestroySurface(dpy, surf);
+        p_eglDestroySurface(dpy, surf);
         rc = 6;
         goto out_egl;
     }

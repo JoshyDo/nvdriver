@@ -133,6 +133,7 @@ static struct nv_rs_kms_device kms;
 static struct nv_rs_kms_device_slot slot = { 3, 1 };
 static bool owner, sub_owner; static int captures;
 static int capture_rc;
+static unsigned int closes;
 static int copy_from_user(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
 static int copy_to_user(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
 static int nv_rs_nvkms_validate_query_dpy_crc32(u64 a, u32 s, u32 d, u32 i, u32 h) { (void)a; (void)s; (void)d; (void)i; (void)h; return 0; }
@@ -147,10 +148,15 @@ static u8 nv_rs_nvkms_perm_has(u64 f, u32 id, u32 type) { (void)f; return id == 
 static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f, u32 h, u32 *a, u32 *b, u32 *c, struct nv_rs_kms_device **o) {
     (void)f; (void)h; (void)a; (void)b; (void)c; kms.refs++; *o = &kms; return true;
 }
-static void kms_close_device(struct nv_rs_kms_device *d) { d->refs--; }
+static void kms_close_device(struct nv_rs_kms_device *d) {
+    assert(d == &kms && d->refs == 1);
+    d->refs--;
+    closes++;
+}
 static struct nv_rs_modeset_file file;
 static int kms_get_crc32(struct nv_rs_kms_device *d, u32 h, u32 *c, u32 *r, u32 *o) {
-    (void)d; (void)h; captures++;
+    (void)h; captures++;
+    assert(d == &kms && d->refs == 1);
     assert(!nv_rs_modeset_owner_lock.locked && !file.lock.locked); /* it waits for seconds */
     *c = 1; *r = 2; *o = 3; return capture_rc;
 }
@@ -169,7 +175,9 @@ int main(void) {
     assert(nv_rs_modeset_query_dpy_crc32(&file, &p) == 0 && captures == 2 && kms.refs == 0);
     /* A timed-out capture must overwrite the previous reply with unsupported sources. */
     capture_rc = -ETIMEDOUT;
+    closes = 0;
     assert(nv_rs_modeset_query_dpy_crc32(&file, &p) == 0 && captures == 3 && kms.refs == 0);
+    assert(closes == 1);
     assert(memcmp(buf + 3, (u32[6]){ 0 }, 24) == 0);
     return 0;
 }

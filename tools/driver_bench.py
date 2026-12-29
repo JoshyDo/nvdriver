@@ -1845,7 +1845,7 @@ def parse_args(argv):
             capture.error("--reps and --timeout must be positive")
         if not 0 <= args.device <= cuda.MAX_DEVICE_ORDINAL:
             capture.error(f"--device must be between 0 and {cuda.MAX_DEVICE_ORDINAL}")
-        if args.pci_bdf:
+        if args.pci_bdf is not None:
             if not re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", args.pci_bdf):
                 capture.error("--pci-bdf requires dddd:bb:dd.f")
             args.pci_bdf = args.pci_bdf.lower()

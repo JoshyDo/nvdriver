@@ -79,13 +79,6 @@ difference. For that comparison, repeat both runs with the same model hash and w
 Independent installs on real hardware: environment, measurements, and the rough edges hit
 along the way. Host identifiers redacted.
 
-## GeForce GTX 1050 Ti Max-Q (GP107M, `10de:1c8c`), Dell XPS 15 9570 — [#2145](https://github.com/nvdriver/nvdriver/issues/2145)
-
-The bare-metal report on `bbc2e7cb` records diagnostic first-open runs at
-`bringup=0` and `bringup=1` with `runtime_engines=0`, followed by clean module
-unload and recovery of the stock `580.196.07` desktop. These diagnostic runs
-do not establish CUDA workload parity.
-
 ## GeForce RTX 5070 Ti (GB203, `10de:2c05`, 16 GiB), Nobara — [full report](FIELD-REPORT-gb203-5070ti.md)
 
 GSP-RM booted on December 10. A later clean-state run completed NVML queries
@@ -102,6 +95,13 @@ through the namespace launcher, single card: `nvidia-smi` in the namespace, CUDA
 equal to stock), 11.34 GiB of pinned host memory, CUDA graphs and 13.6–15.3 tok/s decode. Two and three cards in
 one instance hang in bring-up: the CUDA index-0 card takes a PMGR `GET_STATUS` timeout (`0x65`) in both runs.
 In the two-card run, stopping the workload also produced `GP107 retirement failed` and required a reboot.
+
+## GeForce GTX 1050 Ti Max-Q (GP107M, `10de:1c8c`), Dell XPS 15 9570 — [#2145](https://github.com/nvdriver/nvdriver/issues/2145)
+
+The bare-metal report on `bbc2e7cb` records diagnostic first-open runs at
+`bringup=0` and `bringup=1` with `runtime_engines=0`, followed by clean module
+unload and recovery of the stock `580.196.07` desktop. These diagnostic runs
+do not establish CUDA workload parity.
 
 ## GeForce RTX 2080 Ti (TU102, `10de:1e07`, 22 GiB), VFIO guest, Ubuntu 26.04 kernel 7.0.0-48 (`580.196.07` GSP-RM) ([full report](FIELD-REPORT-rtx-2080ti-tu102-vfio-580-196.md))
 

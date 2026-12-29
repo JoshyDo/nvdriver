@@ -2480,6 +2480,7 @@ struct nv_rs_kms_device {
 static int live_mem_handles = 0;
 static int live_ctx_handles = 0;
 static int alloc_ctx_calls = 0;
+static u64 last_ctx_limit;
 static int bind_calls = 0;
 static int fail_import_ctrl = 0;
 static int query_rm_mem_rc = 0;
@@ -2534,7 +2535,8 @@ static u32 nv_rs_modeset_gsp_alloc_ctxdma(u32 gpu_id, u32 h_client, u32 h_device
                                           u32 h_subdevice, u32 h_ctxdma, u32 h_memory,
                                           u32 flags, u64 offset, u64 limit) {
     (void)gpu_id; (void)h_client; (void)h_device; (void)h_subdevice;
-    (void)h_ctxdma; (void)h_memory; (void)flags; (void)offset; (void)limit;
+    (void)h_ctxdma; (void)h_memory; (void)flags; (void)offset;
+    last_ctx_limit = limit;
     alloc_ctx_calls++;
     if (fail_alloc_ctx) return 1;
     live_ctx_handles++;
@@ -2602,6 +2604,7 @@ int run_tests(void) {
     dev.scanout_bind_lock.lock_count = 0;
     rc = kms_prepare_scanout(&dev, mems[0]);
     if (rc != 0 || alloc_ctx_calls != 1 || bind_calls != 3 ||
+        last_ctx_limit != 65535ULL ||
         live_ctx_handles != 1 || mems[0]->rm_ctxdma_handle != (NV_KMS_H_FB_CTX_BASE + first_slots[0]) ||
         dev.scanout_bind_lock.lock_count != 1)
         return 4;

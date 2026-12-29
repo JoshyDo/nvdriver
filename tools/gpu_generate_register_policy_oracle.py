@@ -24,11 +24,15 @@ def find_rm_object() -> Path:
     return _find_rm_object(strict_env=True, analysis_root=DEFAULT_ANALYSIS_ROOT)
 
 
+class ElfSymbolTableError(ValueError, SystemExit):
+    """Malformed ELF symbol table: a ValueError for library callers, and a SystemExit for the CLI."""
+
+
 def load_symbols(raw: bytes, sections, sym_idx: int):
     _, h = sections[sym_idx]
     entsize = h[9] or 24
     if entsize < 24 or h[5] % entsize or h[4] + h[5] > len(raw):
-        raise SystemExit('invalid or truncated ELF symbol table')
+        raise ElfSymbolTableError('invalid or truncated ELF symbol table')
     count = h[5] // entsize
     ext = None
     for _, sh in sections:

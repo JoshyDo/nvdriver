@@ -9,6 +9,7 @@ from cuda_driver_api import DEVICE_PTR, HOST_PTR, SIZE, bind, call
 
 MIB = 1 << 20
 CUDA_ERROR_OUT_OF_MEMORY = 2
+BYTE_COMPLEMENT = bytes(range(255, -1, -1))
 
 
 def pressure(cuda, target_mib):
@@ -40,13 +41,10 @@ def pressure(cuda, target_mib):
                     call(cuda.cuMemcpyHtoD_v2, ptr, pattern(i, size), size)
             call(cuda.cuCtxSynchronize)
             for i, (ptr, size) in enumerate(blocks):
-                expected_byte = (i + 1) % 256
-                buf = C.create_string_buffer(size)
-                if phase == "memset":
-                    C.memset(buf, expected_byte ^ 0xFF, size)
-                call(cuda.cuMemcpyDtoH_v2, buf, ptr, size)
-                expected = (bytes([expected_byte]) * size if phase == "memset"
+                expected = (bytes([(i + 1) % 256]) * size if phase == "memset"
                             else pattern(i, size))
+                buf = (C.c_char * size).from_buffer_copy(expected.translate(BYTE_COMPLEMENT))
+                call(cuda.cuMemcpyDtoH_v2, buf, ptr, size)
                 if buf.raw != expected:
                     raise RuntimeError(f"{phase} readback mismatch in block {i}")
         if total < target_mib:

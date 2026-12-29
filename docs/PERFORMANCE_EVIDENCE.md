@@ -38,6 +38,11 @@ and contain only valid samples. An incomplete pair is retained with
 `completed: false` and contributes neither percentiles nor a sample count.
 
 `failure_counts` reports incomplete captures, captures with unverified output and captures with errors (or no error count) for each driver. A capture can count in several of these.
+`pair_count` counts all submitted pairs. For each reported metric, the
+length of `pair_ratios` counts pairs with two completed captures and
+usable metrics. A completed capture with failed correctness, quality or
+error checks can still contribute a ratio while blocking qualification.
+Use `passes_declared_checks` to determine whether the summary passes.
 
 ## Structured capture content (schema 2)
 

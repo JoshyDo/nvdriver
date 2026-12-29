@@ -7,6 +7,7 @@ import sys
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 from qualify_composable_hardware import qualify
@@ -59,6 +60,22 @@ class MatrixTests(unittest.TestCase):
 
     def check(self, rows):
         return qualify({"schema": 1, "candidate_commit": COMMIT, "architectures": rows}, self.root)
+
+    def test_report_read_error_names_the_failed_evidence(self):
+        row = self.row(0x17)
+        name = row["parity"]["path"]
+        read_bytes = Path.read_bytes
+
+        def read(path):
+            if path.name == name:
+                raise OSError("simulated read failure")
+            return read_bytes(path)
+
+        with patch.object(Path, "read_bytes", read):
+            result = self.check([row])
+        self.assertEqual(result["rows"][0]["blockers"],
+                         [f"{name}: cannot read report: simulated read failure"])
+        self.assertFalse(result["passes_declared_checks"])
 
     def test_ambiguous_pinned_report_refused(self):
         a, b = self.row(0x17), self.row(0x19)

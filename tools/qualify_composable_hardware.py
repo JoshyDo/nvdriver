@@ -29,7 +29,10 @@ def checked_report(root, ref):
     path = (root / name).resolve(strict=True)
     if not path.is_relative_to(root) or not path.is_file():
         raise ValueError("report outside evidence directory")
-    raw = path.read_bytes()
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"{name}: cannot read report: {exc}") from exc
     if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError(f"{name}: digest mismatch")
     try:

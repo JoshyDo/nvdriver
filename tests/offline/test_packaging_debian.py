@@ -420,6 +420,11 @@ class DebianPackagingTests(unittest.TestCase):
                 _non_comment_lines(packaged_udev),
                 _non_comment_lines(_render_installer_udev_rules()),
             )
+            copyright_file = extract_dir / "usr/share/doc/nvdriver-dkms/copyright"
+            self.assertTrue(
+                copyright_file.is_file() and copyright_file.read_text(encoding="utf-8").strip(),
+                "missing or empty usr/share/doc/nvdriver-dkms/copyright in binary package",
+            )
 
     def test_udev_rules_match_shared_installer_policy(self) -> None:
         self.assertIn("bash tools/generate_package_udev_rules.sh > debian/70-nvdriver.rules.tmp && mv debian/70-nvdriver.rules.tmp debian/70-nvdriver.rules", (DEB_DIR / "rules").read_text(encoding="utf-8"))

@@ -51,9 +51,9 @@ When NVIDIA's official driver is kept warm (by holding `/dev/nvidia0` open in th
 
 Even without touching any hardware fuses, `nvidia_rs.ko` removes NVIDIA's software-only GeForce caps and exposes clean module parameters for memory and core tuning:
 
-1. **Unlimited Concurrent NVENC Video Streams (On by Default: `unlock_nvenc_sessions=1`)**
-   - NVIDIA's consumer driver artificially stops you at **8 simultaneous hardware video encodes** on GeForce cards (`incompatible client key (21)` on stream 9+).
-   - `nvidia_rs.ko` removes that cap cleanly in the kernel driver. Verified live on RTX 4060 running **12 simultaneous 720p `h264_nvenc` streams** back-to-back (**12/12 × 2 batches, 0 errors**, vs. **8/12** on stock `580.196.07`).
+1. **NVENC Software Session Cap Removed (On by Default: `unlock_nvenc_sessions=1`)**
+   - In the RTX 4060 test, stock `580.196.07` rejected the ninth encoding session with `incompatible client key (21)`. With `nvidia_rs.ko`, **12 simultaneous 720p `h264_nvenc` streams** completed in each of two batches with zero errors, versus **8/12** on stock.
+   - Removing the software cap does not guarantee that any number of encoders will initialise or encode frames. The [GA106 follow-up in #3292](https://github.com/nvdriver/nvdriver/issues/3292#issuecomment-8132650917) counted successful session opens and encoder initialisations; it did not submit frames. Its counts are not concurrent encode results.
    - Also unlocked by default: full **PCIe / BAR1 peer-to-peer (P2P)** across multiple GeForce cards/VFIO VMs and **Resizable BAR1** (`enable_resizable_bar=1`).
 
 2. **Disable CUDA "Force-P2" Memory Downclocking (Opt-In: `disable_cuda_p2=1`)**

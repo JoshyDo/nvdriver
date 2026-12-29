@@ -77,8 +77,13 @@ Every GPU exposes a Linux `hwmon` sensor node (`name = nvdriver`) readable by `l
 ```sh
 # Read live per-GPU sensors directly from sysfs (no libnvidia-ml.so required)
 for h in /sys/class/hwmon/hwmon*; do
-  [ "$(cat "$h/name" 2>/dev/null)" = "nvdriver" ] && \
-    echo "$h: $(( $(cat $h/temp1_input)/1000 ))C $(( $(cat $h/power1_average)/1000000 ))W gpc=$(cat $h/gpc_clock_mhz)MHz mem=$(cat $h/mem_clock_mhz)MHz util=$(cat $h/gpu_util_pct)%"
+  [ "$(cat "$h/name" 2>/dev/null)" = "nvdriver" ] || continue
+  if temp=$(cat "$h/temp1_input" 2>/dev/null); then
+    temp="$temp m°C"
+  else
+    temp=unavailable
+  fi
+  echo "$h: temp=$temp $(( $(cat $h/power1_average)/1000000 ))W gpc=$(cat $h/gpc_clock_mhz)MHz mem=$(cat $h/mem_clock_mhz)MHz util=$(cat $h/gpu_util_pct)%"
 done
 
 # Tune GV100 GPC NAFLL clock live (takes effect within 1 s, no reload)

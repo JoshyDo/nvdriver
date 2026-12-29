@@ -8,6 +8,11 @@ consumer submissions. These counts are logical consumers, not demonstrated
 driver-internal semaphore waiters or independent hardware queues.
 
 ## Build and test
+
+Run the examples on this page from `tools/adds-bench/`, not the repository
+root. The Makefile, test modules, and Python entry points are local to that
+directory.
+
     mkdir -p tmp
     TMPDIR="$PWD/tmp" make -j1
     python -B -m unittest discover -v

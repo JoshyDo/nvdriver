@@ -87,10 +87,13 @@ static struct iosys_map meanwhile_map;
 static int nv_rs_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map);
 static char mappings[4];
 static int mapped, unmapped;
+static bool vmap_fails;
 static void *vmap(struct page **pages, unsigned int count, unsigned long flags, pgprot_t prot) {
     struct nv_rs_gem_object *other = meanwhile;
     (void)prot;
     assert(sections && pages && count && flags == VM_MAP && mapped < 4);
+    if (vmap_fails)
+        return NULL;
     meanwhile = NULL;
     if (other) assert(!nv_rs_gem_vmap(&other->base, &meanwhile_map));
     return &mappings[mapped++];
@@ -151,6 +154,12 @@ int main(void) {
     check(&user, 0, 0, -ENODEV);
     check(&dmabuf, -EINVAL, -EINVAL, -ENODEV);
     assert(mapped == 1 && !unmapped); /* one mapping for all of sysmem's calls */
+
+    vmap_fails = true;
+    assert(nv_rs_gem_vmap(&one.base, &map) == -ENOMEM);
+    assert(!map.vaddr && !shared.kmap_addr && !sections && !nv.gem_lock.held);
+    assert(mapped == 1 && !unmapped);
+    vmap_fails = false;
 
     /* Two objects of one import token share the memory and map it for the first time at once: both get the mapping
      * that stays with the memory, and the other is unmapped. */

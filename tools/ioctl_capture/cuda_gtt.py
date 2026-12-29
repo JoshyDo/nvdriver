@@ -40,9 +40,12 @@ def pressure(cuda, target_mib):
                     call(cuda.cuMemcpyHtoD_v2, ptr, pattern(i, size), size)
             call(cuda.cuCtxSynchronize)
             for i, (ptr, size) in enumerate(blocks):
+                expected_byte = (i + 1) % 256
                 buf = C.create_string_buffer(size)
+                if phase == "memset":
+                    C.memset(buf, expected_byte ^ 0xFF, size)
                 call(cuda.cuMemcpyDtoH_v2, buf, ptr, size)
-                expected = (bytes([(i + 1) % 256]) * size if phase == "memset"
+                expected = (bytes([expected_byte]) * size if phase == "memset"
                             else pattern(i, size))
                 if buf.raw != expected:
                     raise RuntimeError(f"{phase} readback mismatch in block {i}")

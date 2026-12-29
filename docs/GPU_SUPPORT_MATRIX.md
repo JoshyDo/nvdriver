@@ -57,14 +57,13 @@ Notes:
 - **Tegra / Jetson and older GPUs:** `Jetson AGX Xavier (T194 / GV11B)` offline core, UVM, and render-only DRM bring-up is wired (`platform_driver`/firmware loader/sysmem BAR2/IRQs `#385`/`#435`, render-only DRM `#441`, privring/sysmem FB/PDB TLB `#468`, sysmem GR/FECS/GPCCS `#469`, PMU HS ACR `#470`, Volta UVM `0x150` `#593`, runtime PM/fault recovery `#594`); `Jetson Orin (T234)` and `Thor (T264)` are not supported yet. Fermi and Tesla are outside the `580.x` driver scope. Kepler GK10x (`GK104`/`GK106`/`GK107`) has a partial, fail-closed 470-oracle slice: explicit admission with the pinned 580 fixtures untouched, per-FBPA GF100/GF108 VRAM sizing (NVS 510 `10de:0ffd` and GTX 675MX GK104M `10de:11a7` both measure 2 GiB on silicon), a read-only inventory, and offline GK10x engine-table, runlist-to-PBDMA and RAMFC data (`#2404`/`#2411`/`#2437`, called by nothing yet); first open returns `-EOPNOTSUPP` until the 470 pre-GSP HAL is ported, and the open PR `#1951` carries GK107M pre-GSP KMS display bring-up ([NVS 510 field report](../reports/kepler-gk107-nvs510-bringup.md)).
 - To test a card on real hardware, see [docs/GPU_BRINGUP_GUIDE.md](GPU_BRINGUP_GUIDE.md). For the full 43-chip tuple table, verified workload digests, and disassembly notes on unlocked restrictions, see [docs/PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md).
 
-## Hardware results from pull requests and field reports
+## Hardware results from open pull requests
 
-These results were reported by contributors on the specific builds described below.
+These results were reported by contributors on the tested PR builds.
 
 | GPU | Reported result | Evidence |
 |---|---|---|
 | RTX 5090 (`GB202`, `10de:2b85`) | Stage 1 (`nvidia_rs.ko` `ga10x_gsp_rm=620.85.02` + modeset bridge + stock `nvidia-modeset`/`nvidia-drm` `620.85.02`) on bare metal with `#3243`+`#3244`+`#3245`: Hyprland 5120×1440 at 60/120/240 Hz with live mode switches and audio (0 Xids), The Division 2 (Proton), and Valve Index SteamVR direct mode via `wp_drm_lease_device_v1`/`vkAcquireDrmDisplay` locked at 90 Hz (Beat Saber 10 min, 0 vsync aborts, 0 kernel errors, clean DP hotplug/re-lease). DDC/CI I²C adapters and VRR remain open. | [#3246](https://github.com/nvdriver/nvdriver/issues/3246), [#3243](https://github.com/nvdriver/nvdriver/pull/3243), [#3244](https://github.com/nvdriver/nvdriver/pull/3244), [#3245](https://github.com/nvdriver/nvdriver/pull/3245) |
-| RTX 5090 (`GB202`, `10de:2b85`) | Bare-metal KDE Plasma Wayland with both DisplayPort and HDMI driven by the RTX 5090 on `v0.4.0` plus 81 local patches, with 580.178.04 firmware and userspace. The report saw no Xid across two logged boots. KWin used a software cursor with overlays disabled and 10-bit formats hidden. This build did not establish current `master` behavior; no CUDA smoke test or live unload result was reported. | [#3009](https://github.com/nvdriver/nvdriver/issues/3009) |
 | RTX 5070 Ti (`GB203`, `10de:2c05`) | Visible fbcon on two monitors. Unload emitted a warning. Wayland/X11, cursor, and hotplug tests are pending. A separate VFIO test reported CUDA smoke with R620.73.04 userspace and R580.178.04 firmware (R620 ABI/teardown fix merged in `#896`). | [#857](https://github.com/nvdriver/nvdriver/pull/857), [#896](https://github.com/nvdriver/nvdriver/pull/896) |
 | RTX 5070 (`GB205`) | Vulkan transfer and compute ran on silicon (`#417` merged). Vulkan drawing and display output remain unverified in this report. | [#417](https://github.com/nvdriver/nvdriver/pull/417) |
 | RTX 3060 Ti (`GA104`) and RTX 3090 (`GA102`) | With a 256 MiB BAR1, the original PR reported desktop scanout and `vkcube` on a 3060 Ti. The port reported successful Vulkan device creation on a 3090 (both PRs closed). | [#556](https://github.com/nvdriver/nvdriver/pull/556), [#843](https://github.com/nvdriver/nvdriver/pull/843) |
@@ -77,6 +76,10 @@ These results were reported by contributors on the specific builds described bel
 
 The Pascal desktop, workstation, and mining CUDA cells include development-branch tests. On `master` (`2294243b`), a GTX 1060 3GB (`GP106`, `10de:1c02`) reaches `nvidia-smi`, but CUDA context creation fails with error 999 ([#1593](https://github.com/nvdriver/nvdriver/issues/1593), [#1616](https://github.com/nvdriver/nvdriver/issues/1616)). Quadro P2000 Mobile, GTX 1080 Ti, GTX 1070, and P106-100 reports describe their specific branches and workloads. [#332](https://github.com/nvdriver/nvdriver/pull/332), [#545](https://github.com/nvdriver/nvdriver/pull/545), [#628](https://github.com/nvdriver/nvdriver/issues/628), [#358](https://github.com/nvdriver/nvdriver/pull/358)
 
+
+## Hardware field reports on locally patched builds
+
+- **RTX 5090 (`GB202`, `10de:2b85`), [#3009](https://github.com/nvdriver/nvdriver/issues/3009):** Bare-metal KDE Plasma Wayland with both DisplayPort and HDMI driven by the RTX 5090 on `v0.4.0` plus 81 local patches, with 580.178.04 firmware and userspace. The report saw no Xid across two logged boots. KWin used a software cursor with overlays disabled and 10-bit formats hidden. This build did not establish current `master` behavior; no CUDA smoke test or live unload result was reported.
 
 ## `580.178.04` Subsystem Parity & Kernel Modules
 

@@ -54,7 +54,9 @@ Its attestation flag means the operator explicitly affirms the recorded
 source/module/host/firmware link, not that the tool authenticated the link.
 A successful row has no row blockers but is still insufficient for a full
 matrix pass. The verdict is printed on stderr; a rejected row returns
-nonzero and emits no fragment on stdout. Preserve any failed original
+nonzero and emits no fragment on stdout. Use or share the redirected
+fragment only if the command exits successfully, even when stderr has
+no row blockers. Preserve any failed original
 captures and report their blockers rather than modifying evidence to pass.
 
 After receiving fragments from at least two distinct architectures on the
@@ -63,7 +65,7 @@ same exact candidate commit, the coordinator runs:
 ```sh
 python3 tools/assemble_qualification_evidence.py \
   --artifact-dir /path/to/captures --candidate-commit EXACT_COMMIT combine \
-  tester-a/fragment.json tester-b/fragment.json > /path/to/captures/matrix.json
+  tester-a/fragment.json tester-b/fragment.json > /path/to/captures/matrix.json &&
 python3 tools/qualify_composable_hardware.py /path/to/captures/matrix.json \
   --artifact-dir /path/to/captures
 ```

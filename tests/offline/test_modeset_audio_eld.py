@@ -65,7 +65,7 @@ typedef uint32_t u32;
 #define NV0073_CMD_DFP_SET_AUDIO_ENABLE               0x00731150U
 #define NV0073_CMD_DP_SET_AUDIO_MUTESTREAM            0x00731359U
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
-#define pr_info(...) do {} while (0)
+#define pr_info(...) ((void)++eld_programmed_logs)
 #define pr_warn_ratelimited(...) do {} while (0)
 
 enum nv_rs_kms_connector_type {
@@ -116,6 +116,7 @@ struct rm_call {
 
 static struct rm_call calls[32];
 static int call_count;
+static int eld_programmed_logs;
 static u32 fail_cmd;
 static struct pci_dev fake_hda;
 static int pm_refcount;
@@ -332,14 +333,22 @@ int main(void)
 
     /* 7. Live ELD refresh failure on active HDMI preserves ELD + mute cleanup bits. */
     call_count = 0;
+    eld_programmed_logs = 0;
     kms_audio_enable_head(&dev, 0, &hs, &commit);
-    assert(hs.hw_audio_active);
+    assert(hs.hw_audio_active && eld_programmed_logs == 1);
     fail_cmd = NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS;
     call_count = 0;
     kms_audio_enable_head(&dev, 0, &hs, &commit);
     assert(!hs.hw_audio_active);
     assert(hs.hw_audio_cleanup_mask == (NV_KMS_AUDIO_CLEANUP_ELD | NV_KMS_AUDIO_CLEANUP_MUTE));
     assert(hs.hw_audio_cleanup_dpy_id == 0x00000100U);
+
+    /* A retry must issue a fresh ELD control without logging another success. */
+    assert(call_count == 2 && eld_programmed_logs == 1);
+    call_count = 0;
+    kms_audio_enable_head(&dev, 0, &hs, &commit);
+    assert(call_count == 2 && calls[1].cmd == NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS);
+    assert(!hs.hw_audio_active && eld_programmed_logs == 1);
 
     /* Switching to another display while prior cleanup still fails keeps old display ID intact. */
     commit.dpy_id = 0x00000200U;

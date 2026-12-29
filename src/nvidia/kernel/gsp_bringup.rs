@@ -5410,7 +5410,8 @@ mod tests {
     #[test]
     fn forwarded_map_memory_dma_uses_the_escape_layout() {
         const ASKED: u64 = 0x0000_7f00_2000_0000;
-        const MAPPED: u64 = 0x0000_7f00_1000_0000;
+        // A low-word-only reply write must leave a detectable stale high word.
+        const MAPPED: u64 = 0x0000_7f01_1000_0000;
         for status in [NvStatus::OK, NvStatus::INVALID_ARGUMENT] {
             let mut top = [0u8; 0x40];
             for (i, b) in top.iter_mut().enumerate() {

@@ -36,6 +36,12 @@ class AssemblyTests(unittest.TestCase):
         self.assertEqual(matrix["schema"], 2)
         self.assertTrue(any(f"{name}: invalid JSON" in reason for reason in verdict["rows"][0]["blockers"]))
 
+    def test_undecodable_build_receipt_reports_its_path(self):
+        name = "undecodable-build-receipt.json"
+        (self.root / name).write_bytes(b'{"name":"\xff"}')
+        _, verdict = self.row(0x17, build_receipt=name)
+        self.assertTrue(any(f"{name}: invalid JSON" in reason for reason in verdict["rows"][0]["blockers"]))
+
     def test_one_row_is_not_full_qualification(self):
         m, v = self.row(0x17)
         self.assertEqual(len(m["architectures"]), 1)

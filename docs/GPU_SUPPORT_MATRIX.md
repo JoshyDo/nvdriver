@@ -76,7 +76,9 @@ These results were reported by contributors on the tested PR builds.
 
 GTX 750 (`GM107`, `10de:1381`), unmodified `master` snapshots. On `e4a7e461` (2 GiB board) and `980e5454` (1 GiB board), `nvidia-smi` reported full physical VRAM and live telemetry. CUDA enumerated both boards, but `cuCtxCreate_v2` returned `999` on both. The GR initialization milestone in the table was reported on PR builds. [2 GiB report](https://github.com/nvdriver/nvdriver/issues/1043), [1 GiB retest](https://github.com/nvdriver/nvdriver/issues/1043#issuecomment-7541256790)
 
-The Pascal desktop, workstation, and mining CUDA cells include development-branch tests. On `master` (`2294243b`), a GTX 1060 3GB (`GP106`, `10de:1c02`) reaches `nvidia-smi`, but CUDA context creation fails with error 999 ([#1593](https://github.com/nvdriver/nvdriver/issues/1593), [#1616](https://github.com/nvdriver/nvdriver/issues/1616)). Quadro P2000 Mobile, GTX 1080 Ti, GTX 1070, and P106-100 reports describe their specific branches and workloads. [#332](https://github.com/nvdriver/nvdriver/pull/332), [#545](https://github.com/nvdriver/nvdriver/pull/545), [#628](https://github.com/nvdriver/nvdriver/issues/628), [#358](https://github.com/nvdriver/nvdriver/pull/358)
+The Pascal desktop, workstation, and mining CUDA cells include development-branch tests. On `master` (`2294243b`), a GTX 1060 3GB (`GP106`, `10de:1c02`) reaches `nvidia-smi`, but CUDA context creation fails with error 999 ([#1616](https://github.com/nvdriver/nvdriver/issues/1616)). Quadro P2000 Mobile, GTX 1080 Ti, GTX 1070, and P106-100 reports describe their specific branches and workloads. [#332](https://github.com/nvdriver/nvdriver/pull/332), [#545](https://github.com/nvdriver/nvdriver/pull/545), [#628](https://github.com/nvdriver/nvdriver/issues/628), [#358](https://github.com/nvdriver/nvdriver/pull/358)
+
+The separate P106-090 (`10de:1c09`) report [#1593](https://github.com/nvdriver/nvdriver/issues/1593) records `cuCtxCreate_v2` error 999 on `master` (`d801036`), a first-open timeout (`-110`) before CUDA on #545 (`f02a6f46`), and a CUDA kernel pass on #1483 (`914ab2bc`).
 
 
 ## `580.178.04` Subsystem Parity & Kernel Modules

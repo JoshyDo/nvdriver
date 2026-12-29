@@ -161,10 +161,12 @@ ps() { return 0; }
             (drm / "card0/device").mkdir(parents=True)
             (drm / "card0/device/vendor").write_text("0x8086\n")
             (drm / "card0-HDMI-A-1").mkdir(parents=True)
+            (drm / "card0-HDMI-A-1/status").write_text("connected\n")
             (drm / "card0-HDMI-A-1/modes").write_text("1920x1080\n")
             (drm / "card1/device").mkdir(parents=True)
             (drm / "card1/device/vendor").write_text("0x10de\n")
             (drm / "card1-DP-1").mkdir(parents=True)
+            (drm / "card1-DP-1/status").write_text("connected\n")
             (drm / "card1-DP-1/modes").write_text("1280x720\n")
 
             # Must not match card0's mode when looking for 1920x1080 on NVIDIA card1.
@@ -187,6 +189,28 @@ ps() { return 0; }
             )
             self.assertEqual(p_safe.returncode, 0, p_safe.stderr)
             self.assertFalse(marker.exists())
+
+    def test_connected_mode_probe_ignores_modes_on_disconnected_output(self) -> None:
+        helpers = _source_helpers_snippet()
+        with tempfile.TemporaryDirectory() as tmp:
+            drm = Path(tmp)
+            for name, status, modes in (
+                ("card1-DP-1", "connected\n", ""),
+                ("card1-DP-2", "disconnected\n", "1920x1080\n"),
+            ):
+                connector = drm / name
+                connector.mkdir()
+                (connector / "status").write_text(status)
+                (connector / "modes").write_text(modes)
+            command = [
+                "bash", "-c",
+                f'{helpers}\nfind_nvidia_drm_card() {{ echo card1; }}\n'
+                'DRM_SYSFS_ROOT=$1 EXPECTED_MODE_PATTERN=1920x1080 run_connected_mode_probe',
+                "test", str(drm),
+            ]
+            self.assertEqual(subprocess.run(command, check=False).returncode, 1)
+            (drm / "card1-DP-1/modes").write_text("1920x1080\n")
+            self.assertEqual(subprocess.run(command, check=False).returncode, 0)
 
     def test_hda_eld_probe_requires_the_selected_cards_audio_function(self) -> None:
         helpers = _source_helpers_snippet()

@@ -52,12 +52,6 @@ class PairedRunTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.compare_runs(self.entries + self.entries[:1])
 
-    def test_rejects_mixed_round_counts_across_pairs(self):
-        self.assertEqual(self.compare_runs()["pairs"], 8)
-        self.entries[-1]["rounds"] = 20
-        with self.assertRaisesRegex(ValueError, "unmatched configuration"):
-            self.compare_runs()
-
     def test_observed_gpu_matches_across_arms_and_pairs(self):
         candidate = self.stock_gpu.copy()
         candidate[0] = "0000:01:00.0"
@@ -87,4 +81,10 @@ class PairedRunTests(unittest.TestCase):
         first[1] = "GPU-ffffffff-abcd-0000-cdef-0123456789ab"
         self.observed[0, "nvdriver"] = first
         with self.assertRaises(ValueError):
+            self.compare_runs()
+
+    def test_rejects_mixed_round_counts_across_pairs(self):
+        self.assertEqual(self.compare_runs()["pairs"], 8)
+        self.entries[-1]["rounds"] = 20
+        with self.assertRaisesRegex(ValueError, "unmatched configuration"):
             self.compare_runs()

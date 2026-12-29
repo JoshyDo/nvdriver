@@ -343,7 +343,7 @@ class KernelModuleGate(unittest.TestCase):
         # the gate law says a reader has to be able to make.
         with self.subTest(case="no-endbr-entry-disabled"):
             report = check(case_object("no-endbr-entry"), ibt="0")
-            self.assertFalse(report["ibt_gate_enforced"])
+            self.assertIs(report["ibt_gate_enforced"], False)
             self.assertTrue(report["checks"]["endbr64_at_data_relocation_targets"])
             self.assertEqual(report["data_relocation_targets_without_endbr"], 1)
             self.assertTrue(report["checks"]["data_relocation_targets_resolve_to_instructions"])
@@ -356,7 +356,7 @@ class KernelModuleGate(unittest.TestCase):
         # comes from the object and the target is still refused.
         with self.subTest(case="duplicate-section-name-without-configuration"):
             report = check(case_object("duplicate-section-name"), ibt="0")
-            self.assertTrue(report["ibt_gate_enforced"])
+            self.assertIs(report["ibt_gate_enforced"], True)
             self.assertEqual(report["unattributable_duplicate_names"], 1)
             self.assertFalse(report["checks"]["data_relocation_targets_resolve_to_instructions"])
             CASES_RUN.append("duplicate-section-name-without-configuration")

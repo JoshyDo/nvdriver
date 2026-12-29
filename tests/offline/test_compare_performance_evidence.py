@@ -183,6 +183,15 @@ class EvidenceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             p.compare(f)
 
+    def test_invalid_frame_interval_identifies_pair_and_role(self):
+        for role in ("stock", "candidate"):
+            with self.subTest(role=role):
+                manifest = fixture()
+                pair = manifest["pairs"][1]
+                pair[role]["frame_ms"][0] = 0
+                with self.assertRaisesRegex(ValueError, rf"^{pair['id']} {role}: invalid frame interval$"):
+                    p.compare(manifest)
+
     def test_order_and_duplicates(self):
         f = fixture()
         f["pairs"][1]["order"] = "stock-first"

@@ -2,6 +2,7 @@
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -85,10 +86,13 @@ class GitIsolationTests(unittest.TestCase):
                    GIT_COMMITTER_NAME="x", GIT_COMMITTER_EMAIL="x@example.invalid")
         return subprocess.run([sys.executable, *args], cwd=HERE, env=env, capture_output=True, text=True, check=False, timeout=600)
 
-    def assert_child_ran_tests(self, run, label):
+    def child_test_counts(self, run, label):
         self.assertEqual(run.returncode, 0, f"{label} failed:\n{run.stdout}\n{run.stderr}")
-        self.assertRegex(run.stderr, r"(?m)^Ran [1-9][0-9]* tests? in ",
-                         f"{label} did not report running any tests:\n{run.stderr}")
+        count = re.search(r"(?m)^Ran ([1-9][0-9]*) tests? in ", run.stderr)
+        self.assertIsNotNone(count, f"{label} did not report running any tests:\n{run.stderr}")
+        skipped = re.search(r"\bskipped=(\d+)\b", run.stderr.strip().splitlines()[-1])
+        skipped_count = int(skipped[1]) if skipped else 0
+        return int(count[1]) - skipped_count, skipped_count
 
     def check_module(self, module, linked):
         with tempfile.TemporaryDirectory() as tmp:
@@ -99,18 +103,18 @@ class GitIsolationTests(unittest.TestCase):
             # the state of the inherited repository is judged first, then the child's result
             self.assertEqual(snapshot(tmp), before, f"{module} changed the inherited repository ({'linked' if linked else 'plain'})")
             self.assertEqual(git("--git-dir", str(gitdir), "config", "core.bare").stdout.strip(), bare)
-            self.assert_child_ran_tests(run, module)
-            return run
+            return self.child_test_counts(run, module)
 
     def test_build_receipt(self):
         for linked in (False, True):
             with self.subTest(linked=linked):
-                self.assertNotIn("skipped", self.check_module("test_build_receipt", linked).stderr)
+                self.assertEqual(self.check_module("test_build_receipt", linked)[1], 0)
 
     def test_qualification_cargo(self):
         for linked in (False, True):
             with self.subTest(linked=linked):
-                if "skipped" in self.check_module("test_qualification_cargo", linked).stderr:
+                executed, _ = self.check_module("test_qualification_cargo", linked)
+                if executed == 0:
                     self.skipTest("Cargo, rustc or Git missing: the fixture repos were not exercised")
 
     def test_harness_leaves_the_callers_repository_alone(self):
@@ -121,7 +125,8 @@ class GitIsolationTests(unittest.TestCase):
             before = snapshot(tmp)
             run = self.run_under(["-m", "unittest", "-q", "test_git_isolation.GitIsolationTests.test_build_receipt"], exported)
             self.assertEqual(snapshot(tmp), before, "the harness touched the caller's repository")
-            self.assert_child_ran_tests(run, "nested git isolation test")
+            executed, _ = self.child_test_counts(run, "nested git isolation test")
+            self.assertGreater(executed, 0)
 
 
 if __name__ == "__main__":

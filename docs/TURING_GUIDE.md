@@ -32,6 +32,12 @@ Notes:
   with `mbox0 = 0xb` on TU117M and TU106M laptops and on a
   [desktop TU116 GTX 1650 (`10de:2188`)](https://github.com/nvdriver/nvdriver/issues/1252#issuecomment-7639335133).
   The separate desktop GTX 1650 in the TU117 report booted cold.
+- **GTX 1650 Mobile / Max-Q HDMI audio** (TU117M, `10de:1f99`):
+  [#2294](https://github.com/nvdriver/nvdriver/issues/2294) reports `stream_rc=0x1f`
+  on `90170f3` with #1421 applied and `580.178.04` firmware and userspace.
+  Later modesets logged successful ELD programming after the stream error;
+  audio playback through the HDMI-to-VGA adapter was not checked. The issue
+  has no retest result after [#2481](https://github.com/nvdriver/nvdriver/pull/2481).
 - **Quadro RTX 5000 Mobile** (TU104, `10de:1eb5`, 16 GiB), user report [#2142](https://github.com/nvdriver/nvdriver/issues/2142): on `master`
   `87e819b4` with `580.178.04` firmware and `620.85.02` userspace, on a bare-metal laptop whose Intel iGPU
   drives the display. First open, `nvidia-smi -L`, a 64-byte CUDA copy check and `qwen2.5:14b` inference

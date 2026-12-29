@@ -81,6 +81,13 @@ class BuildReceiptTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.capture()
 
+    def test_swapped_binary_roles_are_rejected(self):
+        receipt = self.capture()
+        artifacts = receipt["artifacts"]
+        artifacts["module"], artifacts["rust_object"] = artifacts["rust_object"], artifacts["module"]
+        with self.assertRaisesRegex(ValueError, "build receipt module mismatch"):
+            validate(receipt, self.root, self.commit, self.audit["module_sha256"], "fixture")
+
     def test_actual_metadata_must_agree_with_receipt(self):
         receipt = self.capture()
         for field, value, error in (

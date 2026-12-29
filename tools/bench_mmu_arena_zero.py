@@ -49,6 +49,9 @@ def main():
      row={}
      for name in (['baseline','candidate'] if i%2==0 else ['candidate','baseline']):
       row[name]=[[float(z) if j==0 else int(z) for j,z in enumerate(x.split(','))] for x in subprocess.check_output([str(bins[name]),str(n)],text=True).splitlines()]
+     for name, samples in row.items():
+      if len(samples) != 11:
+       raise ValueError(f'{name}, leaf_ranges={n}, pair={i}: expected 11 timed batches, got {len(samples)}')
      pairs.append(row)
     summary={}
     for name in bins:

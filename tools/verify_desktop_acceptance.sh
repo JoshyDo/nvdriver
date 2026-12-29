@@ -159,7 +159,7 @@ run_connected_mode_probe() {
     [ "${#modes[@]}" -gt 0 ] || return 1
     for mode in "${modes[@]}"; do
         if grep -qxF -- connected "${mode%/*}/status" 2>/dev/null &&
-           grep -qE -- "${EXPECTED_MODE_PATTERN}" "$mode" 2>/dev/null; then
+           grep -qxE -- "${EXPECTED_MODE_PATTERN}" "$mode" 2>/dev/null; then
             return 0
         fi
     done

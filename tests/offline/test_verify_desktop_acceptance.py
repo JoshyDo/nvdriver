@@ -190,13 +190,13 @@ ps() { return 0; }
             self.assertEqual(p_safe.returncode, 0, p_safe.stderr)
             self.assertFalse(marker.exists())
 
-    def test_connected_mode_probe_ignores_modes_on_disconnected_output(self) -> None:
+    def test_connected_mode_probe_requires_a_full_match_on_a_connected_output(self) -> None:
         helpers = _source_helpers_snippet()
         with tempfile.TemporaryDirectory() as tmp:
             drm = Path(tmp)
             for name, status, modes in (
                 ("card1-DP-1", "connected\n", ""),
-                ("card1-DP-2", "disconnected\n", "1920x1080\n"),
+                ("card1-DP-2", "disconnected\n", "800x600\n"),
             ):
                 connector = drm / name
                 connector.mkdir()
@@ -205,11 +205,13 @@ ps() { return 0; }
             command = [
                 "bash", "-c",
                 f'{helpers}\nfind_nvidia_drm_card() {{ echo card1; }}\n'
-                'DRM_SYSFS_ROOT=$1 EXPECTED_MODE_PATTERN=1920x1080 run_connected_mode_probe',
+                'DRM_SYSFS_ROOT=$1 EXPECTED_MODE_PATTERN=800x600 run_connected_mode_probe',
                 "test", str(drm),
             ]
             self.assertEqual(subprocess.run(command, check=False).returncode, 1)
-            (drm / "card1-DP-1/modes").write_text("1920x1080\n")
+            (drm / "card1-DP-1/modes").write_text("1800x600\n")
+            self.assertEqual(subprocess.run(command, check=False).returncode, 1)
+            (drm / "card1-DP-1/modes").write_text("800x600\n")
             self.assertEqual(subprocess.run(command, check=False).returncode, 0)
 
     def test_hda_eld_probe_requires_the_selected_cards_audio_function(self) -> None:

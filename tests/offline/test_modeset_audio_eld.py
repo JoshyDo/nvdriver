@@ -400,6 +400,26 @@ int main(void)
            rd32(calls[0].payload + 0x70) == 0U);
     assert(dev.heads[0].hw_audio_cleanup_mask == 0U && dev.heads[0].hw_audio_cleanup_dpy_id == 0U);
 
+    /* A refused ELD refresh on one HDMI display must leave the other alone. */
+    memset(dev.heads, 0, sizeof(dev.heads));
+    commit.audio_eld_len = sizeof(eld);
+    commit.dpy_id = 0x00000100U;
+    kms_audio_enable_head(&dev, 0, &dev.heads[0], &commit);
+    commit.dpy_id = 0x00000200U;
+    kms_audio_enable_head(&dev, 1, &dev.heads[1], &commit);
+    assert(dev.heads[0].hw_audio_active && dev.heads[1].hw_audio_active);
+
+    call_count = 0;
+    commit.dpy_id = 0x00000100U;
+    fail_cmd = NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS;
+    kms_audio_enable_head(&dev, 0, &dev.heads[0], &commit);
+    assert(!dev.heads[0].hw_audio_active && call_count == 2);
+    assert(calls[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM);
+    assert(calls[1].cmd == NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS);
+    assert(rd32(calls[0].payload + 4) == commit.dpy_id && rd32(calls[1].payload + 4) == commit.dpy_id);
+    assert(dev.heads[1].hw_audio_active && dev.heads[1].hw_audio_dpy_id == 0x00000200U);
+    assert(dev.heads[1].hw_audio_cleanup_mask == 0U && dev.heads[1].hw_audio_cleanup_dpy_id == 0U);
+
     return 0;
 }
 """

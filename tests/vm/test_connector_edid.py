@@ -53,6 +53,7 @@ static u32 length = 2 * EDID_BLOCK_BYTES;
 #define kfree free
 static int get_edid(void *dev, u32 id, u8 *buf, u32 capacity, u32 *len)
 {
+    assert(capacity == NV_RS_KMS_EDID_MAX_BYTES);
     memset(buf, 0, capacity);
     *len = length;
     buf[0] = marker;

@@ -54,6 +54,14 @@ prefill and generation rates were within 1.4% on both cards at 1,290 MHz. This d
 original decode gap with a roughly 1M-token prompt on the PG503-216. A comparable retest would use the same card, prompt,
 core and memory clocks, and repeated runs with draft decoding disabled on both drivers.
 
+### Managed allocation before first touch
+
+In the [Quadro RTX 6000 VFIO comparison (#2297)](https://github.com/nvdriver/nvdriver/issues/2297),
+allocating 64 MiB with `cudaMallocManaged` without touching it took 22.9 ms
+on `b2e8705d` plus #2295 versus 0.018 ms on stock, with `580.178.04`
+firmware and userspace. This measures allocation before first touch, not
+GPU memory bandwidth or the behavior of later builds.
+
 ## Bare-Metal Multi-GPU Tesla V100 Scaling & Production Runs (8× SXM2-32GB & 4× SXM2-16GB)
 
 | Workload | Measured on `nvidia_rs.ko` |

@@ -221,7 +221,14 @@ class Cuda:
         return free.value
 
     def own(self, stack, release, value):
-        stack.callback(self, release, value)
+        def cleanup(_exc_type, primary, _traceback):
+            try:
+                self(release, value)
+            except CudaError:
+                if primary is None:
+                    raise
+
+        stack.push(cleanup)
         return value
 
     @contextmanager

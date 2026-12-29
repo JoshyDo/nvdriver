@@ -39,10 +39,14 @@ explicit chip IDs and the source hashes. Attach a comparison to a plan without
 turning observations into reuse decisions:
 
 ```sh
-python3 tools/generation_integration.py observe generation-plan.json \
-  --database analysis/generation-review/class-db.json > observed-plan.json &&
+(set -C; python3 tools/generation_integration.py observe generation-plan.json \
+  --database analysis/generation-review/class-db.json > observed-plan.json) &&
 python3 tools/generation_integration.py check observed-plan.json
 ```
+
+Use a new output filename if `observed-plan.json` already exists, and use that
+filename in the later commands. The subshell refuses to overwrite an existing
+plan; the output path must also differ from the input plan.
 
 The comparison retains ordered metadata equality, added and removed rows and
 unknown engine kinds. The checker revalidates the source hash and comparison.

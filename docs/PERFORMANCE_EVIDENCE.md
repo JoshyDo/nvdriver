@@ -51,3 +51,13 @@ reports capture_contents_checked; an in-memory comparison alone is not
 content verification. Schema 1 remains supported and reports false.
 This checks normalized capture consistency, not independent measurement
 authenticity, and does not prove that the producer ran the stated workload.
+
+## Energy normalization
+
+For `energy_j`, report total joules over the same workload and measurement
+window in each capture. If the source reports Wh, multiply by 3,600. If
+it reports energy per request or per output token, recover the total using
+the corresponding measured count before converting units. Integrate power
+in watts over time in seconds to obtain joules. Record the scope and window
+in `environment.settings` and the unit in `environment.metric_units`.
+The comparator matches those strings but does not convert values.

@@ -101,8 +101,10 @@ belong to the candidate build and tested kernel; a clean checkout at capture
 does not prove how existing binaries were built. This tool does not build,
 load, independently attest or authorize a driver.
 
-Add `--build-receipt tester-a/build-receipt.json` to the row assembler command
-to select matrix schema 2. All fragments in one matrix must use the same schema.
+To select matrix schema 2, put `--build-receipt tester-a/build-receipt.json`
+after the `row` subcommand and before the output redirection. The path is
+relative to `--artifact-dir`, like the other row inputs. All fragments in one
+matrix must use the same schema.
 Schema 2 requires a pinned build receipt per row and rechecks each retained
 artifact, the first-open module digest, source revision and reported kernel.
 Schema 1 is retained for older captures and explicitly reports

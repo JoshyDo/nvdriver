@@ -852,6 +852,17 @@ class DriverBenchTest(unittest.TestCase):
         text = results_table.render(Path("."), bundles)
         self.assertIn("| Test GPU (10de:2206) |", text)
         self.assertIn("| Test GPU (10de:2207) |", text)
+        combined = results_table.render_combined(bundles)
+        self.assertIn("Test GPU (stock: 10de:2206, nvidia_rs: 10de:2207)", combined)
+        candidate["driver"]["pci_device_id"] = "10de:2206"
+        first = (Path("first.json"), [stock, candidate], 5, None)
+        second_runs = [
+            {**run, "driver": {**run["driver"], "pci_device_id": "10de:2207"}}
+            for run in (stock, candidate)
+        ]
+        combined = results_table.render_combined([first, (Path("second.json"), second_runs, 5, None)])
+        self.assertIn('href="first.json">Test GPU (10de:2206)', combined)
+        self.assertIn('href="second.json">Test GPU (10de:2207)', combined)
         candidate["driver"]["pci_device_id"] = None
         self.assertIn("| Test GPU |", results_table.render(Path("."), bundles))
         candidate["driver"]["pci_device_id"] = "0000:03:00.0"

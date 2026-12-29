@@ -216,7 +216,17 @@ def render_combined(bundles):
         if versions_differ(stock, candidate):
             note = f"{model}: " + VERSION_NOTE.replace("A and B", "stock and nvidia_rs")
             marker = f" <sup>[{notes.setdefault(note, len(notes) + 1)}]</sup>"
-        headings.append(f'<th colspan="3"><a href="{quote(path.as_posix())}">{escape(model)} ({arch})</a>{marker}</th>')
+        stock_id, candidate_id = (
+            match(run["driver"].get("pci_device_id"), r"[0-9a-fA-F]{4}:[0-9a-fA-F]{4}")
+            for run in (stock, candidate)
+        )
+        identity = ""
+        if stock_id and stock_id == candidate_id:
+            identity = f" ({stock_id})"
+        elif stock_id or candidate_id:
+            identity = f" (stock: {stock_id or 'unknown'}, nvidia_rs: {candidate_id or 'unknown'})"
+        headings.append(f'<th colspan="3"><a href="{quote(path.as_posix())}">'
+                        f'{escape(model)}{identity} ({arch})</a>{marker}</th>')
     lines[header:header] = headings
     if notes:
         lines.extend(("", "## Notes", ""))

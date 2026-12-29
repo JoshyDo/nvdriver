@@ -1779,7 +1779,8 @@ def parse_args(argv):
     capture.add_argument("--skip", action="append", default=[], choices=TEST_HELP, metavar="NAME",
                          help="omit the named test (repeat to omit several, overrides --only and --llm)")
     capture.add_argument("--reps", "--repetitions", dest="repetitions", type=int, metavar="N",
-                         help="samples per test and llama-bench stage (default: 10 full, 3 quick)")
+                         help="samples per repeated test or llama-bench stage (default: 10 full, 3 quick); "
+                              "module cycling and LLM load time and model size use one sample")
     capture.add_argument("--timeout", type=float, metavar="S",
                          help="seconds per test, including repetitions (default: 120 full, 20 quick, "
                               "3600 per llama.cpp backend including downloads and builds)")

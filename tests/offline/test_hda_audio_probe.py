@@ -4,6 +4,7 @@ The codec and ELD text follows the format of Linux's /proc/asound files; the pin
 trimmed from a GP102 HDMI/DP codec (0x10de0082) with one sink connected under a display driver.
 """
 import errno
+import io
 import os
 import subprocess
 import sys
@@ -257,9 +258,12 @@ class ProbeTests(unittest.TestCase):
             s, p = tree(d)
             for roots in (["--sys-root", s], ["--proc-root", p]):
                 with self.subTest(roots=roots), mock.patch.object(hp, "probe") as probe:
-                    with self.assertRaises(SystemExit) as cm, mock.patch.object(sys, "stderr"):
+                    stderr = io.StringIO()
+                    with self.assertRaises(SystemExit) as cm, mock.patch.object(sys, "stderr", stderr):
                         hp.main(["--bdf", "0000:01:00.0", "--pcm-test", *roots])
                     self.assertEqual(cm.exception.code, 2)
+                    self.assertIn("it cannot be combined with --sys-root/--proc-root",
+                                  stderr.getvalue())
                     probe.assert_not_called()
 
 

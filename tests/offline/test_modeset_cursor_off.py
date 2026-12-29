@@ -242,16 +242,28 @@ int main(void) {
     /* Step 5: Verify head stride on head 1 for C3-C8 (0x400) vs Blackwell C9+ (0x800). */
     g_dev.num_heads = 2;
     g_dev.cursor_ready[1] = true;
+    g_dev.heads[0].cursor_surface_handle = 7U;
+    g_dev.heads[0].hw_cursor_handle_id = cur_handle_id;
+    g_dev.heads[0].hw_cursor_w = cur_w;
+    int pushes_before = g_cursor_push_calls;
     payload[2] = 1U;
     g_dev.caps.core_channel_class = 0xc67dU;
     payload[12] = 0xdeadbeefU;
     assert(nv_rs_modeset_set_cursor_image(&f, &p) == 0);
     assert(payload[12] == 0U && g_last_hbase == 0x2400U);
+    assert(g_cursor_push_calls == pushes_before + 1);
+    assert(g_dev.heads[0].cursor_surface_handle == 7U &&
+           g_dev.heads[0].hw_cursor_handle_id == cur_handle_id &&
+           g_dev.heads[0].hw_cursor_w == cur_w);
 
     g_dev.caps.core_channel_class = 0xc97dU;
     payload[12] = 0xdeadbeefU;
     assert(nv_rs_modeset_set_cursor_image(&f, &p) == 0);
     assert(payload[12] == 0U && g_last_hbase == 0x2800U);
+    assert(g_cursor_push_calls == pushes_before + 2);
+    assert(g_dev.heads[0].cursor_surface_handle == 7U &&
+           g_dev.heads[0].hw_cursor_handle_id == cur_handle_id &&
+           g_dev.heads[0].hw_cursor_w == cur_w);
 
     /* Step 6: GPU-removal early admission cutoff under commit_lock. */
     g_dev.removing = true;

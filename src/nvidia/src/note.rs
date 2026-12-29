@@ -106,6 +106,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn overwrites_oldest_entries_in_order() {
+        let slots = [const { AtomicU64::new(0) }; DEPTH];
+        let writes = AtomicU64::new(0);
+        for index in 0..DEPTH + 2 {
+            record_into(&slots, &writes, "note.rs:tests:overwrite", index as u32);
+        }
+        let next = writes.load(Ordering::Acquire) as usize;
+        assert_eq!(next, DEPTH + 2);
+        for index in next - DEPTH..next {
+            let packed = slots[index % DEPTH].load(Ordering::Acquire);
+            assert_eq!(packed as u32, index as u32);
+        }
+    }
+
+    #[test]
     fn records_origin_status_and_order() {
         let slots = [const { AtomicU64::new(0) }; DEPTH];
         let writes = AtomicU64::new(DEPTH as u64 - 1);

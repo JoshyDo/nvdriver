@@ -62,6 +62,13 @@ tested; no other caveat remains on the Ada row; the 615 profile reaches the same
 **Target.** GB202/GB203/GB205 reach GSP-RM boot, MMU format 3 mappings and a CUDA round trip (see #988, #895,
 #1136, #1178).
 
+[The original #988 report](https://github.com/nvdriver/nvdriver/issues/988) used an RTX 5070 (GB205):
+`vkCreateDevice` failed at RM allocation without #417 and reached a GPU page fault with #417 applied.
+The [RTX 5080 (GB203) results in #991](https://github.com/nvdriver/nvdriver/pull/991) separately record
+the page fault on the tested `master` (`980e5454`) and a Vulkan smoke pass with #991 applied.
+[#1617](https://github.com/nvdriver/nvdriver/pull/1617) merged a GB202 NVENC mapping fix; its codec
+evidence does not establish GB203 Vulkan success.
+
 **Exit criteria.** Each of GB202, GB203 and GB205 has its own recorded evidence for GSP-RM boot, MMU format 3
 mappings, `vkCreateDevice` and a CUDA round trip without the format-2 page-table fault; a single chip's report does
 not satisfy the family row, and the matrix row stops saying "partial" only when all three are recorded.

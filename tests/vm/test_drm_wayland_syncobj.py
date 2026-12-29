@@ -3691,6 +3691,21 @@ int run_fbdev_ttm_tests(void) {
         return 55;
     mock_dma_map_err = 0;
 
+    /* Retry on the same C97E+ device after clearing only the DMA-map fault. */
+    reset_create_tracking();
+    if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != 0) return 72;
+    fb_gem = last_created_gem;
+    if (!fb_gem || create_calls != 2 || last_create_flags[0] != 0U ||
+        last_create_flags[1] != NV_RS_KMS_ALLOC_FORCE_SYSMEM ||
+        handle_create_calls != 1 || !args.handle)
+        return 73;
+    if (fb_gem->kms_mem->is_vidmem || !fb_gem->fbdev_sgt || dma_mapped_count != 1)
+        return 74;
+    drm_gem_object_put(&fb_gem->base);
+    if (dma_mapped_count != 0 || live_kms_mems != 0 || tracked_gems != 0)
+        return 75;
+    args.handle = 0;
+
     mock_sgt_alloc_err = -ENOMEM;
     reset_create_tracking();
     if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != -ENOMEM) return 56;

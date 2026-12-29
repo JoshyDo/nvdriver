@@ -361,7 +361,7 @@ class RunReplayTests(unittest.TestCase):
         marker = fp.fingerprint(LOG_A, ["build"])
         issue = {"number": 8, "state": "open",
                  "body": fp.body(marker, run_url + "41", sha, ["build"], LOG_A)}
-        comments = []
+        comments = ["earlier bot report"] * 100
 
         def fake_gh(args):
             if args[:2] == ["run", "view"]:
@@ -371,7 +371,11 @@ class RunReplayTests(unittest.TestCase):
                                    "jobs": [{"name": "build", "conclusion": "failure"}]})
             if args[:2] == ["api", "--paginate"]:
                 if args[2] == f"repos/{repo}/issues/8/comments?per_page=100":
-                    return "\n".join(map(json.dumps, comments))
+                    self.assertEqual(args[3:], [
+                        "--jq", '.[] | select(.user.login == "github-actions[bot]") | .body | @json',
+                    ])
+                    rows = comments if "--paginate" in args else comments[:100]
+                    return "\n".join(map(json.dumps, rows))
                 self.assertTrue(args[2].startswith(f"repos/{repo}/issues?"), args)
                 return json.dumps(issue)
             self.assertEqual(args[:3], ["issue", "comment", "8"])
@@ -381,7 +385,7 @@ class RunReplayTests(unittest.TestCase):
         with patch.object(fp, "_gh", side_effect=fake_gh):
             for run_id in (41, 42, 42, 43):
                 self.assertEqual(fp.run(repo, run_id, dry=False), 0)
-        self.assertEqual(comments, [
+        self.assertEqual(comments[100:], [
             f"Same failure again: run {run_url}{run_id} at `{sha[:12]}`."
             for run_id in (42, 43)
         ])

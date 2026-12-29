@@ -81,6 +81,14 @@ shifted mapping is rejected, record the status instead of timing a retry.
 Verify token IDs, record startup, time to first token and timed decode
 steps, and retain fault logs through teardown.
 
+## GPU-cacheable system memory on Pascal
+
+The [cache-coherency tracker (#2129)](https://github.com/nvdriver/nvdriver/issues/2129)
+separates invalidation before an external mapping from eviction after unmap
+or free. #2616 merged the pre-map change; #2794 covers unmap eviction on
+Ampere and Ada. Neither result substitutes for the Pascal GP102 hardware
+retest requested in #2129, which has no posted result in that thread.
+
 [h200]: https://interplane.io/drakestapleton/omega-mv/blob/7d0d3eed1df8da613b0bf018739bdf6225fb7b85/docs/evidence/do-h2h-h200-tile-sm90-20261216/summary.log
 [alloc]: https://interplane.io/drakestapleton/omega-mv/blob/7d0d3eed1df8da613b0bf018739bdf6225fb7b85/gpu/nvidia/hopper/context.om
 [profile]: https://interplane.io/drakestapleton/omega-mv/blob/7d0d3eed1df8da613b0bf018739bdf6225fb7b85/docs/evidence/do-h2h-h200-tile-sm90-20261216/om-c24-prof.stdout

@@ -463,6 +463,11 @@ where `ignored` counts those suppressed diagnostics and does not fail the run.
 The raw `dmesg.window` still contains every line, and `--probe-only` counts all
 errors.
 
+The connector map describes only the selected DRM card. DPCD/AUX log lines
+carry a `dpyId` but no GPU address, and different GPUs can reuse the same
+`dpyId`. If another GPU running `nvidia_rs` can log during the run, review the
+raw `dmesg.window` before relying on the filtered error count.
+
 The helper classifies a connector `physical` only when it exposes a non-empty EDID
 blob, and `virtual` when its DRM type is `VIRTUAL`. Everything else is `unknown`:
 the headless fallback is typed as DisplayPort, so type alone cannot tell it apart

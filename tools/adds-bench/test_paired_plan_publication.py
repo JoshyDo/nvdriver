@@ -1,3 +1,4 @@
+import errno
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
@@ -39,3 +40,18 @@ class PlanPublicationTests(unittest.TestCase):
         destination.replace.assert_not_called()
         destination.unlink.assert_not_called()
         directory.return_value.__exit__.assert_called_once()
+
+    def test_unsupported_hardlink_does_not_fall_back_to_writing_destination(self):
+        destination = Mock()
+        failure = OSError(errno.EOPNOTSUPP, "hard links unsupported")
+        destination.hardlink_to.side_effect = failure
+        with (patch.object(paired_plan, "TemporaryDirectory") as directory,
+              patch.object(paired_plan, "Path"),
+              self.assertRaises(OSError) as raised):
+            with paired_plan.plan_output(destination) as stream:
+                stream.write("complete")
+        self.assertIs(raised.exception, failure)
+        directory.assert_called_once_with(dir=destination.parent, ignore_cleanup_errors=True)
+        destination.open.assert_not_called()
+        destination.replace.assert_not_called()
+        destination.unlink.assert_not_called()

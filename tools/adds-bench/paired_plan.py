@@ -27,7 +27,7 @@ def plan(seed, pairs, rounds):
 
 @contextmanager
 def plan_output(destination):
-    with TemporaryDirectory(dir=destination.parent) as directory:
+    with TemporaryDirectory(dir=destination.parent, ignore_cleanup_errors=True) as directory:
         pending = Path(directory) / "plan.json"
         with pending.open("x", encoding="utf-8") as stream:
             yield stream
@@ -35,13 +35,29 @@ def plan_output(destination):
         destination.hardlink_to(pending)
 
 
+class PlanDestination:
+    """CLI output path that publishes only after the serialization finishes."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+
+    def open(self, mode):
+        if mode != "x":
+            raise ValueError("plans must be published exclusively")
+        return plan_output(self.path)
+
+
 if __name__ == "__main__":
     p=argparse.ArgumentParser()
     p.add_argument("--seed",type=int,required=True)
     p.add_argument("--pairs",type=int,default=8)
     p.add_argument("--rounds",type=int,default=100)
-    p.add_argument("--output",type=Path,required=True)
+    p.add_argument("--output",type=PlanDestination,required=True)
     a=p.parse_args()
-    with plan_output(a.output) as f:
-        json.dump(plan(a.seed,a.pairs,a.rounds),f,indent=2)
+    try:
+        paired = plan(a.seed,a.pairs,a.rounds)
+    except ValueError as exc:
+        p.error(str(exc))
+    with a.output.open("x") as f:
+        json.dump(paired,f,indent=2)
         f.write("\n")

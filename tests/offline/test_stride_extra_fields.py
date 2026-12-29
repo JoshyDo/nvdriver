@@ -11,6 +11,24 @@ main = runpy.run_path(str(SCRIPT))["main"]
 
 
 class ExtraFieldsTests(unittest.TestCase):
+    def test_missing_last_rate_after_multiline_record_names_file_and_pair(self):
+        prefix = (
+            "section,span_bytes,stride_bytes,note,mreads_per_s\n"
+            'sweep,1024,64,"first\nsecond",12.5\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b, out = (Path(tmp) / name for name in ("a.csv", "b.csv", "result.csv"))
+            a.write_text(prefix + "sweep,2048,64,plain,13.5\n", encoding="utf-8")
+            b.write_text(prefix + "sweep,2048,64,plain\n", encoding="utf-8")
+            out.write_bytes(b"previous")
+            with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(main([str(a), str(b), "--csv", str(out)]), 2)
+            self.assertEqual(
+                stderr.getvalue(),
+                f"error: {b}: sweep row is missing mreads_per_s for pair (2048, 64)\n",
+            )
+            self.assertEqual(out.read_bytes(), b"previous")
+
     def test_extra_values_cannot_pass_as_a_matched_measurement(self):
         with tempfile.TemporaryDirectory() as tmp:
             a, b, out = (Path(tmp) / name for name in ("a.csv", "b.csv", "result.csv"))

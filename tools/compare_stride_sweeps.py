@@ -54,7 +54,10 @@ def load(path):
         key = (span, int(row["stride_bytes"]))
         if None in row:
             raise ValueError(f"{path}: sweep row has extra CSV fields for pair {key}")
-        rate = float(row["mreads_per_s"])
+        rate_field = row.get("mreads_per_s")
+        if rate_field is None:
+            raise ValueError(f"{path}: sweep row is missing mreads_per_s for pair {key}")
+        rate = float(rate_field)
         # A zero stride or rate would divide by zero later; NaN would pass every --expect check.
         if key[0] <= 0 or key[1] <= 0 or not math.isfinite(rate) or rate <= 0:
             raise ValueError(f"{path}: span {key[0]}, stride {key[1]}, rate {row['mreads_per_s']} is not a sweep row")

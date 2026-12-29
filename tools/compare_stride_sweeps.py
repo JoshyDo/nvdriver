@@ -31,6 +31,8 @@ STEADY = 0.005   # readings within 0.5 % of each other count as one clock
 def load(path):
     """(header, {(span, stride): median}, {(span, stride): spread}) for the sweep section."""
     header, samples = {}, {}
+    repetitions = None
+    seen = {}
     with open(path, newline="") as stream:
         lines = stream.read().splitlines()
     for line in lines:
@@ -39,11 +41,11 @@ def load(path):
         if line.startswith("# "):
             for item in line[2:].split():
                 key, sep, value = item.partition("=")
+                if key == "reps" and sep and key not in header:
+                    repetitions = int(value)
                 if sep:
                     header.setdefault(key, value)
     data = [line for line in lines if line and not line.startswith("#")]
-    repetitions = int(header["reps"]) if "reps" in header else None
-    seen = {}
     for row in csv.DictReader(data):
         if row.get("section") != "sweep":
             continue
@@ -65,11 +67,11 @@ def load(path):
                 raise ValueError(f"{path}: invalid or duplicate repetition {rep} for pair {key}")
             indices.add(rep)
         samples.setdefault(key, []).append(rate)
-    if not samples:
-        raise ValueError(f"{path} has no sweep rows")
     for key, values in samples.items():
         if repetitions is not None and len(values) != repetitions:
             raise ValueError(f"{path}: pair {key} has {len(values)} samples, expected {repetitions}")
+    if not samples:
+        raise ValueError(f"{path} has no sweep rows")
     medians = {key: statistics.median(values) for key, values in samples.items()}
     spreads = {key: (max(v) - min(v)) / medians[key] for key, v in samples.items()}
     return header, medians, spreads

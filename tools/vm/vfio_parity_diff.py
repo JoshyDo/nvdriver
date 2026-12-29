@@ -829,12 +829,13 @@ def compare_artifacts(
 
     default_cmd = resolve_default_workload_cmd()
     if default_cmd.endswith("python3 /repo/tools/vm/ga10x_cuda_smoke.py"):
+        default_probe_cmd = build_guest_probe_command(default_cmd)
         required_checks = (
             "VEC_ADD_D2D_EVENT", "ATOMIC_SUM", "PINNED_HOST_ASYNC", "UVM_MANAGED",
             "CUDA_GRAPH", "CUDA_VMM", "MULTIPROC_2X",
         )
         for arm, report, wl in (("stock", stock_report, stock_wl), ("rust", rust_report, rust_wl)):
-            if _as_dict(report.get("config")).get("cmd") == default_cmd:
+            if _as_dict(report.get("config")).get("cmd") in (default_cmd, default_probe_cmd):
                 for name in required_checks:
                     if wl["checks"].get(name, {}).get("status") != "PASS":
                         evidence_strict.append({"field": f"workload_evidence.{arm}.{name}",

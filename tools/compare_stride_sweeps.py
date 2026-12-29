@@ -42,7 +42,12 @@ def load(path):
             for item in line[2:].split():
                 key, sep, value = item.partition("=")
                 if key == "reps" and sep and key not in header:
-                    repetitions = int(value)
+                    try:
+                        repetitions = int(value)
+                    except ValueError as exc:
+                        raise ValueError(f"{path}: invalid reps={value!r}; expected a positive integer") from exc
+                    if repetitions < 1:
+                        raise ValueError(f"{path}: invalid reps={value!r}; expected a positive integer")
                 if sep:
                     header.setdefault(key, value)
     data = [line for line in lines if line and not line.startswith("#")]

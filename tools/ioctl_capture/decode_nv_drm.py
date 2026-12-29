@@ -201,8 +201,16 @@ def decode(rec: dict, layout: dict) -> dict:
 
 
 def read_capture(path: Path) -> list[dict]:
+    records = []
     with path.open(encoding="utf-8") as f:
-        return sorted((json.loads(line) for line in f if line.strip()), key=lambda r: r["seq"])
+        for line_number, line in enumerate(f, start=1):
+            if not line.strip():
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError as exc:
+                raise SystemExit(f"{path}:{line_number}:{exc.colno}: {exc.msg}") from None
+    return sorted(records, key=lambda r: r["seq"])
 
 
 def main(argv=None) -> int:

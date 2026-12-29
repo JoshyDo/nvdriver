@@ -20,16 +20,13 @@ class PairedRunTests(unittest.TestCase):
         self.stock_gpu = ["00000000:01:00.0", "GPU-01234567-abcd-0000-cdef-0123456789ab",
                           "GPU", "580.178.04", "0", "100", "100", "42"]
         self.observed = {}
-        self.config = {"clock_policy": "fixed", "toolkit": "fixture",
-                       "userspace": "fixture", "workload": "fixture",
-                       "instrumentation": "fixture", "stock_version": "580.178.04"}
         self.entries=[{"case":"stream-1-idle","pair":i,"mode":"stream","waiters":1,"pattern":"idle","rounds":10,
                   "order":["stock","nvdriver"] if i%2==0 else ["nvdriver","stock"]} for i in range(8)]
         def fixture(p):
             i=int(p.parent.name);arm=p.name
             b={"pci_bdf":"0000:01:00.0","pci_driver":"nvidia" if arm=="stock" else "nvidia_rs"}
             m={"status":"validated","returncode":0,"binding_before":b,"binding_after":b,"pair_id":i,"arm":arm,
-               "mode":"stream","waiters":1,"pattern":"idle","rounds":10,"matched_config":self.config,
+               "mode":"stream","waiters":1,"pattern":"idle","rounds":10,"matched_config":{"clocks":"fixed","stock_version":"580.178.04"},
                "kernel":"k","binary_sha256":"b","source_sha256":"s","runner_sha256":"r","shader_sha256":None,
                "gpu_bdf_uuid_name_driver_util_clocks_temp":self.observed.get(
                    (i, arm), self.stock_gpu if arm == "stock" else None
@@ -38,7 +35,12 @@ class PairedRunTests(unittest.TestCase):
             v=20 if arm=="stock" else 10
             s={"completion_interval_ns":dict.fromkeys(("p50","p95","p99"),v),
                "median_host_batch_ns":v,"median_process_cpu_ns":v}
+            m["matched_config"].update(self.config_fields)
             return m,s
+
+        self.config_fields = dict(clock_policy="fixed", toolkit="fixture",
+                                  userspace="fixture", workload="fixture",
+                                  instrumentation="fixture")
         reader = patch("paired_analysis.read_run", side_effect=fixture)
         reader.start()
         self.addCleanup(reader.stop)
@@ -47,7 +49,7 @@ class PairedRunTests(unittest.TestCase):
         return compare(self.entries if entries is None else entries, Path("/unused"), "stream-1-idle")
 
     def test_incomplete_matched_config_is_rejected(self):
-        del self.config["clock_policy"]
+        del self.config_fields["clock_policy"]
         with self.assertRaisesRegex(ValueError, "missing or invalid matched configuration"):
             self.compare_runs()
 

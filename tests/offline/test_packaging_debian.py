@@ -2,12 +2,14 @@
 """Offline validation tests for packaging/debian/ DKMS packaging."""
 from __future__ import annotations
 
+import io
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -407,6 +409,17 @@ class DebianPackagingTests(unittest.TestCase):
                 "etc/modprobe.d/nvdriver.conf",
             ):
                 self.assertIn(expected_path, contents)
+            control_archive = _run(
+                ["dpkg-deb", "--ctrl-tarfile", str(debs[0])],
+                check=True,
+                capture_output=True,
+            ).stdout
+            with tarfile.open(fileobj=io.BytesIO(control_archive), mode="r:") as control_files:
+                self.assertTrue(
+                    any(member.name in ("postinst", "./postinst") and member.isfile()
+                        for member in control_files),
+                    f"missing postinst in control archive of {debs[0].name}",
+                )
             extract_dir = build_root / "extract"
             _run(["dpkg-deb", "-x", str(debs[0]), str(extract_dir)], check=True)
             packaged_dkms = _parse_kv_file(

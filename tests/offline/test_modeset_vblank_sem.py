@@ -535,11 +535,11 @@ int main(void)
     assert(disable_one(&file_a, 1, 99) == -EINVAL);
     assert(disable_one(&file_a, 1, 0) == -EINVAL);
 
-    /* Disable succeeds once; the same handle is then unknown. */
+    /* Disable succeeds once; the same handle is then unknown. Each control holds two allocations (control + mapping). */
     assert(disable_one(&file_a, 1, 1) == 0);
-    assert(live_allocs == 3 && atomic_read(&kdev.vblank_sem_count) == 3);
+    assert(live_allocs == 6 && atomic_read(&kdev.vblank_sem_count) == 3);
     assert(disable_one(&file_a, 1, 1) == -EINVAL);
-    assert(live_allocs == 3 && atomic_read(&kdev.vblank_sem_count) == 3);
+    assert(live_allocs == 6 && atomic_read(&kdev.vblank_sem_count) == 3);
 
     /* Re-enable after disable reuses the lowest free handle. */
     assert(enable_one(&file_a, 1, 0, &h3) == 0);

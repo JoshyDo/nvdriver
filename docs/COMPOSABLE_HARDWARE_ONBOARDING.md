@@ -33,10 +33,10 @@ The commit must be available locally and contain `abi/hardware/chip-tuples.json`
 Supply the original source tree separately via `--root`:
 
 ```sh
-mkdir -p target/reference-selection
+mkdir -p target/reference-selection &&
 python3 tools/gmc_class_db.py --root /path/to/open-gpu-source \
   --review-only --chip GA102 --chip GB202 --chip GB203 --chip GB205 \
-  > target/reference-selection/class-db.json
+  > target/reference-selection/class-db.json &&
 python3 tools/generation_integration.py rank \
   --base EXACT_BASELINE_COMMIT --target 1b:3 \
   --database target/reference-selection/class-db.json

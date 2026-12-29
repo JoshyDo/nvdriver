@@ -399,6 +399,20 @@ class DebianPackagingTests(unittest.TestCase):
                 text=True,
             ).stdout.strip()
             self.assertEqual(package_arch, host_arch, f"Architecture of {debs[0].name}")
+            changelog_version = _run(
+                ["dpkg-parsechangelog", "-S", "Version"],
+                cwd=src_dir,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            package_version = _run(
+                ["dpkg-deb", "-f", str(debs[0]), "Version"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            self.assertEqual(package_version, changelog_version, f"Version of {debs[0].name}")
             contents = _run(
                 ["dpkg-deb", "-c", str(debs[0])],
                 check=True,

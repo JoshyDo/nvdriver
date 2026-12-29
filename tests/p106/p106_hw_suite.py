@@ -553,12 +553,28 @@ def cmd_offline(args) -> int:
     probe = {"manifest": str(PROBE_MANIFEST), "ok": None}
     if PROBE_MANIFEST.is_file():
         build = run_cmd(
-            ["cargo", "build", "-p", "nv-rs-rmapi-probe", "--target-dir", str(PROBE_TARGET_DIR)],
+            ["cargo", "build", "-p", "nv-rs-rmapi-probe", "--target-dir", str(PROBE_TARGET_DIR),
+             "--message-format=json-render-diagnostics"],
             timeout=args.probe_timeout,
         )
+        reported_probe = False
+        if build["rc"] == 0:
+            for line in build["stdout"].splitlines():
+                if not line.startswith("{"):
+                    continue
+                message = json.loads(line)
+                if message.get("reason") == "compiler-artifact" and message.get("executable"):
+                    if Path(message["executable"]).resolve() == PROBE_BIN.resolve():
+                        reported_probe = True
+                        break
         probe.update({"rc": build["rc"], "timed_out": build["timed_out"],
                       "stderr": build["stderr"][-2000:], "binary": str(PROBE_BIN),
-                      "ok": build["rc"] == 0 and PROBE_BIN.is_file()})
+                      "ok": reported_probe and PROBE_BIN.is_file()})
+        if build["rc"] == 0 and not probe["ok"]:
+            probe["status"] = (
+                f"Cargo did not produce {PROBE_BIN}; use the default host target "
+                "(check CARGO_BUILD_TARGET and build.target)."
+            )
         if probe["ok"] is False:
             ok = False
         if build.get("interrupted"):

@@ -1127,8 +1127,19 @@ static void test_multibatch_sg_coalesce_split_and_mmap(void)
     struct dma_buf *db = nv_rs_dmabuf_export_create(&gpu, 0xaa, 0x11, 1, 2, sz1 + sz2, true, &ext1, 1, &pin1, 1);
     assert(!IS_ERR(db));
 
-    /* Reserve + publish(false) must roll back fd and dmabuf. */
+    /* A failed reservation consumes the export without creating a pending FD. */
     struct nv_rs_dmabuf_pending pending = { 0 };
+    mock_fd_fail = true;
+    assert(nv_rs_dmabuf_reserve_fd(&pending, db) == -ENOSPC);
+    mock_fd_fail = false;
+    assert(!pending.dmabuf && pending.fd == 0);
+    nv_rs_dmabuf_flush_unpins();
+    assert(!nv_rs_dmabuf_any_live() && mock_unpin_locked_total_pins == 1 && gpu.refcount == 1);
+
+    /* Reserve + publish(false) must roll back fd and dmabuf. */
+    mock_unpin_locked_total_pins = 0;
+    db = nv_rs_dmabuf_export_create(&gpu, 0xaa, 0x11, 1, 2, sz1 + sz2, true, &ext1, 1, &pin1, 1);
+    assert(!IS_ERR(db));
     int tmp_fd = nv_rs_dmabuf_reserve_fd(&pending, db);
     assert(tmp_fd >= 3);
     nv_rs_dmabuf_publish_fd(&pending, false);

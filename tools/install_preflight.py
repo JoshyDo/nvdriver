@@ -868,6 +868,11 @@ def collect(release, output, sys_root=Path("/sys"),
                 missing.append(f"Kernel build file {name}: {files[name]}")
     if configured_release is not None and configured_release != release:
         missing.append("Prepared kernel release differs from requested release")
+    if output is not None:
+        release_header = read_text(output / "include/generated/utsrelease.h")
+        uts_release = re.fullmatch(r'#define[ \t]+UTS_RELEASE[ \t]+"([^"\n]+)"', release_header or "")
+        if uts_release and uts_release[1] != release:
+            missing.append("Generated UTS_RELEASE differs from requested kernel release")
     if config.get("CONFIG_MODULES") == "n":
         missing.append("Target kernel explicitly has CONFIG_MODULES disabled")
     if config.get("CONFIG_MODVERSIONS") == "y" and files["Module.symvers"] != "readable":

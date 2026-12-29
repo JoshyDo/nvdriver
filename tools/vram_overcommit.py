@@ -13,6 +13,7 @@ memory itself, seen as slow chunks. Spilling can exhaust system RAM. Each helper
 allocation on the GPU before it can fill test chunks. Use a single NVIDIA GPU; all backends must match its UUID.
 """
 import argparse
+import csv
 import json
 import os
 import pathlib
@@ -44,7 +45,8 @@ def environment():
         sys.exit("this test needs exactly one NVIDIA GPU with a UUID")
     gpu = match[1]
     row = output("nvidia-smi", "-i", gpu, f"--query-gpu={','.join(SMI)}", "--format=csv,noheader,nounits")
-    env = dict(zip(SMI, (v.strip() for v in row.split(",")), strict=True), uuid=gpu)
+    fields, = csv.reader(row.splitlines(), skipinitialspace=True)
+    env = dict(zip(SMI, (value.strip() for value in fields), strict=True), uuid=gpu)
     bar1 = output("nvidia-smi", "-i", gpu, "-q", "-d", "MEMORY").split("BAR1 Memory Usage", 1)[1]
     env["bar1_total"] = bar1.split("Total", 1)[1].splitlines()[0].strip(" :")
     env["module"] = pathlib.Path("/proc/driver/nvidia/version").read_text().splitlines()[0]

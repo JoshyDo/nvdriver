@@ -18,6 +18,7 @@ with sudo.
 """
 import argparse
 import contextlib
+import csv
 import fcntl
 import json
 import os
@@ -163,13 +164,10 @@ def parse_smi_row(out, bdf):
     want = normalize_bdf(bdf)
     if want is None:
         return None
-    for line in out.splitlines():
-        if "," not in line:
-            continue
-        fields = [field.strip() for field in line.split(",", 2)]
+    for fields in csv.reader(out.splitlines(), skipinitialspace=True):
         if len(fields) != 3:
             continue
-        bus, used, name = fields
+        bus, used, name = (field.strip() for field in fields)
         if normalize_bdf(bus) == want:
             try:
                 used_mib = int(used)

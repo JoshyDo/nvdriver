@@ -319,6 +319,32 @@ class RateLimit(unittest.TestCase):
 
 
 class IssueDedupTests(unittest.TestCase):
+    def test_report_uses_requested_attempt(self):
+        repo = "example/project"
+        url = f"https://github.com/{repo}/actions/runs/42"
+        for attempt in (1, 2, None):
+            with self.subTest(attempt=attempt):
+                job = f"build-{attempt}"
+                error = f"error: unique failure for {job}"
+                info = {"url": url, "headSha": "a" * 40,
+                        "jobs": [{"name": job, "conclusion": "failure"}]}
+                view = ["run", "view", "42", "-R", repo]
+                args = ["--repo", repo, "--run", "42"]
+                link = url
+                if attempt is not None:
+                    view += ["--attempt", str(attempt)]
+                    args += ["--attempt", str(attempt)]
+                    link += f"/attempts/{attempt}"
+                with patch.object(fp, "_gh", side_effect=[json.dumps(info), error, "", ""]) as gh:
+                    self.assertEqual(fp.main(args), 0)
+                metadata, logs, _, create = [call.args[0] for call in gh.call_args_list]
+                self.assertEqual(metadata, view + ["--json", "url,headSha,jobs"])
+                self.assertEqual(logs, view + ["--log-failed"])
+                self.assertEqual(create[:2], ["issue", "create"])
+                self.assertIn(f"- Run: {link}\n", create[-1])
+                self.assertIn(f"- Failed jobs: `{job}`\n", create[-1])
+                self.assertIn(error, create[-1])
+
     def test_existing_closed_issue_is_reopened_and_commented_once(self):
         repo = "example/project"
         url = "https://example.invalid/runs/42"

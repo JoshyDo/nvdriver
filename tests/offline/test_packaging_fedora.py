@@ -161,7 +161,8 @@ class FedoraPackagingTests(unittest.TestCase):
             if line.lstrip().startswith(("install -m ", "cp -a ")):
                 args = shlex.split(line, comments=True)
                 if args[-1] in {"$SRC_DEST/", "$SRC_DEST/tools/"}:
-                    installed_sources.update(args[3:-1] if args[0] == "install" else args[2:-1])
+                    sources = args[3:-1] if args[0] == "install" else args[2:-1]
+                    installed_sources.update((source, args[-1]) for source in sources)
         for required in (
             "Makefile",
             "utils.mk",
@@ -179,7 +180,10 @@ class FedoraPackagingTests(unittest.TestCase):
             "tools/bridge_modversions.py",
             "tools/stock_abi.py",
         ):
-            self.assertIn(required, installed_sources, f"%install does not copy {required}")
+            destination = "$SRC_DEST/tools/" if required.startswith("tools/") else "$SRC_DEST/"
+            self.assertIn(
+                (required, destination), installed_sources, f"%install does not copy {required} to {destination}",
+            )
 
         for required in ("kernel-open/compat_probes.mk", "utils.mk", "version.mk"):
             source = REPO_ROOT / required

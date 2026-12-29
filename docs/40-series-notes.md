@@ -118,3 +118,8 @@ Verified live on physical RTX 4060 (`10de:2882`) across all four standalone kern
   - **Display not tested:** both monitors were connected to the AMD iGPU, and every connector of the NVIDIA card was disconnected.
   - **Not run:** the CUDA parity suite, a Vulkan parity check and a long soak.
   - **Earlier failure:** on `e415910`, the same machine had GSP-RM RPC timeouts about 2 minutes after boot and a distorted desktop. [Neither recurred](https://github.com/nvdriver/nvdriver/issues/2095#issuecomment-8106888978) on `ae1ea85`, but no root cause or fixing commit is known. The repeated DPCD probe logging seen in the retest is a separate issue ([#3592](https://github.com/nvdriver/nvdriver/issues/3592)).
+- **Dual RTX 4090 (`AD102`, `10de:2684`), [#1842](https://github.com/nvdriver/nvdriver/issues/1842):**
+  On one X670E host, the second GPU stopped responding and BAR0 read
+  `0xffffffff` both on `297b1ee` and with #1227 (`ca12ff9`) combined
+  with that revision. The first GPU remained responsive. The later R580
+  retest request in the issue is not a result on this machine.

@@ -1042,16 +1042,25 @@ def cuda_cleanup_and_mismatch_cases():
     # check_streams_pinned: failing final cuStreamCreate must free all prior resources and
     # must NOT call cuStreamSynchronize/cuStreamDestroy_v2 on a NULL final stream handle.
     class StreamFailCU(FakeCU):
-        def __init__(self, fail_stream_at=None, zero_host=False):
+        def __init__(self, fail_stream_at=None, zero_host=False, fail_event_at=None):
             super().__init__()
             self.fail_stream_at = fail_stream_at
             self.zero_host = zero_host
             self.stream_n = 0
+            self.event_n = 0
+            self.fail_event_at = fail_event_at
+            self.destroyed_events = []
             self.host_bufs = []
             self.null_stream_calls = []
 
         def raw(self, name, *a):
             self.calls.append(name)
+            if name == "cuEventCreate":
+                self.event_n += 1
+                if self.fail_event_at == self.event_n:
+                    return 17
+            if name == "cuEventDestroy_v2":
+                self.destroyed_events.append(a[0].value)
             if name == "cuStreamCreate":
                 self.stream_n += 1
                 if self.fail_stream_at == self.stream_n:
@@ -1087,6 +1096,17 @@ def cuda_cleanup_and_mismatch_cases():
     must(not cu.null_stream_calls, f"NULL stream passed to cleanup: {cu.null_stream_calls}")
     must(cu.calls.count("cuStreamDestroy_v2") == 4 and cu.calls.count("cuEventDestroy_v2") == 4
          and cu.calls.count("cuMemFreeHost") == 9 and len(g.freed) == 5, (cu.calls, g.freed))
+
+    cu = StreamFailCU(fail_event_at=2)
+    cu.fail["cuEventDestroy_v2"] = 18
+    g = make_stream_gpu(cu)
+    try:
+        m.check_streams_pinned(g)
+    except m.CudaError as exc:
+        must(exc.rc == 17 and "cuEventCreate" in str(exc), exc)
+    else:
+        raise AssertionError("expected second event creation to fail")
+    must(cu.destroyed_events == [0x202], cu.destroyed_events)
 
     # check_streams_pinned: data mismatch (dst left zeroed) fails and cleans up all 5 streams + 9 host bufs
     cu = StreamFailCU()

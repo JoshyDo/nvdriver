@@ -199,16 +199,21 @@ def all_labeled_issues(repo: str) -> list[dict]:
     return [json.loads(x) for x in out.splitlines() if x.strip()]
 
 
-def run(repo: str, run_id: int, dry: bool) -> int:
-    info = json.loads(_gh(["run", "view", str(run_id), "-R", repo, "--json",
-                           "url,headSha,jobs"]))
+def run(repo: str, run_id: int, dry: bool, attempt: int | None = None) -> int:
+    view = ["run", "view", str(run_id), "-R", repo]
+    if attempt is not None:
+        view.extend(["--attempt", str(attempt)])
+    info = json.loads(_gh([*view, "--json", "url,headSha,jobs"]))
     jobs = [j["name"] for j in info["jobs"] if j.get("conclusion") == "failure"]
-    log = _gh(["run", "view", str(run_id), "-R", repo, "--log-failed"])
+    log = _gh([*view, "--log-failed"])
+    run_url = info["url"]
+    if attempt is not None:
+        run_url = f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{attempt}"
     fp = fingerprint(log, jobs)
     print(f"fingerprint {fp} jobs {jobs}")
     existing = all_labeled_issues(repo)
     hit = next((i for i in existing if f"{MARKER}: {fp} " in (i["body"] or "")), None)
-    note = f"Same failure again: run {info['url']} at `{info['headSha'][:12]}`."
+    note = f"Same failure again: run {run_url} at `{info['headSha'][:12]}`."
     if hit:
         print(f"existing issue #{hit['number']} ({hit['state']})")
         if dry:
@@ -224,7 +229,7 @@ def run(repo: str, run_id: int, dry: bool) -> int:
     print("new issue: " + title(log))
     if not dry:
         _gh(["issue", "create", "-R", repo, "--label", LABEL, "--title", title(log),
-             "--body", body(fp, info["url"], info["headSha"], jobs, log)])
+             "--body", body(fp, run_url, info["headSha"], jobs, log)])
     return 0
 
 
@@ -233,6 +238,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--log", help="print the fingerprint of this log file and stop")
     ap.add_argument("--repo", default="nvdriver/nvdriver")
     ap.add_argument("--run", type=int)
+    ap.add_argument("--attempt", type=int, help="Report a specific workflow run attempt")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
     if a.log:
@@ -244,7 +250,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not a.run:
         ap.error("give --run ID or --log FILE")
-    return run(a.repo, a.run, a.dry_run)
+    if a.attempt is not None and a.attempt < 1:
+        ap.error("--attempt must be positive")
+    return run(a.repo, a.run, a.dry_run, a.attempt)
 
 
 if __name__ == "__main__":

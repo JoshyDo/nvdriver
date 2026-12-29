@@ -48,4 +48,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
-        run: python3 tools/fingerprint.py --repo "$REPO" --run "$RUN_ID"
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: python3 tools/fingerprint.py --repo "$REPO" --run "$RUN_ID" --attempt "$RUN_ATTEMPT"

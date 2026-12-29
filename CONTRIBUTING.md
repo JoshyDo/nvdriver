@@ -137,7 +137,8 @@ GitHub may hold the first workflow run of a first-time contributor until a maint
 
 - Pull requests get `size/XS`..`size/XL` and `area/*` labels automatically after the Build gate has run. Changed lines in `reports/`, `captures/`, `analysis/`, `licenses/`, `HANDOFF.md`, `Cargo.lock` and `*.bin` files are not counted.
 - A maintainer may ask you to split a large PR (one topic per PR) or point out that another open PR touches the same files (`duplicate-candidate`). That is a question, not a verdict.
-- Open a PR as **Draft** while it is work in progress. Mark it ready when `build-gate` is green and you want a review.
+- Open a PR as **Draft** while it is work in progress (drafts skip CI runners until marked ready). Mark it ready when local checks pass and you want CI and a review.
+- **Soft WIP cap (#4365):** Keep at most **20** open non-draft PRs per contributor or automated pipeline at a time. Queue additional changes locally (or in Draft PRs) until existing PRs merge, and batch small related docs or cleanup edits so shared CI runners and review quotas stay responsive for everyone.
 - Nothing closes pull requests automatically at the moment.
 
 ## Run the gate locally

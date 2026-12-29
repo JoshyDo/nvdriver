@@ -121,6 +121,7 @@ check:
 	cd $(ROOT) && python3 tools/gen_uvm_push_vectors.py --check
 	cd $(ROOT) && python3 tools/gen_uvm_prefetch_vectors.py --check
 	cd $(ROOT) && python3 tools/generate_class_db_580.py --check
+	cd $(ROOT) && python3 tools/generate_software_control_replay.py --check
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_embedded_inputs.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_gate_cases.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_kernel_archive.py

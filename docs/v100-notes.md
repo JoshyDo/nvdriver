@@ -76,14 +76,6 @@ options nvidia_rs pci_target=* runtime_engines=1 v100_hbm_ndiv=82
 
 ## Sibling `GV100` Cards & Remaining Items
 
-**vLLM encoder profiling on a four-card V100-SXM2-32GB host
-([#1624 retest](https://github.com/nvdriver/nvdriver/issues/1624#issuecomment-7831689431)):**
-On bare metal at `71c83fd2`, vLLM completed encoder profiling and served chat
-completions with automatic P0 at both 877 and 1107 MHz HBM. Explicit SM boost
-overrides still produced profiling failures without an Xid. A separate VFIO
-guest on the same build still returned CUDA Runtime error 803 even though the
-CUDA Driver API parity suite passed 38/38.
-
 **Diagnosing newer CUDA on Volta ([#129](https://github.com/nvdriver/nvdriver/issues/129)):**
 Record the exact `libcuda.so.1` path and version loaded by the application, the
 CUDA toolkit version, and whether the workload contains code for `sm_70`.
@@ -101,6 +93,14 @@ in #129 was observed on Maxwell, not on Volta.
   - Full **Vulkan / OpenGL 3D** and **desktop Wayland/KMS display scanout** on display-equipped `GV100` cards (Quadro GV100 / TITAN V, [#994](https://github.com/nvdriver/nvdriver/issues/994)) remain pending; headless compute, CUDA, NVLink, and NVENC/NVDEC are unaffected.
   - **Pre-GSP display RM fail-closed boundary (`display_fuse`):** Admitting Volta display RM objects (`0x0073`, `0xc370`, `0xc371`, `0xc372`, `0xc373`, and NvDisplay channels) requires a confirmed non-fused `NV_FUSE_STATUS_OPT_DISPLAY` snapshot (`display_fuse == Some(fuse)` with `fuse.display_present()`). When no attach snapshot has completed yet (`None`) or a PRI-fault word was read, RM admission fails closed with `NV_ERR_NOT_SUPPORTED` so headless Tesla V100 never admits display objects.
   - **TITAN V (`10de:1d81`)** physical silicon validation remains pending.
+
+**vLLM encoder profiling on a four-card V100-SXM2-32GB host
+([#1624 retest](https://github.com/nvdriver/nvdriver/issues/1624#issuecomment-7831689431)):**
+On bare metal at `71c83fd2`, vLLM completed encoder profiling and served chat
+completions with automatic P0 at both 877 and 1107 MHz HBM. Explicit SM boost
+overrides still produced profiling failures without an Xid. A separate VFIO
+guest on the same build still returned CUDA Runtime error 803 even though the
+CUDA Driver API parity suite passed 38/38.
 
 ---
 

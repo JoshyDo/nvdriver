@@ -11,6 +11,7 @@ import csv
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -189,9 +190,12 @@ def main():
         )
     groups = {}
     for name, rep, old, new, digest in csv.reader(io.StringIO(raw)):
+        baseline_ns, candidate_ns = float(old), float(new)
+        if not all(math.isfinite(value) and value > 0 for value in (baseline_ns, candidate_ns)):
+            raise ValueError(f"invalid timing: {name} pair {rep}")
         groups.setdefault(name, []).append({
-            "pair": int(rep), "baseline_ns": float(old),
-            "candidate_ns": float(new), "checksum": int(digest),
+            "pair": int(rep), "baseline_ns": baseline_ns,
+            "candidate_ns": candidate_ns, "checksum": int(digest),
         })
     results = {}
     for name, pairs in groups.items():

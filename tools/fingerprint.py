@@ -197,7 +197,15 @@ def all_labeled_issues(repo: str) -> list[dict]:
     out = _gh(["api", "--paginate", f"repos/{repo}/issues?labels={LABEL}&state=all&per_page=100",
                "--jq", 'if type != "array" then error("expected an issue array") '
                'else .[] | select(.pull_request|not) | {number, state, body, createdAt: .created_at} end'])
-    return [json.loads(x) for x in out.splitlines() if x.strip()]
+    issues = [json.loads(x) for x in out.splitlines() if x.strip()]
+    for issue in issues:
+        if (not isinstance(issue, dict)
+                or type(issue.get("number")) is not int or issue["number"] < 1
+                or issue.get("state") not in ("open", "closed")
+                or "body" not in issue or not isinstance(issue["body"], (str, type(None)))
+                or not isinstance(issue.get("createdAt"), str)):
+            raise ValueError("invalid issue record in build failure lookup")
+    return issues
 
 
 def run(repo: str, run_id: int, dry: bool) -> int:

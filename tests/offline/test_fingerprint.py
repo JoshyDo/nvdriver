@@ -329,8 +329,9 @@ class IssueDedupTests(unittest.TestCase):
         ]}
         marker = fp.fingerprint(LOG_A, ["build"])
         issues = "\n".join(json.dumps(issue) for issue in (
-            {"number": 7, "state": "open", "body": None},
-            {"number": 8, "state": "closed", "body": f"<!-- {fp.MARKER}: {marker} -->"},
+            {"number": 7, "state": "open", "body": None, "createdAt": "2026-01-01T00:00:00Z"},
+            {"number": 8, "state": "closed", "body": f"<!-- {fp.MARKER}: {marker} -->",
+             "createdAt": "2026-01-01T00:00:00Z"},
         ))
         expected_writes = [
             ["issue", "reopen", "8", "-R", repo],

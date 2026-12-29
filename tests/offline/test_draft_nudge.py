@@ -2,6 +2,7 @@ import importlib.util
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from subprocess import TimeoutExpired
 
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("draft_nudge", ROOT / "tools/draft_nudge.py")
@@ -149,6 +150,21 @@ class Nudge(unittest.TestCase):
         f.fetch = lambda repo: next(snapshots)
         f.run(limit=1)
         self.assertEqual(f.posted, [2])
+
+    def test_completed_pending_nudge_skips_later_unlabeled_draft_at_limit(self):
+        comment = {"id": 123, "user": "github-actions[bot]", "created_at": "2027-01-02T00:00:00Z",
+                   "body": dn.MARKER + "\n" + dn.PENDING}
+        f = Fake([pr(1), pr(2)], {1: [comment]})
+        comments = f.comments
+
+        def fetch_comments(repo, number):
+            if number == 2:
+                raise TimeoutExpired("fake comments", 120)
+            return comments(repo, number)
+
+        f.comments = fetch_comments
+        self.assertEqual(f.run(limit=1), 0)
+        self.assertEqual((f.labeled, f.finished, f.posted), ([1], [123], []))
 
     def test_never_closes(self):
         src = (ROOT / "tools/draft_nudge.py").read_text()

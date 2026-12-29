@@ -63,7 +63,11 @@ or manually switching drivers. Never use a failed capture for paired analysis.
   excluded from timed batches. Correctness requires every output match the
   producer value; missing or duplicate samples invalidate the summary.
 - Each run saves raw CSV, stderr, hashes, GPU, driver, clocks, kernel and
-  command. Within-run percentiles are descriptive, not independent trials.
+  command. Completion p50/p95/p99 use nearest rank over all waiter
+  samples in a run, in nanoseconds. Each round contributes the same number
+  of waiters. Host batch time and process CPU time are medians of one
+  nanosecond value per round; voluntary context switches are summed once
+  per round. Within-run percentiles are descriptive, not independent trials.
 - Vulkan one-queue timing uses explicit timeline waits and host visibility
   barriers; validation-layer qualification is outstanding.
 

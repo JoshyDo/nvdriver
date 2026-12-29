@@ -9,6 +9,8 @@ Nobara, and RHEL-family systems (`x86_64` and `aarch64`).
 - RPM packaging tools: `sudo dnf install rpm-build systemd-rpm-macros`
 - Kernel headers matching your target kernel:
   `sudo dnf install kernel-devel-$(uname -r) kernel-headers`
+  The target kernel must have `CONFIG_DRM` enabled: the DKMS package expects
+  `nvidia_rs_drm`, which Kbuild omits when DRM is disabled.
 - The pinned Rust toolchain declared in `rust-toolchain.toml` (with the
   `x86_64-unknown-none` or `aarch64-unknown-none` target installed, plus
   `rust-src` on `aarch64`) **available in `root`'s DKMS build environment**

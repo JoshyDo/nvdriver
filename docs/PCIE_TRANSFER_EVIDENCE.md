@@ -12,6 +12,10 @@ python3 tools/correlate_pcie_evidence.py transfer.json link-profile.json
 
 The tool reports overlapping, fully contained and complete path observations for each host transfer direction. No contained observations means no defensible loaded link estimate. PCIe encoding ceilings are upper bounds, not effective DMA bandwidth. Neither allocation wall time nor synchronized transfer wall time isolates DMA mapping or copy engine hardware costs. D2D is intentionally not attributed to the PCIe link. Compare stock and candidate runs using matched captures and report uncertainty; never infer that a link, mapping or engine causes the deficit solely from these numbers.
 
+Read `complete_contained_samples` for each direction when judging coverage.
+`contained_link_samples` can be positive even if every observation has an
+unknown link. In that case the reported complete ceiling bounds are `null`.
+
 ## Transfer-size sweep
 
 On an authorized dedicated GPU, run `python3 tools/pcie_size_sweep.py --device 0 --output sweep.json`. The device ordinal is explicit and the actual CUDA PCI BDF and boot clock domain are checked across captures. Defaults are 4 KiB, 64 KiB, 1 MiB, 16 MiB and 256 MiB, four repetitions with alternating ascending/descending order. Each size uses the existing verified transfer phases and reports payload GB/s, not doubled D2D memory traffic. The JSONL journal preserves completed captures if a later phase fails. Compare the same sizes and benchmark revision under both drivers; retain failed runs separately. The sweep separates small-transfer overhead from sustained throughput descriptively; it is not a hardware-engine timer or proof of the cause of the GP102 deficit.

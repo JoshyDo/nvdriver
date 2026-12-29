@@ -39,6 +39,17 @@ Readback is outside the timing interval. A mismatch fails the benchmark.
 Compare the one-op times first, then `(50-op − 1-op) / 49` for incremental cost.
 These PyTorch graphs do not measure how many replays llama.cpp uses per token.
 
+### V100 PCIe 32 GB: scope of the reported power comparison
+
+The [single-card A/B/A report (#2261)](https://github.com/nvdriver/nvdriver/issues/2261)
+measured median generation at 77.22, 77.38 and 77.27 tokens/s on stock
+`580.196.07`, nvdriver `b2e8705d`, and stock again. Mean reported GPU power
+during requests was 106.71, 92.33 and 110.48 W, respectively. The energy
+estimate integrates `nvidia-smi power.draw` samples over the requests,
+excluding model load. Fan behavior differed, and no wall meter was used.
+The result is a driver-reported GPU power comparison, not a measurement of
+whole-system energy savings.
+
 ### Interpreting GV100 utilization and throughput reports
 
 The [PG503-216 report (#2259)](https://github.com/nvdriver/nvdriver/issues/2259) measured about 80% GPU

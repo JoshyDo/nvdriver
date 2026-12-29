@@ -109,6 +109,27 @@ class FieldReportCollectorTests(unittest.TestCase):
                     expected += " (Git status: `timeout`)"
                 self.assertIn(expected, markdown.splitlines())
 
+    def test_markdown_distinguishes_checkout_change_states(self) -> None:
+        report = {
+            "preflight": {"kernel_build": {}, "pci": {"nvidia_functions": []}, "secure_boot": {}},
+            "os": {},
+            "loaded_modules": {"modules": {}},
+            "userspace": {"libcuda_versions": []},
+            "dmesg": {"status": "skipped"},
+            "redacted": True,
+            "safety": "synthetic",
+        }
+        for status, dirty, expected in (
+            ("ok", False, "`abc1234`"),
+            ("ok", True, "`abc1234 (dirty)`"),
+            ("partial", None, "`abc1234` (checkout changes unknown)"),
+        ):
+            with self.subTest(dirty=dirty):
+                report["git"] = {"commit_short": "abc1234", "status": status, "dirty": dirty}
+                with mock.patch.object(collector.preflight, "format_summary", return_value="synthetic"):
+                    markdown = collector.format_markdown(report)
+                self.assertIn(f"libcuda: `not found`; nvdriver: {expected}", markdown.splitlines())
+
     def test_collect_report_synthetic_roots_and_git_env_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

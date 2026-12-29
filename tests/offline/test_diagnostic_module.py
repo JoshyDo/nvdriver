@@ -498,6 +498,8 @@ unsigned long copy_to_user(void *to, const void *from, unsigned long n)
     mock_copy_to_calls++;
     if (mock_copy_to_fail_at > 0 && mock_copy_to_calls == mock_copy_to_fail_at)
         return n ? n : 1;
+    if (mock_nested_ptr && (u64)(uintptr_t)to == mock_nested_ptr)
+        assert(n == mock_nested_size);
     if (n)
         memcpy(to, from, n);
     return 0;
@@ -850,9 +852,10 @@ static void test_open_release_and_ioctls(void)
     assert(fops->unlocked_ioctl(&filp, rm_cmd, (unsigned long)(uintptr_t)outer) == -ENOMEM);
 
     /* RM ioctl: nested copy_from_user fault records error and does NOT copy uninitialized nested back. */
-    u8 nested[8] = { 0x42, 0x43, 0, 0, 0, 0, 0, 0 };
+    enum { nested_length = 8 };
+    u8 nested[] = { 0x42, 0x43, 0, 0, 0, 0, 0, 0, 0xA5, 0x5A };
     mock_nested_ptr = (u64)(uintptr_t)nested;
-    mock_nested_size = sizeof(nested);
+    mock_nested_size = nested_length;
     mock_copy_from_calls = 0; mock_copy_from_fail_at = 2; /* 1=outer, 2=nested */
     mock_copy_to_calls = 0; mock_nested_err_calls = 0;
     assert(fops->unlocked_ioctl(&filp, rm_cmd, (unsigned long)(uintptr_t)outer) == 0);
@@ -865,8 +868,9 @@ static void test_open_release_and_ioctls(void)
     outer[0] = 0x10;
     mock_copy_to_calls = 0;
     assert(fops->unlocked_ioctl(&filp, rm_cmd, (unsigned long)(uintptr_t)outer) == 0);
-    assert(mock_last_ioctl_cmd == 0x2aU && mock_last_nested_len == sizeof(nested));
+    assert(mock_last_ioctl_cmd == 0x2aU && mock_last_nested_len == nested_length);
     assert(nested[0] == (u8)(0x42 ^ 0xFF) && outer[0] == (u8)(0x10 ^ 0x55));
+    assert(nested[nested_length] == 0xA5 && nested[nested_length + 1] == 0x5A);
     assert(mock_copy_to_calls == 2);
 
     /* RM ioctl: nested copy_to_user fault triggers nested_copy_error(..., true). */

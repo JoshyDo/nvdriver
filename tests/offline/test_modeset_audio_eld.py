@@ -110,6 +110,7 @@ struct rm_call {
 static struct rm_call calls[32];
 static int call_count;
 static u32 fail_cmd;
+static int fail_call;
 static struct pci_dev fake_hda;
 static int pm_refcount;
 static int pm_get_rc;
@@ -154,7 +155,7 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
     memcpy(calls[call_count].payload, params, size);
     calls[call_count].pm_active_at_call = pm_refcount;
     call_count++;
-    if (fail_cmd != 0U && cmd == fail_cmd)
+    if (fail_cmd != 0U && cmd == fail_cmd && (!fail_call || call_count == fail_call))
         return 0x0000001fU;
     return 0U;
 }
@@ -268,6 +269,29 @@ int main(void)
     assert(rd32(calls[0].payload + 0x70) == 0U); /* PD=0, ELDV=0 */
     assert(calls[1].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM);
     assert(calls[1].payload[8] == 1U);
+
+    /* Clear the old sink successfully, then refuse only the new sink's ELD. */
+    call_count = 0;
+    kms_audio_enable_head(&dev, 0, &hs, &commit);
+    assert(hs.hw_audio_active && hs.hw_audio_dpy_id == commit.dpy_id);
+    call_count = 0;
+    fail_cmd = NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS;
+    fail_call = 4;
+    kms_audio_enable_head(&dev, 0, &hs, &replacement);
+    assert(call_count == 4);
+    assert(calls[0].cmd == fail_cmd && rd32(calls[0].payload + 4) == commit.dpy_id);
+    assert(rd32(calls[0].payload + 8) == 0U);
+    assert(calls[3].cmd == fail_cmd && rd32(calls[3].payload + 4) == replacement.dpy_id);
+    assert(rd32(calls[3].payload + 8) == replacement.audio_eld_len);
+    assert(!hs.hw_audio_active && hs.hw_audio_dpy_id == 0U);
+    assert(hs.hw_audio_eld_len == 0U && hs.hw_audio_max_freq == 0U);
+    assert(hs.hw_audio_cleanup_mask == NV_KMS_AUDIO_CLEANUP_MUTE);
+    assert(hs.hw_audio_cleanup_dpy_id == replacement.dpy_id);
+    fail_cmd = 0U;
+    fail_call = 0;
+    call_count = 0;
+    kms_audio_disable_head(&dev, &hs, false);
+    assert(hs.hw_audio_cleanup_mask == 0U);
 
     /* 3. Test DP enable + pre-modeset disable sequence. */
     commit.dpy_id = 0x00000200U;

@@ -339,14 +339,52 @@ class IssueDedupTests(unittest.TestCase):
         ]
         for dry in (False, True):
             with self.subTest(dry=dry), patch.object(
-                fp, "_gh", side_effect=[json.dumps(info), LOG_A, issues, "", ""],
+                fp, "_gh", side_effect=[json.dumps(info), LOG_A, issues, "", "", ""],
             ) as gh:
                 self.assertEqual(fp.run(repo, 42, dry), 0)
                 reads_and_writes = [call.args[0] for call in gh.call_args_list]
                 self.assertEqual(reads_and_writes[2][:3], [
                     "api", "--paginate", f"repos/{repo}/issues?labels={fp.LABEL}&state=all&per_page=100",
                 ])
-                self.assertEqual(reads_and_writes[3:], [] if dry else expected_writes)
+                self.assertEqual(reads_and_writes[3:], [] if dry else [
+                    ["api", "--paginate", f"repos/{repo}/issues/8/comments?per_page=100",
+                     "--jq", '.[] | select(.user.login == "github-actions[bot]") | .body | @json'],
+                    *expected_writes,
+                ])
+
+
+class RunReplayTests(unittest.TestCase):
+    def test_only_distinct_later_runs_comment(self):
+        repo = "example/project"
+        sha = "0123456789abcdef"
+        run_url = "https://example.invalid/runs/"
+        marker = fp.fingerprint(LOG_A, ["build"])
+        issue = {"number": 8, "state": "open",
+                 "body": fp.body(marker, run_url + "41", sha, ["build"], LOG_A)}
+        comments = []
+
+        def fake_gh(args):
+            if args[:2] == ["run", "view"]:
+                if "--log-failed" in args:
+                    return LOG_A
+                return json.dumps({"url": run_url + args[2], "headSha": sha,
+                                   "jobs": [{"name": "build", "conclusion": "failure"}]})
+            if args[:2] == ["api", "--paginate"]:
+                if args[2] == f"repos/{repo}/issues/8/comments?per_page=100":
+                    return "\n".join(map(json.dumps, comments))
+                self.assertTrue(args[2].startswith(f"repos/{repo}/issues?"), args)
+                return json.dumps(issue)
+            self.assertEqual(args[:3], ["issue", "comment", "8"])
+            comments.append(args[args.index("--body") + 1])
+            return ""
+
+        with patch.object(fp, "_gh", side_effect=fake_gh):
+            for run_id in (41, 42, 42, 43):
+                self.assertEqual(fp.run(repo, run_id, dry=False), 0)
+        self.assertEqual(comments, [
+            f"Same failure again: run {run_url}{run_id} at `{sha[:12]}`."
+            for run_id in (42, 43)
+        ])
 
 
 if __name__ == "__main__":

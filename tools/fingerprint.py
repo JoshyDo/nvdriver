@@ -213,6 +213,14 @@ def run(repo: str, run_id: int, dry: bool) -> int:
         print(f"existing issue #{hit['number']} ({hit['state']})")
         if dry:
             return 0
+        issue_body = (hit["body"] or "").splitlines()
+        if issue_body[3:4] == [f"- Run: {info['url']}"]:
+            return 0
+        comments = _gh(["api", "--paginate",
+                        f"repos/{repo}/issues/{hit['number']}/comments?per_page=100",
+                        "--jq", '.[] | select(.user.login == "github-actions[bot]") | .body | @json'])
+        if any(json.loads(line) == note for line in comments.splitlines() if line.strip()):
+            return 0
         if hit["state"] == "closed":
             _gh(["issue", "reopen", str(hit["number"]), "-R", repo])
         _gh(["issue", "comment", str(hit["number"]), "-R", repo, "--body", note])

@@ -543,6 +543,7 @@ def cmd_offline(args) -> int:
 
     ptx = {"path": str(NATIVE_PTX), "ok": False}
     ptx_text = inv.read_text(NATIVE_PTX) or ""
+    # Keep this PTX check local so this command works without p106_cuda_bench.py.
     directives = re.sub(r"//[^\n]*|/\*[\s\S]*?\*/", " ", ptx_text)
     targets = re.findall(r"(?m)^[ \t]*\.target[ \t]+([^,\s]+)", directives)
     ptx["ok"] = targets == ["sm_61"] and bool(re.search(

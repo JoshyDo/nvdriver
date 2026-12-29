@@ -10,10 +10,17 @@ import driver_bench as bench
 
 class BenchmarkOutputFailureTests(unittest.TestCase):
     def test_failed_publish_cleans_up_only_the_pending_file(self):
+        self.check_failed_publish(None)
+
+    def test_failed_cleanup_does_not_hide_publish_error(self):
+        self.check_failed_publish(PermissionError(errno.EACCES, "simulated cleanup failure"))
+
+    def check_failed_publish(self, cleanup_failure):
         destination = Path("reports/driver-bench.json")
         pending = Mock()
         failure = OSError(errno.ENOSPC, "simulated publish failure")
         pending.replace.side_effect = failure
+        pending.unlink.side_effect = cleanup_failure
         stream = Mock(name="temporary stream")
         stream.name = "reports/pending"
         with (patch.object(bench.tempfile, "NamedTemporaryFile") as temporary,

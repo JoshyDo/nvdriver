@@ -1876,8 +1876,13 @@ def save_text(path, text):
             stream.write(text)
             stream.close()
             pending.replace(path)
-        finally:
-            pending.unlink(missing_ok=True)
+        except BaseException:
+            try:
+                pending.unlink(missing_ok=True)
+            except OSError:
+                # Preserve the write or replace failure if cleanup also fails.
+                pass
+            raise
 
 
 def main(argv=None):

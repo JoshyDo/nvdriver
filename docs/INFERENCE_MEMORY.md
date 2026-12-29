@@ -54,6 +54,16 @@ UVM mappings. The [cold log][cold] records P1 before the next cache check
 failed at 0.8878. The [warm log][warm] starts separately at 100% cache.
 Keep failed preconditions in the report and separate cold and warm samples.
 
+## Opt-in eviction on an RTX 2080
+
+The [RTX 2080 report (#2275)](https://github.com/nvdriver/nvdriver/issues/2275)
+separates eviction of idle allocations from spill on new allocations. With
+`580.178.04` firmware and `620.73.04` userspace, a second program could reclaim
+video memory from an idle program, whose data remained correct when it resumed.
+When both programs were active, nothing moved; new allocations spilled to
+system memory instead. The report covers opt-in tests and does not establish
+game or daily desktop behavior.
+
 ## Offline checks and a matched comparison
 
 From the repository root on a Linux build host, exercise the existing

@@ -96,7 +96,9 @@ u32 run(u32 mask, u32 status, u32 connected) {
     current_connections = 7;
     assert(nv_rs_modeset_query_disp(&file, &p) == 0);
     assert(req[2] == 7 && req[6] == 3);
+    assert(req[3] == (status ? 0U : mask));
     current_connections = connected;
+    req[3] = ~(status ? 0U : mask); /* The second query must write its own result. */
     assert(nv_rs_modeset_query_disp(&file, &p) == 0);
     assert(req[2] == 7 && req[6] == 3);
     return req[3];

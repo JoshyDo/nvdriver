@@ -366,6 +366,11 @@ The field report links to the result from `docs/` by default. Use
 `--field-report --result-link ./result.json` when keeping the generated
 field report next to the generated JSON file.
 
+For a repository field report under `docs/`, omit `--result-link` and
+copy `result.json` to the exact suggested repository path printed by the
+tool. If you already generated a local report with `./result.json`, regenerate
+it without the override before using it under `docs/`.
+
 The tool never uploads results. Use the Benchmark field of the existing
 GPU bring-up issue form, or include the result in a field report PR.
 [Contribute benchmark results](../benchmarks/results/README.md) · [Field report guide](FIELD_REPORTS.md)

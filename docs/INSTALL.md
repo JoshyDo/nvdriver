@@ -421,12 +421,18 @@ sudo python3 tools/rmapi_namespace_launcher.py \
   --bdf 0=0000:01:00.0 -- nvidia-smi
 ```
 
-Check native Linux `hwmon` telemetry (works even without `nvidia-smi`):
+Check native Linux `hwmon` telemetry (works even without `nvidia-smi`).
+If the driver has no temperature reading yet, `temp1_input` can return `ENODATA`.
 
 ```sh
 for h in /sys/class/hwmon/hwmon*; do
-  [ "$(cat "$h/name" 2>/dev/null)" = "nvdriver" ] && \
-    echo "$h: temp=$(($(cat "$h/temp1_input")/1000))C gpc=$(cat "$h/gpc_clock_mhz")MHz mem=$(cat "$h/mem_clock_mhz")MHz"
+  [ "$(cat "$h/name" 2>/dev/null)" = "nvdriver" ] || continue
+  if temp=$(cat "$h/temp1_input" 2>/dev/null); then
+    temp="$((temp / 1000))C"
+  else
+    temp=unavailable
+  fi
+  echo "$h: temp=$temp gpc=$(cat "$h/gpc_clock_mhz")MHz mem=$(cat "$h/mem_clock_mhz")MHz"
 done
 ```
 

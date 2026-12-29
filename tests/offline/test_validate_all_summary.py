@@ -11,6 +11,39 @@ PASS = "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered o
 
 
 class ValidateSummaryTests(unittest.TestCase):
+    def test_summary_reads_only_the_current_cargo_log(self):
+        source = SCRIPT.read_text()
+        run_step = source[source.index("run_step() {"):source.index("run_skip77_step() {")]
+        select_log = source[source.index("    test_log=/dev/null"):source.index(
+            '    rm -rf "$RUN_DIR"\n    [ "$rc" != 2 ]')]
+        summary = source[source.index('echo "cargo test exit status:'):source.index("MODINFO=")]
+        for opened in (False, True):
+            with self.subTest(opened=opened), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                log = root / "test.log"
+                old = PASS.replace("2 passed", "9 passed")
+                log.write_text(old)
+                script = run_step + """
+test_status=143
+if [ "$OPENED" = 1 ]; then
+    run_step test printf '%s' "$CURRENT_LOG"
+    test_status=$?
+fi
+""" + select_log + summary
+                result = subprocess.run(
+                    ["/bin/bash", "-c", script], check=True, capture_output=True,
+                    text=True, timeout=5,
+                    env=dict(os.environ, LOGS=tmp, RUN_DIR=tmp, OPENED=str(int(opened)), CURRENT_LOG=PASS),
+                )
+                self.assertNotIn("observed tests passed 9", result.stdout)
+                if opened:
+                    self.assertIn("observed tests passed 2 failed 0", result.stdout)
+                    self.assertEqual(log.read_text(), PASS)
+                else:
+                    self.assertIn("cargo test exit status: 143", result.stdout)
+                    self.assertIn("test counts unavailable", result.stdout)
+                    self.assertEqual(log.read_text(), old)
+
     def run_validation(self, log, status, scan="", stale_log="", shell="/bin/bash"):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

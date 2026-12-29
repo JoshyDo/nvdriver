@@ -44,7 +44,10 @@ LOGS=target/validate-logs; mkdir -p "$LOGS"; rc=0
 run_step() {
     local name=$1
     shift
-    if "$@" >"$LOGS/$name.log" 2>&1; then
+    if {
+        # Record freshness only after the current log has been opened.
+        { [ "$name" != test ] || : >"$RUN_DIR/test-log-opened"; } && "$@"
+    } >"$LOGS/$name.log" 2>&1; then
         echo "PASS $name"
     else
         local status=$?
@@ -282,6 +285,8 @@ supervise() {
     exec 6>&-
     [ -z "$stop" ] || { rm -rf "$RUN_DIR"; exit "$stop"; }
     read -r rc test_status <"$RUN_DIR/result" || { echo "error: the steps did not finish" >&2; rc=2; }
+    test_log=/dev/null
+    [ ! -f "$RUN_DIR/test-log-opened" ] || test_log="$LOGS/test.log"
     rm -rf "$RUN_DIR"
     [ "$rc" != 2 ] || exit 2
 }
@@ -411,7 +416,10 @@ elif [ ! -x target/compat32-rust-driver ] && ! run_step compat32_build python3 t
 else
     run_step live sudo -n python3 tools/run_live_control.py
 fi
-echo "cargo test exit status: $test_status (see $LOGS/test.log)"
+echo "cargo test exit status: $test_status"
+if [ "$test_log" != /dev/null ]; then
+    echo "cargo test log: $test_log"
+fi
 awk -v status="$test_status" '
     /^test result: (ok|FAILED)\. [0-9]+ passed; [0-9]+ failed;/ {p+=$4; f+=$6; n++}
     END {
@@ -419,7 +427,7 @@ awk -v status="$test_status" '
         else print "test counts unavailable (no completed suite summaries)"
         if (status != 0) print "test results partial; cargo test failed"
     }
-' "$LOGS/test.log"
+' "$test_log"
 MODINFO=$(command -v modinfo 2>/dev/null || ([ -x /sbin/modinfo ] && echo /sbin/modinfo) || ([ -x /usr/sbin/modinfo ] && echo /usr/sbin/modinfo) || true)
 if [ -n "$MODINFO" ]; then
     "$MODINFO" -F vermagic kernel-open/nvidia_rs.ko

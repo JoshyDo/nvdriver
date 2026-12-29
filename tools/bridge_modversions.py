@@ -60,6 +60,8 @@ def uncompressed_ko(path: Path) -> Iterator[Path]:
             detail = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
             message = f"ERROR: cannot decompress {path}: {cmd[0]} exited with status {exc.returncode}"
             raise SystemExit(f"{message}: {detail}" if detail else message) from exc
+        if not data:
+            raise SystemExit(f"ERROR: cannot decompress {path}: {cmd[0]} produced an empty module")
         out.write_bytes(data)
         yield out
 

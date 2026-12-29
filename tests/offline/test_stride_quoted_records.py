@@ -11,6 +11,22 @@ main = runpy.run_path(str(SCRIPT))["main"]
 
 
 class QuotedRecordsTests(unittest.TestCase):
+    def test_hash_prefixed_continuation_is_not_metadata(self):
+        load = main.__globals__["load"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sweep.csv"
+            path.write_text(
+                '# label=real\n'
+                'section,span_bytes,stride_bytes,mreads_per_s,annotation\n'
+                'sweep,1024,64,12.5,"first\n'
+                '# sm_mhz_after=999"\n'
+                '# sm_mhz_after=400\n',
+                encoding="utf-8",
+            )
+            header, rates, _ = load(path)
+            self.assertEqual(header, {"label": "real", "sm_mhz_after": "400"})
+            self.assertEqual(rates, {(1024, 64): 12.5})
+
     def test_decoding_error_names_second_input_without_output(self):
         valid = b"section,span_bytes,stride_bytes,mreads_per_s\nsweep,1024,64,12.5\n"
         with tempfile.TemporaryDirectory() as tmp:

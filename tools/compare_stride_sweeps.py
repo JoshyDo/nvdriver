@@ -28,15 +28,38 @@ import tempfile
 STEADY = 0.005   # readings within 0.5 % of each other count as one clock
 
 
-def csv_rows(path, lines, rows):
+def csv_rows(path, stream, header):
+    at_boundary = True
+    physical_line = 0
+
+    def data_lines():
+        nonlocal at_boundary, physical_line
+        for physical_line, line in enumerate(stream, 1):
+            if at_boundary:
+                if not line.strip("\r\n"):
+                    continue
+                if line.startswith("#"):
+                    line = line.rstrip("\r\n")
+                    if line.startswith("# gpu="):
+                        header.setdefault("gpu", line[6:].split(" compute_capability=")[0])
+                    if line.startswith("# "):
+                        for item in line[2:].split():
+                            key, sep, value = item.partition("=")
+                            if sep:
+                                header.setdefault(key, value)
+                    continue
+            at_boundary = False
+            yield line
+
+    rows = csv.DictReader(data_lines(), strict=True)
     try:
-        yield from rows
+        rows.fieldnames  # Read the header as its own record.
+        at_boundary = True
+        for row in rows:
+            at_boundary = True
+            yield row
     except csv.Error as error:
-        # DictReader only updates its own line_num after a successful read.
-        physical_lines = [number for number, line in enumerate(lines, 1)
-                          if line and not line.startswith("#")]
-        number = physical_lines[rows.reader.line_num - 1]
-        raise csv.Error(f"{path}:{number}: {error}") from error
+        raise csv.Error(f"{path}:{physical_line}: {error}") from error
 
 
 def load(path):
@@ -44,19 +67,10 @@ def load(path):
     header, samples = {}, {}
     try:
         with open(path, encoding="utf-8", newline="") as stream:
-            lines = [line.rstrip("\r\n") for line in stream]
+            rows = list(csv_rows(path, stream, header))
     except UnicodeDecodeError as error:
         raise ValueError(f"{path}: invalid UTF-8: {error}") from error
-    for line in lines:
-        if line.startswith("# gpu="):      # the GPU name has spaces
-            header.setdefault("gpu", line[6:].split(" compute_capability=")[0])
-        if line.startswith("# "):
-            for item in line[2:].split():
-                key, sep, value = item.partition("=")
-                if sep:
-                    header.setdefault(key, value)
-    data = [line for line in lines if line and not line.startswith("#")]
-    for row in csv_rows(path, lines, csv.DictReader(data, strict=True)):
+    for row in rows:
         if row.get("section") != "sweep":
             continue
         try:

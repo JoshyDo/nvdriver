@@ -55,7 +55,8 @@ def combine(directory, commit, fragments):
         fragment = checked_report(root, reference(root, name))
         require(type(fragment.get("schema")) is int and fragment["schema"] in (1, 2) and
                 fragment.get("candidate_commit") == commit, "fragment schema or candidate commit mismatch")
-        require(schema is None or schema == fragment["schema"], "mixed fragment schemas")
+        require(schema is None or schema == fragment["schema"],
+                f"mixed fragment schemas: {name!r} has schema {fragment['schema']}, expected {schema}")
         schema = fragment["schema"]
         entries = fragment.get("architectures")
         require(isinstance(entries, list) and len(entries) == 1, "each fragment must contain exactly one row")

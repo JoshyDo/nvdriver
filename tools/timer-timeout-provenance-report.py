@@ -15,6 +15,8 @@ SOURCE = ANALYSIS_ROOT / 'reference/open-gpu-kernel-modules-580.178.04'
 def evidence(name):
     path = REA / (name + '.rea.json')
     raw = json.loads(path.read_text(encoding='utf-8'))
+    if raw.get('isError') is True:
+        raise SystemExit(f"REA reported an error in {path}")
     data = raw.get('structuredContent') or json.loads(next(block['text'] for block in raw['content'] if block['type'] == 'text'))
     if data['subject']['digest']['sha256'] != '5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b':
         raise SystemExit(f"unexpected digest in {path}")

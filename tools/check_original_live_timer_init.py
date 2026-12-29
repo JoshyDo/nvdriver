@@ -23,7 +23,10 @@ def main(argv=None):
             raise SystemExit(f"missing required capture file: {root / rel}")
     before = json.loads((root / "before.json").read_text(encoding="utf-8"))
     after = json.loads((root / "after.json").read_text(encoding="utf-8"))
-    raw = json.loads((root / "rea-capture.json").read_text(encoding="utf-8"))
+    capture_path = root / "rea-capture.json"
+    raw = json.loads(capture_path.read_text(encoding="utf-8"))
+    if raw.get("isError") is True:
+        raise SystemExit(f"REA reported an error in {capture_path}")
     evidence = raw.get("structuredContent")
     if evidence is None:
         text_chunk = next((c["text"] for c in raw.get("content", ()) if c.get("type") == "text"), None)

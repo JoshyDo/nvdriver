@@ -283,6 +283,27 @@ class DebianPackagingTests(unittest.TestCase):
             f"find -delete command must prune *.o_binary and Module.symvers: {find_delete_lines!r}",
         )
 
+    def test_dkms_module_locations_match_kbuild(self) -> None:
+        dkms = _parse_kv_file((REPO_ROOT / "dkms.conf").read_text(encoding="utf-8"))
+        kbuild = (REPO_ROOT / "kernel-open/Kbuild").read_text(encoding="utf-8")
+        built_modules = [
+            obj.removesuffix(".o")
+            for line in re.findall(r"^obj-m\s*\+=\s*([^#\n]+)", kbuild, re.MULTILINE)
+            for obj in line.split()
+        ]
+        module_names = {
+            key.removeprefix("BUILT_MODULE_NAME"): value.strip('"')
+            for key, value in dkms.items()
+            if re.fullmatch(r"BUILT_MODULE_NAME\[\d+\]", key)
+        }
+        self.assertCountEqual(module_names.values(), built_modules)
+        for field, location in (
+            ("BUILT_MODULE_LOCATION", "kernel-open"),
+            ("DEST_MODULE_LOCATION", "/updates/nvdriver"),
+        ):
+            locations = {key: value.strip('"') for key, value in dkms.items() if key.startswith(f"{field}[")}
+            self.assertEqual(locations, {f"{field}{index}": location for index in module_names})
+
     def test_dkms_config_matches_root_dkms_conf(self) -> None:
         rules_text = (DEB_DIR / "rules").read_text(encoding="utf-8")
         awk_match = re.search(

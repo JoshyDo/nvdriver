@@ -61,6 +61,12 @@ int main(void) {
     assert(nv_rs_conn_detect(&conn.base, true) == connector_status_connected);
     assert(conn.info.sor_index == 3 && conn.info.type == 5);
     count = 0;
+    /* A detached KMS device cannot refresh or invalidate the cached result. */
+    dev.kms_dev = NULL;
+    u32 calls_before = calls;
+    assert(nv_rs_conn_detect(&conn.base, true) == connector_status_connected);
+    assert(calls == calls_before);
+    dev.kms_dev = &dev;
     assert(nv_rs_conn_detect(&conn.base, true) == connector_status_disconnected);
 }
 '''

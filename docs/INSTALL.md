@@ -576,19 +576,21 @@ The device and driver names differ with `simpledrm` (see `/sys/bus/platform/driv
 
 ### Boot messages stop: freeze or lost console
 
-With `modeset=1`, `nvidia_rs_drm` removes the firmware framebuffer of the GPU once it has found the connectors. With `fbdev=0` (the default) it sets up no text console in its place. If the boot console was on a monitor of that GPU, its messages end there until a desktop starts, although the kernel can still be running. The last visible lines then are the ones from the connector probe, such as `nvidia_rs_modeset: dpy 0x... DPCD caps`, or on newer builds:
+With `modeset=1`, `nvidia_rs_drm` calls the firmware-framebuffer removal helper after probing the GPU's connectors. With `fbdev=0` (the default) it sets up no text console in its place. If this call takes over the boot console, visible messages can stop although the kernel is still running. The last visible lines may be from the connector probe, such as `nvidia_rs_modeset: dpy 0x... DPCD caps`, or on newer builds:
 
 ```text
 nvidia_rs_drm: 0000:10:00.0: removing the firmware framebuffer; no text console follows on this GPU (fbdev=0)
 ```
 
+The DRM message is printed immediately before the helper call. It does not confirm that the helper removed a framebuffer or establish when the console disappeared. If a build includes the optional PCI handoff from [#3828](https://github.com/nvdriver/nvdriver/pull/3828) and `remove_conflicting_fb=1` is enabled, the firmware framebuffer may already have been handed off during PCI probe.
+
 A real freeze at this point looks the same on the screen. Without a visible console, `Ctrl+Alt+F2` shows nothing in either case. To tell them apart:
 
 - **While it is stuck:** connect with `ssh`, or `ping` the machine. An answer means that the kernel runs. No answer proves nothing if the network was not up yet. A Num Lock light that still toggles also means that the kernel runs.
 - **Before you cut the power:** press the power button briefly and wait a minute. A running system can shut down cleanly and save its log.
-- **After the next boot:** run `journalctl --list-boots`, then `journalctl -k -b -1` for the boot before. `nvidia_rs_drm: registered DRM device` or any later line means that the kernel got past the framebuffer removal. If those lines are missing, that does not prove a freeze: the last messages may not have reached the disk.
+- **After the next boot:** run `journalctl --list-boots`, then `journalctl -k -b -1` for the boot before. `nvidia_rs_drm: registered DRM device` for the same GPU means DRM registration proceeded past the helper call. A missing registration line does not prove a freeze: the last messages may not have reached the disk.
 
-To get back in, add `modprobe.blacklist=nvidia_rs_drm` to the kernel command line for one boot. This keeps the module from loading at boot, so the firmware framebuffer stays.
+To skip the DRM handoff for one boot, add `modprobe.blacklist=nvidia_rs_drm` to the kernel command line. If your build also supports the optional PCI handoff, leave it disabled for that boot to keep it from taking over the console earlier.
 
 If the kernel was running, `nvidia_rs_drm.fbdev=1` on the kernel command line asks for a text console on the GPU. If the machine did freeze, do not repeat the boot with `AUTOLOAD=1`. Report it with the log, the monitor's connector, and which GPU showed the boot messages ([#2288](https://github.com/nvdriver/nvdriver/issues/2288)).
 

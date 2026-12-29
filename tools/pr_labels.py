@@ -188,9 +188,18 @@ def main(argv: list[str] | None = None) -> int:
                 for name in sorted(rem):  # names hold "/": encode as one segment
                     _gh(["api", "-X", "DELETE",
                          f"repos/{a.repo}/issues/{pr}/labels/{quote(name, safe='')}"])
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired,
+        except (subprocess.CalledProcessError,
                 IncompleteFileList, MissingLabels) as e:
             print(f"#{pr} failed: {getattr(e, 'stderr', e)}", file=sys.stderr)
+            rc = 1
+        except subprocess.TimeoutExpired as e:
+            detail = e.stderr
+            if isinstance(detail, bytes):
+                detail = detail.decode("utf-8", errors="replace")
+            message = f"GitHub API command timed out after {e.timeout} seconds"
+            if detail:
+                message += f": {detail.rstrip()}"
+            print(f"#{pr} failed: {message}", file=sys.stderr)
             rc = 1
     return rc
 

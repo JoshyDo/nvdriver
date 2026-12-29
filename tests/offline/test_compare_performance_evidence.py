@@ -210,6 +210,12 @@ class EvidenceTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "exact driver version or revision required"):
                     p.compare(manifest)
 
+    def test_missing_driver_version_identifies_the_pair_and_role(self):
+        manifest = fixture()
+        del manifest["pairs"][2]["candidate"]["driver_version"]
+        with self.assertRaisesRegex(ValueError, "2 candidate: exact driver version or revision required"):
+            p.compare(manifest)
+
     def test_even_count_median_remains_serializable(self):
         import json
         f = fixture()

@@ -31,8 +31,8 @@ STEADY = 0.005   # readings within 0.5 % of each other count as one clock
 def load(path):
     """(header, {(span, stride): median}, {(span, stride): spread}) for the sweep section."""
     header, samples = {}, {}
-    with open(path, newline="") as stream:
-        lines = stream.read().splitlines()
+    with open(path, newline="\n") as stream:
+        lines = [line.rstrip("\r\n") for line in stream]
     for line in lines:
         if line.startswith("# gpu="):      # the GPU name has spaces
             header.setdefault("gpu", line[6:].split(" compute_capability=")[0])
@@ -61,7 +61,7 @@ def load(path):
         raise ValueError(f"{path} has no sweep rows")
     medians = {key: statistics.median(values) for key, values in samples.items()}
     spreads = {key: (max(v) - min(v)) / medians[key] for key, v in samples.items()}
-    if sum(line.startswith("# tool=cuda_stride_sweep ") for line in lines) > 1:
+    if lines.count("# tool=cuda_stride_sweep version=1") > 1:
         raise ValueError(f"{path}: expected one stride sweep capture, found multiple run headers")
     return header, medians, spreads
 

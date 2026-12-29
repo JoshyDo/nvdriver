@@ -1718,7 +1718,7 @@ def write_sharing_report(args):
     outputs = [output / "report.md", output / "result.json"]
     if args.field_report:
         outputs.append(output / "field-report-benchmark.md")
-    if {path.resolve() for path in sources} & {path.resolve() for path in outputs}:
+    if report_overwrites_input(sources, outputs):
         raise ValueError("--out-dir would overwrite an input capture")
     output.mkdir(parents=True, exist_ok=True)
     save_text(outputs[0], f"# Driver benchmark report\n\n{header}{comparison}")
@@ -1862,6 +1862,14 @@ def parse_args(argv):
                 setattr(args, name, path.expanduser().absolute())
         args.libcuda = str(args.libcuda) if args.libcuda else None
     return args
+
+
+def report_overwrites_input(sources, outputs):
+    if {path.resolve() for path in sources} & {path.resolve() for path in outputs}:
+        return True
+    # Resolved spelling can still differ on case-insensitive filesystems.
+    return any(output.exists() and output.samefile(source)
+               for output in outputs for source in sources)
 
 
 def save_report(path, report):

@@ -29,8 +29,12 @@ fn main(){
 '''
 def sha(x):return hashlib.sha256(x).hexdigest()
 def validate_oracle(proof):
- if proof['baseline'] != proof['candidate'] or len(proof['baseline'].splitlines()) != 32768:
-  raise ValueError('differential oracle output mismatch or incomplete coverage')
+    baseline = proof['baseline']
+    rows = baseline.splitlines(keepends=True)
+    record = re.compile(rb'-?[0-9]+:NvkmsModeTiming \{ [^{}\r\n]+ \}\n')
+    if (baseline != proof['candidate'] or len(rows) != 32768
+            or any(not record.fullmatch(row) for row in rows)):
+        raise ValueError('differential oracle output mismatch or incomplete coverage')
 
 
 def _run_rustc(cmd):
@@ -50,7 +54,10 @@ def base_fixture(revision, modes_source):
     return list(data)
 
 def main():
- p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=15);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();old=subprocess.check_output(['git','show',f'{base}:{SRC}'],cwd=ROOT,timeout=GIT_TIMEOUT);new=(ROOT/SRC).read_bytes();fixture=str(base_fixture(base, old));cpu=min(os.sched_getaffinity(0));os.sched_setaffinity(0,{cpu});cases=[]
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=15);a=p.parse_args()
+ if a.pairs <= 0:
+  p.error('--pairs must be positive')
+ base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();old=subprocess.check_output(['git','show',f'{base}:{SRC}'],cwd=ROOT,timeout=GIT_TIMEOUT);new=(ROOT/SRC).read_bytes();fixture=str(base_fixture(base, old));cpu=min(os.sched_getaffinity(0));os.sched_setaffinity(0,{cpu});cases=[]
  with tempfile.TemporaryDirectory() as tmp:
   bins={};proof={}
   for name,src in [('baseline',old),('candidate',new)]:

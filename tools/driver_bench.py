@@ -1520,7 +1520,10 @@ def counts_text(counts):
 
 
 def ratio_text(ratio):
-    return f"{ratio:.3f}×" if 0.001 <= ratio < 1000 else f"{ratio:.3g}×"
+    rounded = f"{ratio:.3f}" if 0.001 <= ratio < 1000 else f"{ratio:.3g}"
+    if rounded == "1.000" and ratio != 1:
+        return f"{ratio}×"
+    return f"{rounded}×"
 
 
 def biggest_changes(rows, verdict, flagged):

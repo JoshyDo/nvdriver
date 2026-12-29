@@ -167,14 +167,17 @@ check:
 	cd $(ROOT) && python3 tests/vm/test_modeset_0x40_nvos02_flags.py
 	cd $(ROOT) && python3 tests/vm/test_modeset_c67d_bounds.py
 	cd $(ROOT) && python3 tests/vm/test_modeset_dp_aux_lock.py
+	cd $(ROOT) && python3 tests/vm/test_modeset_dp_dsc.py
 	cd $(ROOT) && python3 tests/vm/test_modeset_output_protocol.py
 	cd $(ROOT) && python3 tests/vm/test_modeset_unload_retained_backing.py
 	cd $(ROOT) && python3 tests/vm/test_modeset_vblank_period.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_boot_displays.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_connector_names.py
+	cd $(ROOT) && python3 tests/vm/test_nvkms_flip_heads.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_idle_base_channel.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_mode_frequency.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_mode_image_size.py
+	cd $(ROOT) && python3 tests/vm/test_nvkms_output_color.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_static_routing.py
 	cd $(ROOT) && python3 tests/vm/test_run_guest_report.py
 	cd $(ROOT) && python3 tests/vm/test_validate_guest_steps.py

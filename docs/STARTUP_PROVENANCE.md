@@ -29,7 +29,8 @@ Retain the raw kernel log for a single module lifetime, including the begin
 records. Run:
 
 ```sh
-python3 tools/parse_startup_provenance.py captured-kernel.log > observations.json
+# Use a new report path; refuse to overwrite a capture or an earlier report.
+(set -C; python3 tools/parse_startup_provenance.py captured-kernel.log > observations.json)
 ```
 
 The parser correlates device BDF and attempt, validates required staged roles

@@ -1,6 +1,8 @@
 #!/bin/bash
-# The handoff's full validation list. Prints one PASS/FAIL/SKIP line per step, in the order listed below; logs go
-# to target/validate-logs/. A strict ledger failure stops before compilation.
+# The handoff's full validation list. When the scheduler completes, it prints one PASS/FAIL/SKIP line per step
+# in the order listed below. On interruption the overview can be partial: a missing line is not a SKIP or PASS
+# and does not establish whether the step started. Logs go to target/validate-logs/.
+# A strict ledger failure stops before compilation.
 # Exit status is nonzero if any step failed.
 # Steps run side by side, limited by CPU count and free memory; --jobs 1 (or NV_RS_VALIDATE_JOBS=1) runs them one by one.
 # NV_RS_VALIDATE_GIB=N replaces the measured free memory, for a container whose limit is below the host's.

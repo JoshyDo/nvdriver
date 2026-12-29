@@ -6,6 +6,26 @@ import paired_plan
 
 
 class PlanPublicationTests(unittest.TestCase):
+    def test_close_failure_after_write_does_not_publish(self):
+        destination = Mock()
+        pending = Mock()
+        failure = OSError(errno.ENOSPC, "simulated close failure")
+        stream = MagicMock()
+        stream.__enter__.return_value = stream
+        stream.__exit__.side_effect = failure
+        pending.open.return_value = stream
+        with (patch.object(paired_plan, "TemporaryDirectory") as directory,
+              patch.object(paired_plan, "Path") as path,
+              self.assertRaises(OSError) as raised):
+            path.return_value.__truediv__.return_value = pending
+            with paired_plan.plan_output(destination) as output:
+                output.write("complete plan")
+        stream.write.assert_called_once_with("complete plan")
+        stream.__exit__.assert_called_once_with(None, None, None)
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(destination.mock_calls, [])
+        directory.return_value.__exit__.assert_called_once()
+
     def test_interrupted_write_can_be_retried_without_opening_destination(self):
         destination = Mock()
         stream = MagicMock()

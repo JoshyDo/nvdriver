@@ -98,4 +98,10 @@ in #129 was observed on Maxwell, not on Volta.
 
 ## Accepted Fail-Closed Boundaries
 
+The [GV100 runtime fault tracker (#2010)](https://github.com/nvdriver/nvdriver/issues/2010)
+distinguishes decoding a latched non-replayable MMU fault from servicing it
+at runtime. #1654 added the decoder and deferred runtime recovery. The
+[follow-up (#2209)](https://github.com/nvdriver/nvdriver/pull/2209) is still
+open; decoder coverage alone does not establish channel recovery.
+
 - **Dynamic BAR1 NVKMS/GEM lease retention across runtime teardown (PR [#1272](https://github.com/nvdriver/nvdriver/pull/1272)):** On 256 MiB BAR1 `GV100` SKUs (`10de:1dba` Quadro GV100, `10de:1d81` TITAN V), GPU-wide dynamic BAR1 revocation during runtime park/teardown (`kms_revoke_dyn_bar1` / `deactivate_runtime`) immediately disables CPU PTE faults and zaps all userspace VMAs and PRIME fence mappings, while any still-referenced GEM/NVKMS buffer retains its `bar1_cookie` lease until final buffer destruction. Rather than clearing BAR1 page tables or recycling VA space underneath an outstanding owner, `LiveEngine::restore_dynamic_bar1` fails closed (`NV_ERR_IN_USE`), keeping the engine slot, BAR1 VA spans, and underlying VRAM extents pinned in retained recovery (blocking GPU re-activation with `-EBUSY`) until every surviving GEM/NVKMS buffer frees its cookie and the subsequent `retry_retained_recovery` pass completes hardware PTE re-sparsification and BAR1 TLB invalidation. Globally unique monotonic 32-bit allocator generations encoded in cookie bits `[63:32]` prevent stale cookies from hot-removed devices from colliding with successor activations. Derivation evidence: [`reports/gv100-dynamic-bar1-rea/`](../reports/gv100-dynamic-bar1-rea/README.md).

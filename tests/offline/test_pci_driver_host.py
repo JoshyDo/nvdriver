@@ -815,10 +815,19 @@ static void test_probe_sriov_remove_and_shutdown(void)
     assert(mock_registered_driver->sriov_configure(&pdev, -1) == -EINVAL);
     mock_sriov_eff_limit = 4;
     assert(mock_registered_driver->sriov_configure(&pdev, 5) == -ERANGE);
+    mock_sriov_enable_ret = -EIO;
+    assert(mock_registered_driver->sriov_configure(&pdev, 2) == -EIO && pdev.num_vfs == 0);
+    mock_sriov_enable_ret = 0;
     assert(mock_registered_driver->sriov_configure(&pdev, 2) == 2 && pdev.num_vfs == 2);
     pdev.vfs_assigned = 1;
-    assert(mock_registered_driver->sriov_configure(&pdev, 0) == -EBUSY);
+    mock_sriov_disable_calls = 0;
+    assert(mock_registered_driver->sriov_configure(&pdev, 0) == -EBUSY && pdev.num_vfs == 2);
+    assert(mock_sriov_disable_calls == 0);
     pdev.vfs_assigned = 0;
+    assert(mock_registered_driver->sriov_configure(&pdev, 0) == 0 && pdev.num_vfs == 0);
+    assert(mock_sriov_disable_calls == 1);
+    /* Restore VFs for the deferred remove test below. */
+    assert(mock_registered_driver->sriov_configure(&pdev, 2) == 2 && pdev.num_vfs == 2);
 
     /* Shutdown unregisters modeset, stops runtime worker (3000 ms), then clears bus master */
     pdev.bus_master = true;

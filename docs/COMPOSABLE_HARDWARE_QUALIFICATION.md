@@ -98,6 +98,9 @@ sensitive information. With an exact, clean candidate checkout, create a receipt
   > /path/to/captures/tester-a/build-receipt.json)
 ```
 
+If capture fails, the shell redirection may leave an empty file. Retry with
+a new output filename and use that filename in `--build-receipt` below.
+
 The receipt captures the clean checkout commit and tree before/after reading,
 pins all five artifacts, and requires the full kernel module audit to have
 passed and to name the exact module and Rust object digests. The operator

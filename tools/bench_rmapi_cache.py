@@ -69,8 +69,27 @@ macro_rules! run {
 }
 run!(baseline, old);
 run!(candidate, new);
+
+fn verify(methods: &[ControlMethod]) {
+    let mut baseline = baseline::ControlCache::new();
+    let mut candidate = candidate::ControlCache::new();
+    for (i, method) in methods.iter().take(48).enumerate() {
+        let payload = [i as u8; 16];
+        assert!(baseline.set(0, method, &payload));
+        assert!(candidate.set(0, method, &payload));
+    }
+    for method in methods {
+        let mut old_out = [0xffu8; 16];
+        let mut new_out = old_out;
+        let old_hit = baseline.get(0, method, false, &mut old_out);
+        let new_hit = candidate.get(0, method, false, &mut new_out);
+        assert_eq!((old_hit, old_out), (new_hit, new_out));
+    }
+}
+
 fn main() {
     let methods: Vec<_> = (0..49).map(method).collect();
+    verify(&methods);
     let names = ["first", "middle", "last", "miss", "mixed"];
     for (k, name) in names.iter().enumerate() {
         let _ = old(k,&methods); let _ = new(k,&methods);

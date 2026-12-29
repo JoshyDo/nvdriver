@@ -520,9 +520,25 @@ stock `240:0` node left from a previous stock module load makes `cuInit` fail wi
 with the sysfs link present; replace it with the bind mount or symlink to `/dev/nvidia-rs-uvm`. When
 the UVM node has stock's kind of number (next section), `nvidia-modprobe` repairs a stale node itself.
 
+### The UVM node's device number and mode
+
+When `nvidia_rs` stands in for `nvidia_uvm` (the case above), `/dev/nvidia-rs-uvm` has stock's kind of number: minor 0
+of a major that `/proc/devices` lists as `nvidia-uvm`. NVML and CUDA compare the two at every start and otherwise run
+the setuid `nvidia-modprobe`. The first start after a boot still runs it, to make `/dev/nvidia-uvm-tools` (nvdriver does
+not serve that node). With `uvm_sysfs_compat=0`, or when stock `nvidia` owns major 195, the node is a misc device.
+
+- As with stock, `nvidia-modprobe` gives the UVM node to root with mode 0666, whatever `NVreg_DeviceFileUID`,
+  `NVreg_DeviceFileGID`, `NVreg_DeviceFileMode`, your udev rules or `tools/dev_mode.sh` say. NVML and CUDA do the same
+  themselves when they run as root. With the bind mount or the symlink it is the same node under both names.
+- The node is in the udev subsystem `nvidia-rs-compat`, not in `misc`. After an update from an older nvdriver, run
+  `tools/install_desktop_boot.sh` or `tools/dev_mode.sh on` again if you use them, and let your own rules for it
+  match both: `SUBSYSTEM=="misc|nvidia-rs-compat"`.
+- The number can change when the module is loaded again. Recreate containers that were started with
+  `--device /dev/nvidia-uvm` before the update or the reload.
+
 ### Vulkan does not start, or `vulkaninfo` lists only `llvmpipe`
 
-If `vkCreateInstance` returns `ERROR_INCOMPATIBLE_DRIVER`, first check that `libEGL.so.1` is installed. NVIDIA's
+If `vkCreateInstance` returns `VK_ERROR_INCOMPATIBLE_DRIVER`, first check that `libEGL.so.1` is installed. NVIDIA's
 Vulkan driver needs it and fails this way without it, with the stock kernel driver too
 ([test on an RTX 500 Ada Laptop](https://github.com/nvdriver/nvdriver/issues/1425#issuecomment-7729084159)):
 
@@ -540,22 +556,6 @@ instead, with a DRM module loaded (see [Stage 1 and Stage 2](DESKTOP.md#stage-1-
 One report is still unexplained: on an RTX 4060 with `580.178.04` userspace, `vulkaninfo` crashed in
 `libnvidia-eglcore.so` under the launcher ([#1425](https://github.com/nvdriver/nvdriver/issues/1425)). If you see this, add a backtrace
 (`coredumpctl gdb`), the `dmesg` output and your `master` commit to that issue.
-
-### The UVM node's device number and mode
-
-When `nvidia_rs` stands in for `nvidia_uvm` (the case above), `/dev/nvidia-rs-uvm` has stock's kind of number: minor 0
-of a major that `/proc/devices` lists as `nvidia-uvm`. NVML and CUDA compare the two at every start and otherwise run
-the setuid `nvidia-modprobe`. The first start after a boot still runs it, to make `/dev/nvidia-uvm-tools` (nvdriver does
-not serve that node). With `uvm_sysfs_compat=0`, or when stock `nvidia` owns major 195, the node is a misc device.
-
-- As with stock, `nvidia-modprobe` gives the UVM node to root with mode 0666, whatever `NVreg_DeviceFileUID`,
-  `NVreg_DeviceFileGID`, `NVreg_DeviceFileMode`, your udev rules or `tools/dev_mode.sh` say. NVML and CUDA do the same
-  themselves when they run as root. With the bind mount or the symlink it is the same node under both names.
-- The node is in the udev subsystem `nvidia-rs-compat`, not in `misc`. After an update from an older nvdriver, run
-  `tools/install_desktop_boot.sh` or `tools/dev_mode.sh on` again if you use them, and let your own rules for it
-  match both: `SUBSYSTEM=="misc|nvidia-rs-compat"`.
-- The number can change when the module is loaded again. Recreate containers that were started with
-  `--device /dev/nvidia-uvm` before the update or the reload.
 
 ### NVIDIA CDI refresh requires PyYAML
 

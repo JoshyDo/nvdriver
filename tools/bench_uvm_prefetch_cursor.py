@@ -62,6 +62,8 @@ def validate_sources(matches,candidate_source):
 
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=9);a=p.parse_args()
+ if a.pairs <= 0:
+  p.error('--pairs must be positive')
  base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();old=subprocess.check_output(['git','show',f'{base}:{BASE_SRC}'],cwd=ROOT,timeout=GIT_TIMEOUT);new=(ROOT/CURSOR).read_bytes()
  section=old.decode().split('fn managed_prefetch_gpu(',1)[1].split('fn managed_unmap_gpu(',1)[0]
  matches=re.findall(r'table\.iter\(\)\.find\(\|r\| \{.*?\}\)',section,re.S)

@@ -104,7 +104,10 @@ def private_worktree(stack,path,revision):
 
 
 def main():
- p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=9);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True).strip();head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip();cpu=min(os.sched_getaffinity(0));cases=[]
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=9);a=p.parse_args()
+ if a.pairs <= 0:
+  p.error('--pairs must be positive')
+ base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True).strip();head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip();cpu=min(os.sched_getaffinity(0));cases=[]
  harness=git_blob(head,'tools/bench_gsp_sections.rs')
  script=git_blob(head,'tools/bench_gsp_sections.py')
  if script!=Path(__file__).read_bytes():raise ValueError('benchmark script differs from pinned HEAD')

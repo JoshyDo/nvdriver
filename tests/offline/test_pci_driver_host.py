@@ -946,6 +946,15 @@ static void test_aer_recovery(void)
     pdev.pci_command = 0;
     mock_quarantine_state = 0u; /* NONE */
 
+    /* A failed PCI memory enable is a disconnect, even if later steps would succeed. */
+    pdev.enabled = false;
+    pdev.bus_master = true;
+    pdev.pci_command = PCI_COMMAND_MASTER;
+    mock_enable_mem_ret = -EIO;
+    assert(eh->slot_reset(&pdev) == PCI_ERS_RESULT_DISCONNECT);
+    assert(!pdev.enabled && !pdev.bus_master && (pdev.pci_command & PCI_COMMAND_MASTER) == 0);
+    mock_enable_mem_ret = 0;
+
     /* 4. slot_reset: verify_alive failure disables device and disconnects */
     mock_verify_alive_ret = -EIO;
     mock_disable_dev_calls = 0;

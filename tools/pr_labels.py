@@ -193,6 +193,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"#{pr} failed: {getattr(e, 'stderr', e)}", file=sys.stderr)
             rc = 1
         except subprocess.TimeoutExpired as e:
+            # Keep this local: the PR Labels workflow checks out only this script.
             detail = e.stderr
             if isinstance(detail, bytes):
                 detail = detail.decode("utf-8", errors="replace")

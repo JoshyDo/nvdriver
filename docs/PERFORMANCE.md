@@ -128,6 +128,10 @@ phases. Tune `--threads` and `--threads-batch` independently when using CPU expe
 runtime settings, and prompt. Use a directory you own with no other writers.
 Compare processed token counts when measuring a cache hit.
 
+`--tokens` and `--prompt-cache-dir` both require `--prompt-file`. The
+generation limit must be less than `--context`; without `--tokens`, a
+prompt run defaults to at most 64 generated tokens.
+
 ```sh
 python3 tools/llama_cpp_load.py target/models/model.gguf --gpu-mib 30000,30000 \
   --run --prompt-file prompt.txt --tokens 128 --prompt-cache-dir target/prompt-cache

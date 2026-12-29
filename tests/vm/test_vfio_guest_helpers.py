@@ -4281,10 +4281,12 @@ class SignalPolicyTests(unittest.TestCase):
                 self.assertFalse(any(vfio.holds_fds(k, [other]) for k in kids))
                 self.assertEqual(vfio.group_members(os.getpgrp() + 10_000_000), [])
             finally:
-                os.killpg(proc.pid, 9)
-                proc.wait(timeout=5)
-                os.close(lockfd)
-                os.close(other)
+                try:
+                    os.killpg(proc.pid, 9)
+                    proc.wait(timeout=5)
+                finally:
+                    os.close(lockfd)
+                    os.close(other)
 
     def test_every_report_carries_live_children_and_phase(self) -> None:
         with tempfile.TemporaryDirectory() as td:

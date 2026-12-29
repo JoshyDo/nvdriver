@@ -71,6 +71,10 @@ python3 tools/qualify_composable_hardware.py /path/to/captures/matrix.json \
 Combination retains each fragment's original report hashes, rechecks all
 raw evidence and rejects duplicate architectures or reused evidence using
 the existing gate. It emits a matrix only when the declared checks pass.
+Use `rows[].blockers` in the verdict to see the reasons recorded for each
+architecture. An unreadable or invalid evidence file stops further checks
+for that row, but the checker still evaluates the other rows. Fix the
+input problem and recheck to reveal any remaining blockers in that row.
 No test command is executed, no driver binding or system setting is changed,
 and even a successful matrix is not independent physical attestation or
 permission to activate hardware. Maintainers must inspect the original

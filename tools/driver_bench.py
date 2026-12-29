@@ -1630,8 +1630,9 @@ def sharing_header(runs):
         label = ("A", "B")[index] if len(runs) == 2 else "Run"
         cc = driver["compute_capability"]
         gpu = [driver["architecture"], f"compute {cc[0]}.{cc[1]}" if cc else None,
-               human_value(driver["vram_bytes"] / cuda.MIB, "MiB") if driver["vram_bytes"] else None,
+               human_value(driver["vram_bytes"] / cuda.MIB, "MiB") if driver["vram_bytes"] is not None else None,
                driver["pci_device_id"]]
+        cuda_api = driver["cuda_driver_api"]
         tool_line = f"Benchmark tool {tool['version'] or 'unknown'}"
         if commit := tool["git_commit"]:
             tool_line += f" · git `{commit}`"
@@ -1640,7 +1641,7 @@ def sharing_header(runs):
             f"{tool_line}  ",
             f"Module version {driver['module_version'] or 'unknown'} · "
             f"{driver['distro'] or 'unknown distro'} {driver['distro_version'] or ''} · "
-            f"kernel {driver['kernel']} · CUDA driver API {driver['cuda_driver_api'] or 'unknown'}  ",
+            f"kernel {driver['kernel']} · CUDA driver API {cuda_api if cuda_api is not None else 'unknown'}  ",
             f"{persistence_label(driver)}  ",
         ))
         options = ["python3 tools/driver_bench.py run"]

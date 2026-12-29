@@ -24,14 +24,20 @@ class PrepareArchiveTests(unittest.TestCase):
             self.assertEqual(destination.read_bytes(), b"previous")
 
     def test_only_complete_deletion_is_published(self):
-        for outcome in ("failed", "no-op", "lost-member", "complete"):
+        for outcome in ("failed", "no-op", "lost-member", "reordered", "complete"):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 source, destination = root / "source.a", root / "kernel.a"
                 source.write_bytes(b"original")
                 destination.write_bytes(b"previous")
-                before = f"{BUILTIN}\nkeep.o\n"
-                after = {"no-op": before, "lost-member": "", "complete": "keep.o\n"}.get(outcome)
+                retained = "first.o\nsecond.o\n"
+                before = BUILTIN + "\n" + retained
+                after = {
+                    "no-op": before,
+                    "lost-member": "first.o\n",
+                    "reordered": "second.o\nfirst.o\n",
+                    "complete": retained,
+                }.get(outcome)
 
                 def delete(command, *, check, timeout):
                     self.assertTrue(check)

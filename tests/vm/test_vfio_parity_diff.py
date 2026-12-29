@@ -649,6 +649,18 @@ class VfioParityDiffTests(unittest.TestCase):
         for mut in (("deadbeef01", "deadbeef02"), ("n 7", "n 8")):
             self.assertFalse(_compare({"state": "passed", "passed": True}, unit + tele, {"state": "passed", "passed": True}, unit.replace(*mut) + tele)["passed"], mut)
 
+    def test_multiproc_smoke_requires_both_workers_even_when_logs_match(self) -> None:
+        run = {"state": "passed", "passed": True}
+        for workers, passed in (
+            ("[(1, 'OK'), (2, 'OK')]", True),
+            ("[(1, 'OK'), (1, 'OK')]", False),
+            ("[(1, 'OK')]", False),
+            ("[(1, 'OK'), (2, 'BAD')]", False),
+        ):
+            with self.subTest(workers=workers):
+                log = f"MULTIPROC_2X: OK {workers}\nGA10X_CUDA_SMOKE_PASS\n" + _smi_block("1 MHz")
+                self.assertEqual(_compare(run, log, run, log)["passed"], passed)
+
     def test_device_identity_and_hwmon_gaps_decide_the_verdict(self) -> None:
         tele = _smi_block("1 MHz")
         dev = "DEVICE: NVIDIA GeForce RTX 4070 Laptop GPU sm_89 vram_mib=7621\nPASS a\n"

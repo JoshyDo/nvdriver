@@ -38,6 +38,9 @@ These repetition counts apply to repeated measurements. Module cycling,
 LLM model load time, and LLM model size each use one sample regardless of
 `--reps`.
 
+Use `run --only managed_untouched` to measure allocation and free latency
+separately for a 64 MiB managed range that neither the CPU nor GPU touches.
+
 ### Match the GPU startup state
 
 On stock Linux drivers, the first open of an idle GPU can initialize it and

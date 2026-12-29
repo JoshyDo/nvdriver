@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise the installed CDI helper with temporary specs."""
+from contextlib import contextmanager, redirect_stderr
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -176,6 +178,35 @@ containerEdits:
             with patch.object(cdi.os, "replace", side_effect=OSError("test failure")):
                 with self.assertRaises(OSError):
                     cdi.patch_file(spec)
+            self.assertEqual(spec.read_bytes(), original)
+            self.assertEqual(list(spec.parent.iterdir()), [spec])
+
+    def test_partial_write_preserves_spec_and_reports_cli_failure(self):
+        create_temporary = tempfile.NamedTemporaryFile
+
+        @contextmanager
+        def partial_write_file(*args, **kwargs):
+            with create_temporary(*args, **kwargs) as stream:
+                write = stream.write
+
+                def partial_write(text):
+                    write(text[:1])
+                    raise OSError("simulated write failure")
+
+                with patch.object(stream, "write", side_effect=partial_write):
+                    yield stream
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = Path(tmp) / "nvidia.yaml"
+            original = DEVICE_FIRST.encode("utf-8")
+            spec.write_bytes(original)
+            with (
+                patch.object(cdi.tempfile, "NamedTemporaryFile", side_effect=partial_write_file),
+                patch.object(sys, "argv", [str(HELPER), str(spec)]),
+                redirect_stderr(io.StringIO()) as stderr,
+            ):
+                self.assertEqual(cdi.main(), 1)
+            self.assertIn(f"nvdriver-cdi-patch: {spec}: simulated write failure", stderr.getvalue())
             self.assertEqual(spec.read_bytes(), original)
             self.assertEqual(list(spec.parent.iterdir()), [spec])
 

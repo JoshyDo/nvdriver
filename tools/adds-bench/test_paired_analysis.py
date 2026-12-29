@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 from contextlib import redirect_stderr
 from io import StringIO
+import json
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -8,6 +9,25 @@ from pathlib import Path
 from paired_analysis import median_ci, compare, main
 
 class Tests(unittest.TestCase):
+    def test_selected_entry_missing_required_keys_reports_plan_and_entry(self):
+        complete = dict(case="stream-1-idle", pair=0, order=["stock", "nvdriver"],
+                        mode="stream", waiters=1, pattern="idle", rounds=10)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = root / "plan.json"
+            out = root / "report.json"
+            for key in complete:
+                with self.subTest(key=key):
+                    entry = dict(complete)
+                    del entry[key]
+                    plan.write_text(json.dumps({"entries": [{"case": "stream-8-idle"}, entry]}))
+                    with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as raised:
+                        main(["--plan", str(plan), "--root", tmp, "--case", complete["case"],
+                              "--output", str(out)])
+                    self.assertEqual(raised.exception.code, 2)
+                    self.assertIn(f"{plan}: entry 2 missing required keys: {key}", stderr.getvalue())
+                    self.assertFalse(out.exists())
+
     def test_invalid_entry_types_are_cli_errors_without_report(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

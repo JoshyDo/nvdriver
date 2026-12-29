@@ -134,6 +134,12 @@ def main(argv=None):
     for index, entry in enumerate(entries, 1):
         if not isinstance(entry, dict):
             p.error(f"{a.plan}: expected entry {index} to be a JSON object")
+        required = ("case",)
+        if entry.get("case") == a.case:
+            required += ("pair", "order", "mode", "waiters", "pattern", "rounds")
+        missing = [key for key in required if key not in entry]
+        if missing:
+            p.error(f"{a.plan}: entry {index} missing required keys: {', '.join(missing)}")
     result=compare(entries,a.root,a.case)
     with a.output.open("x") as f:
         json.dump(result,f,indent=2)

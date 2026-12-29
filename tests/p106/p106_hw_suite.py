@@ -543,7 +543,11 @@ def cmd_offline(args) -> int:
 
     ptx = {"path": str(NATIVE_PTX), "ok": False}
     ptx_text = inv.read_text(NATIVE_PTX) or ""
-    ptx["ok"] = bool(ptx_text) and ".target sm_61" in ptx_text and ".entry native_hello" in ptx_text
+    directives = re.sub(r"//[^\n]*|/\*[\s\S]*?\*/", " ", ptx_text)
+    targets = re.findall(r"(?m)^[ \t]*\.target[ \t]+([^,\s]+)", directives)
+    ptx["ok"] = targets == ["sm_61"] and bool(re.search(
+        r"(?m)^[ \t]*(?:\.visible[ \t]+)?\.entry[ \t]+native_hello\s*\(", directives,
+    ))
     ptx["sha256"] = sha256_file(NATIVE_PTX)
     report["native_ptx"] = ptx
     ok &= ptx["ok"]

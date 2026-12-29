@@ -29,8 +29,10 @@ def check(tag):
         raise ValueError("invalid release tag")
     release = json.loads(run("gh", "release", "view", tag, "-R", REPO,
                              "--json", "tagName,isPrerelease,assets"))
-    if release["tagName"] != tag or release["isPrerelease"] != ("-rc" in tag):
-        raise ValueError("release tag or prerelease flag mismatch")
+    if release["tagName"] != tag:
+        raise ValueError(f"release tag mismatch: requested {tag!r}, received {release['tagName']!r}")
+    if release["isPrerelease"] != ("-rc" in tag):
+        raise ValueError(f"release prerelease flag mismatch for {tag!r}")
     names = [asset["name"] for asset in release["assets"]]
     archive = f"nvdriver-dkms-{tag[1:]}.tar.gz"
     sboms = [name for name in names if name.endswith(".cdx.json") and ASSET.fullmatch(name)]

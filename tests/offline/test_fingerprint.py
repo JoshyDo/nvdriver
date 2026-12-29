@@ -349,5 +349,22 @@ class IssueDedupTests(unittest.TestCase):
                 self.assertEqual(reads_and_writes[3:], [] if dry else expected_writes)
 
 
+class DryRunTests(unittest.TestCase):
+    def test_issue_reporting_dry_run_never_writes(self):
+        info = {"url": "https://example.invalid/runs/42", "headSha": "0123456789abcdef",
+                "jobs": [{"name": "build", "conclusion": "failure"}]}
+        marker = fp.fingerprint(LOG_A, ["build"])
+        for state in (None, "open", "closed"):
+            issues = "" if state is None else json.dumps(
+                {"number": 8, "state": state, "body": f"<!-- {fp.MARKER}: {marker} -->"}
+            )
+            with self.subTest(state=state), patch.object(
+                fp, "_gh", side_effect=[json.dumps(info), LOG_A, issues, "", ""],
+            ) as gh:
+                self.assertEqual(fp.run("example/project", 42, dry=True), 0)
+                self.assertEqual([call.args[0][:2] for call in gh.call_args_list],
+                                 [["run", "view"], ["run", "view"], ["api", "--paginate"]])
+
+
 if __name__ == "__main__":
     unittest.main()

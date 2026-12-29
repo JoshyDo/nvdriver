@@ -335,9 +335,11 @@ if inventory:
             "reason", "unknown")
 # Registers that do not depend on driver state must read the same through
 # nvidia_rs as they did under the original driver.
+# The historical filename uses only the bus; the capture records the full BDF.
 baseline_path = ROOT / "reports" / f"hardware-inventory-original-{bdf.split(':')[1]}.json"
-if baseline_path.exists() and inventory:
-    baseline = json.loads(baseline_path.read_text())["inventory"]
+baseline_capture = json.loads(baseline_path.read_text()) if inventory and baseline_path.exists() else {}
+if baseline_capture.get("pci") == bdf:
+    baseline = baseline_capture["inventory"]
     # 0x88004 mirrors the PCI command word and depends on the bound driver, so it is not compared.
     static = ["000000", "000a00", "002004", "100ce0", "088000", "088008"]
     static += [f"{0x22700 + 4 * index:06x}" for index in range(64)]

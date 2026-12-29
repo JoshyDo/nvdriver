@@ -12,6 +12,37 @@ from unittest.mock import patch
 
 
 class FirstOpenReportTests(unittest.TestCase):
+    def test_baseline_requires_matching_full_bdf(self):
+        source = Path(__file__).resolve().parents[2] / "tools/run_hardware_first_open.py"
+        tree = ast.parse(source.read_text())
+        start = next(i for i, node in enumerate(tree.body)
+                     if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "baseline_path")
+        end = next(i for i in range(start, len(tree.body))
+                   if isinstance(tree.body[i], ast.If)
+                   and "static_register_mismatches" in ast.unparse(tree.body[i]))
+        code = compile(ast.Module(body=tree.body[start:end + 1], type_ignores=[]), str(source), "exec")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "reports/hardware-inventory-original-b3.json"
+            path.parent.mkdir()
+            for pci, matches in (("0000:b3:00.0", True), ("0001:b3:00.0", False),
+                                 ("0000:b3:00.1", False), (None, False)):
+                with self.subTest(pci=pci):
+                    capture = {"inventory": {"000000": "140000a1"}}
+                    if pci is not None:
+                        capture["pci"] = pci
+                    path.write_text(json.dumps(capture))
+                    report = {}
+                    exec(code, dict(ROOT=root, json=json, bdf="0000:b3:00.0",
+                                    inventory={"000000": "140000a2"}, report=report))
+                    if matches:
+                        self.assertEqual(report["original_baseline"], str(path.relative_to(root)))
+                        self.assertEqual(report["static_register_mismatches"], {
+                            "000000": {"original": "140000a1", "replacement": "140000a2"},
+                        })
+                    else:
+                        self.assertEqual(report, {})
+
     def test_dmesg_timeout_preserves_earlier_failure_in_saved_report(self):
         # Skip the hardware setup and run only the final dmesg and report path.
         source = Path(__file__).resolve().parents[2] / "tools/run_hardware_first_open.py"

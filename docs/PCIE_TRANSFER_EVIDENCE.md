@@ -14,6 +14,10 @@ The tool reports overlapping, fully contained and complete path observations for
 
 ## Transfer-size sweep
 
+For a custom sweep, `--sizes` needs at least three distinct sizes in bytes.
+Use an even `--repeats` count of at least two so ascending and descending
+passes occur equally often.
+
 On an authorized dedicated GPU, run `python3 tools/pcie_size_sweep.py --device 0 --output sweep.json`. The device ordinal is explicit and the actual CUDA PCI BDF and boot clock domain are checked across captures. Defaults are 4 KiB, 64 KiB, 1 MiB, 16 MiB and 256 MiB, four repetitions with alternating ascending/descending order. Each size uses the existing verified transfer phases and reports payload GB/s, not doubled D2D memory traffic. The JSONL journal preserves completed captures if a later phase fails. Compare the same sizes and benchmark revision under both drivers; retain failed runs separately. The sweep separates small-transfer overhead from sustained throughput descriptively; it is not a hardware-engine timer or proof of the cause of the GP102 deficit.
 
 Sizes must be positive word-aligned integers representable in both native `size_t` and Python host buffer lengths; this does not guarantee available device/host memory. The final JSON is published atomically without replacing another result. If interrupted, retain the `.partial.jsonl` journal and any orphan `.pcie-summary-*` temporary file as incomplete evidence, and use a new output name for a new run. Do not combine interrupted and complete captures as if they were one matched run.

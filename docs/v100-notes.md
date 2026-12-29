@@ -76,6 +76,14 @@ options nvidia_rs pci_target=* runtime_engines=1 v100_hbm_ndiv=82
 
 ## Sibling `GV100` Cards & Remaining Items
 
+**vLLM encoder profiling on a four-card V100-SXM2-32GB host
+([#1624 retest](https://github.com/nvdriver/nvdriver/issues/1624#issuecomment-7831689431)):**
+On bare metal at `71c83fd2`, vLLM completed encoder profiling and served chat
+completions with automatic P0 at both 877 and 1107 MHz HBM. Explicit SM boost
+overrides still produced profiling failures without an Xid. A separate VFIO
+guest on the same build still returned CUDA Runtime error 803 even though the
+CUDA Driver API parity suite passed 38/38.
+
 **Diagnosing newer CUDA on Volta ([#129](https://github.com/nvdriver/nvdriver/issues/129)):**
 Record the exact `libcuda.so.1` path and version loaded by the application, the
 CUDA toolkit version, and whether the workload contains code for `sm_70`.

@@ -3355,6 +3355,15 @@ class MainEndToEndTests(unittest.TestCase):
             self.assertEqual((report["state"], report["passed"]), ("failed", False), tail)
             self.assertNotEqual(rc, 0)
 
+    def test_first_nonzero_workload_marker_is_kept_over_a_later_marker(self) -> None:
+        for first, second, expected in (("3", "0", 3), ("0", "3", 3), ("3", "5", 3), ("0", "0", 0)):
+            stub = self.STUB_HEAD + (f"print('NV_RS_VFIO_RUN_END rc={first}'); "
+                                     f"print('NV_RS_VFIO_RUN_END rc={second}'); print('NV_RS_VFIO_RMMOD_OK')")
+            rc, report, _, _, _ = self._run(stub=stub)
+            self.assertEqual(report["guest_run_rc"], expected, (first, second))
+            if expected != 0:
+                self.assertEqual((report["state"], report["passed"]), ("failed", False), (first, second))
+
     def test_clean_unload_and_the_log_digest_are_part_of_the_verdict_and_the_report(self) -> None:
         rc, report, _, _, _ = self._run(stub=self.STUB_HEAD + "print('NV_RS_VFIO_RUN_END rc=0'); print('unload: falcon reset failed'); "
                                         "print('NV_RS_VFIO_RMMOD_OK')")

@@ -725,10 +725,28 @@ sudo rm -f \
   /etc/systemd/system/nvidia-cdi-refresh.service.d/10-nvdriver-dev-char.conf \
   /usr/local/sbin/nvdriver-bind-dev-nodes \
   /usr/local/sbin/nvdriver-cdi-patch
-sudo rm -rf "/lib/modules/$(uname -r)/updates/nvdriver"
-sudo depmod -a
 sudo systemctl daemon-reload
 ```
+
+Remove the modules according to how they were installed:
+
+- **Distribution package:** Remove it with your package manager so its removal hooks run.
+- **Manually registered with DKMS:** Use `dkms status -m nvdriver` to find the registered
+  version. Remove that version for all kernels with `sudo dkms remove -m nvdriver -v VERSION --all`,
+  or add `-k KERNEL_RELEASE` instead of `--all` to remove it for just that kernel.
+  Let DKMS manage its module files.
+- **Installed with `install.sh`, without DKMS:** Remove the dedicated module directory for
+  each kernel release you intend to clean up. Set `KREL` to that exact installed release,
+  even if it is not the running kernel:
+
+  ```sh
+  KREL='KERNEL_RELEASE'
+  sudo rm -rf -- "/lib/modules/$KREL/updates/nvdriver"
+  sudo depmod -a "$KREL"
+  ```
+
+`make modules_install` only stages files under `INSTALL_MOD_PATH`; it does not install
+them into the live module tree. There is no `make uninstall` target.
 
 Use the initramfs command for your distribution in Step 5, then reboot.
 

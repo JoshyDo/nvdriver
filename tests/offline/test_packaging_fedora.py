@@ -216,7 +216,12 @@ class FedoraPackagingTests(unittest.TestCase):
                 )
 
     def test_udev_rules_match_shared_installer_policy(self) -> None:
-        self.assertIn("bash tools/generate_package_udev_rules.sh > 70-nvdriver.rules.tmp", _extract_spec_section(SPEC_PATH.read_text(encoding="utf-8"), "install"))
+        install_sec = _extract_spec_section(SPEC_PATH.read_text(encoding="utf-8"), "install")
+        self.assertIn("bash tools/generate_package_udev_rules.sh > 70-nvdriver.rules.tmp", install_sec)
+        self.assertRegex(
+            install_sec,
+            r'(?m)^[ \t]*install -D -m 0644 70-nvdriver\.rules\.tmp "%\{buildroot\}%\{_udevrulesdir\}/70-nvdriver\.rules"[ \t]*$',
+        )
         generator = REPO_ROOT / "tools/generate_package_udev_rules.sh"
         gen = _run(["bash", str(generator)], check=True, capture_output=True, text=True)
         self.assertIn("nvdriver-dkms", gen.stdout.splitlines()[0])

@@ -241,8 +241,10 @@ Concurrent installs serialize their configuration writes through `/run/lock/nvdr
 For a dedicated test GPU while retaining stock NVIDIA on another GPU, use
 `BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0 UNLOAD_STOCK=0` and select only the
 test GPU with `MODPROBE_ARGS="runtime_engines=1 pci_target=<PCI-BDF>"`.
-Use a real PCI BDF in place of the placeholder. `pci_target` only selects a
-probe candidate; it does not transfer a device already owned by stock NVIDIA.
+Use the full, lowercase PCI address, including the domain and function
+(for example, `0000:0a:00.0`). The installer passes the value as written,
+and the driver matches it exactly. `pci_target` only selects a probe candidate;
+it does not transfer a device already owned by stock NVIDIA.
 Before proceeding, use a dedicated idle test GPU whose ownership has been
 safely prepared independently, preferably in an isolated VFIO guest. Do not
 unbind the active desktop GPU or a GPU with live clients. Check the target's

@@ -37,7 +37,7 @@ def checked_report(root, ref):
         raise ValueError(f"{name}: digest mismatch")
     try:
         obj = load_evidence(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except ValueError as exc:
         raise ValueError(f"{name}: invalid JSON: {exc}") from exc
     if not isinstance(obj, dict):
         raise ValueError(f"{name}: expected object")

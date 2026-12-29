@@ -284,7 +284,14 @@ class DebianPackagingTests(unittest.TestCase):
         )
 
     def test_dkms_module_locations_match_kbuild(self) -> None:
-        dkms = _parse_kv_file((REPO_ROOT / "dkms.conf").read_text(encoding="utf-8"))
+        dkms_text = (REPO_ROOT / "dkms.conf").read_text(encoding="utf-8")
+        indexed_keys = re.findall(
+            r"^[ \t]*((?:BUILT_MODULE_NAME|BUILT_MODULE_LOCATION|DEST_MODULE_LOCATION)\[\d+\])[ \t]*=",
+            dkms_text,
+            re.MULTILINE,
+        )
+        self.assertCountEqual(indexed_keys, set(indexed_keys), "duplicate DKMS module index assignment")
+        dkms = _parse_kv_file(dkms_text)
         kbuild = (REPO_ROOT / "kernel-open/Kbuild").read_text(encoding="utf-8")
         built_modules = [
             obj.removesuffix(".o")

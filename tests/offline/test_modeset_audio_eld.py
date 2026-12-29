@@ -21,6 +21,77 @@ MODESET_IFACE_C = ROOT / "kernel-open/nvidia/modeset_iface_exports.c"
 
 
 class ModesetAudioEldTests(unittest.TestCase):
+    def test_commit_ignores_stale_eld_after_audio_capability_loss(self) -> None:
+        source = DRM_C.read_text(encoding="utf-8")
+        fill = extract_function(source, "static void nv_rs_fill_commit_audio_eld(")
+        harness = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+#define NV_RS_KMS_ELD_MAX_BYTES 96
+#define NV_RS_KMS_CONN_HDMI 1
+#define NV_RS_KMS_CONN_DP 2
+#define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
+struct drm_connector {
+    struct { bool has_audio; } display_info;
+    u8 eld[NV_RS_KMS_ELD_MAX_BYTES];
+};
+struct nv_rs_drm_connector {
+    struct drm_connector base;
+    struct { bool internal; u32 type; } info;
+    bool edid_has_audio;
+};
+struct nv_rs_kms_head_commit {
+    u32 dpy_id;
+    u8 audio_eld[NV_RS_KMS_ELD_MAX_BYTES], audio_eld_len, audio_max_freq;
+};
+static u8 nv_rs_eld_max_freq_code(const u8 *eld, u32 len)
+{
+    assert(eld[0] == 16 && len == 20);
+    return 7;
+}
+""" + fill + r"""
+int main(void)
+{
+    struct nv_rs_drm_connector conn = { .info.type = NV_RS_KMS_CONN_HDMI };
+    struct nv_rs_kms_head_commit commit = { .dpy_id = 0x100 };
+#ifdef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
+    bool *has_audio = &conn.base.display_info.has_audio;
+#else
+    bool *has_audio = &conn.edid_has_audio;
+#endif
+    *has_audio = true;
+    conn.base.eld[0] = 16;
+    conn.base.eld[2] = 4;
+    nv_rs_fill_commit_audio_eld(&conn, &commit);
+    assert(commit.audio_eld_len == NV_RS_KMS_ELD_MAX_BYTES);
+    assert(commit.audio_max_freq == 7);
+
+    /* A fresh atomic commit must ignore even a still-valid cached ELD. */
+    *has_audio = false;
+    commit = (struct nv_rs_kms_head_commit){ .dpy_id = 0x100 };
+    nv_rs_fill_commit_audio_eld(&conn, &commit);
+    assert(commit.audio_eld_len == 0 && commit.audio_max_freq == 0);
+    const u8 empty[NV_RS_KMS_ELD_MAX_BYTES] = {0};
+    assert(!memcmp(commit.audio_eld, empty, sizeof(empty)));
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "test_eld_audio_loss"
+            for flags in ([], ["-DNV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO"]):
+                with self.subTest(flags=flags):
+                    subprocess.run(
+                        [*cc_cmd(), *flags, "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                        input=harness,
+                        text=True,
+                        check=True,
+                    )
+                    run_probe(exe, "eld_audio_loss", cwd=tmp)
+
     def test_eld_max_freq_and_modeset_rm_sequence(self) -> None:
         drm_src = DRM_C.read_text(encoding="utf-8")
         modeset_src = MODESET_C.read_text(encoding="utf-8")

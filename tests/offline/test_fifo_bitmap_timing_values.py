@@ -14,6 +14,13 @@ main = runpy.run_path(str(SCRIPT))["main"]
 
 
 class FifoBitmapTimingTests(unittest.TestCase):
+    def test_timing_values_match_the_unsigned_harness_clock(self):
+        parse = main.__globals__["parse_timing_samples"]
+        for value in ("-1", "nan", "inf", "-inf"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "finite and nonnegative"):
+                parse(f"{value}\n" * 11, "candidate")
+        self.assertEqual(parse("0\n" * 11, "candidate"), [0.0] * 11)
+
     def test_require_complete_output_in_each_role_and_case(self):
         occupancy = [0, 1, 8, 64, 512, 1024, 2047]
         for missing in (None, ("baseline", 0), ("candidate", 2047)):

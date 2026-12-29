@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host-side paired benchmark of real FIFO registry reserve/release."""
 import argparse, hashlib, json, os, platform, statistics, subprocess, sys, tempfile
+import math
 from pathlib import Path
 _TOOLS_DIR = str(Path(__file__).resolve().parent)
 if _TOOLS_DIR not in sys.path:
@@ -32,7 +33,10 @@ def parse_timing_samples(output, label):
  samples=output.splitlines()
  if len(samples)!=11:  # The harness omits the first of twelve batches.
   raise ValueError(f'{label}: expected 11 timing rows, got {len(samples)}')
- return [float(sample) for sample in samples]
+ values=[float(sample) for sample in samples]
+ if any(not math.isfinite(value) or value<0 for value in values):
+  raise ValueError(f'{label}: timing values must be finite and nonnegative')
+ return values
 
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=15);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();old=subprocess.check_output(['git','show',f'{base}:{SRC}'],cwd=ROOT,timeout=GIT_TIMEOUT);new=(ROOT/SRC).read_bytes();cpu=min(os.sched_getaffinity(0));os.sched_setaffinity(0,{cpu});cases=[]

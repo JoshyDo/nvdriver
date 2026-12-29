@@ -23,6 +23,15 @@ def _resolve_rm_object(analysis_root: Path) -> Path:
     return primary
 
 
+def _read_rea_evidence(path: Path):
+    envelope = json.loads(path.read_text(encoding='utf-8'))
+    if envelope.get('isError'):
+        raise SystemExit(f"REA tool failed for {path}")
+    return envelope.get('structuredContent') or json.loads(
+        next(item['text'] for item in envelope['content'] if item.get('type') == 'text')
+    )
+
+
 def main():
     try:
         from elftools.elf.elffile import ELFFile
@@ -86,13 +95,11 @@ def main():
     evidence = {x['name']: x['evidence_id'] for x in index}
     for n in ['_nv016731rm', '_nv016753rm']:
         p = R / 'reports/gpu-wpr-policy-rea' / f'{n}.rea.json'
-        x = json.loads(p.read_text(encoding='utf-8'))
-        d = x.get('structuredContent') or json.loads(next(v['text'] for v in x['content'] if v.get('type') == 'text'))
+        d = _read_rea_evidence(p)
         evidence[n] = d['evidence_id']
         inputs.append(p)
     p = R / 'reports/native-fifo-live-bootstrap-rea/_nv028064rm.rea.json'
-    x = json.loads(p.read_text(encoding='utf-8'))
-    d = x.get('structuredContent') or json.loads(next(v['text'] for v in x['content'] if v.get('type') == 'text'))
+    d = _read_rea_evidence(p)
     instructions = [line for line in d['normalized_result']['instructions'] if 0x669c598 <= int(line.split(':')[0], 16) <= 0x669c5cf]
     if not (
         any('XOR EDX, EDX' in line for line in instructions)

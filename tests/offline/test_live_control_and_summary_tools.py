@@ -380,5 +380,27 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                 self.assertEqual(mod._resolve_rm_object(Path(tmp)), fake_obj)
 
 
+    def test_reconcile_fifo_rejects_failed_rea_envelopes_before_decoding(self):
+        mod = _load("reconcile_fifo", "tools/reconcile_native_fifo_live_bootstrap.py")
+        payload = {"evidence_id": "fixture"}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "evidence.rea.json"
+            for envelope in (
+                {"structuredContent": payload},
+                {"isError": False, "content": [{"type": "text", "text": json.dumps(payload)}]},
+            ):
+                with self.subTest(envelope=envelope):
+                    path.write_text(json.dumps(envelope), encoding="utf-8")
+                    self.assertEqual(mod._read_rea_evidence(path), payload)
+                    path.write_text(json.dumps({**envelope, "isError": True}), encoding="utf-8")
+                    with self.assertRaisesRegex(SystemExit, "REA tool failed .*evidence.rea.json"):
+                        mod._read_rea_evidence(path)
+            path.write_text(json.dumps({
+                "isError": True, "content": [{"type": "text", "text": "not JSON"}],
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(SystemExit, "REA tool failed"):
+                mod._read_rea_evidence(path)
+
+
 if __name__ == "__main__":
     unittest.main()

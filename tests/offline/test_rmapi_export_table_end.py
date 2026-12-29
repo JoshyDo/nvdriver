@@ -1,12 +1,19 @@
 from pathlib import Path
+from unittest import mock
 import runpy
+import sys
 import unittest
 
 
 class ExportTableEndTests(unittest.TestCase):
     def test_last_export_must_fit_in_full(self):
         source = Path(__file__).resolve().parents[2] / "tools/decode_rmapi_tables.py"
-        obj_type = runpy.run_path(str(source))["Obj"]
+        # The synthetic records need no ELF parsing, and CI does not install pyelftools,
+        # so stub the imports that decode_rmapi_tables.py makes at module level.
+        elftools = {name: mock.MagicMock() for name in
+                    ("elftools", "elftools.elf", "elftools.elf.elffile", "elftools.elf.relocation")}
+        with mock.patch.dict(sys.modules, elftools):
+            obj_type = runpy.run_path(str(source))["Obj"]
         obj = obj_type.__new__(obj_type)
         obj.at = {}
         obj.secs = {".data": {}}

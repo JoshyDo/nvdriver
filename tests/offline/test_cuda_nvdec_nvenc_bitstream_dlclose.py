@@ -77,6 +77,7 @@ static void register_reporter(void) {
 void *__wrap_dlopen(const char *filename, int flags) {
     if (filename && strstr(filename, "libcuda")) {
         register_reporter();
+        if (strcmp(scenario(), "missing_cuda") == 0) return NULL;
         g_open_cuda++;
         return &g_tok_cuda;
     }
@@ -199,6 +200,17 @@ class CudaNvdecNvencBitstreamDlcloseTests(unittest.TestCase):
         payload = json.loads(proc.stdout.strip())
         counts = json.loads(counts_path.read_text(encoding="utf-8"))
         return proc, payload, counts
+
+    def test_missing_libcuda_does_not_open_or_close_any_library(self) -> None:
+        proc, payload, counts = self._run_case("missing_cuda")
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(payload, {"passed": False, "error": "dlopen_libcuda"})
+        self.assertEqual(counts, {
+            "open_cuda": 0, "close_cuda": 0,
+            "open_nvenc": 0, "close_nvenc": 0,
+            "open_cuvid": 0, "close_cuvid": 0,
+            "unknown_close": 0,
+        })
 
     def test_early_cuda_error_paths_close_libcuda_once(self) -> None:
         proc, payload, counts = self._run_case("missing_sym")

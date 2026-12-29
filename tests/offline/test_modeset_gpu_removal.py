@@ -192,6 +192,7 @@ int main(void)
     check_free(&a.devices[3]);
     check_free(&b.devices[2]);
     assert(a.devices[1].in_use && a.devices[1].kms_dev == &other && a.devices[1].handle == 0x2U);
+    assert(a.devices[1].has_ownership && a.devices[1].conns_valid);
     assert(other.refcount == 2U && !other.removing);
 
     /* The GPU is back under its old gpu_id. The old device and the one in creation stay refused. */

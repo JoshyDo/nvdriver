@@ -119,6 +119,18 @@ class ArchArchiveTests(unittest.TestCase):
         for license_file in sorted((ROOT / "licenses").glob("*.txt")):
             self.assertIn(f"licenses/{license_file.name}", listing)
         self.assertEqual(sorted(p.name for p in self.output.iterdir()), [ASSET, ASSET + ".sha256"])
+        for module in self.modules:
+            member = prefix + module + ".ko.zst"
+            with self.subTest(member=member):
+                compressed = subprocess.check_output(
+                    ["tar", "--zstd", "-xOf", str(self.output / ASSET), member],
+                    timeout=SUBPROCESS_TIMEOUT,
+                )
+                self.assertTrue(compressed, f"empty compressed module: {member}")
+                payload = subprocess.check_output(
+                    ["zstd", "-dc"], input=compressed, timeout=SUBPROCESS_TIMEOUT,
+                )
+                self.assertTrue(payload, f"empty decompressed module: {member}")
 
     def test_mismatched_packages_fail_before_build(self):
         result = self.run_builder(WRONG_KERNEL="7.3.6.arch1-3")

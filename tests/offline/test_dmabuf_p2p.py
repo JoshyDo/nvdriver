@@ -1190,7 +1190,14 @@ static void test_multibatch_sg_coalesce_split_and_mmap(void)
     assert((vma.vm_flags & (VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP)) ==
            (VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP));
 
+    /* A second owner keeps the export alive after the installed FD is closed. */
+    struct dma_buf *held = dma_buf_get(fd);
+    assert(held == db);
     mock_close_fd(fd);
+    nv_rs_dmabuf_flush_unpins();
+    assert(nv_rs_dmabuf_any_live() && mock_unpin_locked_total_pins == 0 && gpu.refcount == 2);
+
+    dma_buf_put(held);
     nv_rs_dmabuf_flush_unpins();
     assert(!nv_rs_dmabuf_any_live() && mock_unpin_locked_total_pins == 2 && gpu.refcount == 1);
 

@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: MIT
 """Deterministic balanced paired run order. Does not switch drivers or run GPU jobs."""
 import argparse
+from contextlib import contextmanager
 import itertools
 import json
 import random
+from tempfile import TemporaryDirectory
 from pathlib import Path
 
 def plan(seed, pairs, rounds):
@@ -23,6 +25,16 @@ def plan(seed, pairs, rounds):
     return {"seed":seed,"pairs_per_case":pairs,"rounds_per_run":rounds,"entries":entries,
             "warning":"Plan only. Exact matched configuration and authorised manual driver selection required."}
 
+@contextmanager
+def plan_output(destination):
+    with TemporaryDirectory(dir=destination.parent) as directory:
+        pending = Path(directory) / "plan.json"
+        with pending.open("x", encoding="utf-8") as stream:
+            yield stream
+        # Publish only after close, without replacing an existing plan.
+        destination.hardlink_to(pending)
+
+
 if __name__ == "__main__":
     p=argparse.ArgumentParser()
     p.add_argument("--seed",type=int,required=True)
@@ -30,6 +42,6 @@ if __name__ == "__main__":
     p.add_argument("--rounds",type=int,default=100)
     p.add_argument("--output",type=Path,required=True)
     a=p.parse_args()
-    with a.output.open("x") as f:
+    with plan_output(a.output) as f:
         json.dump(plan(a.seed,a.pairs,a.rounds),f,indent=2)
         f.write("\n")

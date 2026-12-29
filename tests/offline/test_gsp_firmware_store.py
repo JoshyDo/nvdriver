@@ -991,11 +991,13 @@ read -r signal
                 self.assertEqual((copied / image).read_bytes(),
                                  (source / "files/firmware" / image).read_bytes())
         finally:
-            if process.poll() is None:
-                process.kill()
-            process.communicate(timeout=10)
-            if lock_fd is not None:
-                os.close(lock_fd)
+            try:
+                if process.poll() is None:
+                    process.kill()
+                process.communicate(timeout=10)
+            finally:
+                if lock_fd is not None:
+                    os.close(lock_fd)
 
     def test_interrupted_publication_blocks_initramfs_until_affected_release_reinstalled(self):
         first = self.archive("580.178.04")

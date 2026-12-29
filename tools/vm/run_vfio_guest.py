@@ -3161,10 +3161,13 @@ def run_qemu_streaming(
 
         stop_tried = [False]
 
+        late_output_truncated = False
+
         def _read_late(fd: int, late: bytearray, wait_s: float, stop_at: Optional[float]) -> bool:
             """Stop path: read what QEMU printed into the bounded buffer `late`, NO log write and no fsync (a stalled
             log disk must not delay KILL). Bytes past the bound are read and dropped so QEMU never blocks on the
             pipe. Returns False on EOF."""
+            nonlocal late_output_truncated
             while True:
                 if stop_at is not None:
                     rem = stop_at - time.monotonic()
@@ -3177,7 +3180,9 @@ def run_qemu_streaming(
                 data = os.read(fd, 4096)
                 if not data:
                     return False
-                late += data[:max(0, STOP_LOG_BUFFER_MAX - len(late))]
+                room = max(0, STOP_LOG_BUFFER_MAX - len(late))
+                late_output_truncated |= len(data) > room
+                late += data[:room]
                 wait_s = 0.0
 
         pending_late = bytearray()
@@ -3298,6 +3303,11 @@ def run_qemu_streaming(
                     proc.stdout.close()
                 if not exited:  # KILL did not take: report it, never claim QEMU is gone
                     raise QemuStillRunning(proc.pid)
+                if late_output_truncated:
+                    try:
+                        print("warning: VFIO serial log truncated: shutdown output exceeded the buffer limit", file=sys.stderr)
+                    except (OSError, ValueError):
+                        pass  # diagnostic output must not replace the runner's outcome
     return b"".join(chunks).decode(errors="replace"), rc, timed_out
 
 

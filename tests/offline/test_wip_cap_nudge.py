@@ -1,18 +1,35 @@
 """Offline unit tests for tools/wip_cap_nudge.py (#4365)."""
 import json
 import unittest
+from unittest.mock import patch
 
 from tools.wip_cap_nudge import (
     BOT_LOGIN,
     MARKER,
     author_already_nudged,
     has_bot_marker,
+    open_prs,
     run,
     select_targets,
 )
 
 
 class WipCapNudgeTests(unittest.TestCase):
+    def test_paginated_counts_group_login_case_variants(self):
+        pages = (
+            [(6, "ALICE", False), (5, "Bob", False), (4, "alice", True)],
+            [(3, "alice", False), (2, "BOB", False), (1, "Alice", False)],
+        )
+        output = "\n".join(
+            "\n".join(json.dumps({"number": number, "author": author, "isDraft": draft})
+                      for number, author, draft in page)
+            for page in pages
+        )
+        with patch("tools.wip_cap_nudge._gh", return_value=output) as gh:
+            prs = open_prs("owner/repo")
+        self.assertIn("--paginate", gh.call_args.args[0])
+        self.assertEqual(select_targets(prs, cap=2), [("alice", 3, 6)])
+
     def test_select_targets_ignores_drafts_and_at_or_below_cap(self):
         prs = [
             {"number": 1, "author": "alice", "isDraft": False, "createdAt": "2026-12-28T01:00:00Z"},

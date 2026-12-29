@@ -41,7 +41,7 @@ def select_targets(prs: list[dict], cap: int) -> list[tuple[str, int, int]]:
         author = pr.get("author")
         if not author:
             continue
-        by_author[author].append(pr)
+        by_author[author.lower()].append(pr)
 
     over: list[tuple[str, int, int]] = []
     for author, items in by_author.items():

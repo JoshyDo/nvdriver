@@ -58,6 +58,8 @@ def _parse_deb822_paragraphs(text: str) -> list[dict[str, str]]:
     current: dict[str, str] = {}
     last_key: str | None = None
     for raw in text.splitlines():
+        if raw.startswith("#"):
+            continue
         if not raw.strip():
             if current:
                 paragraphs.append(current)
@@ -141,9 +143,11 @@ class DebianPackagingTests(unittest.TestCase):
         self.assertEqual(len(paragraphs), 2)
         src, pkg = paragraphs
         self.assertEqual(src["Source"], "nvdriver")
+        self.assertTrue(src.get("Maintainer", "").strip(), "missing source Maintainer")
         self.assertIn("dh-sequence-dkms", src["Build-Depends"])
         self.assertIn("debhelper-compat (= 13)", src["Build-Depends"])
         self.assertEqual(pkg["Package"], "nvdriver-dkms")
+        self.assertTrue(pkg.get("Description", "").partition("\n")[0].strip(), "missing binary Description")
         archs = pkg["Architecture"].split()
         self.assertIn("amd64", archs)
         self.assertIn("arm64", archs)

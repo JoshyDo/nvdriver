@@ -46,10 +46,17 @@ class BuildMatchedGuestTests(unittest.TestCase):
             first_sha = hashlib.sha256(initramfs.read_bytes()).hexdigest()
             verify = _run(["sha256sum", "-c", str(manifest)])
             self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
-            listing = _run(["cpio", "-t", "--quiet"], input_bytes=gzip.decompress(initramfs.read_bytes()))
+            listing = _run(["cpio", "-tv", "--quiet"], env={**env, "LC_ALL": "C"},
+                           input_bytes=gzip.decompress(initramfs.read_bytes()))
             self.assertEqual(listing.returncode, 0, listing.stderr)
-            entries = {line.removeprefix("./") for line in listing.stdout.decode("utf-8").splitlines()}
-            self.assertTrue({"init", "bin/p4-timeout", "bin/p4-shm-probe", "accept"}.issubset(entries), entries)
+            entries = {}
+            for line in listing.stdout.decode("utf-8").splitlines():
+                fields = line.split(maxsplit=8)
+                self.assertEqual(len(fields), 9, line)
+                entries[fields[8].removeprefix("./")] = fields[0][0]
+            for path in ("init", "bin/p4-timeout", "bin/p4-shm-probe"):
+                self.assertEqual(entries.get(path), "-", entries)
+            self.assertEqual(entries.get("accept"), "d", entries)
             second = _run(["bash", str(BUILDER)], env=env)
             self.assertEqual(second.returncode, 0, second.stderr)
             self.assertEqual(first_sha, hashlib.sha256(initramfs.read_bytes()).hexdigest())

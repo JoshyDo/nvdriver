@@ -131,7 +131,16 @@ If the stock workload fails during live parity, the runner stops before starting
 Rust arm. The parity report records `state: errored` because there is no comparison,
 and `stock/report.json` and `stock/serial.log` contain the baseline failure.
 
-**Replaying archived VFIO runs.** `vfio_parity_diff.py --compare-only` accepts up to 128
+**Replaying archived VFIO runs.** From the repository root, pass the two
+distinct directories that contain the recorded `report.json` and `serial.log`:
+
+```sh
+python3 tools/vm/vfio_parity_diff.py --compare-only \
+  --stock-dir /path/to/archive/stock --rust-dir /path/to/archive/rust
+```
+
+The comparison uses the archived files and does not launch QEMU.
+`vfio_parity_diff.py --compare-only` accepts up to 128
 nested JSON objects or arrays in `report.json`. The report itself uses one level, leaving
 127 for a suite summary. Suite JSON must also use unique keys and finite numbers.
 The comparator reparses `serial.log`, so duplicate keys in the log can invalidate an

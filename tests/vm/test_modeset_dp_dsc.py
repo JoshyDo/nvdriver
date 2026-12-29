@@ -1264,6 +1264,16 @@ int c_test_main(void) {
                                   &m_27gl850, 568720000ULL, false, false, &plan));
     assert(log_n == 4U && log_ev[3].cmd == NV5070_CMD_SET_SOR_FLUSH_MODE);
 
+    /* With the rate unchanged, only the reduction from four to two lanes makes HBR2 insufficient. */
+    reset_mock();
+    dev.dp_manual_enabled = true;
+    mock_dp_manual_enabled = true;
+    mock_dp_ctrl_override_data = 0x1402U;
+    assert(!kms_train_dp_link_gsp(&dev, 0x0800U, 0U, 0U, NVDISP_SOR_PROTO_DP_A,
+                                  &m_27gl850, 568720000ULL, false, false, &plan));
+    assert(log_n == 4U && log_ev[2].cmd == NV0073_CMD_DP_CTRL && log_ev[2].arg1 == 0x1404U);
+    assert(log_ev[3].cmd == NV5070_CMD_SET_SOR_FLUSH_MODE);
+
     /* 18. Uncompressed DP_CTRL trained rate override (HBR2 -> HBR3) passes exact trained
      * watermarks (incl. hBlankSym at +0x18) from nv_rs_modeset_calc_dp_sst_watermark to DP_CONFIG_STREAM. */
     reset_mock();

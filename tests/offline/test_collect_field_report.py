@@ -1110,7 +1110,7 @@ class FieldReportCollectorTests(unittest.TestCase):
             "mixed_install_warning": None,
         }
         md_empty = collector.format_markdown(report)
-        self.assertIn("`dkms`: no `nvdriver` entries registered", md_empty)
+        self.assertIn("`dkms`: no recognized `nvdriver` status entries", md_empty)
         self.assertIn("``nvdriver-0.4.0`weird ## injected`` _(truncated)_", md_empty)
         self.assertNotIn("`install.sh` units: visibility", md_empty)
 

@@ -866,7 +866,7 @@ def format_markdown(report: dict[str, Any]) -> str:
         if dkms_status == "not_installed":
             lines.append("- `dkms`: not installed")
         elif dkms_status == "empty":
-            lines.append("- `dkms`: no `nvdriver` entries registered")
+            lines.append("- `dkms`: no recognized `nvdriver` status entries")
         elif dkms_status == "ok" and dkms_entries:
             dkms_body = "\n".join(dkms_entries)
             dkms_fence = _markdown_fence(dkms_body)

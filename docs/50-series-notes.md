@@ -5,6 +5,13 @@ table only shows the highest milestone reached on any model of the series; a
 model missing from this page is untested, not unsupported, and a dial does not
 mean every model of the series reached it. Evidence column links the report or PR.
 
+The GB203 results below cover desktop cards: the [RTX 5070 Ti (`10de:2c05`)](https://github.com/nvdriver/nvdriver/issues/895)
+and [RTX 5080 (`10de:2c02`)](https://github.com/nvdriver/nvdriver/issues/1981).
+The bare-metal Vulkan results in #991 come from separate runs on the
+[RTX 5070 Ti](https://github.com/nvdriver/nvdriver/pull/991#issuecomment-7528643194)
+and [two RTX 5080 cards](https://github.com/nvdriver/nvdriver/pull/991#issuecomment-7540867972).
+These reports do not establish laptop coverage.
+
 | Model | Die | Observed on silicon | Not yet observed | Evidence |
 |---|---|---|---|---|
 | RTX 5090 / 5090 D | GB202 (5090: `10de:2b85`, 5090 D: `10de:2b87`) | RTX 5090 (`10de:2b85`) bare metal on master (`cf32ce4b`, secondary GPU, BAR1 resized to 32 GiB, GSP-RM 580.178.04 + 580 userspace, kernel 7.3.9 clang ThinLTO): GSP-RM boot (~2 s), `nvidia-smi -L`/`-q` (32768 MiB), `capture_cuda_basic`, `cuda_parity_suite` 37/37 checks OK and 25/25 digests identical to stock 620.85.02 (`total_mem` 17.9 MB lower, `pageable_memory_access` 0 vs 1), perf parity (1521.1 GB/s GDDR7 D2D, 1573.7 GB/s STREAM triad, 229.8 TFLOPS FP16 GEMM), Ollama 0.40.24 (`gemma4` and `qwen2.5-coder:32b-instruct-q4_K_M` identical output hashes at stock decode speed), no Xid/oops/taint change ([#1836](https://github.com/nvdriver/nvdriver/issues/1836)). With open PRs [#3243](https://github.com/nvdriver/nvdriver/pull/3243)+[#3244](https://github.com/nvdriver/nvdriver/pull/3244)+[#3245](https://github.com/nvdriver/nvdriver/pull/3245) on Stage 1 / 620.85.02 (`ga10x_gsp_rm=620.85.02` + modeset bridge + stock `nvidia-modeset`/`nvidia-drm` `620.85.02`): Hyprland 5120×1440 at 60/120/240 Hz with audio, The Division 2 (Proton), and Valve Index SteamVR direct mode locked at 90 Hz (Beat Saber 10 min, 0 vsync aborts/kernel errors, clean DP hotplug/re-lease; [#3246](https://github.com/nvdriver/nvdriver/issues/3246)); RTX 5090 D (`10de:2b87`) untested | Vulkan and display on master without #3243/#3244/#3245, Stage 2 standalone display, DDC/CI, VRR, clean `rmmod`, PyTorch/NCCL | [#1836](https://github.com/nvdriver/nvdriver/issues/1836), [#3246](https://github.com/nvdriver/nvdriver/issues/3246) |

@@ -137,6 +137,12 @@ The report lists, per section, what changed:
    are new or whose body changed, request layouts nvidia_rs encodes, and what `kgspInitRm` sends once GSP-RM answers.
    The 580.178.04 interface built into nvdriver is `analysis/gsp-rpc/580.178.04.json`
    (`src/nvidia/src/gpu/gsp_event_base.rs`, `python3 tools/gsp_rpc_profile.py --base [--check]`).
+   Extraction with `--root` emits JSON to stdout unless `--out` names a
+   file. `--base` instead reads the fixed `analysis/gsp-rpc/580.178.04.json`
+   and renders Rust; it does not consume JSON from stdin or use `--out` as
+   its input. Review any refreshed extraction before updating that baseline.
+   Run extraction separately if stdout must contain only JSON: `--base`
+   can also print a status line.
 
 The first profile (615.71.09) has no earlier profile, so it has no report: its open items are the invariants and
 section 8 against the 580.178.04 RPC interface built into nvdriver (`analysis/gsp-rpc/580.178.04.json`), closed in

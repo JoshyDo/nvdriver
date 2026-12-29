@@ -417,6 +417,8 @@ class GateTests(unittest.TestCase):
             "d2h_gbps",
             "d2d_gbps_median",
             "d2d_gbps_p10",
+            "d2d_samples_collected",
+            "d2d_samples_attempted",
             "d2d_payload_gbps_median",
             "d2d_bandwidth_convention",
             "d2d_chunks_covered",
@@ -445,6 +447,21 @@ class GateTests(unittest.TestCase):
         self.assertIsInstance(summary["d2d_gbps_median"], float)
         self.assertIsInstance(summary["d2d_gbps_p10"], float)
         json.dumps(summary)
+
+    def test_run_gate_reports_missing_d2d_samples(self):
+        measure = gate._measure_d2d_samples
+        for samples in ([], [8.0]):
+            with self.subTest(samples=samples), tempfile.TemporaryDirectory() as tmp:
+                def measure_with_missing_timings(*args):
+                    measure(*args)
+                    return samples
+
+                with mock.patch.object(gate, "_measure_d2d_samples", side_effect=measure_with_missing_timings):
+                    summary = gate.run_gate(FakeCuda(), self._args(tmp))
+                self.assertTrue(summary["passed"])
+                self.assertEqual(summary["d2d_samples_attempted"], 2)
+                self.assertEqual(summary["d2d_samples_collected"], len(samples))
+                self.assertEqual(summary["d2d_gbps_median"], 8.0 if samples else 0.0)
 
     def test_run_gate_covers_all_chunks_d2d_and_multi_ctx(self):
         cu = FakePinnedCuda()

@@ -516,6 +516,7 @@ def run_gate(cu, args) -> dict:
     d2h_bytes = 0
     d2h_seconds = 0.0
     d2d_samples: list[float] = []
+    d2d_samples_attempted = 0
     d2d_chunks_touched: set[int] = set()
     bit_flips_detected = 0
     first_mismatch: dict | None = None
@@ -623,6 +624,7 @@ def run_gate(cu, args) -> dict:
                         d2d_samples.extend(
                             _measure_d2d_pairs(cu, d2d_pairs, chunk_bytes, d2d_iters)
                         )
+                        d2d_samples_attempted += len(d2d_pairs) * d2d_iters
                         for src_idx, dst_idx in idx_pairs:
                             d2d_chunks_touched.add(src_idx)
                             d2d_chunks_touched.add(dst_idx)
@@ -737,6 +739,8 @@ def run_gate(cu, args) -> dict:
         "d2h_gbps": (d2h_bytes / d2h_seconds / 1e9) if d2h_seconds > 0 else 0.0,
         "d2d_gbps_median": d2d_median,
         "d2d_gbps_p10": d2d_p10,
+        "d2d_samples_collected": len(d2d_samples),
+        "d2d_samples_attempted": d2d_samples_attempted,
         "d2d_payload_gbps_median": d2d_median / 2.0,
         "d2d_bandwidth_convention": "2x_read_plus_write_decimal_gbps",
         "d2d_chunks_covered": len(d2d_chunks_touched),
@@ -907,9 +911,12 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    collected = summary["d2d_samples_collected"]
+    attempted = summary["d2d_samples_attempted"]
+    d2d = f"{summary['d2d_gbps_median']:.2f} GB/s" if collected else "unavailable"
     print(
         f"PASS: {summary['device_name']} tested={summary['tested_mib']} MiB "
-        f"d2d={summary['d2d_gbps_median']:.2f} GB/s"
+        f"d2d={d2d} ({collected}/{attempted} timed samples)"
     )
     return 0
 

@@ -223,13 +223,15 @@ def main():
     parser.add_argument("--repeats", type=int, default=4)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.device < 0:
+        parser.error("--device must be a nonnegative CUDA ordinal")
     try:
         validate_sizes(args.sizes, args.repeats)
         output_journal(args.output)
     except (ValueError, FileExistsError) as exc:
         parser.error(str(exc))
     from perf_bench import torch, bench_pcie_and_d2d
-    if torch is None or not 0 <= args.device < torch.cuda.device_count():
+    if torch is None or args.device >= torch.cuda.device_count():
         parser.error("explicit CUDA device unavailable")
     with capture_reservation(args.output) as reservation, torch.cuda.device(args.device):
         raw = reservation.raw

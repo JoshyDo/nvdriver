@@ -74,7 +74,8 @@ def _gh(args: list[str], stdin: str | None = None) -> str:
 
 
 def _api_list(path: str, jq: str) -> list[dict]:
-    out = _gh(["api", "--paginate", path, "--jq", jq])
+    array_filter = f'if type == "array" then {jq} else error("expected an array") end'
+    out = _gh(["api", "--paginate", path, "--jq", array_filter])
     return [json.loads(x) for x in out.splitlines() if x.strip()]
 
 

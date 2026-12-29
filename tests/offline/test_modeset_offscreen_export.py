@@ -358,8 +358,13 @@ int main(void)
 
     /* RM refuses the export: the caller must see it. */
     new_offscreen_buffer();
+    u32 existing_handle = gem.kms_mem->rm_mem_handle;
+    CHECK(existing_handle && existing_handle == registered.handle);
     fail_export = 0x57;
     CHECK(export_to(42) == -EINVAL && export.calls == 1);
+    CHECK(export.handle == existing_handle && gem.kms_mem->rm_mem_handle == existing_handle);
+    CHECK(kms.fb_slot_ida.last_free == 0U);
+    check_released(1);
     fail_export = 0;
 
     /* No handle at allocation: the buffer still exists, and its pages are exported through a

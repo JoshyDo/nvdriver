@@ -44,7 +44,20 @@ static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *d, int 
 static void nv_rs_kms_exit(int idx) { (void)idx; }
 '''
 CASES = r'''
+static void check_detached_kms(void) {
+    struct nv_rs_drm_device detached = {0};
+    struct nv_rs_drm_connector conn = { .base.dev = &detached, .info = {8, 1, 0, 3} };
+    u32 calls_before = calls;
+
+    assert(nv_rs_conn_detect(&conn.base, true) == connector_status_connected);
+    assert(calls == calls_before);
+    conn.info.connected = 0;
+    assert(nv_rs_conn_detect(&conn.base, true) == connector_status_disconnected);
+    assert(calls == calls_before);
+}
+
 int main(void) {
+    check_detached_kms();
     struct nv_rs_drm_device dev = { .kms_dev = &dev };
     struct nv_rs_drm_connector conn = { .base.dev = &dev, .info = {8, 1, 0, 3} };
     listed[0] = (struct nv_rs_kms_connector_info){4, 1, 1, 2};
@@ -66,17 +79,7 @@ int main(void) {
     assert(nv_rs_conn_detect(&conn.base, true) == connector_status_connected);
     assert(conn.info.sor_index == 3 && conn.info.type == 5);
     count = 0;
-    /* A detached KMS device cannot refresh or invalidate the cached result. */
-    dev.kms_dev = NULL;
-    u32 calls_before = calls;
-    assert(nv_rs_conn_detect(&conn.base, true) == connector_status_connected);
-    assert(calls == calls_before);
-    dev.kms_dev = &dev;
     assert(nv_rs_conn_detect(&conn.base, true) == connector_status_disconnected);
-    dev.kms_dev = NULL;
-    calls_before = calls;
-    assert(nv_rs_conn_detect(&conn.base, true) == connector_status_disconnected);
-    assert(calls == calls_before);
 }
 '''
 

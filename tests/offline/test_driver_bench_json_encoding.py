@@ -8,6 +8,13 @@ from driver_bench import load_capture
 
 
 class BenchmarkCaptureEncodingTests(unittest.TestCase):
+    def test_invalid_utf8_identifies_the_capture(self):
+        path = Mock()
+        path.__str__ = Mock(return_value="captures/candidate.json")
+        path.read_text.side_effect = lambda *, encoding: b"\xff".decode(encoding)
+        with self.assertRaisesRegex(ValueError, r"captures/candidate\.json: invalid UTF-8"):
+            load_capture(path)
+
     def test_utf8_labels_are_read_independently_of_default_encoding(self):
         raw = '{"driver": {"device_name": "Test GPU®"}}'.encode("utf-8")
         path = Mock()

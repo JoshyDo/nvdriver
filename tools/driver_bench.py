@@ -1694,7 +1694,11 @@ def field_report_tables(original, runs, min_effect, context, comparison):
 
 
 def load_capture(path):
-    return loads(path.read_text(encoding="utf-8"))
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path}: invalid UTF-8: {exc.reason}") from exc
+    return loads(text)
 
 
 def write_sharing_report(args):

@@ -647,6 +647,21 @@ static int cb_display(void *user, CUVIDPARSERDISPINFO_L *disp) {
     return 1;
 }
 
+static size_t utf8_sequence_length(const unsigned char *p) {
+    unsigned char lead = p[0];
+    if (lead < 0xc2 || lead > 0xf4) return 0;
+
+    size_t length = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+    /* Reject overlong forms, surrogates, and values beyond U+10FFFF. */
+    unsigned char low = lead == 0xe0 ? 0xa0 : lead == 0xf0 ? 0x90 : 0x80;
+    unsigned char high = lead == 0xed ? 0x9f : lead == 0xf4 ? 0x8f : 0xbf;
+    if (p[1] < low || p[1] > high) return 0;
+    for (size_t i = 2; i < length; ++i) {
+        if (p[i] < 0x80 || p[i] > 0xbf) return 0;
+    }
+    return length;
+}
+
 static void fill_synthetic_nv12(uint8_t *dst, uint32_t pitch, uint32_t w, uint32_t h, uint32_t frame_idx) {
     /* Deterministic gradient + moving checkerboard pattern */
     for (uint32_t y = 0; y < h + h / 2; y++) {
@@ -996,8 +1011,16 @@ int main(int argc, char **argv) {
             putchar(*p);
         } else if (*p < 0x20) {
             printf("\\u%04x", (unsigned int)*p);
-        } else {
+        } else if (*p < 0x80) {
             putchar(*p);
+        } else {
+            size_t length = utf8_sequence_length(p);
+            if (length == 0) {
+                fputs("\\ufffd", stdout);
+            } else {
+                fwrite(p, 1, length, stdout);
+                p += length - 1;
+            }
         }
     }
     printf("\",\"pci_bdf\":\"%s\",\"selection\":\"%s\","

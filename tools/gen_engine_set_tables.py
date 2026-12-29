@@ -91,11 +91,11 @@ def render():
     used = set()
     for child in data["children"]:
         name = child["name"] or f"class_{child['class_id']:06x}"
+        slots = []
         stage_slots = child.get("stage_slots", {})
         unknown_slots = stage_slots.keys() - set(SLOTS)
         if unknown_slots:
             raise SystemExit(f"unknown stage slots for {name}: {sorted(unknown_slots)}")
-        slots = []
         for slot in SLOTS:
             entry = stage_slots.get(slot)
             if entry is None:

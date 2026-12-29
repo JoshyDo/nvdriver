@@ -20,7 +20,7 @@ class EngineSetTablesTests(unittest.TestCase):
             "early": False, "gv100_instances": 1,
             "stage_bodies_via_hal": {"PostUnload": {"function": "_nv000005rm", "object_slot": "0x20"}},
         }
-        data = {"children": [child], "order_list": [{"class_id": "0x1", "flags": 3}]}
+        data = {"children": [child], "order_list": [{"index": 0, "class_id": "0x1", "flags": 3}]}
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "dossier.json"
             with mock.patch.dict(render.__globals__, SOURCE=source, CORRECTIONS={}, formatted=lambda text: text):

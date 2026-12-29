@@ -69,8 +69,9 @@ def _parse_deb822_paragraphs(text: str) -> list[dict[str, str]]:
             current[last_key] += "\n" + raw
         else:
             key, val = raw.split(":", 1)
-            key = key.strip()
-            assert all(key.lower() != existing.lower() for existing in current), f"duplicate control field: {key}"
+            # deb822 field names are case-insensitive; use one spelling for lookups.
+            key = key.strip().title()
+            assert key not in current, f"duplicate control field: {key}"
             current[key] = val.strip()
             last_key = key
     if current:

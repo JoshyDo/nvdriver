@@ -1,10 +1,27 @@
 # SPDX-License-Identifier: MIT
+from contextlib import redirect_stderr
+from io import StringIO
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 from pathlib import Path
-from paired_analysis import median_ci, compare
+from paired_analysis import median_ci, compare, main
 
 class Tests(unittest.TestCase):
+    def test_non_object_plan_is_a_cli_error_without_report(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = root / "plan.json"
+            out = root / "report.json"
+            for value in ("[]", "null"):
+                with self.subTest(value=value):
+                    plan.write_text(value, encoding="utf-8")
+                    with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as raised:
+                        main(["--plan", str(plan), "--root", tmp, "--case", "fake", "--output", str(out)])
+                    self.assertEqual(raised.exception.code, 2)
+                    self.assertIn(f"{plan}: expected a JSON object", stderr.getvalue())
+                    self.assertFalse(out.exists())
+
     def test_ci(self):
         r=median_ci(list(range(1,9)))
         self.assertEqual(r["median_ratio"],4.5)

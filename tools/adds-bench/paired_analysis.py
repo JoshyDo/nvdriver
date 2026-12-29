@@ -118,14 +118,21 @@ def compare(entries, root, case):
         "limitation":"Conditional on independent pairs and operator-declared configuration; no proof of fixed clocks or isolation."}
 
 
-if __name__=="__main__":
+def main(argv=None):
     p=argparse.ArgumentParser()
     p.add_argument("--plan",type=Path,required=True)
     p.add_argument("--root",type=Path,required=True)
     p.add_argument("--case",required=True)
     p.add_argument("--output",type=Path,required=True)
-    a=p.parse_args()
-    result=compare(json.loads(a.plan.read_text())["entries"],a.root,a.case)
+    a=p.parse_args(argv)
+    plan=json.loads(a.plan.read_text())
+    if not isinstance(plan, dict):
+        p.error(f"{a.plan}: expected a JSON object")
+    result=compare(plan["entries"],a.root,a.case)
     with a.output.open("x") as f:
         json.dump(result,f,indent=2)
         f.write("\n")
+
+
+if __name__=="__main__":
+    main()

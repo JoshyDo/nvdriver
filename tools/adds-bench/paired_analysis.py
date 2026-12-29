@@ -140,6 +140,10 @@ def main(argv=None):
         missing = [key for key in required if key not in entry]
         if missing:
             p.error(f"{a.plan}: entry {index} missing required keys: {', '.join(missing)}")
+        if entry["case"] == a.case:
+            order = entry["order"]
+            if not isinstance(order, list) or not all(isinstance(arm, str) for arm in order):
+                p.error(f"{a.plan}: entry {index}: expected 'order' to be a JSON array of strings")
     result=compare(entries,a.root,a.case)
     with a.output.open("x") as f:
         json.dump(result,f,indent=2)

@@ -9,6 +9,23 @@ from pathlib import Path
 from paired_analysis import median_ci, compare, main
 
 class Tests(unittest.TestCase):
+    def test_selected_entry_order_type_is_a_cli_error_without_report(self):
+        case = "stream-1-idle"
+        entry = dict(case=case, pair=0, mode="stream", waiters=1, pattern="idle", rounds=10)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = root / "plan.json"
+            out = root / "report.json"
+            for order in (None, ["stock", 1]):
+                with self.subTest(order=order):
+                    plan.write_text(json.dumps({"entries": [dict(entry, order=order)]}), encoding="utf-8")
+                    with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as raised:
+                        main(["--plan", str(plan), "--root", tmp, "--case", case, "--output", str(out)])
+                    self.assertEqual(raised.exception.code, 2)
+                    self.assertIn(f"{plan}: entry 1: expected 'order' to be a JSON array of strings",
+                                  stderr.getvalue())
+                    self.assertFalse(out.exists())
+
     def test_selected_entry_missing_required_keys_reports_plan_and_entry(self):
         complete = dict(case="stream-1-idle", pair=0, order=["stock", "nvdriver"],
                         mode="stream", waiters=1, pattern="idle", rounds=10)

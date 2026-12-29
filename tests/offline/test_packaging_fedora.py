@@ -147,7 +147,11 @@ class FedoraPackagingTests(unittest.TestCase):
         self.assertIn("%{_udevrulesdir}/70-nvdriver.rules", files_sec)
         self.assertIn("%config(noreplace) %{_sysconfdir}/modprobe.d/nvdriver.conf", files_sec)
         self.assertIn(["%license", "LICENSE"], [line.split() for line in files_sec.splitlines()])
-        self.assertTrue((REPO_ROOT / "LICENSE").is_file(), "missing RPM license source: LICENSE")
+        license_source = REPO_ROOT / "LICENSE"
+        self.assertTrue(
+            license_source.is_file() and license_source.read_text(encoding="utf-8").strip(),
+            "missing or empty RPM license source: LICENSE",
+        )
 
     def test_install_section_copies_required_dkms_sources(self) -> None:
         install_sec = _extract_spec_section(SPEC_PATH.read_text(encoding="utf-8"), "install")

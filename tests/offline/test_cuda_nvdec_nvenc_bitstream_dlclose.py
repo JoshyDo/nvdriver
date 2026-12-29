@@ -8,6 +8,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -146,6 +147,7 @@ CUresult cuMemcpyDtoH_v2(void *dst, uint64_t src, size_t n) { (void)dst; (void)s
 """
 
 
+@unittest.skipIf(sys.platform == "darwin", "needs linker --wrap support, unavailable with the macOS linker")
 @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
 class CudaNvdecNvencBitstreamDlcloseTests(unittest.TestCase):
     @classmethod

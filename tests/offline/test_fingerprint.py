@@ -353,7 +353,8 @@ class IssueDedupTests(unittest.TestCase):
     def test_missing_failed_job_log_skips_issue_lookup(self):
         info = {"url": "https://example.invalid/runs/42", "headSha": "0123456789abcdef",
                 "jobs": [{"name": "build", "conclusion": "failure"}]}
-        for log in ("", " \n\t"):
+        for log in ("", " \n\t", "build\tcompile\t2026-12-17T16:19:46Z \n"
+                    "build\tcompile\t2026-12-17T16:19:47Z \t \n"):
             with (self.subTest(log=log),
                   patch.object(fp, "_gh", side_effect=[json.dumps(info), log]) as gh,
                   contextlib.redirect_stderr(io.StringIO()) as stderr,

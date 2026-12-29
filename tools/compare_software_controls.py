@@ -76,18 +76,6 @@ def compare_records(original, rust):
         inp = normalize_top(old["input_top"], kind, mapping)
         command = word(inp, 8) if kind == 0x2a else None
         actual_input = bytearray.fromhex(new["input_top"])
-        if kind == 0x2a:
-            for arm, record in (("original", old), ("rust", new)):
-                wrapper = bytes.fromhex(record["input_top"])
-                if len(wrapper) < 32 or not any(wrapper[16:24]):
-                    continue
-                declared = word(wrapper, 24)
-                # The producer captures the whole backing buffer, even for
-                # negative tests that pass a smaller size to the ioctl.
-                for field in ("input_payload", "payload"):
-                    payload = record.get(field)
-                    if payload is not None and len(bytes.fromhex(payload)) < declared:
-                        issues.append(f"{arm} {field} shorter than declared control size {declared}")
         ptr_offset = 16 if kind in (0x2a, 0x2b) else None
         # Only known Python-backed non-null parameter pointers are normalized. NULL and
         # sentinel/non-backed addresses would remain exact and expose validation gaps.
@@ -104,6 +92,18 @@ def compare_records(original, rust):
             if oldptr and newptr:
                 pointer_pair = (oldptr, newptr)
                 inp[ptr_offset:ptr_offset + 8] = newptr.to_bytes(8, "little")
+        if kind == 0x2a:
+            for arm, record in (("original", old), ("rust", new)):
+                wrapper = bytes.fromhex(record["input_top"])
+                if len(wrapper) < 32 or not any(wrapper[16:24]):
+                    continue
+                declared = word(wrapper, 24)
+                # The producer captures the whole backing buffer, even for
+                # negative tests that pass a smaller size to the ioctl.
+                for field in ("input_payload", "payload"):
+                    payload = record.get(field)
+                    if payload is not None and len(bytes.fromhex(payload)) < declared:
+                        issues.append(f"{arm} {field} shorter than declared control size {declared}")
         if inp != actual_input:
             issues.append("normalized request wrapper differs")
         if normalize_payload(old.get("input_payload"), command, mapping) != bytearray.fromhex(

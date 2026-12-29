@@ -3101,7 +3101,7 @@ TEST_HARNESS_C = textwrap.dedent(
         mock_drm_assert_clean();
     }
 
-    static void test_fb_dumb_atomic_and_connectors(void)
+    static void test_fb_dumb_atomic_and_connectors(unsigned int head)
     {
         mock_drm_reset();
         M.enum_gpu_count = 1;
@@ -3175,10 +3175,12 @@ TEST_HARNESS_C = textwrap.dedent(
         struct drm_framebuffer *cur_fb = dev->mode_config.funcs->fb_create(dev, &fp, &fmt, &cmd_cur);
         assert(!IS_ERR(cur_fb) && M.prepare_scanout_calls == 2);
 
-        /* Commit only on the second CRTC so a hard-coded head 0 cannot pass. */
-        struct drm_crtc *first_crtc = list_first_entry(&dev->mode_config.crtc_list, struct drm_crtc, head);
-        assert(first_crtc->head.next != &dev->mode_config.crtc_list);
-        struct drm_crtc *crtc = list_next_entry(first_crtc, head);
+        /* Commit on one CRTC at a time; the second case catches a hard-coded head 0. */
+        struct drm_crtc *crtc = list_first_entry(&dev->mode_config.crtc_list, struct drm_crtc, head);
+        if (head == 1) {
+            assert(crtc->head.next != &dev->mode_config.crtc_list);
+            crtc = list_next_entry(crtc, head);
+        }
         struct drm_plane *primary = crtc->primary;
         struct drm_plane *cursor = crtc->cursor;
         struct drm_crtc_state cs;
@@ -3295,7 +3297,7 @@ TEST_HARNESS_C = textwrap.dedent(
         M.commit_head_calls = 0;
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 1);
-        assert(M.last_commit_head == 1);
+        assert(M.last_commit_head == head);
         assert(M.last_commit_enable == 1);
         assert(M.last_commit_hdisplay == 1920 && M.last_commit_vdisplay == 1080);
         assert(M.last_commit_pclk == 148500);
@@ -3309,7 +3311,7 @@ TEST_HARNESS_C = textwrap.dedent(
 
         crtc->helper_private->atomic_disable(crtc, &st);
         assert(M.commit_head_calls == 2);
-        assert(M.last_commit_head == 1 && M.last_commit_enable == 0);
+        assert(M.last_commit_head == head && M.last_commit_enable == 0);
         conn->state = saved_conn_st;
         crtc->state = saved_crtc_st;
         primary->state = saved_prim_st;
@@ -3351,7 +3353,9 @@ TEST_HARNESS_C = textwrap.dedent(
         else if (strcmp(name, "semsurf_syncobj") == 0)
             test_semsurf_and_syncobj_fences();
         else if (strcmp(name, "fb_atomic_conn") == 0)
-            test_fb_dumb_atomic_and_connectors();
+            test_fb_dumb_atomic_and_connectors(0);
+        else if (strcmp(name, "fb_atomic_conn_head_one") == 0)
+            test_fb_dumb_atomic_and_connectors(1);
         else {
             fprintf(stderr, "unknown test case: %s\n", name);
             return 2;
@@ -3442,6 +3446,9 @@ class DrmHostTests(unittest.TestCase):
 
     def test_fb_dumb_atomic_and_connectors(self) -> None:
         self._run_case("fb_atomic_conn")
+
+    def test_fb_dumb_atomic_and_connectors_head_one(self) -> None:
+        self._run_case("fb_atomic_conn_head_one")
 
 
 if __name__ == "__main__":

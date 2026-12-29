@@ -416,9 +416,14 @@ class DebianPackagingTests(unittest.TestCase):
             ).stdout
             with tarfile.open(fileobj=io.BytesIO(control_archive), mode="r:") as control_files:
                 self.assertTrue(
-                    any(member.name in ("postinst", "./postinst") and member.isfile()
-                        for member in control_files),
-                    f"missing postinst in control archive of {debs[0].name}",
+                    any(
+                        member.name in ("postinst", "./postinst")
+                        and member.isfile()
+                        and member.size > 0
+                        and member.mode & 0o111
+                        for member in control_files
+                    ),
+                    f"missing, empty, or non-executable postinst in control archive of {debs[0].name}",
                 )
             extract_dir = build_root / "extract"
             _run(["dpkg-deb", "-x", str(debs[0]), str(extract_dir)], check=True)

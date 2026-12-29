@@ -11,6 +11,12 @@ def _arr(h: str) -> str:
     return '&[' + ','.join('0x' + h[i:i + 2] for i in range(0, len(h), 2)) + ']'
 
 
+def _rust_label(label: str) -> str:
+    escapes = {code: f'\\u{{{code:x}}}' for code in (*range(32), 127)}
+    escapes.update({ord('"'): r'\"', ord('\\'): r'\\'})
+    return '"' + label.translate(escapes) + '"'
+
+
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true', help='verify checked-in fixture and replay JSON')
@@ -27,7 +33,7 @@ def main(argv=None) -> None:
     for row in d['records']:
         rows.append(
             '    ('
-            + json.dumps(row['label'])
+            + _rust_label(row['label'])
             + ','
             + row['request']
             + ','

@@ -523,6 +523,7 @@ if [ "${REQUIRE_VAAPI}" = "1" ] || {
         # Run without tripping GPU_PROBE_ABORTED on a benign backend/profile mismatch,
         # but re-check driver health and abort subsequent GPU probes on timeout or oops/D-state.
         vaapi_rc=0
+        printf 'VA-API render node: %s\n' "${NV_RENDER_NODE}"
         run_vaapi_probe "${NV_RENDER_NODE}" || vaapi_rc=$?
         if [ "${vaapi_rc}" -eq 0 ]; then
             echo "PASS: vaapi_nvdec_profiles"

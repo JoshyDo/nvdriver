@@ -305,6 +305,48 @@ cat() {
             self.assertIn("PASS: x_probe", p.stdout, p.stderr)
             self.assertIn("n=1 fail=0 pass=1", p.stdout)
 
+    def test_vaapi_report_names_the_render_node_passed_to_probe(self) -> None:
+        text = SCRIPT.read_text(encoding="utf-8")
+        section = text[text.index('NV_RENDER_NODE="$(find_nvidia_render_node'):
+                       text.index('echo "=== 5c.')]
+        probe = _source_helpers_snippet() + r"""
+DRM_SYSFS_ROOT=$1
+EXPECTED_RENDER_NODE=$2
+REQUIRE_VAAPI=1
+GPU_PROBE_ABORTED=0
+PASS=0
+FAIL=0
+find_nvidia_drm_card() { echo card0; }
+vainfo() { return 99; }
+expected=$3
+# Resolve the automatically selected node against the fixture, not host /dev.
+function [ {
+    if [[ "$1" == -e && "$2" == /dev/dri/renderD129 ]]; then
+        builtin test -e "$DRM_SYSFS_ROOT/card0/device/drm/renderD129"
+    else
+        builtin test "${@:1:$#-1}"
+    fi
+}
+run_vaapi_probe() { [[ "$1" == "$expected" ]]; }
+""" + section
+        with tempfile.TemporaryDirectory() as tmp:
+            automatic = Path(tmp) / "card0/device/drm/renderD129"
+            automatic.parent.mkdir(parents=True)
+            automatic.touch()
+            override = Path(tmp) / "card1/device/drm/renderD128"
+            override.parent.mkdir(parents=True)
+            override.touch()
+            for requested, expected in (("", "/dev/dri/renderD129"), (str(override), str(override))):
+                with self.subTest(override=requested):
+                    result = subprocess.run(
+                        ["bash", "-c", probe, "test", tmp, requested, str(expected)],
+                        text=True, capture_output=True, check=True, timeout=5,
+                    )
+                    self.assertEqual(result.stdout.splitlines(), [
+                        f"VA-API render node: {expected}",
+                        "PASS: vaapi_nvdec_profiles",
+                    ])
+
     def test_vaapi_probe_requires_a_decode_entrypoint_on_the_same_profile(self) -> None:
         probe = _source_helpers_snippet() + r"""
 profiles=$1

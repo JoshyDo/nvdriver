@@ -178,6 +178,12 @@ def main(argv: list[str] | None = None) -> int:
                 raise MissingLabels("labels missing in repo: " + ", ".join(sorted(absent)))
             print(f"#{pr} lines={lines} {size} {sorted(areas)} +{sorted(add)} -{sorted(rem)}")
             if a.apply:
+                # The PR files endpoint is not pinned to the workflow head.
+                if (add or rem) and a.head_sha and pr == found:
+                    head = _gh(["api", f"repos/{a.repo}/pulls/{pr}", "--jq", ".head.sha"]).strip()
+                    if head != a.head_sha:
+                        print(f"#{pr}: head changed; skipping label update")
+                        continue
                 # add first: an interrupted run then leaves a PR with an extra
                 # label rather than a missing one
                 if add:

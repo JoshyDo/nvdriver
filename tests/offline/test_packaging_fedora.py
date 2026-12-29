@@ -86,8 +86,11 @@ class FedoraPackagingTests(unittest.TestCase):
                 continue
             if line.startswith("%"):
                 break
-            if ":" in line and not line.startswith("#"):
+            if ":" in line and not line.lstrip().startswith("#"):
                 key, val = line.split(":", 1)
+                if key.strip().lower() == "release":
+                    key = "Release"
+                    self.assertNotIn(key, fields, "duplicate active RPM Release tag")
                 fields.setdefault(key.strip(), val.strip())
 
         self.assertEqual(fields["Name"], "nvdriver-dkms")

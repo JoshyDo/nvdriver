@@ -76,16 +76,16 @@ difference. For that comparison, repeat both runs with the same model hash and w
 
 ## Reports
 
-### GeForce GTX 1080 Ti (GP102) in a Debian 13 VFIO guest — [#789 retest](https://github.com/nvdriver/nvdriver/issues/789#issuecomment-7532870437)
+Independent installs on real hardware: environment, measurements, and the rough edges hit
+along the way. Host identifiers redacted.
+
+## GeForce GTX 1080 Ti (GP102) in a Debian 13 VFIO guest — [#789 retest](https://github.com/nvdriver/nvdriver/issues/789#issuecomment-7532870437)
 
 On a separate bench, the `gp102-1080ti` branch (`c05126d7`) reported 11264 MiB,
 passed CUDA copy and kernel round trips, and did not freeze the host during
 the reported tests. On that bench, `v0.2.0` exposed neither usable CUDA nor
 `nvidia-smi` telemetry, so the original 16 GB reading and host freeze were
 not reproduced. This does not establish a fix on the original Proxmox host.
-
-Independent installs on real hardware: environment, measurements, and the rough edges hit
-along the way. Host identifiers redacted.
 
 ## GeForce RTX 5070 Ti (GB203, `10de:2c05`, 16 GiB), Nobara — [full report](FIELD-REPORT-gb203-5070ti.md)
 

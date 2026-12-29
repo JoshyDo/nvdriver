@@ -133,8 +133,8 @@ class SweepOutcome:
     verdict: str  # PASS | FAIL_NEGATIVE_CONTROL | FAIL_TELEMETRY_UNAVAILABLE | FAIL_CLOCK_UNAPPLIED | FAIL_BYTE_COMPARE | FAIL_ECC_DELTA | FAIL_DIGEST | FAIL_THERMAL | FAIL_WORKLOAD | FAIL_REFERENCE_TEXT
     sweeps_completed: int
     mismatched_bytes: int = 0
-    sec_delta: int = 0
-    ded_delta: int = 0
+    sec_delta: Optional[int] = None
+    ded_delta: Optional[int] = None
     peak_gpu_temp_c: Optional[int] = None
     peak_mem_temp_c: Optional[int] = None
     measured_mem_clock_mhz: Optional[float] = None
@@ -596,8 +596,8 @@ def evaluate_gate(
         verdict=verdict,
         sweeps_completed=sweeps,
         mismatched_bytes=byte_mismatches,
-        sec_delta=sec_delta,
-        ded_delta=ded_delta,
+        sec_delta=sec_delta if telemetry_ok and not ecc_continuity_lost else None,
+        ded_delta=ded_delta if telemetry_ok and not ecc_continuity_lost else None,
         peak_gpu_temp_c=peak_gpu,
         peak_mem_temp_c=peak_mem,
         measured_mem_clock_mhz=measured_mhz,

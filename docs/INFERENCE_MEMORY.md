@@ -23,6 +23,15 @@ accounting and the GPU page-table entries answer three different questions.
   Record command descriptor and constant buffer placement separately from
   weight placement.
 
+## Interpreting process-kill tests
+
+For managed-memory teardown, a run with no Xid is inconclusive unless the
+managed-memory kernel actually started before the process was killed.
+In the [Quadro P400 retest (#2089)](https://github.com/nvdriver/nvdriver/issues/2089),
+`master` `202f2b44` reported no Xid, but CUDA could not create a context
+and no kernel launched. That run does not resolve the earlier Xid 31
+observed on a build that included the #545 GP107 runtime.
+
 ## Physical observations from other execution paths
 
 Inference with `nvidia_rs.ko` remains **`NOT_RUN`** for these workloads.

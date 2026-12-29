@@ -253,7 +253,10 @@ def compare(manifest):
         if stock.get("completed") is not True or cand.get("completed") is not True:
             raw_pairs.append({"id": ident, "order": order, "completed": False})
             continue
-        a, b = capture_metrics(stock, required), capture_metrics(cand, required)
+        try:
+            a, b = capture_metrics(stock, required), capture_metrics(cand, required)
+        except ValueError as error:
+            raise ValueError(f"{ident}: {error}") from error
         for key in required:
             ratio = b[key] / a[key] if METRICS[key] == "higher" else a[key] / b[key]
             ratios[key].append(number(ratio, "paired ratio"))

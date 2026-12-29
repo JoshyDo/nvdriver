@@ -100,14 +100,15 @@ def validate(receipt, root, commit, module_sha256, kernel):
     # The audit JSON itself is pinned and must name both exact binary digests.
     raw = paths["audit"].read_bytes()
     require(hashlib.sha256(raw).hexdigest() == artifacts["audit"]["sha256"],
-            "build audit changed while reading")
+            f"{artifacts['audit']['path']!r}: build audit changed while reading")
     audit = load_evidence(raw)
     require(audit.get("passed") is True and audit.get("module_checks_run") is True and
             isinstance(audit.get("checks"), dict) and CHECKS <= audit["checks"].keys() and
-            all(v is True for v in audit["checks"].values()), "kernel audit incomplete or failed")
+            all(v is True for v in audit["checks"].values()),
+            f"{artifacts['audit']['path']!r}: kernel audit incomplete or failed")
     require(audit.get("module_sha256") == module_sha256 and
             audit.get("object_sha256") == artifacts["rust_object"]["sha256"],
-            "kernel audit binary digests mismatch")
+            f"{artifacts['audit']['path']!r}: kernel audit binary digests mismatch")
     fields = module_metadata(paths["module"])
     require(fields["name"] == "nvidia_rs", "unexpected diagnostic module name")
     words = fields["vermagic"].split()

@@ -427,13 +427,15 @@ rows in [README.md](../README.md):
 
 ```sh
 # Stop whatever owns the display first (display manager, compositor service).
-sudo ./scanout-retest.sh --modeset        # picks the card owned by nvidia_rs_drm
+sudo ./scanout-retest.sh --modeset        # picks the DRM card bound to the nvidia_rs PCI driver
 sudo ./scanout-retest.sh --modeset --connector DP-1 --frames 240 --hold-ms 10000
 sudo ./scanout-retest.sh --probe-only     # read-only: connectors + connector-ID set
 ```
 
 It builds `tools/kms-scanout.c` and `tools/nv_conn_probe.c` into an exec-capable
-work directory (default `~/.cache/nvdriver/scanout-gate/run.<random>`). An
+work directory (default `${XDG_CACHE_HOME:-$HOME/.cache}/nvdriver/scanout-gate/run.<random>`,
+using the environment of the process that runs the script, including under `sudo`).
+The `WORK` line reports the actual directory for each run. An
 explicit `--work` must be an absolute, empty or missing directory with no
 symlink component; its ancestors must be owned by the caller or root and, unless
 sticky, not group/other-writable, and the work directory itself must not be

@@ -336,7 +336,10 @@ def collect_dmesg_excerpt(
         for line in proc.stdout.splitlines()
         if _DMESG_FILTER_RE.search(line) and not _DMESG_DROP_RE.search(line)
     ]
-    return {"status": "ok", "lines": matched[-max_lines:]}
+    excerpt = {"status": "ok", "lines": matched[-max_lines:]}
+    if len(matched) > max_lines:
+        excerpt["truncated"] = True
+    return excerpt
 
 
 def collect_dkms_status(
@@ -919,6 +922,8 @@ def format_markdown(report: dict[str, Any]) -> str:
             lines.append(dmesg_fence)
         else:
             lines.append(f"_No matching lines (status: `{dmesg['status']}`)._")
+        if dmesg.get("truncated"):
+            lines.append("- _(output truncated)_")
 
     lines.extend([
         "",

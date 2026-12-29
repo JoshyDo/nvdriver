@@ -234,6 +234,33 @@ class FieldReportCollectorTests(unittest.TestCase):
             {"status": "permission_denied", "lines": []},
         )
 
+    def test_dmesg_reports_actual_truncation(self) -> None:
+        last_line = "nvidia_rs: rpc timeout regs ffffffff ffffffff"
+        report = {
+            "preflight": {"kernel_build": {}, "pci": {"nvidia_functions": []}, "secure_boot": {}},
+            "os": {},
+            "git": {},
+            "loaded_modules": {"modules": {}},
+            "userspace": {"libcuda_versions": []},
+            "redacted": True,
+            "safety": "synthetic",
+        }
+        for prefix, truncated in (("eth0: link up\n", False), ("nvidia_rs: rpc timeout\n", True)):
+            with self.subTest(truncated=truncated):
+                result = subprocess.CompletedProcess(["dmesg"], 0, prefix + last_line + "\n", "")
+                report["dmesg"] = collector.collect_dmesg_excerpt(
+                    max_lines=1, run_cmd=mock.Mock(return_value=result)
+                )
+                decoded = json.loads(json.dumps(report))
+                expected = {"status": "ok", "lines": [last_line]}
+                if truncated:
+                    expected["truncated"] = True
+                self.assertEqual(decoded["dmesg"], expected)
+                with mock.patch.object(collector.preflight, "format_summary", return_value="synthetic"):
+                    markdown = collector.format_markdown(decoded)
+                self.assertIn(f"```text\n{last_line}\n```", markdown)
+                self.assertEqual("- _(output truncated)_" in markdown, truncated)
+
     def test_never_opens_dev_nvidia(self) -> None:
         real_open = builtins.open
         real_path_open = Path.open

@@ -4442,8 +4442,9 @@ static const void *kick_log[8];
 static u32 kick_log_n;
 static const void *win_ctrl_watch;
 static u32 win_kick_put; /* the last PUT sent to the window */
+static u32 win_kickoffs;
 static void clear_logs(void) {{
-    win_log_n = kick_log_n = win_kick_put = core_update_n = core_kick_updates = poll_sleeps = warnings = 0U;
+    win_log_n = kick_log_n = win_kick_put = win_kickoffs = core_update_n = core_kick_updates = poll_sleeps = warnings = 0U;
     memset(core_log, 0, sizeof(core_log));
 }}
 /* The core was sent a method n times, the last time with d. The count tells a method sent as 0 from one never sent. */
@@ -4535,8 +4536,10 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
 }}
 static void nvdisp_pb_kickoff(void *c, u32 put) {{
     detach_kickoff_calls++;
-    if (c == win_ctrl_watch)
+    if (c == win_ctrl_watch) {{
         win_kick_put = put;
+        win_kickoffs++;
+    }}
     if (c == core_ctrl_watch) {{
         core_kick_updates = 0U;
         while (core_kick_updates < core_update_n && core_update_put[core_kick_updates] <= put)
@@ -4807,6 +4810,7 @@ int main(void) {{
              * 10 bpc flip, without: losing the framebuffer or getting it back is no modeset of its own */
             for (step = 0; step < 7U; step++) {{
                 bool shown = (step & 1U) != 0U;
+                u32 kicks_before = win_kickoffs;
 
                 c.primary_mem = shown ? fb : NULL;
                 c.fb_width = shown ? 1920U : 0U;
@@ -4815,6 +4819,7 @@ int main(void) {{
                 win_log_n = 0U;
                 trained = link_train_calls;
                 assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+                assert(win_kickoffs == kicks_before + 1U);
                 assert(link_train_calls - trained == (step == 0U || step == 3U));
                 assert(win_log_n != 0U && win_log[win_log_n - 1U].m == NVDISP_WIN_UPDATE &&
                        win_log[win_log_n - 1U].d == 1U && win_kick_put == win_log[win_log_n - 1U].put);

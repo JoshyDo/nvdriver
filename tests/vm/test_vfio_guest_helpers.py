@@ -4268,7 +4268,9 @@ class SignalPolicyTests(unittest.TestCase):
     def test_group_members_and_lock_holders_are_found_by_process_group(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             lockfd = os.open(td, os.O_RDONLY | os.O_DIRECTORY)
+            self.addCleanup(os.close, lockfd)
             other = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+            self.addCleanup(os.close, other)
             proc = subprocess.Popen("sleep 30 & wait", shell=True, pass_fds=(lockfd,), start_new_session=True)
             try:
                 for _ in range(50):
@@ -4281,12 +4283,8 @@ class SignalPolicyTests(unittest.TestCase):
                 self.assertFalse(any(vfio.holds_fds(k, [other]) for k in kids))
                 self.assertEqual(vfio.group_members(os.getpgrp() + 10_000_000), [])
             finally:
-                try:
-                    os.killpg(proc.pid, 9)
-                    proc.wait(timeout=5)
-                finally:
-                    os.close(lockfd)
-                    os.close(other)
+                os.killpg(proc.pid, 9)
+                proc.wait(timeout=5)
 
     def test_every_report_carries_live_children_and_phase(self) -> None:
         with tempfile.TemporaryDirectory() as td:

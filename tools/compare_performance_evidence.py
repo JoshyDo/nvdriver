@@ -334,7 +334,7 @@ def verify_artifacts(manifest, directory):
             if manifest["schema"] in STRUCTURED:
                 try:
                     actual = load_evidence(raw)
-                except ValueError as exc:
+                except (ValueError, RecursionError) as exc:
                     raise ValueError(f"{name}: invalid structured capture: {exc}") from exc
                 expected = {"schema": 1, "pair_id": pair["id"], "order": pair["order"],
                             "role": role, "capture": {k:v for k,v in capture.items()

@@ -65,6 +65,26 @@ class EvidenceTest(unittest.TestCase):
             self.assertNotIn("Traceback", result.stderr)
             self.assertEqual(result.stdout, "")
 
+    def test_deeply_nested_artifact_is_a_cli_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = structured_captures(fixture(), root)
+            capture = manifest["pairs"][-1]["candidate"]
+            artifact = root / capture["artifact_path"]
+            raw = b"[" * 2000
+            artifact.write_bytes(raw)
+            capture["artifact_sha256"] = hashlib.sha256(raw).hexdigest()
+            path = root / "manifest.json"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, p.__file__, str(path), "--artifact-dir", str(root)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn(artifact.name, result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertEqual(result.stdout, "")
+
     def test_frame_math_and_paired_directions(self):
         f = p.frame_metrics([10.] * 99 + [100.])
         self.assertAlmostEqual(f["fps"], 1000/10.9)

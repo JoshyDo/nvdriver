@@ -2393,17 +2393,21 @@ class ConcurrentSuite(unittest.TestSuite):
         tests.sort(key=lambda test: rank.get(test._testMethodName, len(rank)))
         pool = ThreadPoolExecutor(min(8, 4 * (os.cpu_count() or 1)))
         try:
-            futures = []
+            futures = {}
             for test in tests:
                 if result.shouldStop:
                     for queued in futures:
                         queued.cancel()
                     break
-                futures.append(pool.submit(run_recorded, test, result.failfast))
+                futures[pool.submit(run_recorded, test, result.failfast)] = test
             for future in as_completed(futures):
                 if future.cancelled():
                     continue
-                test, calls = future.result()
+                test = futures[future]
+                try:
+                    _, calls = future.result()
+                except Exception:
+                    calls = [("addError", (test, sys.exc_info()))]
                 result.startTest(test)
                 for name, args in calls:
                     getattr(result, name)(*args)
@@ -2417,6 +2421,24 @@ class ConcurrentSuite(unittest.TestSuite):
 
 
 class ConcurrentClassFixtureTests(unittest.TestCase):
+    def test_worker_error_is_attributed_to_the_submitted_test(self):
+        test = TestDevLoopScripts("runTest")
+        pool = mock.Mock()
+        future = pool.submit.return_value
+        future.cancelled.return_value = False
+        future.result.side_effect = RuntimeError("worker lost response")
+        result = unittest.TestResult()
+        with mock.patch.dict(ConcurrentSuite.run.__globals__,
+                             ThreadPoolExecutor=mock.Mock(return_value=pool), as_completed=iter):
+            ConcurrentSuite([test]).run(result)
+        self.assertEqual(result.testsRun, 1)
+        self.assertFalse(result.wasSuccessful())
+        self.assertEqual(len(result.errors), 1)
+        owner, error = result.errors[0]
+        self.assertIs(owner, test)
+        self.assertIn("RuntimeError: worker lost response", error)
+        pool.shutdown.assert_called_once_with(cancel_futures=True)
+
     def test_inherited_class_teardown_error_is_reported_once(self):
         class Fixture(TestDevLoopScripts):
             @classmethod

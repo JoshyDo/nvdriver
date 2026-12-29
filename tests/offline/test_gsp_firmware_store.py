@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -971,7 +972,8 @@ read -r signal
         process = subprocess.Popen(["bash", "-c", script, "bash",
                                     str(self.initramfs_dropin()), str(copied)],
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, text=True)
+                                   stderr=subprocess.PIPE, text=True,
+                                   start_new_session=True)
         lock_fd = None
         try:
             lock_fd = os.open(self.dest / STORE_LOCK, os.O_RDONLY | os.O_NOFOLLOW)
@@ -993,7 +995,7 @@ read -r signal
         finally:
             try:
                 if process.poll() is None:
-                    process.kill()
+                    os.killpg(process.pid, signal.SIGKILL)
                 process.communicate(timeout=10)
             finally:
                 if lock_fd is not None:

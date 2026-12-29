@@ -827,6 +827,19 @@ def compare_artifacts(
             evidence_strict.append({"field": f"workload_evidence.{arm}.suite_jsons[{index}]",
                                     "problem": "invalid suite JSON"})
 
+    default_cmd = resolve_default_workload_cmd()
+    if default_cmd.endswith("python3 /repo/tools/vm/ga10x_cuda_smoke.py"):
+        required_checks = (
+            "VEC_ADD_D2D_EVENT", "ATOMIC_SUM", "PINNED_HOST_ASYNC", "UVM_MANAGED",
+            "CUDA_GRAPH", "CUDA_VMM", "MULTIPROC_2X",
+        )
+        for arm, report, wl in (("stock", stock_report, stock_wl), ("rust", rust_report, rust_wl)):
+            if _as_dict(report.get("config")).get("cmd") == default_cmd:
+                for name in required_checks:
+                    if wl["checks"].get(name, {}).get("status") != "PASS":
+                        evidence_strict.append({"field": f"workload_evidence.{arm}.{name}",
+                                                "problem": "required CUDA smoke check did not pass"})
+
     stock_gpu_hw, rust_gpu_hw = _gpu_hwmon(stock_hwmon), _gpu_hwmon(rust_hwmon)
     if stock_gpu_hw and rust_gpu_hw:
         s_tagged = any("@" in k for k in stock_gpu_hw)

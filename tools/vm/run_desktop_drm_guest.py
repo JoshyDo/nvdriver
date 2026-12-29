@@ -122,13 +122,14 @@ def guest_console_text(serial: str) -> str:
 def validate_desktop_serial(serial: str) -> list[str]:
     errors = []
     guest_text = guest_console_text(serial)
+    guest_lines = set(guest_text.splitlines())
     for marker in (
         "NV_RS_DESKTOP_VM_START",
         "NV_RS_DESKTOP_MODULES_LOADED",
         "NV_RS_DESKTOP_SMOKE_OK",
         "NV_RS_DESKTOP_CLEAN_UNLOAD",
     ):
-        if marker not in serial and marker not in guest_text:
+        if marker not in guest_lines:
             errors.append(f"missing marker: {marker}")
     for bad in (
         "BUG:", "Oops:", "WARNING: CPU:", "Kernel panic", "checksum is invalid",

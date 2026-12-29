@@ -123,6 +123,7 @@ class ArchArchiveTests(unittest.TestCase):
     def test_mismatched_packages_fail_before_build(self):
         result = self.run_builder(WRONG_KERNEL="7.3.6.arch1-3")
         self.assertNotEqual(result.returncode, 0)
+        self.assertIn("The linux and linux-headers package versions differ", result.stderr)
         self.assertFalse(self.log.exists())
 
     def test_mismatched_vermagic_leaves_no_archive(self):

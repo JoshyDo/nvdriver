@@ -111,7 +111,9 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
     def test_matches_digest_rejects_large_unverified_object_with_bounded_memory(self):
         import tracemalloc
         if str(ROOT / "tools") not in sys.path:
-            sys.path.insert(0, str(ROOT / "tools"))
+            path = mock.patch.object(sys, "path", [str(ROOT / "tools"), *sys.path])
+            path.start()
+            self.addCleanup(path.stop)
         emu_mod = _load_module("tools/rmapi_binary_emulator.py", "rmapi_bounded_digest")
         with tempfile.TemporaryDirectory() as directory:
             candidate = Path(directory) / "oversized.o"

@@ -71,18 +71,28 @@ class TestSoftwareManagerCodegenMk(unittest.TestCase):
             self.assertEqual(Path(recorded.read_text().strip()).resolve(), ROOT.resolve())
             self.assertIn(f'"{fake_bin}/fake-rustc"', proc.stdout)
 
-            output_args = set()
+            commands_by_output = {}
             for line in proc.stdout.splitlines():
                 if " -o " in line or " --report " in line:
                     args = shlex.split(line)
-                    output_args.update(zip(args, args[1:]))
+                    pairs = list(zip(args, args[1:]))
+                    for flag, value in pairs:
+                        if flag in ("-o", "--report"):
+                            commands_by_output[flag, value] = pairs
             out = ROOT / "target/software-manager/codegen"
             for name in ("libnv_rs_abi.rlib", "libnv_rs_core.rlib", "audit.a", "audit.o"):
                 with self.subTest(output=name):
-                    self.assertIn(("-o", str(out / name)), output_args)
+                    self.assertIn(("-o", str(out / name)), commands_by_output)
+            report = ROOT / "reports/software-manager-production-codegen.json"
+            self.assertIn(("--report", str(report)), commands_by_output)
+
+            abi = ("--extern", f"nv_rs_abi={out / 'libnv_rs_abi.rlib'}")
+            self.assertIn(abi, commands_by_output["-o", str(out / "libnv_rs_core.rlib")])
+            audit_args = commands_by_output["-o", str(out / "audit.a")]
+            self.assertIn(abi, audit_args)
+            self.assertIn(("--extern", f"nv_rs_core={out / 'libnv_rs_core.rlib'}"), audit_args)
             self.assertIn(
-                ("--report", str(ROOT / "reports/software-manager-production-codegen.json")),
-                output_args,
+                ("--object", str(out / "audit.o")), commands_by_output["--report", str(report)]
             )
 
     def test_uses_toolchain_vars_and_quotes_rustc(self):

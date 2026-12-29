@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import zlib
 
 if __package__:
     from ._process_group import run_process_group
@@ -421,8 +422,11 @@ class DebianPackagingTests(unittest.TestCase):
             version_header = re.compile(r"^nvdriver \(([^)]+)\) ")
             expected_version = version_header.match((src_dir / "debian/changelog").read_text(encoding="utf-8"))
             self.assertIsNotNone(expected_version, "missing version in staged Debian changelog")
-            with gzip.open(changelog, "rt", encoding="utf-8") as handle:
-                packaged_version = version_header.match(handle.readline())
+            try:
+                with gzip.open(changelog, "rt", encoding="utf-8") as handle:
+                    packaged_version = version_header.match(handle.read())
+            except (OSError, EOFError, UnicodeError, zlib.error) as exc:
+                self.fail(f"cannot read {changelog}: {exc}")
             self.assertIsNotNone(packaged_version, f"missing version in {changelog.name}")
             self.assertEqual(packaged_version[1], expected_version[1], f"version in {changelog.name}")
             self.assertEqual(

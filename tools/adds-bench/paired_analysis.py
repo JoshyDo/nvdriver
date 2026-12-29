@@ -8,7 +8,7 @@ from pathlib import Path
 import statistics
 from uuid import UUID
 from identity import normalize_bdf
-from run import analyse
+from run import analyse, valid_matched_config
 
 METRICS = {"completion_p50": lambda s:s["completion_interval_ns"]["p50"],
            "completion_p95": lambda s:s["completion_interval_ns"]["p95"],
@@ -84,7 +84,7 @@ def compare(entries, root, case):
             require((m["mode"],m["waiters"],m["pattern"],m["rounds"])==
                     (e["mode"],e["waiters"],e["pattern"],e["rounds"]),"workload mismatch")
             require(case==f'{m["mode"]}-{m["waiters"]}-{m["pattern"]}',"case mismatch")
-            require(isinstance(m["matched_config"],dict) and bool(m["matched_config"]),"missing configuration")
+            require(valid_matched_config(m["matched_config"]), "missing or invalid matched configuration")
             b=m["binding_before"]
             require(b["pci_driver"]=="nvidia" if arm=="stock" else b["pci_driver"]=="nvidia_rs",
                     "unexpected driver arm")

@@ -18,6 +18,15 @@ from identity import binding, normalize_bdf, reported_bdf
 
 FIELDS = ("sample", "waiter", "host_batch_ns", "process_cpu_ns",
           "voluntary_context_switches", "producer_end_to_consumer_end_ns", "correct")
+MATCHED_CONFIG_KEYS = ("clock_policy", "toolkit", "userspace", "workload",
+                       "instrumentation", "stock_version")
+
+
+def valid_matched_config(config):
+    return isinstance(config, dict) and all(
+        isinstance(config.get(key), str) and config[key].strip()
+        for key in MATCHED_CONFIG_KEYS
+    )
 
 
 def percentile(values, q):
@@ -137,10 +146,7 @@ def main():
             config = json.loads(a.matched_config.read_text())
         except (OSError, ValueError) as exc:
             parser.error(f"cannot read matched-config: {exc}")
-        if not isinstance(config, dict) or any(
-            not isinstance(config.get(k), str) or not config[k].strip()
-            for k in ("clock_policy", "toolkit", "userspace", "workload", "instrumentation", "stock_version")
-        ):
+        if not valid_matched_config(config):
             parser.error("matched-config must declare clock_policy, toolkit, userspace, workload, instrumentation, stock_version")
     bdf = normalize_bdf(a.pci_bdf)
     before = binding(bdf)

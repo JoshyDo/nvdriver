@@ -25,6 +25,17 @@ def validate_oracle(proof):
 def git_blob(revision,path):
  return subprocess.check_output(['git','show',f'{revision}:{path}'],cwd=ROOT)
 
+def validate_query_coverage(output):
+ queries={}
+ for line in output.splitlines():
+  case, separator, result=line.partition(b':')
+  if not separator:
+   raise ValueError('invalid GSP oracle record')
+  queries.setdefault(case, []).append(result)
+ for case, results in queries.items():
+  if results != [b'parse-failed'] and (len(results) != 12 or b'parse-failed' in results):
+   raise ValueError(f'GSP oracle case {case.decode(errors="replace")}: expected one parse failure or 12 query results')
+
 def staged_source_hash(root,revision):
  raw=(root/SRC).read_bytes()
  if raw!=git_blob(revision,SRC):raise ValueError('staged source differs from pinned revision')
@@ -128,6 +139,7 @@ def main():
    os.sched_setaffinity(0,{cpu})
    proof={name:subprocess.check_output([str(b),'verify']) for name,b in bins.items()}
    validate_oracle(proof)
+   validate_query_coverage(proof['baseline'])
    for n,long,pattern in [(1,0,'hit'),(1,0,'miss'),(4,0,'hit'),(4,0,'miss'),(32,0,'hit'),(32,0,'miss'),(126,0,'hit'),(126,0,'miss'),(32,256,'hit'),(32,256,'miss')]:
     pairs=[]
     for i in range(a.pairs):

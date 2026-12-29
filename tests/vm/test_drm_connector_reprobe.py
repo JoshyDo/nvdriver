@@ -57,6 +57,11 @@ int main(void) {
     assert(nv_rs_conn_detect(&conn.base, true) == connector_status_connected);
     count = 1;
     assert(nv_rs_conn_detect(&conn.base, true) == connector_status_disconnected);
+    count = NV_RS_KMS_MAX_CONNECTORS;
+    listed[count - 1] = (struct nv_rs_kms_connector_info){8, 1, 2, 4};
+    assert(nv_rs_conn_detect(&conn.base, true) == connector_status_connected);
+    assert(conn.info.sor_index == 2 && conn.info.type == 4);
+    count = 1;
     listed[0] = (struct nv_rs_kms_connector_info){8, 1, 3, 5};
     assert(nv_rs_conn_detect(&conn.base, true) == connector_status_connected);
     assert(conn.info.sor_index == 3 && conn.info.type == 5);

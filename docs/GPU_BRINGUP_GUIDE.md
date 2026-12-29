@@ -411,6 +411,12 @@ rmmod nvidia_rs
 
 ### Stage 3c — Scanout gate (`scanout-retest.sh`)
 
+DRM registration and connectors reported as connected do not prove scanout.
+In [#2301](https://github.com/nvdriver/nvdriver/issues/2301), a Quadro P4000
+(`10de:1bb1`) on `v0.3.0` (`e3ad304`) registered a DRM device with four
+connected connectors despite display-channel setup failures. Dumb-buffer
+creation returned `ENOMEM` and the monitors stayed dark.
+
 Stage 3b ends by unbinding the PCI device and unloading `nvidia_rs`. Stage 3c
 expects the stack loaded and bound again: load it as described in
 [docs/INSTALL.md](INSTALL.md), and keep the display manager stopped for the run.

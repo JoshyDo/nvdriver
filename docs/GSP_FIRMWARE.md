@@ -66,6 +66,11 @@ procedure below. For example, GA107 on the default configuration (`driver_versio
 needs an R580 image such as `nvdriver/580.178.04/gsp_ga10x.bin` or
 `nvdriver/580.196.07/gsp_ga10x.bin` when the stock copy is absent.
 
+Successful module loading and PCI/DMA setup do not establish that the image
+was found at first open. In the [RTX 3050 Ti Laptop report (#1849)](https://github.com/nvdriver/nvdriver/issues/1849),
+both steps succeeded, but first open returned `-ENOENT` after requesting
+the two R580 images on a system with only `620.85.02` firmware installed.
+
 The [RTX A2000 12GB (GA106GL) field report, #1344](https://github.com/nvdriver/nvdriver/issues/1344)
 observed a successful R580.178.04 boot, NVML telemetry and CUDA smoke test on
 commit `5ce53c3f`, even though R620 firmware was staged and `gsp_abi=620` was

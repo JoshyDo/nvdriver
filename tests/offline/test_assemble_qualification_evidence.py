@@ -86,8 +86,12 @@ class AssemblyTests(unittest.TestCase):
     def test_mixed_commits_and_paths_refused(self):
         a, _ = self.row(0x17)
         a["candidate_commit"] = "c"*40
-        with self.assertRaisesRegex(ValueError, "candidate commit mismatch"):
-            combine(self.root, COMMIT, [self.save("wrong.json", a)])
+        b, _ = self.row(0x19)
+        names = [self.save("valid.json", b), self.save("wrong.json", a)]
+        for fragments in (names, names[::-1]):
+            with self.subTest(fragments=fragments):
+                with self.assertRaisesRegex(ValueError, r"'wrong\.json': fragment candidate commit mismatch"):
+                    combine(self.root, COMMIT, fragments)
         with self.assertRaisesRegex(ValueError, "relative report path"):
             self.row(0x19, first_open="/etc/passwd")
         # A symlink within the root may not escape it.

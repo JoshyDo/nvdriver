@@ -351,6 +351,27 @@ class FieldReportCollectorTests(unittest.TestCase):
                     collector.main(["--dmesg-lines", "0"])
             self.assertEqual(ctx.exception.code, 2)
 
+    def test_os_release_pretty_name_preserves_spaces_and_decodes_quotes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            etc_root = Path(td)
+            (etc_root / "os-release").write_text(
+                'PRETTY_NAME="Fixture Linux = \\"Lab Edition\\""\n', encoding="utf-8",
+            )
+            os_info = collector.parse_os_release(etc_root)
+            expected = 'Fixture Linux = "Lab Edition"'
+            self.assertEqual(os_info["pretty_name"], expected)
+            report = {
+                "os": os_info,
+                "preflight": {"kernel_build": {}, "pci": {"nvidia_functions": []}, "secure_boot": {}},
+                "git": {},
+                "loaded_modules": {"modules": {}},
+                "userspace": {"libcuda_versions": []},
+                "dmesg": {"status": "skipped", "lines": []},
+                "redacted": False,
+                "safety": "Synthetic report.",
+            }
+            self.assertIn(expected, collector.format_markdown(report))
+
     def test_os_release_usr_lib_fallback_and_userspace_filters(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

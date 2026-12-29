@@ -173,7 +173,9 @@ def parse_os_release(etc_root: Path = Path("/etc")) -> dict[str, str | None]:
             key, val = stripped.split("=", 1)
             val = val.strip()
             if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
-                val = val[1:-1]
+                quote, val = val[0], val[1:-1]
+                if quote == '"':
+                    val = re.sub(r'\\(["\\$`])', r'\1', val)
             parsed[key.strip()] = val
     return {
         "pretty_name": parsed.get("PRETTY_NAME"),

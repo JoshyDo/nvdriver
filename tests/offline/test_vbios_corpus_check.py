@@ -336,6 +336,16 @@ class KillSessionTests(unittest.TestCase):
 
 
 class CorpusCheckTests(unittest.TestCase):
+    def test_envy_dcb_skips_unused_entry_without_ending_the_list(self):
+        reference = vcc.envy_dcb(
+            "DCB table at 0x100 version 4.0\n"
+            "DCB 0: type 15 [UNUSED]\n"
+            "DCB 1: type 6 [DP]\n"
+            "DCB 2: type 14 [EOL]\n"
+            "DCB 3: type 0 [ANALOG]\n"
+        )
+        self.assertEqual([entry["type"] for entry in reference["entries"]], [6])
+
     def corpus(self, tmp, files):
         d = Path(tmp) / "roms"
         d.mkdir()

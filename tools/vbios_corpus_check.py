@@ -305,7 +305,7 @@ def spec_ccb(img):
 
 
 def envy_dcb(t):
-    """envytools DCB entries (up to the end-of-list type 14) and connector hotplug masks."""
+    """envytools DCB outputs (skip type 15, stop at type 14) and connector hotplug masks."""
     m = re.search(r"DCB table at 0x[0-9a-f]+ version ([\d.]+)", t)
     if not m:
         return None
@@ -314,6 +314,8 @@ def envy_dcb(t):
         ty = int(ty)
         if ty == 14:
             break
+        if ty == 15:
+            continue
         e = {"type": ty}
         mm = re.search(r"I2C (\d+)", rest)
         e["i2c"] = int(mm.group(1)) if mm else 15

@@ -1097,9 +1097,11 @@ static void test_raw_bar1_export_and_pm(void)
     mock_pm_get_rc = 1;
 
     /* dma_buf_fd error drops the exported dma_buf cleanly. */
+    mock_pm_puts = 0;
     mock_fd_fail = true;
     assert(nv_rs_dmabuf_export_bar1_fd(&gpu, 0, 4096) == -ENOSPC);
     assert(gpu.refcount == 1 && !nv_rs_dmabuf_any_live());
+    assert(mock_pm_puts == 1);
     mock_fd_fail = false;
 
     /* Happy path raw BAR1 fd export + close drops PM hold and frees priv. */

@@ -55,8 +55,8 @@ The status match rate counts only aligned steps. If none align, `diff` prints
 there are no comparable payload bytes. Missing and extra steps still count
 as divergences.
 
-Without a baseline, exit status 0 means the normalized comparison found no
-differences; differences return 1. Add
+For a completed comparison without a baseline, exit status 0 means the
+normalized comparison found no differences; differences return 1. Add
 `--baseline captures/baseline/cuda-basic.json` to compare against an existing
 set of accepted differences. In that mode, 0 means no new differences under
 the comparator's matching rules, and resolved differences are counted without
@@ -71,8 +71,10 @@ entry without that field matches only another call without it.
 
 Baseline matching counts occurrences. If a baseline accepts one occurrence
 and the candidate contains two, the additional occurrence is new.
-Input errors can also return nonzero; read the diagnostic before treating a
-failure as a driver regression.
+Exit status 1 alone does not distinguish a difference from an input error:
+an unknown golden workload also returns 1 and prints an error on stderr.
+A missing or rejected `--require-verdict` companion file returns 2.
+Read the diagnostic before treating a nonzero exit as a driver regression.
 
 The golden records the stock driver's transcript. A baseline records accepted
 candidate divergences from that transcript. Before updating a baseline, compare

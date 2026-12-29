@@ -3,6 +3,7 @@
 under both NV_RS_MODESET_INTERFACE=580 and NV_RS_MODESET_INTERFACE=615."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -430,6 +431,8 @@ class ModesetBridgeKbuildTests(unittest.TestCase):
                 "probe", "src=.", f"NV_RS_MODESET_RELEASE={release}",
             ],
             cwd=MODESET_BRIDGE_DIR,
+            # Do not inherit parent make flags or preloaded makefiles.
+            env={"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C"},
             input=".PHONY: probe\nprobe:\n",
             capture_output=True,
             text=True,

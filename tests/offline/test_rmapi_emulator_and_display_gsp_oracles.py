@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -14,7 +15,8 @@ def _load_module(relpath: str, name: str):
     spec = importlib.util.spec_from_file_location(name, ROOT / relpath)
     mod = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
-    spec.loader.exec_module(mod)
+    with warnings.catch_warnings():
+        spec.loader.exec_module(mod)
     return mod
 
 

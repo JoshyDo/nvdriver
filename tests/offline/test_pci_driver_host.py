@@ -983,9 +983,43 @@ static void test_aer_recovery(void)
     assert(mock_lease.refcount == 0);
 }
 
+static void test_probe_remove_reprobe(void)
+{
+    struct pci_bus bus = { .domain_nr = 0, .number = 0x30 };
+    struct pci_dev pdev = {
+        .dev = { .name = "0000:30:00.0", .refcount = 1 },
+        .bus = &bus, .devfn = PCI_DEVFN(0, 0),
+        .vendor = 0x10de, .device = 0x2204, .subsystem_vendor = 0x10de, .subsystem_device = 0x1467,
+        .class = PCI_BASE_CLASS_DISPLAY << 16, .enabled = true, .bus_master = true,
+    };
+
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        int owner_removes = mock_owner_remove_calls;
+        int reader_removes = mock_rmapi_gpu_remove_calls;
+
+        assert(pci_get_drvdata(&pdev) == NULL);
+        assert(mock_owner.lease == NULL && mock_lease.refcount == 0);
+        assert(mock_reader_release == NULL && mock_reader_cookie == NULL);
+        assert(mock_registered_driver->probe(&pdev, NULL) == 0);
+        pdev.driver = mock_registered_driver;
+        assert(pci_get_drvdata(&pdev) == &mock_owner && mock_owner.lease == &mock_lease);
+        assert(mock_lease.pdev == &pdev && !mock_lease.removed && mock_lease.refcount == 2);
+        assert(mock_reader_release != NULL && mock_reader_cookie == &mock_lease);
+
+        mock_registered_driver->remove(&pdev);
+        pdev.driver = NULL;
+        assert(mock_owner_remove_calls == owner_removes + 1);
+        assert(mock_rmapi_gpu_remove_calls == reader_removes + 1);
+        assert(pci_get_drvdata(&pdev) == NULL);
+        assert(mock_owner.lease == NULL && mock_lease.refcount == 0);
+        assert(mock_reader_release == NULL && mock_reader_cookie == NULL);
+    }
+}
+
 int main(void)
 {
     test_register_and_rollback();
+    test_probe_remove_reprobe();
     test_probe_sriov_remove_and_shutdown();
     test_aer_recovery();
 

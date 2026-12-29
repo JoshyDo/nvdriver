@@ -201,6 +201,15 @@ class EvidenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "revision mismatch"):
             p.compare(f)
 
+    def test_unknown_driver_version_is_not_a_matched_revision(self):
+        for role, value in (("stock", "unknown"), ("candidate", " Unknown ")):
+            with self.subTest(role=role):
+                manifest = fixture()
+                for pair in manifest["pairs"]:
+                    pair[role]["driver_version"] = value
+                with self.assertRaisesRegex(ValueError, "exact driver version or revision required"):
+                    p.compare(manifest)
+
     def test_even_count_median_remains_serializable(self):
         import json
         f = fixture()

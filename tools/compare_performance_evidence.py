@@ -192,7 +192,9 @@ def compare(manifest):
         if stock.get("driver") != "nvidia-proprietary" or cand.get("driver") != "nvdriver":
             raise ValueError("incorrect driver roles")
         current = (stock.get("driver_version"), cand.get("driver_version"))
-        if not all(nonempty(v) for v in current) or (versions is not None and current != versions):
+        if not all(nonempty(v) and v.strip().casefold() != "unknown" for v in current):
+            raise ValueError(f"{ident}: exact driver version or revision required")
+        if versions is not None and current != versions:
             raise ValueError("driver revision mismatch")
         versions = current
         if comparison is None:

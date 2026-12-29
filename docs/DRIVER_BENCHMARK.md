@@ -320,6 +320,11 @@ remaining answer consisting only of `[end of text]` is invalid; the literal
 is preserved as part of other answer text. Older hashes can include the
 framing and may differ for identical answers.
 
+Both rate measurements are required. If `llama-bench` returns a `pp512`
+rate but omits `tg128`, the capture rejects the response before recording
+either rate. When comparing saved captures, a rate present on only one
+side has no throughput delta.
+
 The LLM test is an end-to-end indicator, not a driver micro-benchmark.
 The default workload uses a pinned third-party llama.cpp build and model.
 Compare pp512/tg128 speed and the output hash across drivers. Model load time

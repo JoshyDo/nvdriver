@@ -557,6 +557,15 @@ stock `240:0` node left from a previous stock module load makes `cuInit` fail wi
 with the sysfs link present; replace it with the bind mount or symlink to `/dev/nvidia-rs-uvm`. When
 the UVM node has stock's kind of number (next section), `nvidia-modprobe` repairs a stale node itself.
 
+### CUDA MPS server fails to create its context on a V100
+
+On a Tesla V100-SXM2-16GB running nvdriver `v0.4.0` with `580.196.07`
+userspace, [#2570](https://github.com/nvdriver/nvdriver/issues/2570) reports
+that the MPS control daemon started, but the server failed to create its
+context when a CUDA client connected. The client reported error `805`;
+the kernel logged `RM_CONTROL cmd=0x801108 status=0x56`. Starting the control
+daemon alone therefore did not establish that MPS was usable on that setup.
+
 ### `nvidia-smi` works but `cuInit(0)` returns 3 (CUDA_ERROR_NOT_INITIALIZED)
 
 Working NVML telemetry does not establish that CUDA initialization or UVM works.

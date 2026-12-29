@@ -91,12 +91,16 @@ the desktop stopped. **No driver claim is made from these Strata tok/s**; the fa
 
 ## Multi-card: launch stalls with 2 and 3 cards
 
-- **3 cards** (`pci_target=01,02,04`; roles helper/helper/main): namespace `nvidia-smi` query and
+The bus numbers below identify the cards in this report; they are not literal
+`pci_target` values. For a multi-card load, pass a comma-separated list of full,
+lowercase PCI addresses, including the domain and function for each card.
+
+- **3 cards** (buses `01`, `02`, `04`; roles helper/helper/main): namespace `nvidia-smi` query and
   telemetry work; engine start stops after its `memory guard` log line (never reaches the layer
   split). Kernel: the **CUDA index-0 card (`01:00.0`) hits PMGR `GET_STATUS` timeout `0x65`**
   (notes `0274=0x65`, `0276=0x1b00`, `026f=0x40`); the index-1 card (`02:00.0`) logs repeated
   boost3/FLL probe notes; the main card (`04:00.0`) stays clean.
-- **2 cards** (`pci_target=02,04`; 02:00.0 helper = index 0, 04:00.0 main = index 1): engine
+- **2 cards** (buses `02`, `04`; 02:00.0 helper = index 0, 04:00.0 main = index 1): engine
   reaches `layer split across 2 GPUs` (CUDA0 layers 0–25, CUDA1 26–39), loads the dense arenas
   on both, then stalls after `--kv-grow is off (…)` — never logs `PLE on, table …`, `GPU 0: …`
   or `session is up`; the launch command does not return. Kernel: the **index-0 card

@@ -305,6 +305,37 @@ class Sanitize(unittest.TestCase):
         self.assertNotIn("@evil", fp.title("error: @evil did it"))
 
 
+class EventAttemptTests(unittest.TestCase):
+    def test_delayed_event_reads_original_attempt(self):
+        repo = "example/project"
+        url = "https://example.invalid/runs/42"
+        metadata = {
+            "url": url, "headSha": "a" * 40,
+            "jobs": [{"name": "original job", "conclusion": "failure"}],
+        }
+        event = json.dumps({"workflow_run": {"id": 42, "run_attempt": 1}})
+        marker = fp.fingerprint(LOG_A, ["original job"])
+
+        def gh(args):
+            if args[:2] == ["run", "view"]:
+                if "--attempt" not in args:
+                    return json.dumps({**metadata, "jobs": []}) if "--json" in args else LOG_B
+                self.assertEqual(args[2:7], ["42", "-R", repo, "--attempt", "1"])
+                return json.dumps(metadata) if "--json" in args else LOG_A
+            self.assertEqual(args[:2], ["issue", "comment"])
+            self.assertIn(f"{url}/attempts/1", args[-1])
+
+        with patch.dict(fp.os.environ, {
+            "GITHUB_EVENT_NAME": "workflow_run", "GITHUB_EVENT_PATH": "event.json",
+        }), patch.object(fp.Path, "read_text", return_value=event), patch.object(
+            fp, "_gh", side_effect=gh,
+        ) as api, patch.object(fp, "all_labeled_issues", return_value=[
+            {"number": 7, "state": "open", "body": f"<!-- {fp.MARKER}: {marker} -->"},
+        ]):
+            self.assertEqual(fp.main(["--repo", repo, "--run", "42"]), 0)
+            self.assertEqual(api.call_count, 3)
+
+
 class RateLimit(unittest.TestCase):
     NOW = datetime.datetime(2026, 12, 17, 12, 0, tzinfo=datetime.timezone.utc)
 

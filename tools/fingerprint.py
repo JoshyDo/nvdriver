@@ -18,6 +18,8 @@ import argparse
 import datetime
 import hashlib
 import json
+import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -199,16 +201,21 @@ def all_labeled_issues(repo: str) -> list[dict]:
     return [json.loads(x) for x in out.splitlines() if x.strip()]
 
 
-def run(repo: str, run_id: int, dry: bool) -> int:
-    info = json.loads(_gh(["run", "view", str(run_id), "-R", repo, "--json",
-                           "url,headSha,jobs"]))
+def run(repo: str, run_id: int, dry: bool, *, attempt: int | None = None) -> int:
+    view = ["run", "view", str(run_id), "-R", repo]
+    if attempt is not None:
+        view.extend(["--attempt", str(attempt)])
+    info = json.loads(_gh([*view, "--json", "url,headSha,jobs"]))
     jobs = [j["name"] for j in info["jobs"] if j.get("conclusion") == "failure"]
-    log = _gh(["run", "view", str(run_id), "-R", repo, "--log-failed"])
+    log = _gh([*view, "--log-failed"])
+    run_url = info["url"]
+    if attempt is not None:
+        run_url = f"{run_url.split('/attempts/', 1)[0]}/attempts/{attempt}"
     fp = fingerprint(log, jobs)
     print(f"fingerprint {fp} jobs {jobs}")
     existing = all_labeled_issues(repo)
     hit = next((i for i in existing if f"{MARKER}: {fp} " in (i["body"] or "")), None)
-    note = f"Same failure again: run {info['url']} at `{info['headSha'][:12]}`."
+    note = f"Same failure again: run {run_url} at `{info['headSha'][:12]}`."
     if hit:
         print(f"existing issue #{hit['number']} ({hit['state']})")
         if dry:
@@ -224,7 +231,7 @@ def run(repo: str, run_id: int, dry: bool) -> int:
     print("new issue: " + title(log))
     if not dry:
         _gh(["issue", "create", "-R", repo, "--label", LABEL, "--title", title(log),
-             "--body", body(fp, info["url"], info["headSha"], jobs, log)])
+             "--body", body(fp, run_url, info["headSha"], jobs, log)])
     return 0
 
 
@@ -244,6 +251,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not a.run:
         ap.error("give --run ID or --log FILE")
+    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_run":
+        try:
+            event_run = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))["workflow_run"]
+            attempt = event_run["run_attempt"]
+            if event_run["id"] != a.run or type(attempt) is not int or attempt < 1:
+                raise ValueError("run ID mismatch or invalid run_attempt")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            ap.error(f"invalid workflow_run event: {exc}")
+        return run(a.repo, a.run, a.dry_run, attempt=attempt)
     return run(a.repo, a.run, a.dry_run)
 
 

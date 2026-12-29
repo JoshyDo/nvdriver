@@ -68,6 +68,10 @@ int main(void) {
     assert(calls == calls_before);
     dev.kms_dev = &dev;
     assert(nv_rs_conn_detect(&conn.base, true) == connector_status_disconnected);
+    dev.kms_dev = NULL;
+    calls_before = calls;
+    assert(nv_rs_conn_detect(&conn.base, true) == connector_status_disconnected);
+    assert(calls == calls_before);
 }
 '''
 

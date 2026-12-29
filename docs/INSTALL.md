@@ -236,6 +236,14 @@ if you manage loading yourself, check your boot configuration separately.
 
 Concurrent installs serialize their configuration writes through `/run/lock/nvdriver-policy.lock`; if an install was killed mid-way, remove that directory before the next run.
 
+The final `nvdriver installed and verified.` message confirms that the loaded
+`nvidia_rs` has a nonempty `srcversion` matching the freshly built module.
+With `UNLOAD_STOCK=1`, it does not confirm that a GPU is bound to `nvidia_rs`:
+a failed stock unload can produce a warning, and device-node binding can be
+skipped if stock NVIDIA is still loaded. With `UNLOAD_STOCK=0` and an explicit
+single-device `pci_target` given as a full PCI BDF, the installer also checks
+that the selected device is bound to `nvidia_rs` before printing the message.
+
 #### Side-by-side installation (experimental)
 
 For a dedicated test GPU while retaining stock NVIDIA on another GPU, use

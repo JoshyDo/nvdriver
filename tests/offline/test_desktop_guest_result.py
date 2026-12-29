@@ -33,7 +33,8 @@ class DesktopGuestResultTests(unittest.TestCase):
         for payload, expected in (
             ("", "expected exactly one desktop smoke result, found 0"),
             ('NV_RS_DESKTOP_JSON {"passed":', "invalid desktop smoke JSON"),
-            ('NV_RS_DESKTOP_JSON {"passed":true}', "expected 1 connectors, got None"),
+            ('NV_RS_DESKTOP_JSON {"passed":true,"checks":{"atomic_modeset_vblank":true}}',
+             "expected 1 connectors, got None"),
         ):
             with self.subTest(payload=payload), tempfile.TemporaryDirectory() as tmp:
                 guest = mock.Mock()

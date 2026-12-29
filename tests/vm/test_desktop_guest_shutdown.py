@@ -23,7 +23,7 @@ class DesktopGuestShutdownTests(unittest.TestCase):
         serial = "\n".join((
             "NV_RS_DESKTOP_VM_START",
             "NV_RS_DESKTOP_MODULES_LOADED",
-            'NV_RS_DESKTOP_JSON {"passed":true}',
+            'NV_RS_DESKTOP_JSON {"passed":true,"checks":{"atomic_modeset_vblank":true}}',
             "NV_RS_DESKTOP_SMOKE_OK",
             "NV_RS_DESKTOP_CLEAN_UNLOAD",
         ))

@@ -28,6 +28,14 @@ All paired single-GPU and 2-GPU comparisons below ran on the **exact same physic
 
 ---
 
+## Single-card V100-SXM2-32GB fabric-clock retest
+
+The [#1995 follow-up](https://github.com/nvdriver/nvdriver/issues/1995#issuecomment-8088561578)
+reported 46 successful fresh CUDA launches and no Xids in a 41-minute soak on one
+V100-SXM2-32GB (`10de:1db5`). It ran on `master` `1ba64b00` with #2928 included,
+without the #2124 patch or a manual voltage override. The run did not isolate
+the effect of #2928 or retest the multi-GPU DGX configuration.
+
 ## What Has Been Verified on Physical Multi-GPU Servers
 
 ### 1. Bare-Metal 8× Tesla V100-SXM2-32GB (256 GiB VRAM, `master`)

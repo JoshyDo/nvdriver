@@ -63,7 +63,14 @@ def combine(directory, commit, fragments):
         entries = fragment.get("architectures")
         require(isinstance(entries, list) and len(entries) == 1,
                 f"{name!r}: each fragment must contain exactly one row")
-        rows.append(entries[0])
+        row = entries[0]
+        if not isinstance(row, dict):
+            # Keep the matrix validator's diagnosis, with the fragment still in scope.
+            try:
+                qualify(fragment, root)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name!r}: {exc}") from exc
+        rows.append(row)
     matrix = {"schema": schema, "candidate_commit": commit, "architectures": rows}
     return matrix, qualify(matrix, root)
 

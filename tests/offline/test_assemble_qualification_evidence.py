@@ -81,6 +81,13 @@ class AssemblyTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, r"'bad\.json': each fragment must contain exactly one row"):
                     combine(self.root, COMMIT, names)
 
+    def test_combine_names_fragment_with_non_object_row(self):
+        valid, _ = self.row(0x17)
+        bad = dict(valid, architectures=[None])
+        names = [self.save("valid.json", valid), self.save("bad.json", bad)]
+        with self.assertRaisesRegex(ValueError, r"^'bad\.json': argument of type 'NoneType'"):
+            combine(self.root, COMMIT, names)
+
     def test_operator_attestation_mismatch(self):
         _, v = self.row(0x17, host_id="other")
         self.assertTrue(v["rows"][0]["blockers"])

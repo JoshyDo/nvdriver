@@ -44,6 +44,14 @@ Each build is checked against the stock symbol versions (`tools/check_modeset_sy
 installed `nvidia.ko` is not the reference release (`580.178.04`); set `TARGET_STOCK_ABI=580|620|<release>` to make
 it mandatory ([docs/KERNEL_COMPAT.md](KERNEL_COMPAT.md)).
 
+## Missing render node with `modeset=0`
+
+Check PCI presence and driver binding separately from DRM registration. A
+missing render node or an `ENODEV` error does not by itself establish that the
+GPU disappeared. [#1744](https://github.com/nvdriver/nvdriver/issues/1744)
+describes that ambiguity in an earlier revision of #1023, not a hardware
+reproduction on `master`. The open PR records a fix for that case.
+
 ## SteamVR direct-mode troubleshooting
 
 The [RTX 5090 field report (#3246)](https://github.com/nvdriver/nvdriver/issues/3246) tested a Valve Index

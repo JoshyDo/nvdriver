@@ -195,7 +195,8 @@ def all_labeled_issues(repo: str) -> list[dict]:
     """Every issue with the label, all pages: a bounded list would stop
     deduplicating once it overflows."""
     out = _gh(["api", "--paginate", f"repos/{repo}/issues?labels={LABEL}&state=all&per_page=100",
-               "--jq", ".[] | select(.pull_request|not) | {number, state, body, createdAt: .created_at}"])
+               "--jq", 'if type != "array" then error("expected an issue array") '
+               'else .[] | select(.pull_request|not) | {number, state, body, createdAt: .created_at} end'])
     return [json.loads(x) for x in out.splitlines() if x.strip()]
 
 

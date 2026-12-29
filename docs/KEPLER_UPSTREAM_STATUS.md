@@ -303,7 +303,7 @@ The canonical `nvdriver/nvdriver` issue and PR lists were checked on
 | #1787 | merged | GP106 live memory-clock readback; no Kepler arm |
 | #1791 | merged | GM200 BLCG/SLCG tables and stock oracle, test-only; no production path or Kepler arm |
 | #1750 | open | GM200 idle board-power comparison remains incomplete; #1791 is test-only clock-gating groundwork and #2886 proposes runtime wiring |
-| #1762 | open | GP10x NAFLL decoding remains open; #1787 fixes only GP106 memory-clock readback |
+| #1762 | merged | GP10x NAFLL decoding for pre-GSP hwmon P-state reporting; no Kepler arm |
 
 The [Tesla M40 idle measurements in #1750](https://github.com/nvdriver/nvdriver/issues/1750#issuecomment-7878988779)
 were taken on the reporter's branch: 94 W with gating off at 1088/3505 MHz,

@@ -33,6 +33,10 @@ int main(void) {
     p.h.count = 1; p.h.range[0].low = p.h.range[0].high = 31500;
     p.v.count = 1; p.v.range[0].low = p.v.range[0].high = 60000;
     assert(nv_rs_modeset_check_mode_validation((u8 *)&p, &m));
+    m.refresh_mhz = 60599;
+    assert(nv_rs_modeset_check_mode_validation((u8 *)&p, &m));
+    m.refresh_mhz = 60600; /* exactly at the exclusive 101% upper bound */
+    assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, &m));
     m.refresh_mhz = 59400; /* exactly at the exclusive 99% lower bound */
     assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, &m));
     m.refresh_mhz = 59401;

@@ -1,4 +1,4 @@
-"""Check how `tools/gp106/check.sh all` reports missing oracle prerequisites.
+"""Check prerequisite and area statuses from `tools/gp106/check.sh all`.
 
 Nothing here runs an oracle: the interpreters are stand-ins that only answer the
 two prerequisite probes, so the test needs neither Unicorn nor the original object.
@@ -49,6 +49,35 @@ class CheckAllPrerequisiteTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("SKIP: reference 580.178.04 object not found at /nonexistent/nv-kernel.o_binary", result.stderr)
         self.assertNotIn("== gp106", result.stdout)
+
+    def test_required_area_exit_2_is_a_failure(self):
+        source = (ROOT / "tools/gp106/check.sh").read_text(encoding="utf-8")
+        start = source.index("        for area in $AREAS; do")
+        block = source[start:source.index("        ;;", start)]
+        fake = """bash() {
+    case "$2" in
+        mclk) return "$MCLK_STATUS" ;;
+        memory) return "$MEMORY_STATUS" ;;
+        *) return 99 ;;
+    esac
+}
+"""
+        for areas, memory, mclk, status, visited in (
+            ("memory mclk", "2", "2", 1, ["memory"]),
+            ("mclk memory", "2", "2", 1, ["mclk", "memory"]),
+            ("memory mclk", "0", "0", 0, ["memory", "mclk"]),
+            ("mclk memory", "0", "2", 0, ["mclk", "memory"]),
+        ):
+            with self.subTest(areas=areas, memory=memory, mclk=mclk):
+                result = subprocess.run(
+                    ["/bin/bash", "-c", fake + block],
+                    env={"AREAS": areas, "MEMORY_STATUS": memory, "MCLK_STATUS": mclk},
+                    capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), [f"== gp106 {area}" for area in visited])
+                self.assertEqual("FAIL: gp106 memory" in result.stderr, status == 1)
+                self.assertEqual("SKIP: gp106 mclk" in result.stderr, mclk == "2" and "mclk" in visited)
 
     def test_usage_lists_all_and_every_area(self):
         result = subprocess.run(

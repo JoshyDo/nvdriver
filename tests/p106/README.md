@@ -123,13 +123,38 @@ report. Short form, one card at a time, all in one root shell:
 
 ## Quick commands
 
+### Offline self-tests (no builds or GPU access)
+
+Run from the checkout root with Python 3. Keep `p106_inventory.py` beside
+`p106_hw_suite.py`; the suite self-test also uses `bash` and `sleep` for
+subprocess fixtures.
+
 ```sh
 python3 tests/p106/p106_hw_suite.py self-test
 python3 tests/p106/p106_inventory.py --self-test
 python3 tests/p106/p106_cuda_bench.py --self-test
 python3 tests/p106/p106_hw_suite.py plan
-python3 tests/p106/p106_hw_suite.py offline --no-gate     # build workloads only
-python3 tests/p106/p106_hw_suite.py offline               # full offline gate
+```
+
+### Offline builds (no GPU access)
+
+`offline` runs the validation gate, builds `tools/cuda_parity_suite.c` with
+`cc` and `libdl`, checks the bundled workload, and builds the RMAPI probe with
+Cargo when its manifest is present. `--no-gate` skips only the validation gate.
+`--no-build` requires an existing `target/hardware-hello/cuda-parity-suite`
+and still builds the probe if its manifest is present.
+
+```sh
+python3 tests/p106/p106_hw_suite.py offline --no-gate
+python3 tests/p106/p106_hw_suite.py offline
+```
+
+### Hardware checks and report review
+
+`health` inspects the host without opening GPU nodes. `baseline` and
+`three-card` need live hardware; `verdict` reads existing reports.
+
+```sh
 python3 tests/p106/p106_hw_suite.py health
 sudo python3 tests/p106/p106_hw_suite.py baseline --runs 3
 sudo python3 tests/p106/p106_hw_suite.py three-card --runs 3 --expect-bdf 0000:01:00.0 --expect-bdf 0000:02:00.0 --expect-bdf 0000:04:00.0

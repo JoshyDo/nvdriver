@@ -328,9 +328,9 @@ static int export_to(u32 fd)
     return nv_rs_ioctl_gem_export_nvkms_memory(&drm, &p, NULL);
 }
 
-static void check_request(u32 fd)
+static void check_request(u32 fd, int calls)
 {
-    CHECK(export.calls == 1 && export.client == kms.h_client && export.type == 1);
+    CHECK(export.calls == calls && export.client == kms.h_client && export.type == 1);
     CHECK(export.dev == NV_KMS_H_DEVICE && export.parent == NV_KMS_H_DEVICE && export.fd == fd);
 }
 
@@ -352,7 +352,7 @@ int main(void)
     CHECK(registered.handle && gem.kms_mem->rm_mem_handle == registered.handle);
     CHECK(registered.pages == gem.kms_mem->pages && registered.count == gem.kms_mem->page_count);
     CHECK(export_to(41) == 0);
-    check_request(41);
+    check_request(41, 1);
     CHECK(export.handle == registered.handle);
     check_released(1);
 
@@ -367,22 +367,24 @@ int main(void)
     fail_register_pages = 1;
     new_offscreen_buffer();
     CHECK(gem.kms_mem->rm_mem_handle == 0 && kms.fb_slot_ida.live == 0);
+    fail_export = 0x57;
+    CHECK(export_to(43) == -EINVAL);
+    check_request(43, 1);
+    check_released(0);
+    CHECK(ext.refs == 0 && ext.handle == 0);
+    fail_export = 0;
+
+    /* Retry on the same GEM and close the descriptor to release its reference. */
     u32 temporary_slot = 1U + kms.fb_slot_ida.next;
-    CHECK(export_to(43) == 0);
-    check_request(43);
+    CHECK(export_to(44) == 0);
+    check_request(44, 2);
     CHECK(ext.handle && export.handle == ext.handle && ext.pages == gem.kms_mem->pages);
     CHECK(ext.refs == 1 && gem.base.refs == 2 && this_module.refs == 1 && dma_maps == 1);
     CHECK(kms.fb_slot_ida.live == 0 && kms.fb_slot_ida.last_free == temporary_slot);
     CHECK(live_sgt && sg_entries_live && live_rel && live_rel == ext.priv);
     ext_put(); /* close the descriptor */
     check_released(0);
-
-    /* Every failure on that path reports an error and releases everything once. */
-    new_offscreen_buffer();
-    fail_export = 0x57;
-    CHECK(export_to(44) == -EINVAL);
-    check_released(0);
-    fail_export = 0;
+    CHECK(ext.refs == 0 && ext.handle == 0);
 
     new_offscreen_buffer();
     fail_register_sgt = 1;

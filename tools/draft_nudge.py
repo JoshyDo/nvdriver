@@ -170,6 +170,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"failed: {getattr(e, 'stderr', e)}", file=sys.stderr)
         return 1
     except subprocess.TimeoutExpired as e:
+        # Keep this local: the Draft Nudge workflow checks out only this script.
         detail = e.stderr
         if isinstance(detail, bytes):
             detail = detail.decode("utf-8", errors="replace")

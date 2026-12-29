@@ -53,6 +53,13 @@ class Fake:
 
 
 class Nudge(unittest.TestCase):
+    def test_selected_prs_no_longer_open_drafts_are_skipped(self):
+        f = Fake([pr(1), pr(2), pr(3)])
+        snapshots = iter([f.prs, [pr(1, draft=False), pr(3)]])
+        f.fetch = lambda repo: next(snapshots)
+        f.run()
+        self.assertEqual(f.posted, [3])
+
     def test_fresh_draft_skipped(self):
         f = Fake([pr(1, "2027-01-25T00:00:00Z")])
         f.run()

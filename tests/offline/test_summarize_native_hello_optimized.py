@@ -47,8 +47,8 @@ class NativeHelloOptimizedTests(unittest.TestCase):
         ):
             with self.subTest(options=options):
                 result, output = self.summarize(**options)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(reason, result.stderr)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stderr.strip(), f"Rejected capture: {reason}")
                 self.assertIsNone(output)
 
     def test_optimized_python_accepts_complete_capture(self):

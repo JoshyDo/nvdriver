@@ -171,6 +171,13 @@ four clocks together. Stock also preempts a compute kernel in the middle: 59 of 
 while all 640 blocks of a 3 s kernel were paused, with a median latency of 0.62 ms. The rail is the commanded value, not a
 sensor reading. One card, one session.
 
+## GeForce GTX 1050 Mobile (GP107M, `10de:1c8d`) — [#1960](https://github.com/nvdriver/nvdriver/issues/1960)
+
+The retest on #332 at `6810aed9` used a local diagnostic change to include
+`10de:1c8d` in the four-copy-engine path. CUDA context creation still failed
+with an out-of-memory error, and the log recorded `RM_MAP_MEMORY_DMA` status
+`0x57`. This result is for the locally modified PR build.
+
 ## Tesla P100 PCIe 16 GB, stock driver baseline (580.178.04), kernel 6.8.0-149 — [full report](FIELD-REPORT-tesla-p100-stock-baseline.md)
 
 Stock driver only, for comparison with nvdriver. The report lists the digests that eleven CUDA programs of this repository give

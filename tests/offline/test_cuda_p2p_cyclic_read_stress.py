@@ -349,6 +349,21 @@ class CudaP2pCyclicReadStressTests(unittest.TestCase):
         self.assertNotIn("runtime error:", res.stderr or "", res.stderr)
         return res
 
+    def test_three_gpu_ring_reads_the_next_device(self) -> None:
+        pair = self._run()
+        self.assertEqual(pair.returncode, 0, pair.stderr)
+        gpu1_source, gpu0_source = json.loads(pair.stdout)["per_gpu_digests"]
+        self.assertNotEqual(gpu0_source, gpu1_source)
+
+        ring = self._run({"DEVCOUNT_VAL": "3"})
+        self.assertEqual(ring.returncode, 0, ring.stderr)
+        report = json.loads(ring.stdout)
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["per_gpu_mismatches"], [0, 0, 0])
+        first, second, third = report["per_gpu_digests"]
+        self.assertEqual((first, third), (gpu1_source, gpu0_source))
+        self.assertNotIn(second, (gpu0_source, gpu1_source))
+
     def test_clean_run_releases_all_resources_and_dlcloses(self) -> None:
         res = self._run()
         self.assertEqual(res.returncode, 0, res.stderr)

@@ -9,10 +9,14 @@ import unittest
 
 class ScanoutGateResultTests(unittest.TestCase):
     def test_requires_result_with_all_requested_flips(self):
-        source = (Path(__file__).resolve().parents[2] / "scanout-retest.sh").read_text()
-        parser = "STAGE1=error\n" + source.split("\nSTAGE1=error\n", 1)[1].split(
-            "\n# Filter only against", 1
-        )[0]
+        source = (Path(__file__).resolve().parents[2] / "scanout-retest.sh").read_text(
+            encoding="utf-8"
+        )
+        _, start, after_start = source.partition("\nSTAGE1=error\n")
+        self.assertTrue(start, "parser start marker missing from scanout-retest.sh")
+        body, end, _ = after_start.partition("\n# Filter only against")
+        self.assertTrue(end, "parser end marker missing from scanout-retest.sh")
+        parser = "STAGE1=error\n" + body
         with tempfile.TemporaryDirectory() as work:
             for frames, result, expected in (
                 ("003", "MODE 800x600@60\n", "fail"),

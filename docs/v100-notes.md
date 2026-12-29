@@ -109,8 +109,11 @@ only `3↔4` and `7↔0` of the `SYS` pairs. A complete `SYS` retest also needs 
 | 2 | 4, 5, 7 |
 | 3 | 5, 6 |
 
-Use the GPU numbering from #2039 (match PCI BDFs if enumeration differs). Check the copied
-payload against the source in **both directions** for every listed pair and record results per
+The table uses the topology indices from #2039, not CUDA ordinals. With the same device
+visibility and ordering as the copy test, match each topology index's PCI BDF from #2039 to
+`gpus[].bdf` in the `cuda_multigpu_parity` JSON; the matching `gpus[].index` is the CUDA ordinal.
+Record the topology index, BDF and CUDA ordinal for both endpoints. For each listed pair,
+check the copied payload against the source in **both directions** and record results per
 direction; a successful access query or peer-enable call alone does not verify the data path.
 
 ## Accepted Fail-Closed Boundaries

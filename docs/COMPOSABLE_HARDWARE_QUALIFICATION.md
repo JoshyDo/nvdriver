@@ -146,6 +146,11 @@ cache contents or toolchain overrides. The printed identity and test output
 are caller-observed software evidence, not a build receipt, independent
 attestation or proof of physical execution. No driver is loaded.
 
+Retain stderr along with stdout: the runner emits the checkout, toolchain
+and cache identity as JSON on stderr before Cargo starts. That identity is
+not a test verdict. Check the runner's final exit status before accepting
+the test output.
+
 Qualification JSON readers reject duplicate object keys at every nesting
 level and nonfinite numeric values, including overflowed decimal exponents.
 A matching SHA-256 digest alone does not make ambiguous JSON acceptable.

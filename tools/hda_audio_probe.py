@@ -149,7 +149,7 @@ def probe(gpu_bdf, sys_root="/sys", proc_root="/proc", pcm_test=False, runner=su
                 cmd = ["aplay", "-q", "-D", f"hw:{card},{d}", "-f", "S16_LE", "-c", "2", "-r", "48000",
                        "-d", "1", "/dev/zero"]
                 try:
-                    r = runner(cmd, capture_output=True, text=True, timeout=15)
+                    r = runner(cmd, capture_output=True, text=True, errors="replace", timeout=15)
                     entry = {"rc": r.returncode, "stderr": (r.stderr or "").strip()[:200]}
                 except (OSError, subprocess.TimeoutExpired) as e:
                     entry = {"rc": None, "stderr": str(e)[:200]}

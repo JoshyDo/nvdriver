@@ -4,6 +4,7 @@ The codec and ELD text follows the format of Linux's /proc/asound files; the pin
 trimmed from a GP102 HDMI/DP codec (0x10de0082) with one sink connected under a display driver.
 """
 import errno
+import json
 import os
 import subprocess
 import sys
@@ -154,6 +155,23 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual([c[3] for c in calls], ["hw:1,3", "hw:1,7"])
         self.assertEqual(r["pcm_test"]["7"], {"rc": 1, "stderr": "busy"})
         self.assertTrue(hp.summary(r).endswith("pcm=[3:rc0 7:rc1]"))
+
+    def test_pcm_test_preserves_report_on_invalid_aplay_output(self):
+        def runner(cmd, **kwargs):
+            self.assertTrue(kwargs["text"])
+            if cmd[3] == "hw:1,3":
+                stderr = b"busy\xff".decode("utf-8", kwargs.get("errors", "strict"))
+                return subprocess.CompletedProcess(cmd, 1, "", stderr)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as d:
+            s, p = tree(d)
+            result = hp.probe("0000:01:00.0", s, p, pcm_test=True, runner=runner)
+        report = json.loads(json.dumps(result))
+        self.assertEqual(report["pcm_test"], {
+            "3": {"rc": 1, "stderr": "busy\ufffd"},
+            "7": {"rc": 0, "stderr": ""},
+        })
 
     def test_pcm_test_not_verified_when_card_index_moves_to_another_device(self):
         calls = []

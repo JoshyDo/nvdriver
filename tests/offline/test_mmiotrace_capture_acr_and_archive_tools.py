@@ -99,6 +99,24 @@ class PrepareKernelArchiveHardeningTest(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 self.mod.prepare(root / "missing.a", root / "out" / "kernel.a")
 
+    def test_rejects_source_as_destination_without_changing_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.a"
+            original = b"original archive fixture"
+            source.write_bytes(original)
+            alias = source.with_name("alias.a")
+            alias.symlink_to(source.name)
+            for destination in (source, alias):
+                with self.subTest(destination=destination.name):
+                    with mock.patch.object(
+                        subprocess, "Popen", side_effect=AssertionError("unexpected tool invocation")
+                    ) as process:
+                        with self.assertRaisesRegex(ValueError, "source and destination must differ"):
+                            self.mod.prepare(source, destination)
+                    process.assert_not_called()
+                    self.assertEqual(source.read_bytes(), original)
+                    self.assertEqual(alias.readlink(), Path(source.name))
+
     def test_creates_nested_destination_parent_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -203,7 +203,9 @@ try:
 except OSError as error:
     # Without a writable /dev/kmsg, fall back to the line count and say so in the report.
     log_marker = None
-    log_before = len(kernel_log()[2])
+    initial_status, initial_error, initial_lines = kernel_log()
+    if initial_status == 0:
+        log_before = len(initial_lines)
     report["kernel_log_anchor"] = f"line count: /dev/kmsg not writable ({error})"
 failure = None
 loaded = False
@@ -296,7 +298,12 @@ if dmesg_status != 0:
         failure = (f"dmesg timed out: {dmesg_error}" if dmesg_status is None
                    else f"dmesg failed (exit {dmesg_status}): {dmesg_error}")
 elif log_marker is None:
-    lines = lines[log_before:]
+    if log_before is None:
+        lines = []
+        if failure is None:
+            failure = f"initial dmesg failed (exit {initial_status}): {initial_error}"
+    else:
+        lines = lines[log_before:]
 else:
     starts = [index for index, line in enumerate(lines) if log_marker in line]
     if starts:

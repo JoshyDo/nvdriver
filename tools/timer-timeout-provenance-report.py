@@ -4,6 +4,7 @@ from pathlib import Path
 import hashlib
 import json
 import os
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 REA = ROOT / 'reports/timer-timeout-provenance-rea'
@@ -67,7 +68,16 @@ def main():
         'evidence': records,
         'guidance': ['matching580 source gpu_timeout.c,unix/os.c:2005,unix/osinit.c:275,thread_state.c:228/519/1149,generated/g_gpu_nvoc.h properties and g_gpu_nvoc.c init_dataField', 'existing reports/gpu-pf-constructor.txt and gpu-pf-constructor-validation.json prove zeroed6e70 GPU canonical image and ordered381 constructor writes', 'matching580 kern_gmmu_gm107.c:165 corroborates TLB0x105; existing BAR2bind/TLB and FECS REA indices contain complete selectedcaller evidence']
     }
-    (ROOT / 'reports/timer-timeout-provenance.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+    destination = ROOT / 'reports/timer-timeout-provenance.json'
+    text = json.dumps(report, indent=2) + '\n'
+    with tempfile.NamedTemporaryFile(mode='w', dir=destination.parent, encoding='utf-8', delete=False) as stream:
+        pending = Path(stream.name)
+        try:
+            stream.write(text)
+            stream.close()
+            pending.replace(destination)
+        finally:
+            pending.unlink(missing_ok=True)
     print(json.dumps({'evidence_assertions': len(checks), 'rea_functions': len(records), 'report': 'reports/timer-timeout-provenance.json'}))
 
 

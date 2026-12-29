@@ -117,6 +117,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         tolerances = [float(t) for t in args.within.split(",")]
+        if any(not math.isfinite(pct) or pct < 0 for pct in tolerances):
+            parser.error("--within requires finite, nonnegative percentages")
         expect_within = None
         if args.expect_within:
             pct, count = args.expect_within.split(":")

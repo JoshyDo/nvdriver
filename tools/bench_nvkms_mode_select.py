@@ -61,6 +61,9 @@ def main():
    for i in range(a.pairs):
     row={}
     for name in (['baseline','candidate'] if i%2==0 else ['candidate','baseline']):row[name]=list(map(float,subprocess.check_output([str(bins[name]),str(ext),str(index)],text=True,timeout=BENCH_TIMEOUT).split()))
+    for role, samples in row.items():
+     if len(samples) != 11:
+      raise ValueError(f'{role}, extensions={ext}, index={index}, pair={i}: expected 11 timed batches, got {len(samples)}')
     pairs.append(row)
    summary={}
    for name in bins:

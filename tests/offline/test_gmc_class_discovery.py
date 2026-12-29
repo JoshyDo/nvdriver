@@ -103,6 +103,36 @@ class DiscoveryTests(unittest.TestCase):
             profile.publish_all([(staged, target)], self.root / "rollback-current", version, signature)
             self.assertEqual(target.read_text(), "stale candidate")
 
+    def test_failed_publication_restores_replaced_files_and_removes_new_files(self):
+        target = self.root / "existing.json"
+        target.write_text("original")
+        new_target = self.root / "new.json"
+        staged = self.root / "staged.json"
+        staged.write_text("candidate")
+        failed_target = self.root / "failed.json"
+        failure = OSError("simulated publication failure")
+        publish = profile.publish
+
+        def publish_or_fail(src, dst):
+            if dst == failed_target:
+                self.assertEqual(target.read_text(), "candidate")
+                self.assertEqual(new_target.read_text(), "candidate")
+                raise failure
+            publish(src, dst)
+
+        with (patch.object(profile, "DATA", self.root),
+              patch.object(profile, "generation_signature", return_value={}),
+              patch.object(profile, "publish", side_effect=publish_or_fail),
+              self.assertRaises(OSError) as raised):
+            profile.publish_all(
+                [(staged, dst) for dst in (target, new_target, failed_target)],
+                self.root / "rollback", "2.0.0", {},
+            )
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(target.read_text(), "original")
+        self.assertFalse(new_target.exists())
+        self.assertFalse(failed_target.exists())
+
     def test_review_only_never_rendered_and_legacy_identity_preserved(self):
         data = {"chips":{"AD102":[]},"engine_types":{}}
         self.assertEqual(db.chip_ids(data), {"AD102":0x192})

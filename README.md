@@ -191,7 +191,7 @@ The project milestones group this by architecture: [docs/MILESTONES.md](docs/MIL
 - [docs/MILESTONES.md](docs/MILESTONES.md): milestones per target and their exit criteria
 - [docs/DRIVER_PROFILES.md](docs/DRIVER_PROFILES.md): driver profiles for GSP-RM releases after `580`
 - [docs/AUTO_TUNE.md](docs/AUTO_TUNE.md): per-GPU calibration with `nvdriver-tune`
-- [docs/KERNEL_COMPAT.md](docs/KERNEL_COMPAT.md): kernel compatibility across Linux 5.15–7.3+
+- [docs/KERNEL_COMPAT.md](docs/KERNEL_COMPAT.md): kernel compatibility across Linux 5.15–7.4+
 - [docs/REPLAY_TESTING.md](docs/REPLAY_TESTING.md): offline replay testing
 - [docs/blog-nvidia-artificial-restrictions.md](docs/blog-nvidia-artificial-restrictions.md) and
   [reports/nvidia-580-artificial-restrictions-rea.md](reports/nvidia-580-artificial-restrictions-rea.md): the software locks in NVIDIA's closed driver

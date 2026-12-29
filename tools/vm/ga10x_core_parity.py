@@ -310,10 +310,9 @@ class Gpu:
         buf = (ctypes.c_char * len(data)).from_buffer_copy(data)
         self.cu.call("cuMemcpyHtoD_v2", d, buf, sz(len(data)))
 
-    def d2h(self, d, n):
-        buf = ctypes.create_string_buffer(n)
-        # A short copy must not look like a valid zero-valued result.
-        ctypes.memset(buf, 0xFF, n)
+    def d2h(self, d, expected):
+        n = len(expected)
+        buf = (ctypes.c_char * n).from_buffer_copy(bytes(b ^ 0xFF for b in expected))
         self.cu.call("cuMemcpyDtoH_v2", buf, d, sz(n))
         return buf.raw
 
@@ -352,7 +351,7 @@ def vec_add_check(g, n=65536):
         g.h2d(db, b.tobytes())
         g.launch("vec_add", n // 256, 256, None, da, db, dc, ctypes.c_uint32(n))
         g.sync()
-        c.frombytes(g.d2h(dc, n * 4))
+        c.frombytes(g.d2h(dc, array.array("f", (x + y for x, y in zip(a, b))).tobytes()))
     finally:
         errs = []
         for d in bufs:
@@ -384,22 +383,23 @@ def check_fp64_int32_shfl(g):
         g.launch("mix", n // 256, 256, None, dd, di, ctypes.c_uint32(n))
         g.sync()
         fd = array.array("d")
-        fd.frombytes(g.d2h(dd, n * 8))
+        fd.frombytes(g.d2h(dd, array.array("d", (i * 1.5 + 0.5 for i in range(n))).tobytes()))
         iv = array.array("I")
-        iv.frombytes(g.d2h(di, n * 4))
         M = 0xFFFFFFFF
+        words = [((((i * i) & M) ^ 0x5BD1E995) + i) & M for i in range(n)]
+        iv.frombytes(g.d2h(di, array.array("I", words).tobytes()))
         for i in range(n):
             wd = i * 1.5 + 0.5
-            wi = ((((i * i) & M) ^ 0x5BD1E995) + i) & M
+            wi = words[i]
             if fd[i] != wd or iv[i] != wi:
                 raise RuntimeError(f"mix mismatch at {i}: f64 {fd[i]!r} want {wd!r}; u32 {iv[i]:#x} want {wi:#x}")
         do = g.alloc(64 * 4)
         allocs.append(do)
         g.launch("shfl_sum", 1, 64, None, do)
         g.sync()
-        sv = struct.unpack("<64I", g.d2h(do, 256))
-        for t in range(64):
-            want = 496 + 1024 * (t // 32)
+        expected = [496 + 1024 * (t // 32) for t in range(64)]
+        sv = struct.unpack("<64I", g.d2h(do, struct.pack("<64I", *expected)))
+        for t, want in enumerate(expected):
             if sv[t] != want:
                 raise RuntimeError(f"shfl.sync.bfly mismatch tid={t}: got {sv[t]} want {want}")
         return "fp64 fma, int32, shfl.sync.bfly.b32"
@@ -636,7 +636,7 @@ def check_graph(g):
         for _ in range(5):
             c.call("cuGraphLaunch", ex, st)
         c.call("cuStreamSynchronize", st)
-        if set(struct.unpack(f"<{n}I", g.d2h(bufs[0], n * 4))) != {5}:
+        if set(struct.unpack(f"<{n}I", g.d2h(bufs[0], struct.pack("<I", 5) * n))) != {5}:
             raise RuntimeError("graph 5x replay: buffer A != 5")
         note = "5x replay ok"
         g2 = capture(bufs[1])
@@ -658,8 +658,8 @@ def check_graph(g):
                 raise RuntimeError(f"cuGraphExecUpdate rc={rc} updateResult={res}")
             c.call("cuGraphLaunch", ex, st)
             c.call("cuStreamSynchronize", st)
-            a = set(struct.unpack(f"<{n}I", g.d2h(bufs[0], n * 4)))
-            b = set(struct.unpack(f"<{n}I", g.d2h(bufs[1], n * 4)))
+            a = set(struct.unpack(f"<{n}I", g.d2h(bufs[0], struct.pack("<I", 5) * n)))
+            b = set(struct.unpack(f"<{n}I", g.d2h(bufs[1], struct.pack("<I", 1) * n)))
             if a != {5} or b != {1}:
                 raise RuntimeError(f"graph update relaunch wrong: A={sorted(a)[:3]} want 5, B={sorted(b)[:3]} want 1")
             note += ", exec update + relaunch ok"
@@ -707,7 +707,8 @@ def check_vmm(g):
         g.h2d(va, struct.pack(f"<{n}I", *range(n)))
         g.launch("inc_u32", n // 256, 256, None, va, ctypes.c_uint32(n))
         g.sync()
-        if list(struct.unpack(f"<{n}I", g.d2h(va, n * 4))) != [i + 1 for i in range(n)]:
+        want = list(range(1, n + 1))
+        if list(struct.unpack(f"<{n}I", g.d2h(va, struct.pack(f"<{n}I", *want)))) != want:
             raise RuntimeError("VMM mapped buffer: kernel write/readback mismatch")
         return f"granularity={gran.value >> 10}KiB size={size >> 20}MiB"
     finally:
@@ -762,8 +763,9 @@ def check_ipc(g):
         if cp.returncode != 0 or "IPC_CHILD_OK" not in cp.stdout:
             kind = "IPC check INCONCLUSIVE (timing, not an ordering bug)" if "INCONCLUSIVE" in tail(cp) else "IPC child failed"
             raise RuntimeError(f"{kind} rc={cp.returncode}: {tail(cp)}")
-        got = list(struct.unpack(f"<{n}I", g.d2h(d, n * 4)))
-        if got != [i * 7 + 3 + IPC_PRE_INCS + 1 for i in range(n)]:
+        want = [i * 7 + 3 + IPC_PRE_INCS + 1 for i in range(n)]
+        got = list(struct.unpack(f"<{n}I", g.d2h(d, struct.pack(f"<{n}I", *want))))
+        if got != want:
             raise RuntimeError("parent did not observe the child's write through the IPC mapping")
         return ("cuIpcGet/OpenMemHandle + Get/OpenEventHandle across child; does NOT prove the imported-event wait "
                 "orders the child's read (only that the handles open and the writes are visible)")
@@ -1301,7 +1303,7 @@ def child_main(args):
                 raise RuntimeError("child: INCONCLUSIVE, imported event already complete before the wait (child start outlasted IPC_SPIN_CYCLES); raise it")
             c.call("cuEventSynchronize", ev)  # must order this process after the parent's queued increments
             want = [i * 7 + 3 + IPC_PRE_INCS for i in range(n)]
-            if list(struct.unpack(f"<{n}I", g.d2h(p, n * 4))) != want:
+            if list(struct.unpack(f"<{n}I", g.d2h(p, struct.pack(f"<{n}I", *want)))) != want:
                 raise RuntimeError("child: IPC buffer read before the parent's queued work finished (imported event wait did not order)")
             g.launch("inc_u32", n // 256, 256, None, p, ctypes.c_uint32(n))
             g.sync()

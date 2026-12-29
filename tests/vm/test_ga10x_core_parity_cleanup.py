@@ -47,7 +47,7 @@ class FakeG:
     def h2d(self, *a): pass
     def sync(self): pass
 
-    def d2h(self, p, n): return b"".join((i + 1).to_bytes(4, "little") for i in range(n // 4))
+    def d2h(self, p, expected): return b"".join((i + 1).to_bytes(4, "little") for i in range(len(expected) // 4))
 
     def launch(self, *a):
         if self.launch_fails:
@@ -192,7 +192,7 @@ def nvml_cases():
             must("no set/readback round trip" in str(e), e)
         else:
             raise AssertionError("power row passed without a round trip")
-    cu = FakeCU(); g = FakeG(cu); g.d2h = lambda p, n: (5).to_bytes(4, "little") * (n // 4)
+    cu = FakeCU(); g = FakeG(cu); g.d2h = lambda p, expected: (5).to_bytes(4, "little") * (len(expected) // 4)
     try:
         m.check_graph(g)
     except m.Skip as e:
@@ -245,7 +245,7 @@ def nvml_cases():
             must(type(e) is want, (fail, type(e), e))
         else:
             raise AssertionError("async row passed")
-    cu = FakeCU({"cuGraphDestroy": 1}); g = FakeG(cu); g.d2h = lambda p, n: (5).to_bytes(4, "little") * (n // 4)  # cleanup failure under the Skip must still fail
+    cu = FakeCU({"cuGraphDestroy": 1}); g = FakeG(cu); g.d2h = lambda p, expected: (5).to_bytes(4, "little") * (len(expected) // 4)  # cleanup failure under the Skip must still fail
     try:
         m.check_graph(g)
     except m.Skip:
@@ -657,7 +657,7 @@ def child_result_cases():
     FAULT_OK, VEC_OK = cp(0, "RC_FAULT_700"), cp(0, "VEC_ADD_CHILD_OK")
     cu = FakeCU()
     g = FakeG(cu)
-    g.d2h = lambda p, n: b"".join((i * 7 + 3 + m.IPC_PRE_INCS + 1).to_bytes(4, "little") for i in range(n // 4))
+    g.d2h = lambda p, expected: b"".join((i * 7 + 3 + m.IPC_PRE_INCS + 1).to_bytes(4, "little") for i in range(len(expected) // 4))
     orig = m.run_child
     def seq(*res):
         it = iter(res)
@@ -863,10 +863,10 @@ def child_main_cases():
             def launch(self, name, *a):
                 self.launched.append(name)
 
-            def d2h(self, p, n):
+            def d2h(self, p, expected):
                 if d2h_fn is not None:
-                    return d2h_fn(p, n)
-                return super().d2h(p, n)
+                    return d2h_fn(p, len(expected))
+                return super().d2h(p, expected)
 
             def close(self):
                 self.closed = True
@@ -1155,7 +1155,8 @@ def cuda_cleanup_and_mismatch_cases():
         g = FakeG(cu)
         reads = iter(read_values)
 
-        def d2h(p, n):
+        def d2h(p, expected):
+            n = len(expected)
             cu.calls.append("d2h")
             return struct.pack(f"<{n // 4}I", *([next(reads)] * (n // 4)))
 
@@ -1238,7 +1239,7 @@ def cuda_cleanup_and_mismatch_cases():
 
         cu = IpcParentCU()
         g = FakeG(cu)
-        g.d2h = lambda p, n: bytes(n)
+        g.d2h = lambda p, expected: bytes(len(expected))
         m.run_child = lambda a, timeout=120: subprocess.CompletedProcess([], 0, "IPC_CHILD_OK", "")
         expect(m.check_ipc, g, "parent did not observe")
         must("cuEventDestroy_v2" in cu.calls and len(g.freed) == 1, (cu.calls, g.freed))
@@ -1250,14 +1251,14 @@ def cuda_cleanup_and_mismatch_cases():
                     (m.check_fp64_int32_shfl, "mix mismatch")):
         cu = FakeCU()
         g = FakeG(cu)
-        g.d2h = lambda p, n: bytes(n)
+        g.d2h = lambda p, expected: bytes(len(expected))
         expect(fn, g, msg)
         must(g.allocated and sorted(g.freed) == sorted(g.allocated), (fn.__name__, g.allocated, g.freed))
 
     # check_vmm: data mismatch fails and unmaps, releases handle, and frees reserved VA
     cu = FakeCU()
     g = FakeG(cu)
-    g.d2h = lambda p, n: bytes(n)
+    g.d2h = lambda p, expected: bytes(len(expected))
     expect(m.check_vmm, g, "VMM mapped buffer")
     must("cuMemUnmap" in cu.calls and "cuMemRelease" in cu.calls and "cuMemAddressFree" in cu.calls, cu.calls)
 

@@ -111,7 +111,7 @@ class TestOraclePortabilityAndCapture(unittest.TestCase):
         cases = mod.compare_records({"records": [rec]}, {"records": [rec]})
         self.assertEqual(len(cases), 1)
         self.assertFalse(cases[0]["passed"])
-        self.assertTrue(any("unsupported ioctl kind" in issue for issue in cases[0]["issues"]))
+        self.assertTrue(any("unsupported ioctl" in issue for issue in cases[0]["issues"]))
 
     def test_numeric_gpu_ids_are_not_renamed_as_client_handles(self):
         mod = _load("tools/compare_software_controls.py", "compare_software_controls")
@@ -119,11 +119,14 @@ class TestOraclePortabilityAndCapture(unittest.TestCase):
         def case(client, command):
             def wrap(*words):
                 return b"".join(w.to_bytes(4, "little") for w in words).hex()
-            alloc = dict(request="0x2b", label="client", linux_errno=0, status=0,
-                         input_top=wrap(0, 0, 0, 0x41), response=wrap(0, 0, client, 0x41))
+            # 32-byte wrappers match the size encoded in 0xc020462x.
+            def top(*words):
+                return wrap(*words).ljust(64, "0")
+            alloc = dict(request="0xc020462b", label="client", linux_errno=0, status=0,
+                         input_top=top(0, 0, 0, 0x41), response=top(0, 0, client, 0x41))
             payload = wrap(client)
-            ctrl = dict(request="0x2a", label="query", linux_errno=0, status=0,
-                        input_top=wrap(client, client, command), response=wrap(client, client, command),
+            ctrl = dict(request="0xc020462a", label="query", linux_errno=0, status=0,
+                        input_top=top(client, client, command), response=top(client, client, command),
                         input_payload=payload, payload=payload)
             return {"records": [alloc, ctrl]}
 

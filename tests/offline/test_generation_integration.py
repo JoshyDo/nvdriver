@@ -45,6 +45,28 @@ class GenerationProcessTests(unittest.TestCase):
                     self.assertEqual(raised.exception.code, 2)
                     self.assertIn(f"error: {source}:", stderr.getvalue())
 
+    def test_invalid_json_names_the_input_and_location(self):
+        database = "inputs/class-db.json"
+        plan = dict(schema=1, baseline_commit="a" * 40, baseline_sha256={},
+                    reference_chip="17:2", target_chip="3f:1",
+                    class_observation={"evidence": {"path": database}})
+        invalid = '{\n  "chips": }\n'
+        for action in ("check", "render"):
+            for source in ("plan.json", database):
+                with self.subTest(action=action, source=source):
+                    with (
+                        patch.object(sys, "argv", ["generation_integration", action, "plan.json"]),
+                        patch.object(g, "create", return_value=plan),
+                        patch.object(g, "evidence", return_value=invalid.encode("utf-8")),
+                        patch.object(Path, "read_text",
+                                     return_value=invalid if source == "plan.json" else json.dumps(plan)),
+                        patch.object(sys, "stderr", new_callable=io.StringIO) as stderr,
+                        self.assertRaises(SystemExit) as raised,
+                    ):
+                        g.main()
+                    self.assertEqual(raised.exception.code, 2)
+                    self.assertIn(f"error: {source}: Expecting value: line 2 column 12", stderr.getvalue())
+
     def test_cargo_captures_failure_output(self):
         cmd = [sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr); sys.exit(7)"]
         with self.assertRaises(subprocess.CalledProcessError) as raised:

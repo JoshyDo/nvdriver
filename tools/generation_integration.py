@@ -63,7 +63,7 @@ def identity(value):
 def json_source(source):
     try:
         yield
-    except UnicodeDecodeError as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"{source}: {exc}") from exc
 
 

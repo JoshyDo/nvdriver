@@ -12,6 +12,11 @@ checked before and after the read-only NVIDIA-SMI query. The tool extracts
 reported configurable min/default/max power limits, current cap, and
 reported slowdown, shutdown, operating maximum and target temperatures.
 Missing fields are explicit nulls; incomplete captures return nonzero.
+Use the exported file as a reference only if the capture command returned
+`0`. If it failed, keep any output for diagnosis and retry with a fresh
+filename. Record the successful file's absolute path so a comparison from
+another working directory uses that capture.
+
 The current cap is excluded from the canonical reference fingerprint.
 The target temperature and other reported limits may depend on firmware,
 driver and configuration, so a changed reference needs review.

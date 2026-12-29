@@ -360,3 +360,10 @@ NVENC runs 12/12 concurrent sessions and H.264/HEVC/AV1 through ffmpeg, and GSP-
 Rough edges: no `/dev/nvidiactl` without the udev rule and `nvdriver-devnodes.service`, the first power sample after
 load reads `590.01 W` (stock does the same on AD107GLM, NVIDIA/open-gpu-kernel-modules#1237) and `power.limit` reads N/A. On `2294243b`, the NVIDIA Vulkan ICD needs `libEGL.so.1` (`libegl1`) in the guest, after which Vulkan matches stock ([#1425 report](https://github.com/nvdriver/nvdriver/issues/1425#issuecomment-7729084159)),
 CUDA MPS clients fail because `MPS_COMPUTE` (`0x900e`) is not supported (#1625). CUDA fault kernels (`trap`, `brkpt`, misaligned load) hung on `master` before #1542. The parity suite's sm_70 cubin has no Ada code, so it needs a replacement such as PTX.
+
+## Headless GeForce GTX 1080 FE (GP104, `10de:1b80`), Intel iGPU primary — [#172 report](https://github.com/nvdriver/nvdriver/issues/172#issuecomment-7772856730)
+
+With `580.196.11` userspace, `vulkaninfo --summary` enumerated the GTX 1080
+under stock but returned `ERROR_INITIALIZATION_FAILED` on nvdriver
+`db694c11` through the RMAPI namespace launcher. This was an enumeration
+test on a GTX 1080, not a render-offload result for a mining SKU.

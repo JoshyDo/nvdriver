@@ -12,6 +12,18 @@ from pathlib import Path
 import re
 
 
+def has_cuda_result(output):
+    for line in output.splitlines():
+        try:
+            result = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if (isinstance(result, dict) and result.get("passed") is True
+                and result.get("verified_words") == 64 and result.get("context_destroyed") is True):
+            return True
+    return False
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report_directory", type=Path)
@@ -93,7 +105,7 @@ def main(argv=None):
     exit_code = capture["exit"]["code"]
     checks = {
         "original_cuda_passed_64_words_and_destroyed_context": type(exit_code) is int and exit_code == 0
-            and all(s in output for s in ('"passed":true', '"verified_words":64', '"context_destroyed":true')),
+            and has_cuda_result(output),
         "all_28_samples_parsed": len(events) == 28 and not rejected,
         "function_addresses_match_snapshot": all(
             e["address"] == e["ip"] == before["symbols"].get(e["symbol"]) for e in events

@@ -421,7 +421,24 @@ def format_rate(rate):
     return "n/a" if rate is None else f"{rate}%"
 
 
+def report_aliases_input(report, inputs):
+    output = Path(report).resolve()
+    for path in inputs:
+        source = Path(path).resolve()
+        if output == source or (output.exists() and source.exists() and output.samefile(source)):
+            print(f"error: --json-report would overwrite input {path}", file=sys.stderr)
+            return True
+    return False
+
+
 def cmd_diff(a):
+    inputs = [a.golden, a.candidate]
+    if a.baseline and not a.update_baseline:
+        inputs.append(a.baseline)
+    if a.require_verdict:
+        inputs.append(Path(a.candidate).with_suffix(".verdict"))
+    if a.json_report and report_aliases_input(a.json_report, inputs):
+        return 2
     if a.update_baseline and not a.baseline:
         print("error: --update-baseline requires --baseline", file=sys.stderr)
         return 2
@@ -522,6 +539,8 @@ def cmd_score(a):
         results.append({"metrics": metrics, "divergence_count": len(issues)})
     summary = {"workloads": results}
     if a.json_report:
+        if report_aliases_input(a.json_report, [a.golden, *(spec.split(":", 1)[1] for spec in a.pairs)]):
+            return 2
         mask_target = (DEFAULT_MASKS_PATH if a.masks is None else Path(a.masks)).resolve()
         if Path(a.json_report).resolve() == mask_target:
             print(f"error: refusing to overwrite masks file {mask_target} with --json-report", file=sys.stderr)

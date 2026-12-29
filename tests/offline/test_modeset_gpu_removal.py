@@ -109,13 +109,15 @@ static void kms_revoke_bar1(u32 gpu_id, bool include_static)
 static void nv_rs_modeset_release_owner_locked(struct nv_rs_modeset_file *f, u32 handle, bool all)
 {
     assert(nv_rs_modeset_owner_lock.held && f->lock.held && handle && !all);
-    owner_released += handle;
+    assert(!(handle & (handle - 1U)) && !(owner_released & handle));
+    owner_released |= handle;
 }
 static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *dev, struct nv_rs_modeset_file *f, u32 handle, bool all)
 {
     assert(!locks_held && dev->refcount > 0 && f && handle && !all);
     assert(step == 2U && f == (handle == 0x1U || handle == 0x4U ? &a : &b));
-    waiters_cancelled += handle;
+    assert(!(handle & (handle - 1U)) && !(waiters_cancelled & handle));
+    waiters_cancelled |= handle;
 }
 /* #2000 also ends the display session in the removal callback; that is not under test here. */
 __attribute__((unused)) static void kms_teardown_gpu_display(u32 gpu_id) { (void)gpu_id; assert(!locks_held); }

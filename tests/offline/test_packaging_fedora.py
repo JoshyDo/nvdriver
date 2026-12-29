@@ -149,7 +149,13 @@ class FedoraPackagingTests(unittest.TestCase):
         self.assertIn("%license LICENSE", files_sec)
 
     def test_install_section_copies_required_dkms_sources(self) -> None:
-        install_sec = _extract_spec_section(SPEC_PATH.read_text(encoding="utf-8"), "install")
+        spec_text = SPEC_PATH.read_text(encoding="utf-8")
+        install_sec = _extract_spec_section(spec_text, "install")
+        dkms = _parse_kv_file((REPO_ROOT / "dkms.conf").read_text(encoding="utf-8"))
+        package_name = dkms["PACKAGE_NAME"].strip('"')
+        source_dir = f"%{{_usrsrc}}/{package_name}-%{{version}}"
+        self.assertIn(f'SRC_DEST="%{{buildroot}}{source_dir}"', install_sec.splitlines())
+        self.assertIn(source_dir, _extract_spec_section(spec_text, "files").splitlines())
         installed_sources = set()
         for line in install_sec.splitlines():
             if line.lstrip().startswith(("install -m ", "cp -a ")):

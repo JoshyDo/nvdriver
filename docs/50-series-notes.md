@@ -27,7 +27,7 @@ Notes:
   stopped with `-ENOENT` on the bootloader with only the 580 image set staged;
   after the FSP/FMC set was staged it has what it asks for, and it was not
   exercised further. Report #1242 records both paths.
-- The 5070 Ti runs unbound the card from the stock driver through the sysfs
+- In the bare-metal 5070 Ti runs in #1242, the tester unbound the card from the stock driver through the sysfs
   `unbind` and removed the stock `nvidia`, `nvidia_drm`, `nvidia_modeset` and
   `nvidia_uvm` modules before loading `nvidia_rs.ko` with `pci_target`, which
   binds it; the stock driver was restored with `modprobe` afterwards
@@ -37,5 +37,12 @@ Notes:
   until `sudo fuser /dev/nvidia* /dev/dri/card0` reports no processes, treating
   a scan error as a stop signal, before unloading
   ([#1243](https://github.com/nvdriver/nvdriver/pull/1243)).
+- On the RTX 5070 Ti, the 590.48.01 NVML and basic libcuda checks in
+  [#1255](https://github.com/nvdriver/nvdriver/pull/1255) ran on bare metal;
+  the 620.73.04 CUDA smoke test in #896 ran in a VFIO guest.
+  The [NVENC retest in #895](https://github.com/nvdriver/nvdriver/issues/895#issuecomment-7524075732)
+  also ran in VFIO, including its stock baseline: plain master failed H.264
+  encoding; with #417 and #991, 8 concurrent sessions passed on R580 firmware;
+  adding #995 and using 620.73.04 firmware yielded 12 passing sessions.
 - "Observed" means the listed step completed on physical hardware. It does not
   imply CUDA or display parity with stock; check `docs/PARITY_AND_UNLOCKS.md`.

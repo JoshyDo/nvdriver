@@ -1061,6 +1061,9 @@ def cuda_cleanup_and_mismatch_cases():
             if name == "cuEventCreate":
                 a[0]._obj.value = 0x200 + len(self.calls)
                 return 0
+            if name == "cuEventElapsedTime":
+                a[0]._obj.value = 0.0
+                return 0
             if name == "cuMemHostAlloc":
                 b = ctypes.create_string_buffer(a[1].value)
                 self.host_bufs.append(b)

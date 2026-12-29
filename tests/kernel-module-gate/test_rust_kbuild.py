@@ -164,16 +164,24 @@ class RuntimePmProbeTests(unittest.TestCase):
     def test_linux_68_runtime_pm_signatures(self):
         # Ubuntu 6.8 backported the one-argument declaration from Linux 6.9.
         with tempfile.TemporaryDirectory() as temporary:
-            header = Path(temporary) / "include/linux/pm_runtime.h"
-            header.parent.mkdir(parents=True)
-            for arguments, expects_flag in (
-                ("struct device *dev, bool ign_usage_count", True),
-                ("struct device *dev", False),
-            ):
+            source = Path(temporary) / "source"
+            output = Path(temporary) / "output"
+            relative_header = Path("include/linux/pm_runtime.h")
+            for tree in (source, output):
+                (tree / relative_header).parent.mkdir(parents=True)
+            old = "struct device *dev, bool ign_usage_count"
+            new = "struct device *dev"
+            for arguments, shadow, expects_flag in ((old, new, True), (new, old, False)):
                 with self.subTest(arguments=arguments):
-                    header.write_text(f"extern int pm_runtime_get_if_active({arguments});\n")
+                    # The output tree deliberately disagrees with the source header.
+                    for tree, declaration in ((source, arguments), (output, shadow)):
+                        (tree / relative_header).write_text(
+                            f"extern int pm_runtime_get_if_active({declaration});\n"
+                        )
                     result = subprocess.run(
-                        ["make", "-rR", "-s", "-f", "-", "print-flags", f"srctree={temporary}"],
+                        ["make", "-rR", "-s", "-f", "-", "print-flags",
+                         f"srctree={source}", f"objtree={output}"],
+                        cwd=output,
                         input=f"include {KBUILD.with_name('compat_probes.mk')}\n"
                               "print-flags:\n\t@echo $(ccflags-y)\n",
                         capture_output=True, text=True, timeout=10,

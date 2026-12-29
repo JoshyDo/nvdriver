@@ -184,7 +184,7 @@ existing VRAM allocations stay resident.
 `gtt=1 gtt_evict=1` additionally enables experimental eviction on a single
 active GV100 with only the scrub copy channel tracked, and on GPUs with GSP
 firmware (Turing and later) while other channels run, through the driver's own
-copy channel (offline tests only). On VRAM exhaustion,
+copy channel. See the hardware test scope below. On VRAM exhaustion,
 RM tries one unmapped, unaliased victim across clients and retries the grant
 once after a completed copy to coherent host memory. Before the first RM map
 (`NVOS46`), each tracked displaced grant can return to its original extent if still

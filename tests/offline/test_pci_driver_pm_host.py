@@ -1557,6 +1557,7 @@ static void test_runtime_pm_suspend_resume(void)
     pci_set_drvdata(&pdev, &M.owner_obj);
     M.verify_alive_ret = -EIO;
     M.is_runtime_suspended = true;
+    M.runtime_resume_flags = 1u << 1; /* NV_RS_PM_RESUME_RESTART_RUNTIME */
     assert(pm->runtime_resume(&pdev.dev) == -EIO);
     assert(M.is_runtime_suspended && M.runtime_resume_finish_calls == 0);
     assert(pdev.current_state == PCI_D3hot && M.clear_master_calls > 0 && M.pci_bus_master_calls == 0);
@@ -1566,7 +1567,13 @@ static void test_runtime_pm_suspend_resume(void)
     M.quarantine_state = 2u;
     assert(M.pci_pm_err_can_retry(&pdev) == false);
     M.quarantine_state = 0u;
-    M.is_runtime_suspended = false;
+
+    /* Once verification works again, retry on the same suspended device. */
+    M.verify_alive_ret = 0;
+    assert(pm->runtime_resume(&pdev.dev) == 0);
+    assert(!M.is_runtime_suspended && M.runtime_resume_finish_calls == 1);
+    assert(pdev.current_state == PCI_D0 && M.pci_bus_master_calls == 1 && M.pci_bus_master_last);
+    assert(M.runtime_start_calls == 1 && M.pci_pm_err_schedule_calls == 1);
     assert(M.pci_pm_err_can_retry(&pdev) == false);
 
     /* Runtime resume with RESUME_FROM_SYSTEM | RESTART_RUNTIME restores USERD, runtime, and modeset. */

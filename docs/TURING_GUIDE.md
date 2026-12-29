@@ -68,9 +68,11 @@ Notes:
   [#1818](https://github.com/nvdriver/nvdriver/pull/1818) stack adds Turing GMCAPI profiles. On that stack,
   `ga10x_gsp=1 ga10x_gsp_rm=620.73.04` with the 620.73.04 Turing firmware and its bundled 580.196.07 booters
   completed first open on a Quadro RTX 6000 (TU102) in a VFIO guest (GSP-RM 620.73.04 up, 24 GiB and
-  256 MiB BAR1 visible, BAR1 identity check pass, clean unbind/rmmod). 620.73.04 userspace (`nvidia-smi -L`,
-  CUDA, telemetry), unload/reload and soak were not yet tested, so treat Turing 620 as unvalidated until the
-  stack lands and those runs are recorded.
+  256 MiB BAR1 visible, BAR1 identity check pass, clean unbind/rmmod). That first-open run did not
+  validate 620.73.04 userspace, reload cycles or soak behavior. Separately, [#2272](https://github.com/nvdriver/nvdriver/issues/2272)
+  reports a December 25 RTX 2080 run with #1818 rebased onto that day's `master` and 620.73.04
+  userspace. CUDA, unified memory and clean unload passed with both 580.178.04 and 620.73.04
+  firmware. Display was not tested in that run, and the result does not apply to unpatched `master`.
 - **Pass-through guests:** `gsp_passthru` / `gsp_primary` are auto-detected by default; VFIO guests need no
   special value.
 

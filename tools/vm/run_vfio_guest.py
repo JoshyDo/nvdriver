@@ -1269,7 +1269,7 @@ class QemuStillRunning(Exception):
 
 
 def group_members(pgid: int, proc_root: str = "/proc") -> List[int]:
-    """PIDs of live (not zombie) processes whose process group is `pgid`, read from /proc."""
+    """Live members of `pgid`, plus PIDs whose membership could not be checked."""
     found: List[int] = []
     try:
         names = os.listdir(proc_root)
@@ -1314,12 +1314,12 @@ def holds_fds(pid: int, fds: Sequence[int], proc_root: str = "/proc") -> bool:
 
 class HostStepStuck(QemuStillRunning):
     """A host step (unbind/bind write) survived its KILL: it is stuck in the kernel and, holding the
-    lock fds, keeps the PCI lock for as long as it lives. `children` names the surviving members of the
-    step's process group (the shell forks its commands), each with whether it holds the lock fds."""
+    lock fds, keeps the PCI lock for as long as it lives. `children` may also include PIDs whose
+    process-group membership could not be checked."""
     def __init__(self, pid: int, cmd: str, survivors: Optional[Sequence[int]] = None) -> None:
         pids = list(survivors) if survivors else [pid]
         children = [live_child("host_step", p, holds_fds(p, HOST_STEP_FDS)) for p in pids]
-        super().__init__(pid, f"host step stuck in the kernel, PIDs {pids} ({cmd[:80]})", children)
+        super().__init__(pid, f"host step stuck in the kernel, possible child PIDs {pids} ({cmd[:80]})", children)
 
 class Workspace:
     """The private per-run directory; kept (never removed) while QEMU may still be using it."""

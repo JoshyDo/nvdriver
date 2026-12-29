@@ -1026,7 +1026,7 @@ def _runner_error(outcome: str, driver: str, proc: subprocess.Popen[str], runner
     text += f"\nrunner stderr: {tail}" if tail else ""
     if outcome == "live":
         kids = [k for k in runner["live_children"] if isinstance(k, dict) and isinstance(k.get("pid"), int)]
-        text += "; live children: " + ", ".join(f"{k.get('role')} PID {k['pid']} (holds lock: {k.get('holds_lock')})" for k in kids)
+        text += "; possible live children: " + ", ".join(f"{k.get('role')} PID {k['pid']} (holds lock: {k.get('holds_lock')})" for k in kids)
         return rvg.QemuStillRunning(kids[0]["pid"] if kids else proc.pid, text, kids or None)
     if outcome == "live_unknown":
         text += "; teardown was not confirmed (the runner died in the hardware phase or could not name a child), so its QEMU or a host step may still be running"

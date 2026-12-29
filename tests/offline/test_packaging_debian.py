@@ -94,6 +94,45 @@ def _render_installer_udev_rules() -> str:
 
 
 class DebianPackagingTests(unittest.TestCase):
+    def assert_control_postinst(self, control_archive: bytes, package_name: str) -> None:
+        with tarfile.open(fileobj=io.BytesIO(control_archive), mode="r:") as control_files:
+            postinst = next(
+                (
+                    member
+                    for member in control_files
+                    if (
+                        member.name in ("postinst", "./postinst")
+                        and member.isfile()
+                        and member.size > 0
+                        and member.mode & 0o111
+                    )
+                ),
+                None,
+            )
+            self.assertTrue(
+                postinst is not None and postinst.offset_data + postinst.size <= len(control_archive),
+                f"missing, empty, non-executable, or truncated postinst in control archive of {package_name}",
+            )
+
+    def test_control_postinst_payload_across_tar_block_boundaries(self) -> None:
+        for size in (511, 512, 513):
+            with self.subTest(size=size):
+                archive_bytes = io.BytesIO()
+                with tarfile.open(fileobj=archive_bytes, mode="w") as archive:
+                    archive.addfile(tarfile.TarInfo("./control"))
+                    postinst = tarfile.TarInfo("./postinst")
+                    postinst.mode = 0o755
+                    postinst.size = size
+                    archive.addfile(postinst, io.BytesIO(b"x" * size))
+                    archive.addfile(tarfile.TarInfo("./prerm"))
+
+                control_archive = archive_bytes.getvalue()
+                self.assert_control_postinst(control_archive, "fixture.deb")
+                with tarfile.open(fileobj=io.BytesIO(control_archive), mode="r:") as archive:
+                    payload_end = archive.getmember("./postinst").offset_data + size
+                with self.assertRaisesRegex(AssertionError, r"truncated postinst.*fixture\.deb"):
+                    self.assert_control_postinst(control_archive[:payload_end - 1], "fixture.deb")
+
     def test_required_files_exist(self) -> None:
         for rel in (
             "control",
@@ -414,24 +453,7 @@ class DebianPackagingTests(unittest.TestCase):
                 check=True,
                 capture_output=True,
             ).stdout
-            with tarfile.open(fileobj=io.BytesIO(control_archive), mode="r:") as control_files:
-                postinst = next(
-                    (
-                        member
-                        for member in control_files
-                        if (
-                            member.name in ("postinst", "./postinst")
-                            and member.isfile()
-                            and member.size > 0
-                            and member.mode & 0o111
-                        )
-                    ),
-                    None,
-                )
-                self.assertTrue(
-                    postinst is not None and postinst.offset_data + postinst.size <= len(control_archive),
-                    f"missing, empty, non-executable, or truncated postinst in control archive of {debs[0].name}",
-                )
+            self.assert_control_postinst(control_archive, debs[0].name)
             extract_dir = build_root / "extract"
             _run(["dpkg-deb", "-x", str(debs[0]), str(extract_dir)], check=True)
             packaged_dkms = _parse_kv_file(

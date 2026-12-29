@@ -471,6 +471,15 @@ reaches P8, look at the GSP-RM boot parameters and the forwarded perf/power cont
 
 ## 8. Known limitations on the current tree
 
+- **PCIe peer access on GTX 1660 Ti + GTX 1660 SUPER:** In the
+  [#1486 retest](https://github.com/nvdriver/nvdriver/issues/1486#issuecomment-7907063317)
+  on `bbc2e7cb`, stock `580.178.04` reported no peer access for this pair.
+  `nvidia_rs` reported access and enabled it in a three-GPU run, but subsequent
+  256 MiB UVM mappings returned RM status `0x40` and copies failed even on
+  paths involving the RTX A2000, which had no peer pair. Copies in that run
+  passed with peer access left disabled. Capability and enable results alone
+  do not establish that a transfer works; the report did not establish the
+  failing BAR1 limit.
 - **Turing `620` GSP-RM is not selectable on current `master`.** Use the default R580 path (`580.178.04`, or
   `580.196.07` with `driver_version=580.196.07`). The old `ga10x_gsp=0 gsp_abi=620` arm fails first open
   with `ETIMEDOUT` on TU102, and `ga10x_gsp_rm` profiles are AD10x-only on `master`. The unmerged upstream

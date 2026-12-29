@@ -325,8 +325,11 @@ shutdown_guest
         errors.append(f"guest timed out after {exc.timeout}s")
 
     log_path = ROOT / "reports" / "vm-desktop-drm-serial.log"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path.write_text(out)
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(out)
+    except OSError as exc:
+        errors.append(f"cannot write serial log {log_path}: {exc}")
     errors.extend(validate_desktop_serial(out))
 
     smoke_json = read_smoke_result(out, errors, expected_heads=virtual_heads)

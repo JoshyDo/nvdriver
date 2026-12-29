@@ -312,6 +312,8 @@ class Gpu:
 
     def d2h(self, d, n):
         buf = ctypes.create_string_buffer(n)
+        # A short copy must not look like a valid zero-valued result.
+        ctypes.memset(buf, 0xFF, n)
         self.cu.call("cuMemcpyDtoH_v2", buf, d, sz(n))
         return buf.raw
 

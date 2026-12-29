@@ -22,17 +22,13 @@ case "${1:-}" in
             echo "SKIP: reference 580.178.04 object not found at ${binary:-<unresolved>} (set NV_RS_580_BINARY to run)" >&2
             exit 2
         fi
-        missing=""
         for area in $AREAS; do
             echo "== gp106 $area"
             status=0
             bash tools/gp106/check.sh "$area" || status=$?
-            if [ "$status" -eq 2 ]; then
-                # Child exit 2 means an oracle prerequisite is absent (SKIP in validate_all).
+            if [ "$area" = mclk ] && [ "$status" -eq 2 ]; then
+                # Only mclk has additional prerequisites after the shared checks.
                 echo "SKIP: gp106 $area prerequisites missing" >&2
-                # mclk alone runs another release's object (580.196.07): without it the areas of the
-                # 580.178.04 object still pass, instead of hiding behind a SKIP of the whole step.
-                [ "$area" = mclk ] || missing="$missing $area"
                 continue
             fi
             if [ "$status" -ne 0 ]; then
@@ -40,10 +36,6 @@ case "${1:-}" in
                 exit 1
             fi
         done
-        if [ -n "$missing" ]; then
-            echo "SKIP: gp106 prerequisites missing for:$missing" >&2
-            exit 2
-        fi
         ;;
     memory)
         cargo test -p nv-rs-core --lib mmu::vram::

@@ -96,6 +96,23 @@ in #129 was observed on Maxwell, not on Volta.
 
 ---
 
+### Cross-clique PCIe P2P retest ([#2039](https://github.com/nvdriver/nvdriver/issues/2039))
+
+The [routing retest in #2074](https://github.com/nvdriver/nvdriver/pull/2074) reports a passing
+bidirectional `cuda_multigpu_parity` ring. On the topology reported in #2039, the ring covers
+only `3↔4` and `7↔0` of the `SYS` pairs. A complete `SYS` retest also needs these off-ring pairs:
+
+| GPU | Other endpoint (`SYS`, off-ring) |
+|---|---|
+| 0 | 5, 6 |
+| 1 | 4, 6, 7 |
+| 2 | 4, 5, 7 |
+| 3 | 5, 6 |
+
+Use the GPU numbering from #2039 (match PCI BDFs if enumeration differs). Check the copied
+payload against the source in **both directions** for every listed pair and record results per
+direction; a successful access query or peer-enable call alone does not verify the data path.
+
 ## Accepted Fail-Closed Boundaries
 
 - **Dynamic BAR1 NVKMS/GEM lease retention across runtime teardown (PR [#1272](https://github.com/nvdriver/nvdriver/pull/1272)):** On 256 MiB BAR1 `GV100` SKUs (`10de:1dba` Quadro GV100, `10de:1d81` TITAN V), GPU-wide dynamic BAR1 revocation during runtime park/teardown (`kms_revoke_dyn_bar1` / `deactivate_runtime`) immediately disables CPU PTE faults and zaps all userspace VMAs and PRIME fence mappings, while any still-referenced GEM/NVKMS buffer retains its `bar1_cookie` lease until final buffer destruction. Rather than clearing BAR1 page tables or recycling VA space underneath an outstanding owner, `LiveEngine::restore_dynamic_bar1` fails closed (`NV_ERR_IN_USE`), keeping the engine slot, BAR1 VA spans, and underlying VRAM extents pinned in retained recovery (blocking GPU re-activation with `-EBUSY`) until every surviving GEM/NVKMS buffer frees its cookie and the subsequent `retry_retained_recovery` pass completes hardware PTE re-sparsification and BAR1 TLB invalidation. Globally unique monotonic 32-bit allocator generations encoded in cookie bits `[63:32]` prevent stale cookies from hot-removed devices from colliding with successor activations. Derivation evidence: [`reports/gv100-dynamic-bar1-rea/`](../reports/gv100-dynamic-bar1-rea/README.md).

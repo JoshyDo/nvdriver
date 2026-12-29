@@ -41,11 +41,13 @@ These PyTorch graphs do not measure how many replays llama.cpp uses per token.
 
 ### Interpreting GV100 utilization and throughput reports
 
-The [PG503-216 report (#2259)](https://github.com/nvdriver/nvdriver/issues/2259) measured about 80% GPU
+The [PG503-216 report (#2259)](https://github.com/nvdriver/nvdriver/issues/2259) (`10de:1df2`) measured about 80% GPU
 utilization on nvdriver v0.4.0 versus 99.5% on stock. [#2367](https://github.com/nvdriver/nvdriver/pull/2367)
 merged a correction: the GPU activity counter now includes copy-engine work as well as graphics/compute
 work. The corrected counter was not retested on that board in the issue, so it is unknown how much of the
 reported difference it explains. The decode runs also accepted different fractions of draft tokens.
+The same report records Xid 48 and failed prefill requests at 1,530 MHz on nvdriver v0.4.0;
+those attempts did not produce a completed throughput comparison.
 
 An [equal-clock follow-up](https://github.com/nvdriver/nvdriver/issues/2259#issuecomment-8091595880)
 compared stock `580.178.04` with a Dec 26 development build (`master` plus open GV100 changes) on a

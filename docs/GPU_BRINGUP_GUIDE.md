@@ -491,6 +491,12 @@ Read the verdict narrowly:
 | `pass-with-log-*` | the flips completed but the log window is `unavailable` (no `dmesg` permission) or `incomplete` (ring-buffer wrap), so nothing can exclude a silently rejected commit; treated as not green |
 | `fail*` | a stage failed. Connector probe: see `<work>/probe.log`. Modeset or flips: see `<work>/stage1.log`, and the log window if the run got that far (a timeout does not). `fail-health`: the verdict text names the reason, and no log may exist |
 
+With a missing log boundary, `LOG incomplete errors=0 ignored=0` means no
+errors were counted because the window could not be checked. Even when the
+modeset stage passes, the terminal result is `VERDICT pass-with-log-incomplete`
+with a nonzero exit status. For [#3914](https://github.com/nvdriver/nvdriver/issues/3914),
+that is an inconclusive run, not a pass or evidence of a disable timeout.
+
 A pass is not a claim about pixels. A commit the driver rejects while still
 delivering the flip event is only logged as a rate-limited warning
 (`kernel-open/nvidia-drm/nvidia_rs_drm.c`), so the helper cannot see it; that gap

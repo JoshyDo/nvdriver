@@ -3336,7 +3336,13 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(M.vblank_get_calls == 1 && M.vblank_arm_calls == 1 && M.vblank_send_calls == 0);
         assert(cs.event == NULL);
 
-        /* Count the disable independently of the extra flush above. */
+        /* A commit without an event must not acquire a vblank reference. */
+        M.vblank_get_calls = 0;
+        M.vblank_arm_calls = 0;
+        crtc->helper_private->atomic_flush(crtc, &st);
+        assert(M.vblank_get_calls == 0 && M.vblank_arm_calls == 0 && M.vblank_send_calls == 0);
+
+        /* Count the disable independently of the extra flushes above. */
         M.commit_head_calls = prior_commits;
         crtc->helper_private->atomic_disable(crtc, &st);
         assert(M.commit_head_calls == 2);

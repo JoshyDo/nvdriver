@@ -43,7 +43,12 @@ int main(void) {
     assert(nv_rs_modeset_check_mode_validation((u8 *)&p, &m));
     m.refresh_mhz = 30000;
     assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, &m));
-    p.overrides |= 1u << 3; /* bypass V as well */
+    p.overrides = 1u << 3; /* bypass V only */
+    assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, &m)); /* H still fails */
+    p.h.range[0].low = p.h.range[0].high = 31500;
+    assert(nv_rs_modeset_check_mode_validation((u8 *)&p, &m)); /* V is bypassed */
+    p.h.range[0].low = p.h.range[0].high = 50000;
+    p.overrides |= 1u << 2; /* bypass both */
     assert(nv_rs_modeset_check_mode_validation((u8 *)&p, &m));
     m.htotal = 0;
     assert(!nv_rs_modeset_check_mode_validation((u8 *)&p, &m));

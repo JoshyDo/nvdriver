@@ -32,7 +32,10 @@ def checked_report(root, ref):
     raw = path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError(f"{name}: digest mismatch")
-    obj = load_evidence(raw)
+    try:
+        obj = load_evidence(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{name}: invalid JSON: {exc}") from exc
     if not isinstance(obj, dict):
         raise ValueError(f"{name}: expected object")
     return obj

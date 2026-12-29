@@ -70,7 +70,9 @@ generation lengths, KV-cache format, and whether the cache was cold or warm. Rep
 decode rates separately; include time to first token and peak VRAM if measured.
 
 The [GA106 Basalt-Ampere report (#2170)](https://github.com/nvdriver/nvdriver/issues/2170)
-records a successful 250,000-input-token run on an RTX 3060 12 GB. The historical stock
+records a successful 250,000-input-token run on an RTX 3060 12 GB: 2,460.1
+prefill tokens/s, 90.4 decode tokens/s and 101.74 s to first token. The report
+does not validate energy use or prolonged stability. The historical stock
 run used a different model hash, so the timings do not establish a driver-only performance
 difference. For that comparison, repeat both runs with the same model hash and workload settings.
 

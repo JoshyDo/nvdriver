@@ -63,6 +63,12 @@ bash tools/generate_package_udev_rules.sh > 70-nvdriver.rules.tmp
 install -D -m 0644 70-nvdriver.rules.tmp "%{buildroot}%{_udevrulesdir}/70-nvdriver.rules"
 rm -f 70-nvdriver.rules.tmp
 install -D -m 0644 "%{SOURCE1}" "%{buildroot}%{_sysconfdir}/modprobe.d/nvdriver.conf"
+for include in kernel-open/compat_probes.mk utils.mk version.mk; do
+    if [ ! -f "$SRC_DEST/$include" ] || [ ! -s "$SRC_DEST/$include" ]; then
+        echo "nvdriver-dkms: missing or empty staged DKMS include: $include" >&2
+        exit 1
+    fi
+done
 
 %post
 if command -v dkms >/dev/null 2>&1; then

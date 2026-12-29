@@ -200,6 +200,7 @@ jobs:
         run: |
           set -euo pipefail
           ruff check --select E9,F63,F7,F82,B006,B012,B025,PLE0704 \
+            --config 'per-file-target-version = {"tests/offline/**/*.py" = "py310", "tests/vm/**/*.py" = "py310"}' \
             --extend-exclude reports --extend-exclude analysis \
             --extend-exclude tools/check_gpu_bar1_setup_binary.py \
             --extend-exclude tools/pmu_original_environment.py

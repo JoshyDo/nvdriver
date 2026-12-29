@@ -863,7 +863,8 @@ def compare_artifacts(
             if any("@" not in k or bdf_re.fullmatch(k.split("@", 1)[1]) is None for k in gh):
                 hwmon_strict.append({"field": f"hwmon.identity.{arm}", "problem": "hwmon readings carry no PCI BDF GPU id with several GPUs selected"})
 
-    same_first_gpu = stock_metrics["gpu_id"] == rust_metrics["gpu_id"]
+    first_gpu_id = stock_metrics["gpu_id"]
+    same_first_gpu = bool(first_gpu_id) and first_gpu_id == rust_metrics["gpu_id"]
     verdict_strict = [{"field": f"report.{arm}", "problem": why} for arm, rep in (("stock", stock_report), ("rust", rust_report))
                       if (why := verdict_problem(rep))]
     uvm_loaded, uvm_strict = uvm_problem(stock_report)

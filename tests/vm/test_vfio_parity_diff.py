@@ -1985,6 +1985,19 @@ class FinalRoundTests(unittest.TestCase):
         # first GPU of each arm is a different card here: the single figure is withheld, not a cross-card difference
         self.assertIsNone(res["perf_delta"]["reserved_vram_mib_diff"])
 
+    def test_first_gpu_deltas_require_an_id(self) -> None:
+        for attribute in (' id=""', ""):
+            with self.subTest(attribute=attribute):
+                stock = "PASS a ok\n" + self._smi([("g0", "100 MiB", "10 W")])
+                rust = "PASS a ok\n" + self._smi([("g0", "300 MiB", "30 W")])
+                result = self._cmp(stock.replace(' id="g0"', attribute),
+                                   rust.replace(' id="g0"', attribute))
+                self.assertFalse(result["passed"])
+                self.assertEqual(result["stock"]["metrics"]["reserved_vram_mib"], 100.0)
+                self.assertEqual(result["rust"]["metrics"]["power_draw_w"], 30.0)
+                self.assertIsNone(result["perf_delta"]["reserved_vram_mib_diff"])
+                self.assertIsNone(result["perf_delta"]["power_draw_w_diff"])
+
     def test_compare_only_never_reports_the_hardware_phase(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)

@@ -110,6 +110,40 @@ class HbmPrewriteTests(unittest.TestCase):
         self.assertIs(json.loads(stdout)["restore_ok"], True)
         self.assertIn("write failed", stderr)
 
+    def test_ecc_deltas_are_null_only_when_telemetry_is_unavailable(self):
+        def gate(before, after):
+            return hbm_gate.evaluate_gate(
+                arch="ga100",
+                ndiv=70,
+                sweeps=2,
+                max_temp_c=85,
+                ecc_before=before,
+                ecc_after=after,
+                byte_mismatches=0,
+                fp16_digests=["a", "a"],
+                fp32_digests=["b", "b"],
+                clock_verified=True,
+            )
+
+        def sample(sec, ded):
+            return hbm_gate.EccSample(sec_total=sec, ded_total=ded, gpu_temp_c=55, mem_temp_c=65, mem_clock_mhz=1890.0)
+
+        zero = gate(sample(4, 2), sample(4, 2))
+        self.assertEqual((zero.verdict, zero.sec_delta, zero.ded_delta), ("PASS", 0, 0))
+
+        positive = gate(sample(4, 2), sample(6, 3))
+        self.assertEqual((positive.verdict, positive.sec_delta, positive.ded_delta), ("FAIL_ECC_DELTA", 2, 1))
+
+        reset = gate(sample(5, 0), sample(0, 0))
+        self.assertEqual(reset.verdict, "FAIL_TELEMETRY_UNAVAILABLE")
+        self.assertIsNone(reset.sec_delta)
+        self.assertIsNone(reset.ded_delta)
+
+        missing = gate(hbm_gate.EccSample(available=False, error="nvidia-smi not found"), sample(0, 0))
+        self.assertEqual(missing.verdict, "FAIL_TELEMETRY_UNAVAILABLE")
+        self.assertIsNone(missing.sec_delta)
+        self.assertIsNone(missing.ded_delta)
+
 
 if __name__ == "__main__":
     unittest.main()

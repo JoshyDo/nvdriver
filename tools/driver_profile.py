@@ -1003,7 +1003,7 @@ def nest(values: dict) -> dict:
 def render_struct(prefix: str, node: dict, indent: int) -> list:
     pad = " " * indent
     out = []
-    for key in node:
+    for key in sorted(node):
         path = f"{prefix}.{key}" if prefix else key
         v = node[key]
         if isinstance(v, dict):

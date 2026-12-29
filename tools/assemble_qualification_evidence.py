@@ -53,8 +53,10 @@ def combine(directory, commit, fragments):
     schema = None
     for name in fragments:
         fragment = checked_report(root, reference(root, name))
-        require(type(fragment.get("schema")) is int and fragment["schema"] in (1, 2) and
-                fragment.get("candidate_commit") == commit, "fragment schema or candidate commit mismatch")
+        require(type(fragment.get("schema")) is int and fragment["schema"] in (1, 2),
+                f"{name!r}: expected fragment schema 1 or 2")
+        require(fragment.get("candidate_commit") == commit,
+                f"{name!r}: fragment candidate commit mismatch; expected {commit}")
         require(schema is None or schema == fragment["schema"],
                 f"mixed fragment schemas: {name!r} has schema {fragment['schema']}, expected {schema}")
         schema = fragment["schema"]

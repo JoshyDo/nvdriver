@@ -339,6 +339,8 @@ fi
 
 # Opt in from the logged-in session with CHECK_GLX=1. A working EGL
 # render node and an Xwayland process do not establish direct GLX.
+# CHECK_GLX=0 skips only the GLX probe; xwayland_running remains required.
+# A missing Xwayland process alone does not establish a scanout failure.
 run_glx_probe() {
     local renderer
     renderer="$(timeout -k 2 15 python3 "$REPO_ROOT/tools/probe_desktop_glx.py")" || return $?

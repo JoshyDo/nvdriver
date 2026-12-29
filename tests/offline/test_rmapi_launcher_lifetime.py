@@ -75,9 +75,19 @@ class LauncherLifetime(unittest.TestCase):
         prefix = () if IS_ROOT else self.user_namespace()
         # The child reports only after a line on stdin, which is sent once the command has exited.
         process = self.launch("exec 3<&0\n(read -r go <&3\n%s) &\nexit 7" % REPORT, prefix=prefix)
-        self.assertEqual(process.wait(timeout=TIMEOUT), 7, self.errors())
+        try:
+            status = process.wait(timeout=TIMEOUT)
+        except subprocess.TimeoutExpired:
+            self.fail(f"foreground command did not exit within {TIMEOUT}s before releasing "
+                      f"the background child\nlauncher stderr:\n{self.errors()}")
+        self.assertEqual(status, 7, self.errors())
         left = os.listdir(self.tmp)
-        output, _ = process.communicate(b"go\n", timeout=TIMEOUT)  # returns when the child exits
+        try:
+            output, _ = process.communicate(b"go\n", timeout=TIMEOUT)
+        except subprocess.TimeoutExpired as exc:
+            self.fail(f"background child did not finish within {TIMEOUT}s after foreground "
+                      f"exit {status} and sending go\npartial stdout: {(exc.output or b'')[-2000:]!r}"
+                      f"\nlauncher stderr:\n{self.errors()}")
         self.assertEqual(left, [])
         self.check_report(output.decode(), "0:0")
         self.assertEqual(os.listdir(self.tmp), [])

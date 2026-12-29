@@ -41,12 +41,11 @@ def load(path):
                 key, sep, value = item.partition("=")
                 if sep:
                     header.setdefault(key, value)
-    data = [line for line in lines if line and not line.startswith("#")]
-    reader = csv.DictReader(data)
-    fields = reader.fieldnames or []
+    fields = next(csv.reader(line for line in lines if line and not line.startswith("#")), [])
     if len(fields) != len(set(fields)):
         raise ValueError(f"{path}: duplicate CSV column names")
-    for row in reader:
+    data = [line for line in lines if line and not line.startswith("#")]
+    for row in csv.DictReader(data):
         if row.get("section") != "sweep":
             continue
         try:

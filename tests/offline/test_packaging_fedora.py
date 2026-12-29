@@ -146,7 +146,7 @@ class FedoraPackagingTests(unittest.TestCase):
         self.assertIn("%{_usrsrc}/nvdriver-%{version}", files_sec)
         self.assertIn("%{_udevrulesdir}/70-nvdriver.rules", files_sec)
         self.assertIn("%config(noreplace) %{_sysconfdir}/modprobe.d/nvdriver.conf", files_sec)
-        self.assertIn("%license LICENSE", files_sec)
+        self.assertIn("%license LICENSE", [line.strip() for line in files_sec.splitlines()])
 
     def test_install_section_copies_required_dkms_sources(self) -> None:
         install_sec = _extract_spec_section(SPEC_PATH.read_text(encoding="utf-8"), "install")

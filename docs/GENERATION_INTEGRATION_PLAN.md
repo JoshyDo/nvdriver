@@ -25,7 +25,8 @@ The plan pins its baseline commit and hashes of canonical hardware fixtures and 
 Use chip_interface_delta, driver_profile.py and the source-backed profile/engine extractors to compare known interfaces. Once the plan passes, produce a reviewable Rust contract scaffold:
 
 ```sh
-python3 tools/generation_integration.py render generation-plan.json > contracts.rs
+contracts=$(python3 tools/generation_integration.py render generation-plan.json) &&
+  printf '%s\n' "$contracts" > contracts.rs
 ```
 
 This emits the existing Rust Contract/Requirement types and an ordered requirement array (ORDER), plus the prospective TARGET_BOOT42 identity, in deterministic dependency order, omits absent domains, and refuses incomplete or baseline-changing plans. The output is a scaffold, not compiled into production automatically. Review it and translate the evidenced decisions into actual Manifest and EngineSet/Dispatcher bindings as applicable; reuse only verified interfaces, add implementations for changed/new functions, and leave unknown or absent functions disabled. No new PCI ID, register mapping, class or firmware route is enabled by this tool.

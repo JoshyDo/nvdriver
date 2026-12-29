@@ -361,6 +361,7 @@ struct Slot {
     pci_token: AtomicUsize,
     dsn: AtomicU64,
     dma_leaked: AtomicBool,
+    retirement_pending: AtomicBool,
     pending_hbm_baseline: AtomicU32,
     /// The GPU's RUSD session ([`rusd_session_begin`]): 0 without a linked buffer. Read without the RM API lock by
     /// the hwmon adapter, so it lives in the slot, which is never freed.
@@ -380,6 +381,7 @@ const EMPTY: Slot = Slot {
     pci_token: AtomicUsize::new(0),
     dsn: AtomicU64::new(0),
     dma_leaked: AtomicBool::new(false),
+    retirement_pending: AtomicBool::new(false),
     pending_hbm_baseline: AtomicU32::new(0),
     rusd_session: AtomicU32::new(0),
     vid_pte_clears: AtomicU64::new(0),
@@ -881,6 +883,7 @@ impl Slot {
         self.dsn
             .store(if quarantine { dsn } else { 0 }, Ordering::Relaxed);
         self.dma_leaked.store(dma_leaked, Ordering::Relaxed);
+        self.retirement_pending.store(false, Ordering::Release);
         self.pending_hbm_baseline
             .store(pending_hbm, Ordering::Relaxed);
         let state = if quarantine { QUARANTINED } else { FREE };
@@ -2478,15 +2481,15 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).ecc_ack_owed() }
     }
 
-    /// Sends the owed `ECC_NOTIFIER_WRITE_ACK`s now (`Ga10xGsp::flush_async`, with its retry limit and fatal guard): the
+    /// Sends the owed `ECC_NOTIFIER_WRITE_ACK`s now (`Ga10xGsp::flush_async_deferred`, with its retry limit and fatal guard): the
     /// deferred pass of a GPU whose events are off, where no GSP slot is posted to send them.
     pub(crate) fn flush_ecc_ack(&self) {
         if !self.gsp.is_null() {
             // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the pointer
             // to null. It is a separate allocation, not borrowed through `&self`, and the one caller
             // (`ga10x_events::retry`, under `nv_rs_rmapi_node_lock`) holds no other reference to it, so the unique
-            // borrow `flush_async` takes lasts only for the call.
-            unsafe { (*self.gsp).flush_async() };
+            // borrow `flush_async_deferred` takes lasts only for the call.
+            unsafe { (*self.gsp).flush_async_deferred() };
         }
     }
 
@@ -2777,15 +2780,8 @@ impl Ga10xGpu {
             .map_err(|(e, _)| e)
     }
 
-    #[inline(never)]
-    fn rm_control_with_reply(
-        &mut self,
-        client: u32,
-        object: u32,
-        cmd: u32,
-        params: &mut [u8],
-        header: ControlHeader,
-    ) -> Result<(u32, bool), (i32, bool)> {
+    /// Writes a `GSP_RM_CONTROL` request to `scratch`; its length.
+    fn rm_control_request(&mut self, client: u32, object: u32, cmd: u32, params: &[u8]) -> Result<usize, (i32, bool)> {
         let h = RM_CONTROL_HEADER_BYTES;
         let len = params.len();
         let b = self.scratch(h + len).map_err(|e| (e, false))?;
@@ -2795,7 +2791,59 @@ impl Ga10xGpu {
         w(b, 8, cmd)?;
         w(b, 16, len as u32)?;
         fw::copy(&mut b[h..], params);
-        let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, h + len)?;
+        Ok(h + len)
+    }
+
+    /// [`Self::rm_control_with_copyback_staged`] up to its wait ([`Ga10xGsp::park_send`]).
+    #[inline(never)]
+    pub fn rm_control_park(&mut self, client: u32, object: u32, cmd: u32, params: &[u8]) -> Result<u32, (i32, bool)> {
+        let len = self.rm_control_request(client, object, cmd, params)?;
+        // SAFETY: `scratch` is `SCRATCH_BYTES` long, checked by `rm_control_request`, and apart from the transport.
+        let tx = unsafe { core::slice::from_raw_parts(self.scratch, len) };
+        // SAFETY: this GPU owns its transport, and the caller holds the node's lock.
+        unsafe { &mut *self.gsp }.park_send(function::GSP_RM_CONTROL, tx)
+    }
+
+    #[cfg(test)]
+    pub fn test_gsp(&mut self) -> &mut Ga10xGsp {
+        // SAFETY: the test's transport outlives the GPU's slot.
+        unsafe { &mut *self.gsp }
+    }
+
+    /// [`Ga10xGsp::park_over`].
+    pub fn rm_control_over(&mut self, ticket: u32) -> bool {
+        // SAFETY: as in [`Self::rm_control_park`].
+        unsafe { &mut *self.gsp }.park_over(ticket)
+    }
+
+    /// [`Self::rm_control_with_copyback_staged`] after its wait ([`Ga10xGsp::park_collect`]).
+    #[inline(never)]
+    pub fn rm_control_collect(
+        &mut self,
+        ticket: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Option<Result<(u32, bool), (i32, bool)>> {
+        // SAFETY: `scratch` is `SCRATCH_BYTES` long and apart from the transport; `&mut self` excludes other users.
+        let b = unsafe { core::slice::from_raw_parts_mut(self.scratch, SCRATCH_BYTES) };
+        // SAFETY: as in [`Self::rm_control_park`].
+        let reply = unsafe { &mut *self.gsp }.park_collect(ticket, b)?;
+        Some(reply.map_err(|e| (e, true)).and_then(|(res, n)| {
+            rm_control_reply(res, &b[..n.min(b.len())], cmd, params, ControlHeader::Required)
+        }))
+    }
+
+    #[inline(never)]
+    fn rm_control_with_reply(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+        header: ControlHeader,
+    ) -> Result<(u32, bool), (i32, bool)> {
+        let len = self.rm_control_request(client, object, cmd, params)?;
+        let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, len)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
         rm_control_reply(res, &b[..n.min(b.len())], cmd, params, header)
     }
@@ -7540,6 +7588,7 @@ fn boot(
         .ok_or(-28)?;
     slot.gpu_id.store(gpu_id, Ordering::Relaxed);
     slot.dma_leaked.store(false, Ordering::Relaxed);
+    slot.retirement_pending.store(false, Ordering::Release);
     slot.state.store(BOOTING, Ordering::Release);
     // recorded only here, once every check that refuses without touching the GPU has passed: an open refused
     // above (quarantine, no slot, a racing boot) does not use up the GPU's one GMCAPI boot
@@ -8002,7 +8051,7 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
         let pm_lost = matches!(park_err, EIO | ENODEV)
             || unsafe { crate::ga10x_mem::pci_gone(pci) };
         // SAFETY: Called with `nv_rs_rmapi_node_lock` and `nv_rs_rm_api_lock` unlocked, matching C lock order.
-        unsafe { crate::rmapi_node::revoke_runtime_bar1(gpu_id, pm_lost) };
+        let bar1_revoke_err = unsafe { crate::rmapi_node::revoke_runtime_bar1(gpu_id, pm_lost) };
         unsafe { nv_rs_rmapi_node_lock() };
         let end_res = if pm_lost {
             // Quarantine the slot BEFORE releasing dynamic BAR1 mappings so `unmap` issues
@@ -8011,13 +8060,22 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
             mark_suspend_teardown_skipped(gpu_id);
             // SAFETY: `nv_rs_rmapi_node_lock` is held above and the GPU slot is quarantined.
             unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
+            crate::gsp_route::forget_gpu(gpu_id, None);
             Err(EIO)
+        } else if bar1_revoke_err != 0 {
+            // Reversible peer BAR1 drain failure on a live GPU: `revoke_runtime_bar1()`
+            // already rolled back readiness, cancelled quiesce, and marked retirement
+            // pending. Keep the slot ACTIVE (`dma_leaked = false`), preserve BAR1 mappings
+            // and the GSP route under live importers, and let a later stop/recovery retry
+            // cleanly once importers release their mappings.
+            Err(bar1_revoke_err)
         } else {
             // SAFETY: `nv_rs_rmapi_node_lock` is held above and GSP-RM is still live prior to `end()`.
             unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
-            end(gpu_id, false)
+            let r = end(gpu_id, false);
+            crate::gsp_route::forget_gpu(gpu_id, None);
+            r
         };
-        crate::gsp_route::forget_gpu(gpu_id, None);
         unsafe { nv_rs_rmapi_node_unlock() };
         if park_err < 0 {
             return Err(park_err);
@@ -8210,6 +8268,28 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
             s.state.store(BOOTING_SUSPEND_LOST, Ordering::Release);
         }
     }
+}
+
+pub(crate) fn mark_retirement_pending(gpu_id: u32) {
+    if gpu_id == 0 {
+        return;
+    }
+    for s in SLOTS.iter() {
+        if s.gpu_id.load(Ordering::Acquire) == gpu_id && s.state.load(Ordering::Acquire) != FREE {
+            s.retirement_pending.store(true, Ordering::Release);
+        }
+    }
+}
+
+pub(crate) fn retirement_pending(gpu_id: u32) -> bool {
+    if gpu_id == 0 {
+        return false;
+    }
+    SLOTS.iter().any(|s| {
+        s.gpu_id.load(Ordering::Acquire) == gpu_id
+            && s.state.load(Ordering::Acquire) != FREE
+            && s.retirement_pending.load(Ordering::Acquire)
+    })
 }
 
 /// Whether `gpu_id`'s GSP-RM ended without a confirmed stop (`teardown` kept its system memory)

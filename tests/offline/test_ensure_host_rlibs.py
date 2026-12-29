@@ -104,6 +104,25 @@ class EnsureHostRlibsTests(unittest.TestCase):
             )
             self.assertEqual(env_deps, {"NV_FOO": "bar=baz", "NV_UNSET": None})
 
+    def test_parse_dep_info_keeps_escaped_space_before_continuation(self) -> None:
+        for newline in (b"\n", b"\r\n"):
+            with self.subTest(newline=newline), tempfile.TemporaryDirectory() as td:
+                dep = Path(td) / "sample.d"
+                dep.write_bytes(newline.join((
+                    b"out/lib\\ with\\ space.rlib: src/trail\\ \\",
+                    b"src/dir\\ with\\ space/input.rs \\",
+                    b"src/last.rs",
+                    b"# env-dep:NV_UNSET",
+                    b"",
+                )))
+                deps, env_deps = mod.parse_dep_info(dep)
+                self.assertEqual(deps, {
+                    ROOT / "src/trail ",
+                    ROOT / "src/dir with space/input.rs",
+                    ROOT / "src/last.rs",
+                })
+                self.assertEqual(env_deps, {"NV_UNSET": None})
+
     def test_parse_dep_info_matches_real_rustc_producer(self) -> None:
         rustc = mod.resolve_rustc(None)
         with tempfile.TemporaryDirectory() as td:

@@ -544,13 +544,28 @@ u32 nv_rs_rmapi_os_kernel_write(u32, u64 token, u64 offset, const uint8_t *bytes
 static _Thread_local u32 test_pci_gpu_id = UINT32_MAX;
 void nv_rs_test_pci_gpu_id_set(u32 gpu_id) { test_pci_gpu_id = gpu_id; }
 u32 nv_rs_pci_gpu_id(void *) { return test_pci_gpu_id; }
-void nv_rs_rmapi_revoke_runtime_userd(u32, bool) {}
+int nv_rs_rmapi_revoke_runtime_userd(u32, bool) { return 0; }
+int nv_rs_rmapi_quiesce_runtime_bar1(u32) { return 0; }
+int nv_rs_rmapi_quiesce_runtime_bar1_seq(u32, u64 *out_seq) { if (out_seq) *out_seq = 0; return 0; }
+void nv_rs_rmapi_runtime_userd_ready_seq(u32, u64) {}
+void nv_rs_rmapi_dyn_bar1_cancel_quiesce_seq(u32, u64) {}
+void nv_rs_rmapi_revoke_native_dmabufs(u32, bool) {}
+u64 nv_rs_rmapi_commit_runtime_bar1(u32) { return 0; }
+void nv_rs_rmapi_dyn_bar1_cancel_quiesce(u32) {}
+void nv_rs_rmapi_schedule_revoke_lost(u32) {}
+void nv_rs_rmapi_restore_runtime_bar1_seq(u32, u64) {}
+void nv_rs_rmapi_rollback_runtime_bar1_seq(u32, u64) {}
 void nv_rs_gsp_falcon_stop_error(void *, u32) {}
 void nv_rs_nvlink_hshub_log(u32, u32, u32, u32, u32, u32) {}
 bool nv_rs_os_capable_admin(void) { return false; }
 bool nv_rs_os_capable_nice(void) { return false; }
 void nv_rs_os_sleep_us(u32 us) { fixture_clock_advance((u64)us * 1000); }
 u32 nv_rs_os_tgid(void) { return (u32)getpid(); }
+u64 nv_rs_current_thread_token(void)
+{
+    static _Thread_local unsigned char token;
+    return (u64)(uintptr_t)&token;
+}
 static int nv_rs_test_tgid_sentinel;
 void *nv_rs_rmapi_current_tgid(bool retain)
 {
@@ -2066,7 +2081,14 @@ static _Thread_local bool gtt_evict;
 void fixture_gtt_evict(bool on);
 void fixture_gtt_evict(bool on) { gtt_evict = on; }
 bool nv_rs_rmapi_gtt_evict_enabled(void) { return gtt_evict; }
-bool nv_rs_rmapi_evict_mapped_enabled(void) { return false; }
+static _Thread_local bool evict_mapped;
+void fixture_evict_mapped(bool on);
+void fixture_evict_mapped(bool on) { evict_mapped = on; }
+bool nv_rs_rmapi_evict_mapped_enabled(void) { return evict_mapped; }
+static _Thread_local bool lock_park;
+void fixture_lock_park(bool on);
+void fixture_lock_park(bool on) { lock_park = on; }
+bool nv_rs_rmapi_lock_park_enabled(void) { return lock_park; }
 bool nv_rs_uvm_trylock(void) { return true; }
 void nv_rs_uvm_unlock(void) {}
 void nv_rs_uvm_lock_both(void) {}
@@ -2333,6 +2355,7 @@ u32 nv_rs_p100_hbm_ndiv(void) { return 0; }
 size_t nv_rs_p100_hbm_ndiv_map_copy(uint8_t *, size_t) { return 0; }
 u32 nv_rs_gddr5x_timing_profile(void) { return 0; }
 u32 nv_rs_gm107_elcg(void) { return 0; }
+u32 nv_rs_gm107_cg(void) { return 0; }
 size_t nv_rs_gddr5x_timing_map_copy(uint8_t *, size_t) { return 0; }
 void nv_rs_gddr5x_timing_log(u32, u32, u32, u32, u32) {}
 void nv_rs_hbm_clock_arch_log(u32, u32, u32, u32, u32, u32) {}

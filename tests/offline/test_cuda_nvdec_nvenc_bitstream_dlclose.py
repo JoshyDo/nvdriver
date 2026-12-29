@@ -82,11 +82,13 @@ void *__wrap_dlopen(const char *filename, int flags) {
     }
     if (filename && strstr(filename, "libnvidia-encode")) {
         register_reporter();
+        if (strcmp(scenario(), "missing_nvenc") == 0) return NULL;
         g_open_nvenc++;
         return &g_tok_nvenc;
     }
     if (filename && strstr(filename, "libnvcuvid")) {
         register_reporter();
+        if (strcmp(scenario(), "missing_cuvid") == 0) return NULL;
         g_open_cuvid++;
         return &g_tok_cuvid;
     }
@@ -219,6 +221,20 @@ class CudaNvdecNvencBitstreamDlcloseTests(unittest.TestCase):
             "open_cuvid": 0, "close_cuvid": 0,
             "unknown_close": 0,
         })
+
+    def test_missing_optional_library_closes_only_open_handles(self) -> None:
+        for missing in ("nvenc", "cuvid"):
+            with self.subTest(missing=missing):
+                proc, _, counts = self._run_case(f"missing_{missing}")
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(counts, {
+                    "open_cuda": 1, "close_cuda": 1,
+                    "open_nvenc": int(missing != "nvenc"),
+                    "close_nvenc": int(missing != "nvenc"),
+                    "open_cuvid": int(missing != "cuvid"),
+                    "close_cuvid": int(missing != "cuvid"),
+                    "unknown_close": 0,
+                })
 
     def test_device_name_error_and_unterminated_buffer_close_each_library_once(self) -> None:
         expected_all = {

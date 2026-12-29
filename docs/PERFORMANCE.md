@@ -145,7 +145,9 @@ use the same effective batch. A four-microbatch update needs one synchronizing
 backward pass in the deferred mode. The benchmark reports tokens per second,
 wall time per update, and CUDA peak allocated memory when applicable. DDP uses
 gradient views into reduction buckets. Peak CUDA memory is measured after
-warmup and before report generation.
+warmup and before report generation. In a multi-rank run, the reported peak
+is the maximum across ranks, not their sum. Throughput divides the total
+tokens across ranks by the slowest rank's elapsed time.
 
 ```sh
 torchrun --standalone --nproc-per-node=2 tools/pytorch_training_perf.py --device cpu --accumulate 4

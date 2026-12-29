@@ -1104,15 +1104,15 @@ static void test_rtd3_probe_and_remove(void)
     struct pci_dev pdev;
     struct pci_bus bus;
 
-    /* Valid rtd3_enable=1, rtd3_delay_ms=750 arms autosuspend and tears it down on remove. */
+    /* INT_MAX is the largest valid delay: arm autosuspend and tear it down on remove. */
     reset_mock();
     init_test_pdev(&pdev, &bus);
     *(bool *)mock_param_rtd3_enable() = true;
-    *(unsigned int *)mock_param_rtd3_delay_ms() = 750;
+    *(unsigned int *)mock_param_rtd3_delay_ms() = (unsigned int)INT_MAX;
     assert(M.registered_drv->probe(&pdev, NULL) == 0);
     assert(pdev.dev.pm_driver_flags == DPM_FLAG_SMART_PREPARE);
     assert(M.rtd3_enabled_calls == 1 && M.rtd3_enabled_last == true);
-    assert(M.pm_rt_autosuspend_delay == 750);
+    assert(M.pm_rt_autosuspend_delay == INT_MAX);
     assert(M.pm_rt_use_autosuspend_calls == 1);
     assert(M.pm_rt_mark_last_busy_calls == 1);
     assert(M.pm_rt_allow_calls == 1);

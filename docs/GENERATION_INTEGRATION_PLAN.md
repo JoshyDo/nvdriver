@@ -8,7 +8,7 @@ Use the current reviewed source commit and an already inventoried discrete BOOT4
 
 ```sh
 python3 tools/generation_integration.py init --base "$(git rev-parse HEAD)" \
-  --reference 17:2 --target 3f:1 > generation-plan.json
+  --reference 17:2 --target 3f:1 > generation-plan.json &&
 python3 tools/generation_integration.py check generation-plan.json
 ```
 
@@ -40,7 +40,7 @@ turning observations into reuse decisions:
 
 ```sh
 python3 tools/generation_integration.py observe generation-plan.json \
-  --database analysis/generation-review/class-db.json > observed-plan.json
+  --database analysis/generation-review/class-db.json > observed-plan.json &&
 python3 tools/generation_integration.py check observed-plan.json
 ```
 

@@ -227,6 +227,23 @@ class Fingerprint(unittest.TestCase):
         self.assertEqual(len(fp.fingerprint("one\ntwo\n")), 16)
 
 
+class DryRunTests(unittest.TestCase):
+    def test_issue_reporting_dry_run_never_writes(self):
+        info = {"url": "https://example.invalid/runs/42", "headSha": "0123456789abcdef",
+                "jobs": [{"name": "build", "conclusion": "failure"}]}
+        marker = fp.fingerprint(LOG_A, ["build"])
+        for state in (None, "open", "closed"):
+            issues = "" if state is None else json.dumps(
+                {"number": 8, "state": state, "body": f"<!-- {fp.MARKER}: {marker} -->"}
+            )
+            with self.subTest(state=state), patch.object(
+                fp, "_gh", side_effect=[json.dumps(info), LOG_A, issues, "", ""],
+            ) as gh:
+                self.assertEqual(fp.run("example/project", 42, dry=True), 0)
+                self.assertEqual([call.args[0][:2] for call in gh.call_args_list],
+                                 [["run", "view"], ["run", "view"], ["api", "--paginate"]])
+
+
 class Sanitize(unittest.TestCase):
     def test_secret_shapes_are_redacted(self):
         for s in ("ghp_" + "a" * 36, "github_pat_" + "B" * 30, "AKIA" + "A" * 16,
@@ -347,23 +364,6 @@ class IssueDedupTests(unittest.TestCase):
                     "api", "--paginate", f"repos/{repo}/issues?labels={fp.LABEL}&state=all&per_page=100",
                 ])
                 self.assertEqual(reads_and_writes[3:], [] if dry else expected_writes)
-
-
-class DryRunTests(unittest.TestCase):
-    def test_issue_reporting_dry_run_never_writes(self):
-        info = {"url": "https://example.invalid/runs/42", "headSha": "0123456789abcdef",
-                "jobs": [{"name": "build", "conclusion": "failure"}]}
-        marker = fp.fingerprint(LOG_A, ["build"])
-        for state in (None, "open", "closed"):
-            issues = "" if state is None else json.dumps(
-                {"number": 8, "state": state, "body": f"<!-- {fp.MARKER}: {marker} -->"}
-            )
-            with self.subTest(state=state), patch.object(
-                fp, "_gh", side_effect=[json.dumps(info), LOG_A, issues, "", ""],
-            ) as gh:
-                self.assertEqual(fp.run("example/project", 42, dry=True), 0)
-                self.assertEqual([call.args[0][:2] for call in gh.call_args_list],
-                                 [["run", "view"], ["run", "view"], ["api", "--paginate"]])
 
 
 if __name__ == "__main__":

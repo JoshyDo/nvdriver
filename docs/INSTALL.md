@@ -428,7 +428,7 @@ If the driver has no temperature reading yet, `temp1_input` can return `ENODATA`
 for h in /sys/class/hwmon/hwmon*; do
   [ "$(cat "$h/name" 2>/dev/null)" = "nvdriver" ] || continue
   if temp=$(cat "$h/temp1_input" 2>/dev/null); then
-    temp="$((temp / 1000))C"
+    temp="$temp m°C"
   else
     temp=unavailable
   fi

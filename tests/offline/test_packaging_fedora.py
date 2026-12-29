@@ -144,7 +144,7 @@ class FedoraPackagingTests(unittest.TestCase):
 
         files_sec = _extract_spec_section(spec_text, "files")
         self.assertIn("%{_usrsrc}/nvdriver-%{version}", files_sec)
-        self.assertIn("%{_udevrulesdir}/70-nvdriver.rules", files_sec)
+        self.assertIn("%{_udevrulesdir}/70-nvdriver.rules", [line.strip() for line in files_sec.splitlines()])
         self.assertIn("%config(noreplace) %{_sysconfdir}/modprobe.d/nvdriver.conf", files_sec)
         self.assertIn("%license LICENSE", files_sec)
 

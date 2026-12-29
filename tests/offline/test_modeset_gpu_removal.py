@@ -92,19 +92,30 @@ static struct nv_rs_kms_device old, successor, other, *drm_ref;
 #define GPU 0x100U
 #define OTHER_GPU 0x200U
 static struct nv_rs_modeset_file a, b;
-static u32 drm_probes, step, owner_released, waiters_cancelled;
+#define EBUSY 16
+#define HZ 250UL
+static unsigned long jiffies;
+#define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
+#define pr_warn(...) ((void)0)
+static void msleep(unsigned int ms) { (void)ms; }
+static u32 drm_probes, step, bar1_revoked, owner_released, waiters_cancelled;
 
+static void kms_bar1_quiesce_reset_locked(u32 gpu_id) { (void)gpu_id; }
 static void kms_close_device(struct nv_rs_kms_device *dev)
 {
     assert(!locks_held && dev->refcount > 0);
     if (--dev->refcount == 0)
         list_del(&dev->link);
 }
-static void kms_revoke_bar1(u32 gpu_id, bool include_static)
+static int kms_revoke_bar1_deadline(u32 gpu_id, bool include_static,
+                                    bool permanent, bool runtime_owner,
+                                    bool has_deadline, unsigned long deadline)
 {
-    assert(gpu_id == GPU);
-    assert(include_static && step == 1U && !locks_held);
-    step = 2U;
+    assert(gpu_id == GPU && include_static && permanent && !runtime_owner && has_deadline);
+    assert(step == 0U && !bar1_revoked && !locks_held);
+    (void)deadline;
+    bar1_revoked = 1U;
+    return 0;
 }
 static void nv_rs_modeset_release_owner_locked(struct nv_rs_modeset_file *f, u32 handle, bool all)
 {
@@ -114,7 +125,7 @@ static void nv_rs_modeset_release_owner_locked(struct nv_rs_modeset_file *f, u32
 static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *dev, struct nv_rs_modeset_file *f, u32 handle, bool all)
 {
     assert(!locks_held && dev->refcount > 0 && f && handle && !all);
-    assert(step == 2U && f == (handle == 0x1U || handle == 0x4U ? &a : &b));
+    assert(bar1_revoked == 1U && step == 1U && f == (handle == 0x1U || handle == 0x4U ? &a : &b));
     waiters_cancelled += handle;
 }
 /* #2000 also ends the display session in the removal callback; that is not under test here. */
@@ -157,9 +168,9 @@ static void check_free(const struct nv_rs_kms_device_slot *s)
 }
 static void remove_gpu(void)
 {
-    step = owner_released = waiters_cancelled = 0;
+    step = bar1_revoked = owner_released = waiters_cancelled = 0;
     nv_rs_ms_cb_remove(GPU);
-    assert(step == 2U && !drm_ref && !locks_held);
+    assert(bar1_revoked == 1U && step == 1U && !drm_ref && !locks_held);
 }
 
 int main(void)

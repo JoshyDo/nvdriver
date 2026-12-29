@@ -199,6 +199,9 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
             name = sm.group(1) or sm.group(3) or sm.group(4)
             status = "FAIL" if sm.group(2) == "FAIL" or sm.group(4) else "PASS"
             detail = sm.group(5).strip()
+            # The producer sorts and prints exactly one successful reply from each worker.
+            if name == "MULTIPROC_2X" and status == "PASS" and detail != "[(1, 'OK'), (2, 'OK')]":
+                status = "FAIL"
             m = None
         unparsed = not (m or sm) and re.match(r"FAIL\b", s) is not None  # a FAIL line of any other shape is still a failure
         dm = DEVICE_LINE_RE.match(s)

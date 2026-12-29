@@ -4060,9 +4060,13 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
         run_rc = None
         guest_setup_error = None
+        workload_started = False
         for line in serial_lines(out):
             s_ = line.strip()
-            if s_.endswith("NV_RS_VFIO_ERROR requested_mount_failed"):
+            marker = re.sub(r"^\[\s*\d+\.\d+\]\s*", "", s_)
+            if marker == "NV_RS_VFIO_RUN_START":
+                workload_started = True
+            if not workload_started and marker == "NV_RS_VFIO_ERROR requested_mount_failed":
                 guest_setup_error = "requested_mount_failed"
             if "NV_RS_VFIO_RUN_END rc=" in s_:
                 tail = s_.split("NV_RS_VFIO_RUN_END rc=", 1)[1].split()  # empty when the stream was cut at "rc="

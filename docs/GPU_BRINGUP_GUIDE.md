@@ -450,6 +450,12 @@ occurrence of the last line of its initial read; a missing boundary is treated
 as `incomplete`, never as a complete window. Verdict lines go to stdout and to
 `<work>/verdict.txt`; the helpers and raw logs stay in `<work>`.
 
+Each default invocation creates a separate directory. For a comparison across
+driver revisions, record the tested commit, repetition number, `WORK` path and
+terminal `VERDICT` together for each run. Keep that run's `verdict.txt` and
+`dmesg.window` if present. A full kernel log saved once per revision provides
+context but does not identify which verdict belongs to which repetition.
+
 During `--modeset`, DPCD/AUX probe failures reported for other `DP-*` connectors
 are ignored once `display.log` maps their dpyIds and the connector being
 exercised is selected; the gate prints `LOG complete errors=N ignored=M`,

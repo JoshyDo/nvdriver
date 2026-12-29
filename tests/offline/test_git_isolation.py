@@ -85,6 +85,11 @@ class GitIsolationTests(unittest.TestCase):
                    GIT_COMMITTER_NAME="x", GIT_COMMITTER_EMAIL="x@example.invalid")
         return subprocess.run([sys.executable, *args], cwd=HERE, env=env, capture_output=True, text=True, check=False, timeout=600)
 
+    def assert_child_ran_tests(self, run, label):
+        self.assertEqual(run.returncode, 0, f"{label} failed:\n{run.stdout}\n{run.stderr}")
+        self.assertRegex(run.stderr, r"(?m)^Ran [1-9][0-9]* tests? in ",
+                         f"{label} did not report running any tests:\n{run.stderr}")
+
     def check_module(self, module, linked):
         with tempfile.TemporaryDirectory() as tmp:
             gitdir, exported = self.make_repo(tmp, "decoy", linked)
@@ -94,7 +99,7 @@ class GitIsolationTests(unittest.TestCase):
             # the state of the inherited repository is judged first, then the child's result
             self.assertEqual(snapshot(tmp), before, f"{module} changed the inherited repository ({'linked' if linked else 'plain'})")
             self.assertEqual(git("--git-dir", str(gitdir), "config", "core.bare").stdout.strip(), bare)
-            self.assertEqual(run.returncode, 0, f"{module} failed:\n{run.stdout}\n{run.stderr}")
+            self.assert_child_ran_tests(run, module)
             return run
 
     def test_build_receipt(self):
@@ -116,7 +121,7 @@ class GitIsolationTests(unittest.TestCase):
             before = snapshot(tmp)
             run = self.run_under(["-m", "unittest", "-q", "test_git_isolation.GitIsolationTests.test_build_receipt"], exported)
             self.assertEqual(snapshot(tmp), before, "the harness touched the caller's repository")
-            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assert_child_ran_tests(run, "nested git isolation test")
 
 
 if __name__ == "__main__":

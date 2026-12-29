@@ -198,6 +198,7 @@ int main(void)
     /* Basic audio (0 SADs) -> 48 kHz (code 3). */
     eld[5] = 0U;
     assert(nv_rs_eld_max_freq_code(eld, 32) == 3U);
+    eld[5] = 2U << 4;
 
     /* 2. Test HDMI enable + disable sequence & exact byte layout. */
     struct nv_rs_kms_device dev = { .h_client = 0xc1d00001U };
@@ -232,6 +233,30 @@ int main(void)
     assert(rd32(calls[1].payload + 0x6c) == 7U);
     assert(rd32(calls[1].payload + 0x70) == 3U); /* PD=1 | ELDV=1 */
     assert(rd32(calls[1].payload + 0x74) == 0U); /* deviceEntry=0 */
+
+    /* Switch directly to another connected HDMI sink with one LPCM SAD. */
+    struct nv_rs_kms_head_commit replacement = commit;
+    replacement.dpy_id = 0x00000400U;
+    replacement.audio_eld[5] = 1U << 4;
+    memset(replacement.audio_eld + 27, 0, 3U); /* Drop the 192 kHz SAD. */
+    replacement.audio_eld_len = 32U;
+    replacement.audio_max_freq = nv_rs_eld_max_freq_code(replacement.audio_eld,
+                                                        replacement.audio_eld_len);
+    assert(replacement.audio_max_freq == 3U);
+    call_count = 0;
+    kms_audio_enable_head(&dev, 0, &hs, &replacement);
+    assert(call_count == 4);
+    assert(calls[0].cmd == NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS);
+    assert(rd32(calls[0].payload + 4) == commit.dpy_id);
+    assert(rd32(calls[0].payload + 8) == 0U && rd32(calls[0].payload + 0x70) == 0U);
+    assert(calls[3].cmd == NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS);
+    assert(rd32(calls[3].payload + 4) == replacement.dpy_id);
+    assert(rd32(calls[3].payload + 8) == replacement.audio_eld_len);
+    assert(memcmp(calls[3].payload + 0x0c, replacement.audio_eld, replacement.audio_eld_len) == 0);
+    assert(rd32(calls[3].payload + 0x6c) == replacement.audio_max_freq);
+    assert(hs.hw_audio_active && hs.hw_audio_dpy_id == replacement.dpy_id);
+    assert(hs.hw_audio_eld_len == replacement.audio_eld_len && hs.hw_audio_max_freq == 3U);
+    assert(memcmp(hs.hw_audio_eld, replacement.audio_eld, replacement.audio_eld_len) == 0);
 
     /* HDMI power-off disable: SET_ELD_AUDIO_CAPS(ctrl=0,len=0) -> HDMI mute=1. */
     call_count = 0;

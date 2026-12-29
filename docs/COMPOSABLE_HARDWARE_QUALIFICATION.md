@@ -66,11 +66,14 @@ After receiving fragments from at least two distinct architectures on the
 same exact candidate commit, the coordinator runs:
 
 ```sh
-(set -C; python3 tools/assemble_qualification_evidence.py \
+(
+set -Ce
+python3 tools/assemble_qualification_evidence.py \
   --artifact-dir /path/to/captures --candidate-commit EXACT_COMMIT combine \
-  tester-a/fragment.json tester-b/fragment.json > /path/to/captures/matrix.json) &&
+  tester-a/fragment.json tester-b/fragment.json > /path/to/captures/matrix.json
 python3 tools/qualify_composable_hardware.py /path/to/captures/matrix.json \
   --artifact-dir /path/to/captures
+)
 ```
 
 Combination retains each fragment's original report hashes, rechecks all

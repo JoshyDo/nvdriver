@@ -168,6 +168,8 @@ def bandwidth(size, operation, *args):
 
 class Cuda:
     def __init__(self, ordinal, pci_bdf, libcuda=None):
+        if not pci_bdf and not 0 <= ordinal <= MAX_DEVICE_ORDINAL:
+            raise ProbeError("invalid_device_ordinal", "cuDeviceGet")
         self.libcuda = libcuda
         try:
             self.raw = C.CDLL(libcuda or "libcuda.so.1")

@@ -77,6 +77,17 @@ class Nudge(unittest.TestCase):
         f.run()
         self.assertEqual((f.labeled, f.finished, f.posted), ([1], [123], []))
 
+    def test_closed_draft_pending_comment_is_not_processed(self):
+        comment = {"id": 123, "user": "github-actions[bot]", "created_at": "2027-01-02T00:00:00Z",
+                   "body": dn.MARKER + "\n" + dn.PENDING}
+        for labels in ([], [dn.LABEL]):
+            with self.subTest(labels=labels):
+                f = Fake([pr(1, labels=labels)], {1: [comment]})
+                snapshots = iter([f.prs, []])
+                f.fetch = lambda repo: next(snapshots)
+                f.run()
+                self.assertEqual((f.labeled, f.finished, f.posted, f.unlabeled), ([], [], [], []))
+
     def test_exempt_label_and_ready_pr_skipped(self):
         f = Fake([pr(1, labels=["keep-open"]), pr(2, draft=False)])
         f.run()

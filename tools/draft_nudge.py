@@ -127,6 +127,12 @@ def run(repo: str, days: int, limit: int, dry: bool, now: datetime | None = None
         pending = [c for c in cs if c["user"] == "github-actions[bot]" and MARKER in c["body"] and PENDING in c["body"]]
         if not pending or answered(cs, p["author"]):
             continue
+        if not any(
+            current["number"] == p["number"] and current["isDraft"]
+            and EXEMPT not in current["labels"]
+            for current in fetch(repo)
+        ):
+            continue
         c = pending[-1]
         if LABEL not in p["labels"]:
             if remaining == 0:

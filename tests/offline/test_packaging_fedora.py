@@ -147,6 +147,7 @@ class FedoraPackagingTests(unittest.TestCase):
         self.assertIn("%{_udevrulesdir}/70-nvdriver.rules", files_sec)
         self.assertIn("%config(noreplace) %{_sysconfdir}/modprobe.d/nvdriver.conf", files_sec)
         self.assertIn(["%license", "LICENSE"], [line.split() for line in files_sec.splitlines()])
+        self.assertTrue((REPO_ROOT / "LICENSE").is_file(), "missing RPM license source: LICENSE")
 
     def test_install_section_copies_required_dkms_sources(self) -> None:
         install_sec = _extract_spec_section(SPEC_PATH.read_text(encoding="utf-8"), "install")
@@ -1168,8 +1169,18 @@ class FedoraPackagingTests(unittest.TestCase):
         for idx, block in enumerate(blocks):
             proc = _run(["sh", "-n"], input=block, text=True, capture_output=True, check=False)
             self.assertEqual(proc.returncode, 0, f"README sh block {idx} failed sh -n: {proc.stderr}")
+        archive_recipe = blocks[0].replace("\\\n", " ")
+        source_command = next(
+            shlex.split(line)
+            for line in archive_recipe.splitlines()
+            if line.lstrip().startswith(("cp -a ", "git archive "))
+        )
+        if source_command[:2] == ["git", "archive"]:
+            sources = source_command[source_command.index("$SOURCE_REV") + 1:source_command.index("&&")]
+        else:
+            sources = source_command[2:source_command.index("&&") - 1]
         for required in ("LICENSE", "dkms.conf", "install.sh", "Makefile", "Cargo.toml", "src", "kernel-open", "tools"):
-            self.assertIn(required, blocks[0])
+            self.assertIn(required, sources)
 
         repair = next(b for b in blocks if "sudo dkms build" in b)
         with tempfile.TemporaryDirectory() as td:

@@ -67,6 +67,8 @@ pub struct GpuTable {
     /// Per-GPU flag set when the device sits behind a translating IOMMU (non-identity domain),
     /// where raw physical BAR0/BAR1 PCIe P2P DMA would trigger IOMMU faults.
     translating_iommu: [bool; MAX_GPUS],
+    /// Board id per slot (`pGpu->boardId`): the GPU id until [`Self::set_board_id`].
+    board_ids: [u32; MAX_GPUS],
     /// Monotonic non-zero GPU instance generation assigned on each [`add`], so deferred
     /// releases (e.g. modeset VRAM tokens) cannot act on a reprobed GPU instance that
     /// reused the same `gpu_id`.
@@ -112,6 +114,7 @@ impl GpuTable {
             short_names: [[0; 64]; MAX_GPUS],
             rusd_poll_dirty: [false; MAX_GPUS],
             translating_iommu: [false; MAX_GPUS],
+            board_ids: [0; MAX_GPUS],
             instance_gens: [0; MAX_GPUS],
             next_instance_gen: 1,
             kernel_clients: [0; MAX_GPUS],
@@ -134,6 +137,7 @@ impl GpuTable {
         }
         let slot = self.gpus.iter().position(Option::is_none).ok_or(ENOSPC)?;
         let position = self.len();
+        self.board_ids[slot] = gpu.card.gpu_id;
         self.gpus[slot] = Some(gpu);
         self.order[position] = slot as u8;
         let mut i = 0usize;
@@ -238,6 +242,12 @@ impl GpuTable {
         gpu.attached = attached;
         Ok(())
     }
+    /// Records the board id that the next attach of `gpu_id` reports.
+    pub fn set_board_id(&mut self, gpu_id: u32, board_id: u32) {
+        if let Some(slot) = self.slot_of_gpu(gpu_id) {
+            self.board_ids[slot] = board_id;
+        }
+    }
     pub fn set_translating_iommu(&mut self, gpu_id: u32, flag: bool) {
         if let Some(slot) = self
             .gpus
@@ -326,7 +336,7 @@ impl GpuTable {
     /// A file of the GPU's device node was opened. The first one attaches the GPU: it gets
     /// the lowest free GPU instance and device instance (`_nv031359rm`, `_nv031377rm`) and
     /// the identity the original's attach gives a single GPU that no state stage has
-    /// touched (board id equal to the GPU id, no NUMA node, flag word 0).
+    /// touched (no NUMA node, flag word 0), with the board id of [`Self::set_board_id`].
     ///
     /// This is where this driver departs from the original, whose device-node open runs
     /// the whole adapter initialization and fails without it: here the GPU becomes visible
@@ -351,6 +361,7 @@ impl GpuTable {
             .filter(|gpu| gpu.attached.is_some() && gpu.card.minor_number != minor)
             .count();
         let slot = self.slot_of_minor(minor).ok_or(ENOENT)?;
+        let board_id = self.board_ids[slot];
         let gpu = self.gpus[slot].as_mut().ok_or(ENOENT)?;
         let next_opens = gpu.opens.checked_add(1).ok_or(EBUSY)?;
         let attach = gpu.attached.is_none();
@@ -383,7 +394,7 @@ impl GpuTable {
                 gpu_instance: free_instance.ok_or(ENOSPC)?,
                 device_instance: free_device.ok_or(ENOSPC)?,
                 subdevice_instance: 0,
-                board_id: gpu.card.gpu_id,
+                board_id,
                 numa_id: INVALID_ID,
                 sli_status,
                 flags,
@@ -1013,6 +1024,34 @@ pub fn numa_info(memblock_size: u64, bytes: &mut [u8]) -> i32 {
 mod tests {
     use super::*;
     use nv_rs_abi::PciInfo;
+    #[test]
+    fn id_info_reports_the_recorded_board_id() {
+        use crate::rmapi::client::id_info_v2;
+        use crate::rmapi::status;
+        let mut table = GpuTable::new();
+        table
+            .add(Gpu {
+                card: card(1, 0),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                opens: 0,
+                facts: None,
+            })
+            .unwrap();
+        let board = |table: &GpuTable| {
+            let mut v2 = [0u8; 32];
+            v2[..4].copy_from_slice(&0x100u32.to_le_bytes());
+            assert_eq!(id_info_v2(table, &mut v2), status::OK);
+            u32::from_le_bytes(v2[20..24].try_into().unwrap())
+        };
+        table.open(0).unwrap();
+        assert_eq!(board(&table), 0x100);
+        table.release(0);
+        table.set_board_id(0x100, 0x3700);
+        table.open(0).unwrap();
+        assert_eq!(board(&table), 0x3700);
+    }
     #[test]
     fn gb20b_id_info_reports_integrated_memory_across_open() {
         use crate::rmapi::client::{id_info, id_info_v2};

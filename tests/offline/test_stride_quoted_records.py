@@ -11,6 +11,22 @@ main = runpy.run_path(str(SCRIPT))["main"]
 
 
 class QuotedRecordsTests(unittest.TestCase):
+    def test_decoding_error_names_second_input_without_output(self):
+        valid = b"section,span_bytes,stride_bytes,mreads_per_s\nsweep,1024,64,12.5\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b, out = (Path(tmp) / name for name in ("a.csv", "b.csv", "out.csv"))
+            a.write_bytes(valid)
+            b.write_bytes(valid + b"# label=\xff\n")
+            out.write_bytes(b"previous")
+            with (contextlib.redirect_stderr(io.StringIO()) as stderr,
+                  contextlib.redirect_stdout(io.StringIO()) as stdout):
+                self.assertEqual(main([str(a), str(b), "--csv", str(out)]), 2)
+            self.assertTrue(stderr.getvalue().startswith(f"error: {b}: invalid UTF-8: "))
+            self.assertIn("invalid start byte", stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertEqual(out.read_bytes(), b"previous")
+
     def test_error_reports_physical_line_in_second_input(self):
         prefix = (
             "# label=synthetic\n"

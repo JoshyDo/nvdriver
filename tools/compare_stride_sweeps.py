@@ -42,8 +42,11 @@ def csv_rows(path, lines, rows):
 def load(path):
     """(header, {(span, stride): median}, {(span, stride): spread}) for the sweep section."""
     header, samples = {}, {}
-    with open(path, newline="") as stream:
-        lines = [line.rstrip("\r\n") for line in stream]
+    try:
+        with open(path, encoding="utf-8", newline="") as stream:
+            lines = [line.rstrip("\r\n") for line in stream]
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{path}: invalid UTF-8: {error}") from error
     for line in lines:
         if line.startswith("# gpu="):      # the GPU name has spaces
             header.setdefault("gpu", line[6:].split(" compute_capability=")[0])

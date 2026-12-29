@@ -2841,7 +2841,7 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(rm_st == 0x65u); /* NV_ERR_TIMEOUT */
         *mock_param_uvm_hmm_migration() = false;
 
-        /* NV_RS_UVM_EXPORT_DMABUF: invalid flags, missing object, success, and copy_to_user rollback */
+        /* NV_RS_UVM_EXPORT_DMABUF: invalid flags, missing object, RM rejection, success, and rollback */
         struct test_export_dmabuf_params ep;
         memset(&ep, 0, sizeof(ep));
         ep.va = 0x100000ULL;
@@ -2859,6 +2859,12 @@ TEST_HARNESS_C = textwrap.dedent(
         M.ext_client = 0xc1d00001u;
         M.ext_object = 0x0b000002u;
         M.ext_offset = 0x2000ULL;
+        /* An RM rejection is reported in NV_STATUS without returning a file descriptor. */
+        M.export_dmabuf_rc = -EINVAL;
+        M.export_dmabuf_status = 0x56u; /* NV_ERR_NOT_SUPPORTED */
+        assert(fops->unlocked_ioctl(&va_file, 0x4e520001u, (unsigned long)(uintptr_t)&ep) == 0);
+        assert(ep.fd == -1 && ep.status == 0x56u);
+
         M.export_dmabuf_rc = 17;
         M.export_dmabuf_status = 0;
         assert(fops->unlocked_ioctl(&va_file, 0x4e520001u, (unsigned long)(uintptr_t)&ep) == 0);

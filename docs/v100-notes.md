@@ -58,6 +58,15 @@ All paired single-GPU and 2-GPU comparisons below ran on the **exact same physic
 
 ---
 
+### 3. DGX Station: 4× V100-DGXS-32GB field retest (`5f5be83`)
+
+On the [reported DGX Station](https://github.com/nvdriver/nvdriver/issues/1995#issuecomment-7936430558),
+with GPC and HBM boost off, 12 fresh GEMM/copy sessions matched the stock reference
+digests and the simultaneous load passed on all four cards (100 runs per card,
+no Xid or PBDMA errors reported). At full clocks and 850 mV, the retest stopped
+on the first failing GPU: 18 of 20 GEMM digests were wrong without an Xid,
+while its copy checks passed. These results apply to the tested host and build.
+
 ## Built-in Unlocks & Useful V100 Module Parameters
 
 - **Opt-in HBM2 Clock Unlock (`v100_hbm_ndiv=82`):** Unlocks `1107 MHz` HBM2 (V100S factory spec, **+26.2% memory bandwidth**, `>1 TB/s` per card), runtime-writable (`0644`), with automatic rollback on error and clean restore on unload. If the driver cannot verify the restore when the GPU runtime stops, the next runtime start on the same PCI binding retries the saved setting before applying a new memory clock request. Defaults to the card's own memory clock (`v100_hbm_ndiv=0`; for example `877.5 MHz` on a Tesla V100-SXM2) for safety across all silicon bins; intermediate steps `78` (`1053 MHz`) and `80` (`1080 MHz`) are also available. Note: live sysfs writes apply on the next organically idle 1 Hz tick (zero GR/FB activity and no concurrent RMAPI/NVML allocations), so under sustained load or frequent NVML polling set `v100_hbm_ndiv` at module load in `/etc/modprobe.d/` for deterministic clock changes; active ECC backoffs preserve their bounded active-quiesce deadline across a live downward write only when the written target reaches or beats the required safety rung (weaker overrides supersede the pending backoff).

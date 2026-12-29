@@ -69,8 +69,10 @@ def _parse_deb822_paragraphs(text: str) -> list[dict[str, str]]:
             current[last_key] += "\n" + raw
         else:
             key, val = raw.split(":", 1)
-            current[key.strip()] = val.strip()
-            last_key = key.strip()
+            key = key.strip()
+            assert all(key.lower() != existing.lower() for existing in current), f"duplicate control field: {key}"
+            current[key] = val.strip()
+            last_key = key
     if current:
         paragraphs.append(current)
     return paragraphs

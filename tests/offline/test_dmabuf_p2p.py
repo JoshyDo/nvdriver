@@ -1132,6 +1132,7 @@ static void test_multibatch_sg_coalesce_split_and_mmap(void)
     int tmp_fd = nv_rs_dmabuf_reserve_fd(&pending, db);
     assert(tmp_fd >= 3);
     nv_rs_dmabuf_publish_fd(&pending, false);
+    assert(!mock_fd_reserved[tmp_fd]);
     nv_rs_dmabuf_flush_unpins();
     assert(!nv_rs_dmabuf_any_live() && mock_unpin_locked_total_pins == 1);
 

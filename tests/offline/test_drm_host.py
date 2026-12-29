@@ -1000,6 +1000,8 @@ MOCK_HEADERS: dict[str, str] = {
             int poll_enable_calls;
             int hotplug_event_calls;
             int vblank_handle_calls;
+            int vblank_get_error, vblank_get_calls, vblank_arm_calls, vblank_send_calls;
+            struct drm_pending_vblank_event *sent_event;
             int unmap_range_calls;
             int vmf_insert_pfn_calls;
             unsigned long last_inserted_pfn;
@@ -2086,23 +2088,21 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return NULL;
     }
     bool drm_crtc_handle_vblank(struct drm_crtc *crtc) { (void)crtc; M.vblank_handle_calls++; return true; }
-    static int vblank_get_error, vblank_get_calls, vblank_arm_calls, vblank_send_calls;
-    static struct drm_pending_vblank_event *sent_event;
     int drm_crtc_vblank_get(struct drm_crtc *crtc) {
         (void)crtc;
-        vblank_get_calls++;
-        return vblank_get_error;
+        M.vblank_get_calls++;
+        return M.vblank_get_error;
     }
     void drm_crtc_vblank_on(struct drm_crtc *crtc) { (void)crtc; }
     void drm_crtc_vblank_off(struct drm_crtc *crtc) { (void)crtc; }
     void drm_crtc_arm_vblank_event(struct drm_crtc *crtc, struct drm_pending_vblank_event *e) {
         (void)crtc; (void)e;
-        vblank_arm_calls++;
+        M.vblank_arm_calls++;
     }
     void drm_crtc_send_vblank_event(struct drm_crtc *crtc, struct drm_pending_vblank_event *e) {
         (void)crtc;
-        vblank_send_calls++;
-        sent_event = e;
+        M.vblank_send_calls++;
+        M.sent_event = e;
     }
     int drm_vblank_init(struct drm_device *dev, unsigned int num_crtcs) { (void)dev; (void)num_crtcs; return 0; }
 
@@ -3301,7 +3301,7 @@ TEST_HARNESS_C = textwrap.dedent(
         st.num_planes = 2;
         struct drm_pending_vblank_event event = {0};
         cs.event = &event;
-        vblank_get_error = -EINVAL;
+        M.vblank_get_error = -EINVAL;
         crtc->state = &cs;
         primary->state = &ps;
         cursor->state = &cps;
@@ -3320,10 +3320,13 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(M.last_commit_cursor_mem == cursor_mem);
         assert(M.last_commit_primary_mem != M.last_commit_cursor_mem);
         assert(M.last_commit_cursor_x == 120 && M.last_commit_cursor_y == 240);
-        assert(vblank_get_calls == 1 && vblank_arm_calls == 0 && vblank_send_calls == 1);
-        assert(sent_event == &event && cs.event == NULL);
-        vblank_get_error = 0;
-        sent_event = NULL;
+        assert(M.vblank_get_calls == 1 && M.vblank_arm_calls == 0 && M.vblank_send_calls == 1);
+        assert(M.sent_event == &event && cs.event == NULL);
+        M.vblank_get_error = 0;
+        M.vblank_get_calls = 0;
+        M.vblank_arm_calls = 0;
+        M.vblank_send_calls = 0;
+        M.sent_event = NULL;
 
         crtc->helper_private->atomic_disable(crtc, &st);
         assert(M.commit_head_calls == 2);

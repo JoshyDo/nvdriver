@@ -132,8 +132,19 @@ def key(step, use_inforom_object=False):
     return " ".join(k)
 
 
+class CaptureOpenError(OSError):
+    pass
+
+
+def open_capture(path):
+    try:
+        return open(path)
+    except OSError as exc:
+        raise CaptureOpenError(f"cannot open capture {path}: {exc.strerror or exc}") from exc
+
+
 def load_raw(path, *, keep_payload=False):
-    with open(path) as f:
+    with open_capture(path) as f:
         return [step_of(json.loads(line), keep_payload=keep_payload) for line in f if line.strip()]
 
 
@@ -449,7 +460,7 @@ def cmd_diff(a):
     if a.gold_raw:
         gold = load_raw(a.golden, keep_payload=True)
     else:
-        with open(a.golden) as fh:
+        with open_capture(a.golden) as fh:
             golden = json.load(fh)["workloads"]
         if a.workload not in golden:
             print(f"error: workload {a.workload!r} not found in golden (available: {sorted(golden)})", file=sys.stderr)
@@ -503,7 +514,7 @@ def cmd_diff(a):
 
 
 def cmd_score(a):
-    with open(a.golden) as fh:
+    with open_capture(a.golden) as fh:
         golden = json.load(fh)["workloads"]
     masks = load_field_masks(a.masks)
     results = []
@@ -569,7 +580,11 @@ def main(argv=None):
     s.add_argument("--json-report", default=None)
     s.set_defaults(fn=cmd_score)
     a = ap.parse_args(argv)
-    return a.fn(a) or 0
+    try:
+        return a.fn(a) or 0
+    except CaptureOpenError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

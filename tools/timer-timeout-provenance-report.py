@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Read-only original580 timeout-provider provenance; no GPU execution."""
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 import hashlib
 import json
 import os
-import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 REA = ROOT / 'reports/timer-timeout-provenance-rea'
@@ -72,7 +72,7 @@ def main():
     text = json.dumps(report, indent=2) + '\n'
     pending = None
     try:
-        with tempfile.NamedTemporaryFile(mode='w', dir=destination.parent, encoding='utf-8', delete=False) as stream:
+        with NamedTemporaryFile(mode='w', dir=destination.parent, encoding='utf-8', delete=False) as stream:
             pending = Path(stream.name)
             stream.write(text)
         pending.replace(destination)

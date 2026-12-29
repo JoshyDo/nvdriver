@@ -87,6 +87,13 @@ the reported tests. On that bench, `v0.2.0` exposed neither usable CUDA nor
 `nvidia-smi` telemetry, so the original 16 GB reading and host freeze were
 not reproduced. This does not establish a fix on the original Proxmox host.
 
+## GeForce RTX 4070 Ti SUPER (AD102, `10de:2689`, 16 GiB), Fedora 43 — [full report](FIELD-REPORT-rtx-4070-ti-super-ad102-fedora.md)
+
+Trial install next to RPM Fusion's 580.178.04 on kernel 7.2.11, with the two Fedora-specific steps it needed.
+NVIDIA Container Toolkit 1.20.1 on `nvidia_rs`: Docker with `--gpus`, the `nvidia` runtime and CDI devices, and
+rootless Podman, each with CUDA in the container. In a VFIO guest both drivers pass the CUDA smoke suite and
+`ga10x_core_parity.py`; the report lists the `nvidia-smi` differences and an idle, load and fan time series.
+
 ## GeForce RTX 5070 Ti (GB203, `10de:2c05`, 16 GiB), Nobara — [full report](FIELD-REPORT-gb203-5070ti.md)
 
 GSP-RM booted on December 10. A later clean-state run completed NVML queries

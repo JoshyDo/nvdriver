@@ -10,6 +10,13 @@ struct pci_dev;
 struct nv_rs_gpu_owner;
 struct nv_rs_pci;
 
+/* A PCIe port above a GPU, all zero when there is none. `id` has the format of a GPU id.
+ * Mirrors `PciePort` in src/nvidia/src/rmapi/gpu.rs. */
+struct nv_rs_pcie_port {
+    u16 vendor, device;
+    u32 id;
+};
+
 /* Bus-agnostic GPU identity and BAR/IRQ descriptor for PCIe or SoC platform GPUs. */
 struct nv_rs_rmapi_gpu_desc {
     struct device *dev;
@@ -35,6 +42,8 @@ struct nv_rs_rmapi_gpu_desc {
     /* PDB_PROP_GPU_PRIMARY_DEVICE: the boot VGA device or the GPU of a firmware framebuffer console
      * (bit 0 of nv_rs_rmapi_gpu.reserved, the BOOT_MASTER bit of the GPU id info). */
     u8 primary;
+    /* The port above the GPU and the port above that one. */
+    struct nv_rs_pcie_port ports[2];
     int (*read32)(void *cookie, u64 offset, u32 *value);
     void (*release)(void *cookie);
     void *cookie;

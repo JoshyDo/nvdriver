@@ -197,6 +197,31 @@ pub(crate) struct PendingKernelCb {
 const KERNEL_CB_RING: usize = 512;
 const SEMSURF_CB_RING: usize = 1024;
 
+/// RAII guard for a single reserved slot in a [`KcbQueue`].
+///
+/// Dropping the guard without calling [`Self::commit`] releases the reservation via
+/// [`KcbQueue::release_reserve`]. Calling [`Self::commit`] atomically consumes the
+/// reservation and enqueues the callback via [`KcbQueue::queue_reserved`].
+#[allow(dead_code)]
+pub(crate) struct KernelCbReservation<'a, const N: usize = KERNEL_CB_RING>(&'a KcbQueue<N>);
+
+impl<const N: usize> KernelCbReservation<'_, N> {
+    /// Consumes this reservation and queues `cb` atomically via [`KcbQueue::queue_reserved`].
+    /// Returns `true` if `cb` was queued, or `false` if the queue was stopped.
+    #[allow(dead_code)]
+    pub(crate) fn commit(self, cb: PendingKernelCb) -> bool {
+        let queue = self.0;
+        core::mem::forget(self);
+        queue.queue_reserved(cb)
+    }
+}
+
+impl<const N: usize> Drop for KernelCbReservation<'_, N> {
+    fn drop(&mut self) {
+        self.0.release_reserve();
+    }
+}
+
 fn rd(pci: *mut c_void, a: u32) -> u32 {
     let mut v = u32::MAX;
     unsafe { nv_rs_pci_read32_irq(pci, u64::from(a), &mut v) };
@@ -1060,6 +1085,13 @@ impl<const N: usize> KcbQueue<N> {
         }
     }
 
+    /// Reserves one slot without holding the ring lock across RM waiter updates.
+    /// The caller holds the RM node lock through commit or drop, which serializes GPU teardown.
+    #[allow(dead_code)]
+    pub(crate) fn reserve_slot(&self) -> Option<KernelCbReservation<'_, N>> {
+        self.try_reserve(0).then(|| KernelCbReservation(self))
+    }
+
     /// Consumes a previously reserved slot and queues `cb` atomically (`reserved -= 1`, `used += 1`),
     /// preserving `used + reserved <= N` so delivery cannot fail on a full ring.
     pub(crate) fn queue_reserved(&self, cb: PendingKernelCb) -> bool {
@@ -1364,6 +1396,12 @@ impl Events {
     /// Queues a `0x78`/`0x7e` kernel callback from GSP `EVENT_POST_EVENT` for post-lock delivery.
     pub(crate) fn queue_kernel_cb(&self, cb: PendingKernelCb) -> bool {
         self.kcb.queue(cb)
+    }
+
+    /// Reserves one slot in this GPU's deferred kernel-callback ring.
+    #[allow(dead_code)]
+    pub(crate) fn reserve_kernel_cb(&self) -> Option<KernelCbReservation<'_, KERNEL_CB_RING>> {
+        self.kcb.reserve_slot()
     }
 
     /// Cancels all queued `0x78`/`0x7e` callbacks for `(client, h_event)` (or all callbacks for
@@ -3583,6 +3621,89 @@ mod kcb_cancel_tests {
         assert!(!ev.has_pending_kcb());
         ev.dispatch_kernel_cbs();
         assert_eq!(calls.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn kernel_cb_reservation_commit_and_drop_release() {
+        extern "C" fn count_kcb(arg: *mut c_void) {
+            // SAFETY: `arg` points to the stack-pinned `AtomicU32` owned by this test
+            // for the entire synchronous `dispatch_kernel_cbs` call.
+            let counter = unsafe { &*arg.cast::<AtomicU32>() };
+            counter.fetch_add(1, Ordering::AcqRel);
+        }
+
+        let ev = std::sync::Arc::new(SyncEvents(GSP_EVENT_EMPTY.into_inner()));
+        for _ in 0..KERNEL_CB_RING - 2 {
+            assert!(ev.0.queue_kernel_cb(PendingKernelCb::default()));
+        }
+        assert_eq!(ev.0.kcb.free_slots(), 2);
+
+        let reservation = ev
+            .0
+            .reserve_kernel_cb()
+            .expect("reservation should succeed with 2 free slots");
+        assert_eq!(ev.0.kcb.free_slots(), 1);
+
+        // Concurrent producer can take the last unreserved slot, but cannot steal the reserved one.
+        let ev_other = std::sync::Arc::clone(&ev);
+        std::thread::spawn(move || {
+            assert!(ev_other.0.queue_kernel_cb(PendingKernelCb::default()));
+            assert!(!ev_other.0.queue_kernel_cb(PendingKernelCb::default()));
+        })
+        .join()
+        .unwrap();
+        assert_eq!(ev.0.kcb.free_slots(), 0);
+        assert!(ev.0.reserve_kernel_cb().is_none());
+
+        // Committing the reservation succeeds even when unreserved capacity is 0 and delivers once.
+        let delivered = AtomicU32::new(0);
+        let arg = (&raw const delivered) as usize;
+        assert!(reservation.commit(make_cb(0x10, 0x20, count_kcb, arg)));
+        assert!(!ev.0.queue_kernel_cb(PendingKernelCb::default()));
+        ev.0.dispatch_kernel_cbs();
+        ev.0.dispatch_kernel_cbs();
+        assert_eq!(delivered.load(Ordering::Acquire), 1);
+        assert_eq!(ev.0.kcb.free_slots(), KERNEL_CB_RING);
+
+        // Dropping an uncommitted reservation releases its slot back to unreserved capacity.
+        for _ in 0..KERNEL_CB_RING - 1 {
+            assert!(ev.0.queue_kernel_cb(PendingKernelCb::default()));
+        }
+        let reservation = ev
+            .0
+            .reserve_kernel_cb()
+            .expect("reservation should succeed for final slot");
+        assert_eq!(ev.0.kcb.free_slots(), 0);
+        assert!(!ev.0.queue_kernel_cb(PendingKernelCb::default()));
+        drop(reservation);
+        assert_eq!(ev.0.kcb.free_slots(), 1);
+        assert!(ev.0.queue_kernel_cb(PendingKernelCb::default()));
+        assert_eq!(ev.0.kcb.free_slots(), 0);
+        ev.0.dispatch_kernel_cbs();
+        assert_eq!(ev.0.kcb.free_slots(), KERNEL_CB_RING);
+    }
+
+    #[test]
+    fn kernel_cb_reservation_rejects_stopped_queue_and_releases_on_stop() {
+        let ev = Events::new_stopped_for_test();
+        assert!(ev.reserve_kernel_cb().is_none());
+
+        // Verify a failed reserve_slot on a full/stopped queue does not decrement another live reservation.
+        let q: KcbQueue<2> = KcbQueue::new();
+        let r1 = q.reserve_slot().expect("first reservation");
+        let r2 = q.reserve_slot().expect("second reservation");
+        assert_eq!(q.free_slots(), 0);
+        assert!(q.reserve_slot().is_none());
+        assert_eq!(q.free_slots(), 0);
+
+        // Stopping the queue causes subsequent commit to return false and release its reservation.
+        q.cancel_pending();
+        assert!(q.reserve_slot().is_none());
+        assert!(!r1.commit(PendingKernelCb::default()));
+        drop(r2);
+        q.start();
+        assert_eq!(q.free_slots(), 2);
+        assert!(!q.has_pending());
     }
 }
 

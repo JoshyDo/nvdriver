@@ -30751,6 +30751,7 @@ mod tests {
             boot0: 0x1400_00a1,
             pci_class: 0x30000,
             reserved_minors: 0,
+            ports: Default::default(),
         };
         // SAFETY: `node` is a live node and `gpu` a live local of the call.
         assert!(unsafe { crate::rmapi_node::nv_rs_rmapi_gpu_add(&mut *node, &gpu) } >= 0);

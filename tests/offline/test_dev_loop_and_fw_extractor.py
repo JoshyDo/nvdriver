@@ -2378,6 +2378,8 @@ class ConcurrentSuite(unittest.TestSuite):
     """A suite that runs concurrently when it holds only TestDevLoopScripts tests, and as usual otherwise."""
 
     def run(self, result, debug=False):
+        if result.shouldStop:
+            return result
         tests = list(self)
         if debug or not tests or not all(isinstance(test, TestDevLoopScripts) for test in tests):
             return super().run(result, debug)

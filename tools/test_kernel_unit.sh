@@ -47,7 +47,7 @@ status=0
 for pid in $pids; do wait "$pid" || status=1; done
 cat "$out"/log.*
 # Every listed test must have run: a shard that selected fewer must not pass.
-counts=$(sed -n 's/^test result: [A-Za-z]*\. \([0-9]*\) passed; \([0-9]*\) failed; \([0-9]*\) ignored;.*/\1 \2 \3/p' "$out"/log.*)
+counts=$(sed -En 's/^test result: (ok|FAILED)\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored; [0-9]+ measured; [0-9]+ filtered out(; finished in [0-9]+\.[0-9]+s)?$/\2 \3 \4/p' "$out"/log.*)
 ran=$(printf '%s\n' "$counts" | awk '{ n += $1 + $2 + $3 } END { print n + 0 }')
 echo "kernel unit tests: $ran of $total run in $shards processes"
 [ "$ran" -eq "$total" ] || status=1

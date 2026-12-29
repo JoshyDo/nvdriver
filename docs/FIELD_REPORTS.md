@@ -163,6 +163,14 @@ Stock 580.196.07 and nvdriver ran in separate guests on the same card. Both pass
 A 9B model in Ollama gives identical output bytes on both, with a median warm generation of 71.18 tokens/s on stock and
 70.83 on nvdriver (three short runs each). Graphics, display, video engines, long runs and cold POST were not tested.
 
+## 2× Tesla V100-PCIE-16GB, ESXi passthrough — [#650 field report](https://github.com/nvdriver/nvdriver/issues/650)
+
+On the reported two-card setup without NVLink, one GPU showed intermittent
+single-bit corruption at boosted GPC clocks. The reporter observed no
+corruption during several days of serving with that card at its 555 MHz
+boot floor. This was an observation on the tested board and setup, not a
+qualification of boosted clocks or a result for other V100 boards.
+
 ## Tesla V100-SXM2-32GB, stock driver baseline (575.57.08), kernel 6.12.113 — [full report](FIELD-REPORT-v100-sxm2-stock-baseline.md)
 
 Stock driver only, for comparison with nvdriver. At idle with GPC 1290 MHz, stock runs XBAR / SYS / NVD at 1237 / 1207 / 1170 MHz with

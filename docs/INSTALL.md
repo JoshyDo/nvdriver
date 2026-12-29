@@ -700,7 +700,7 @@ If `./install.sh` stops during the unload step with `Module nvidia_rs is in use`
      ```
    - Stop any CUDA/LLM workloads, Docker/Podman GPU containers, or `nvtop`/`nvidia-smi` monitors.
    - If `nvidia_rs_drm` is driving your active desktop session, switch to a virtual console (`Ctrl+Alt+F3`) and stop your display manager (for example `sudo systemctl stop gdm`, `sddm`, or `lightdm`).
-3. **Rebuild and reload in place** using the same options you originally installed with (for example, keep `AUTOLOAD=1` and any custom `MODPROBE_ARGS` if you use boot-time autoloading):
+3. **Rebuild and reload in place** using the same options you originally installed with. Pass any custom `MODPROBE_ARGS` again for the immediate module load, even in trial mode. The installer also saves those arguments for future loads unless you use `CONFIGURE_MODPROBE=0`, which leaves the existing configuration untouched. Keep `AUTOLOAD=1` if you want to keep boot-time autoloading:
    ```sh
    ./install.sh
    # Or, if you use boot-time autoloading:

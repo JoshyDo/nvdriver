@@ -207,7 +207,8 @@ def run(repo: str, run_id: int, dry: bool) -> int:
     fp = fingerprint(log, jobs)
     print(f"fingerprint {fp} jobs {jobs}")
     existing = all_labeled_issues(repo)
-    hit = next((i for i in existing if f"{MARKER}: {fp} " in (i["body"] or "")), None)
+    hit = min((i for i in existing if f"{MARKER}: {fp} " in (i["body"] or "")),
+              key=lambda issue: (issue["state"] != "open", issue["number"]), default=None)
     note = f"Same failure again: run {info['url']} at `{info['headSha'][:12]}`."
     if hit:
         print(f"existing issue #{hit['number']} ({hit['state']})")

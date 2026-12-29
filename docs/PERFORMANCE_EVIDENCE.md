@@ -31,6 +31,11 @@ Compare each size, client count and cold or warm path in its own manifest. With 
 For legacy captures without raw latency samples, request only `latency_ms`.
 If `required_metrics` includes `latency_p95_ms` or `latency_p99_ms`, the
 comparator rejects the capture even when it supplies precomputed percentiles.
+For completed pairs, `latency_spread.stock.samples` and
+`latency_spread.candidate.samples` count the values actually supplied by
+each capture. Counts may differ, but each must meet the 100-sample minimum
+and contain only valid samples. An incomplete pair is retained with
+`completed: false` and contributes neither percentiles nor a sample count.
 
 `failure_counts` reports incomplete captures, captures with unverified output and captures with errors (or no error count) for each driver. A capture can count in several of these.
 

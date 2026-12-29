@@ -798,11 +798,21 @@ static void test_probe_sriov_remove_and_shutdown(void)
     assert(mock_lease.removed && mock_lease.refcount == 0);
     mock_boot0 = 0x172000a1u;
 
+    /* Each fallible subsystem must pass its own errno through probe. */
+    mock_pci_open_ret = -EBUSY;
+    assert(mock_registered_driver->probe(&pdev, NULL) == -EBUSY);
+    mock_pci_open_ret = 0;
+
+    mock_owner_create_ret = -ENOMEM;
+    assert(mock_registered_driver->probe(&pdev, NULL) == -ENOMEM);
+    assert(mock_lease.removed && mock_lease.refcount == 0);
+    mock_owner_create_ret = 0;
+
     /* register_open failure unregisters ACPI and removes owner */
-    mock_owner_reg_open_ret = -EIO;
+    mock_owner_reg_open_ret = -EACCES;
     mock_acpi_unreg_calls = 0;
     mock_owner_remove_calls = 0;
-    assert(mock_registered_driver->probe(&pdev, NULL) == -EIO);
+    assert(mock_registered_driver->probe(&pdev, NULL) == -EACCES);
     assert(mock_acpi_unreg_calls == 1 && mock_owner_remove_calls == 1 && mock_lease.refcount == 0);
     mock_owner_reg_open_ret = 0;
 

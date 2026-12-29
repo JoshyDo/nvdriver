@@ -22,6 +22,12 @@ Do **not** invent hardware values; fill `TBD` entries only from an attended stoc
 - `tools/verify_desktop_acceptance.sh` requires a connected mode matching `EXPECTED_MODE_PATTERN` (default: any `WxH` mode; set `EXPECTED_MODE_PATTERN=3840x2160` to require 4K) on the NVIDIA DRM card (`connected_mode_present`) and exits nonzero without it. In AMD-driven hybrid mode with no display attached to NVIDIA, that check fails even when NVIDIA rendering works; use `target/desktop-gl-vk-probe` standalone for that case: pass the discovered NVIDIA render node as the positional argument (on a hybrid system `/dev/dri/renderD128`, the default, may be AMD) and always `--expect-renderer "<NVIDIA name>"` (without it the probe accepts whichever GPU, AMD or llvmpipe, renders). A probe result counts only as a `gles_result=PASS renderer=<NVIDIA name>` line (or `vk_result=PASS device=<NVIDIA name>`) together with exit status 0: a failed pixel check still prints `gles_result=FAIL renderer=NVIDIA...`, and a failed Vulkan run prints `vk_result=FAIL device=NVIDIA...`.
 - Use `tools/verify_desktop_acceptance.sh` (auto-discovers `0x10de` DRM card/render node) and `tools/ioctl_capture/desktop_gl_vk_probe.c` (`--expect-renderer`; a bare run is GLES only, Vulkan needs `--only-vk` or `--with-vk`, each printing its own `gles_result=` / `vk_result=` line; require `PASS` and exit status 0, the renderer or device name alone proves nothing) to confirm NVIDIA rendering rather than AMD/llvmpipe fallback. Build the probe first: `mkdir -p target && gcc -O2 -Wall -Wextra -o target/desktop-gl-vk-probe tools/ioctl_capture/desktop_gl_vk_probe.c -ldl` (the path `verify_desktop_acceptance.sh` uses); every probe command in this document means that binary. Find the NVIDIA render node with `for n in /sys/class/drm/renderD*; do grep -qx 0x10de "$n/device/vendor" && echo "/dev/dri/${n##*/}"; done` (`<NVIDIA render node>` below).
 
+The standalone probe accepts a positional render node only for GBM/GLES.
+For Vulkan, omit the node and use `--only-vk --expect-renderer "<NVIDIA name>"`.
+`--with-vk` also requires omitting the node; on a hybrid system, run separate
+commands to select the NVIDIA render node explicitly for GLES. Combining a
+positional node with either Vulkan flag exits `2` before running a probe.
+
 ## Display Ownership State Matrix
 
 | State | Meaning | Required Evidence |

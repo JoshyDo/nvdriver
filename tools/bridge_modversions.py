@@ -51,9 +51,15 @@ def uncompressed_ko(path: Path) -> Iterator[Path]:
     with tempfile.TemporaryDirectory(prefix="nvrs-ko-") as tmpdir:
         out = Path(tmpdir) / path.stem
         try:
-            data = subprocess.check_output(cmd + [str(path)], timeout=TOOL_TIMEOUT)
+            data = subprocess.check_output(
+                cmd + [str(path)], stderr=subprocess.PIPE, timeout=TOOL_TIMEOUT,
+            )
         except FileNotFoundError as exc:
             raise SystemExit(f"ERROR: cannot decompress {path}: {cmd[0]} not found") from exc
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
+            message = f"ERROR: cannot decompress {path}: {cmd[0]} exited with status {exc.returncode}"
+            raise SystemExit(f"{message}: {detail}" if detail else message) from exc
         out.write_bytes(data)
         yield out
 

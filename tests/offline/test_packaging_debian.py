@@ -2,6 +2,7 @@
 """Offline validation tests for packaging/debian/ DKMS packaging."""
 from __future__ import annotations
 
+import gzip
 import os
 from pathlib import Path
 import re
@@ -416,6 +417,14 @@ class DebianPackagingTests(unittest.TestCase):
             packaged_udev = (
                 extract_dir / "usr/lib/udev/rules.d/70-nvdriver.rules"
             ).read_text(encoding="utf-8")
+            changelog = extract_dir / "usr/share/doc/nvdriver-dkms/changelog.Debian.gz"
+            version_header = re.compile(r"^nvdriver \(([^)]+)\) ")
+            expected_version = version_header.match((src_dir / "debian/changelog").read_text(encoding="utf-8"))
+            self.assertIsNotNone(expected_version, "missing version in staged Debian changelog")
+            with gzip.open(changelog, "rt", encoding="utf-8") as handle:
+                packaged_version = version_header.match(handle.readline())
+            self.assertIsNotNone(packaged_version, f"missing version in {changelog.name}")
+            self.assertEqual(packaged_version[1], expected_version[1], f"version in {changelog.name}")
             self.assertEqual(
                 _non_comment_lines(packaged_udev),
                 _non_comment_lines(_render_installer_udev_rules()),

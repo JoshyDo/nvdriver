@@ -129,6 +129,42 @@ class FieldReportCollectorTests(unittest.TestCase):
             self.assertIn("580.178.04", md)
             self.assertIn("dirty", md)
 
+    def test_incomplete_preflight_keeps_report_and_marks_pci_unverified(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sys_root = _make_fake_sys(root)
+            (sys_root / "bus/pci/devices/0000:01:00.0/vendor").write_bytes(b"\xff")
+            (root / ".config").write_bytes(b"\xff")
+            with (
+                mock.patch.object(collector.preflight, "rust_fallback_available", return_value=False),
+                mock.patch.object(collector.preflight, "cargo_command_available", return_value=False),
+                mock.patch.object(collector, "collect_git_info", return_value={"status": "skipped"}),
+                mock.patch.object(collector, "collect_dkms_status", return_value={}),
+            ):
+                report = collector.collect_report(
+                    kernel_release="synthetic",
+                    kernel_output=root,
+                    sys_root=sys_root,
+                    etc_root=_make_fake_etc(root),
+                    firmware_root=root / "firmware",
+                    usr_src_root=root / "usr-src",
+                    lib_dirs=(),
+                    which=lambda _: None,
+                    hostname="synthetic-host",
+                )
+
+        decoded = json.loads(json.dumps(report))
+        pf = decoded["preflight"]
+        self.assertEqual(pf["kernel_build"]["config_states"][".config"], "invalid_encoding")
+        self.assertFalse(pf["pci"]["identification_complete"])
+        md = collector.format_markdown(decoded)
+        self.assertIn("Kernel configuration .config: invalid_encoding; unverified", md)
+        self.assertIn("nvidia_rs", md)
+        self.assertIn("PCI identification incomplete", md)
+        self.assertNotIn("- None detected", md)
+        pf["pci"]["identification_complete"] = True
+        self.assertIn("- None detected", collector.format_markdown(decoded))
+
     def test_redaction_preserves_pci_ids_and_bdfs_and_honors_opt_out(self) -> None:
         sample = (
             "host=mybox.lan ip=192.168.10.42 mac=aa:bb:cc:dd:ee:ff "

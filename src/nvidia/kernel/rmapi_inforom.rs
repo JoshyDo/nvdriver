@@ -93,11 +93,11 @@ pub(super) fn gp100_inforom_pci_function(node: &Node, gpu_id: u32) -> Option<u8>
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(super) fn gp100_inforom_seed_function(
-    arch: u32,
+    [architecture, implementation]: [u32; 2],
     gpu_id: u32,
     mut pci_bdf: impl FnMut() -> Option<(u32, u8)>,
 ) -> Option<u8> {
-    if arch != 0x130 {
+    if !nv_rs_core::gpu::inforom_locate::mounts_ri_inforom(architecture, implementation) {
         return None;
     }
     let (bdf_gpu_id, function) = pci_bdf()?;
@@ -357,7 +357,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_inforom_remove(gpu_id: u32, function: u
     }
 }
 
-/// Locates and mounts the VBIOS RI block filesystem for Pascal. The
+/// Locates and mounts the VBIOS RI block filesystem for GM107 and Pascal. The
 /// P100 PCIe 16 GB (15f8) also has an `RI` record, and on two boards it gives the offset and size
 /// that the magic scan finds (#1454). It keeps the scan because the `RI` path has no run on that board.
 ///
@@ -435,10 +435,13 @@ pub(super) unsafe fn locate_pascal_ri_inforom(
 ) -> PascalRiLocate {
     use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
     use nv_rs_core::gpu::inforom_locate::{
-        admits_mount, gpu_lost, Gates, PMC_BOOT_0, PMC_BOOT_1,
+        admits_mount, gpu_lost, mounts_ri_inforom, Gates, PMC_BOOT_0, PMC_BOOT_1,
     };
     use nv_rs_core::gpu::registers::RegisterIo;
-    if architecture != 0x130 || probe_boot0 == 0 || is_pri_fault_word(probe_boot0) {
+    if !mounts_ri_inforom(architecture, implementation)
+        || probe_boot0 == 0
+        || is_pri_fault_word(probe_boot0)
+    {
         return PascalRiLocate::Refused;
     }
     let mut regs = PciPromRegs { pci };
@@ -630,7 +633,7 @@ pub(super) unsafe fn mount_ri_block_fs(
     out: &mut nv_rs_core::gpu::gp100_inforom::Gp100InfoRom,
 ) -> bool {
     use nv_rs_core::gpu::registers::RegisterIo;
-    if architecture != 0x130 || pci_device_id >> 16 == 0x15f8 {
+    if pci_device_id >> 16 == 0x15f8 {
         return false;
     }
     // SAFETY: reads a module parameter.
@@ -715,12 +718,11 @@ pub(super) unsafe fn seed_legacy_inforom(
     pci: *mut core::ffi::c_void,
     try_rd: impl FnMut(u64) -> Option<u32>,
 ) -> Option<LegacyInfoRomSeed> {
-    let [arch, _, _] = facts.arch();
     let [architecture, implementation, _] = facts.arch();
     let pci_device_id = facts.pci_device_id;
     let probe_boot0 = facts.boot0;
     let is_p100 = facts.is_gp100() && pci_device_id >> 16 == 0x15f8;
-    let function = gp100_inforom_seed_function(arch, gpu_id, || {
+    let function = gp100_inforom_seed_function([architecture, implementation], gpu_id, || {
         let mut domain = 0u16;
         let mut bus = 0u8;
         let mut dev = 0u8;
@@ -812,7 +814,8 @@ pub(super) unsafe fn read_legacy_inforom(
             );
             // When no InfoROM was published, run stock's finite VBIOS PCI Expansion ROM / ISBN RI
             // locate walk to test whether this Pascal board structurally lacks an InfoROM (#3753).
-            if !published {
+            // Only the Pascal PMU I2C carve uses a proven absence.
+            if !published && architecture == 0x130 {
                 vbios_inforom_absent = matches!(
                     locate_pascal_ri_inforom(architecture, implementation, probe_boot0, pci, false),
                     PascalRiLocate::ConfirmedAbsent
@@ -1250,13 +1253,17 @@ mod gp100_inforom_lifetime_tests {
     }
 
     #[test]
-    fn seed_gate_requires_pascal_architecture_and_matching_pci_bdf() {
+    fn seed_gate_requires_an_admitted_chip_and_matching_pci_bdf() {
         use super::gp100_inforom_seed_function;
 
-        assert_eq!(gp100_inforom_seed_function(0x130, 0x123400, || Some((0x123400, 2))), Some(2));
-        assert_eq!(gp100_inforom_seed_function(0x130, 0x123400, || Some((0x123500, 2))), None);
-        assert_eq!(gp100_inforom_seed_function(0x120, 0x123400, || panic!("non-Pascal queried PCI")), None);
-        assert_eq!(gp100_inforom_seed_function(0x130, 0x123400, || None), None);
+        for chip in [[0x130, 0], [0x110, 7]] {
+            assert_eq!(gp100_inforom_seed_function(chip, 0x123400, || Some((0x123400, 2))), Some(2));
+            assert_eq!(gp100_inforom_seed_function(chip, 0x123400, || Some((0x123500, 2))), None);
+            assert_eq!(gp100_inforom_seed_function(chip, 0x123400, || None), None);
+        }
+        for chip in [[0x110, 8], [0x120, 4]] {
+            assert_eq!(gp100_inforom_seed_function(chip, 0x123400, || panic!("queried PCI")), None);
+        }
     }
 
     #[test]

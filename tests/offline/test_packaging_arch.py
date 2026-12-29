@@ -150,14 +150,17 @@ class ArchArchiveTests(unittest.TestCase):
         )
         self.assertFalse((self.root / "artifacts").exists())
 
-    def test_existing_archive_is_preserved(self):
-        self.output.mkdir()
-        existing = self.output / ASSET
-        existing.write_bytes(b"existing")
-        result = self.run_builder()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(existing.read_bytes(), b"existing")
-        self.assertFalse(self.log.exists())
+    def test_existing_archive_or_checksum_is_preserved(self):
+        for filename in (ASSET, ASSET + ".sha256"):
+            with self.subTest(filename=filename), tempfile.TemporaryDirectory(dir=self.root) as tmp:
+                output = Path(tmp)
+                existing = output / filename
+                existing.write_bytes(b"existing")
+                result = self.run_builder(output=output)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(existing.read_bytes(), b"existing")
+                self.assertEqual(list(output.iterdir()), [existing])
+                self.assertFalse(self.log.exists())
 
 
 if __name__ == "__main__":

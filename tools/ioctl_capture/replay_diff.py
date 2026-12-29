@@ -569,6 +569,8 @@ def main(argv=None):
     s.add_argument("--json-report", default=None)
     s.set_defaults(fn=cmd_score)
     a = ap.parse_args(argv)
+    if a.cmd == "diff" and a.limit < 0:
+        d.error("--limit must be nonnegative")
     return a.fn(a) or 0
 
 

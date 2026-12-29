@@ -143,6 +143,13 @@ class Nudge(unittest.TestCase):
         f.run()
         self.assertEqual(f.posted, [3])
 
+    def test_ready_draft_does_not_consume_limit(self):
+        f = Fake([pr(1), pr(2), pr(3)])
+        snapshots = iter([f.prs, [pr(1, draft=False), pr(2), pr(3)]])
+        f.fetch = lambda repo: next(snapshots)
+        f.run(limit=1)
+        self.assertEqual(f.posted, [2])
+
     def test_never_closes(self):
         src = (ROOT / "tools/draft_nudge.py").read_text()
         for word in ("close", "pr\", \"edit"):

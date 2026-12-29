@@ -155,12 +155,12 @@ def run(repo: str, days: int, limit: int, dry: bool, now: datetime | None = None
            and now - parse_time(p["updatedAt"]) >= timedelta(days=days)]
     for p in old:
         p["hasMarker"] = any(MARKER in c["body"] for c in fetch_comments(repo, p["number"]))
-    todo = select(old, now, days, remaining)
+    todo = select(old, now, days, len(old)) if remaining else []
     if todo:
         # Refresh eligibility once before posting; GitHub does not make the read
         # and subsequent comment atomic.
         eligible = {p["number"] for p in fetch(repo) if wants_nudge(p, now, days)}
-        todo = [p for p in todo if p["number"] in eligible]
+        todo = [p for p in todo if p["number"] in eligible][:remaining]
     for p in todo:
         print(f"#{p['number']}: nudge (updated {p['updatedAt']})")
         if not dry:

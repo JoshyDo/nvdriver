@@ -42,6 +42,12 @@ All paired single-GPU and 2-GPU comparisons below ran on the **exact same physic
   - Full **S3/S4 suspend/resume**, **RTD3**, mid-kernel **`SIGKILL`** recovery, automatic **Xid 31 MMU fault + GR reset RC recovery**, and clean `insmod`/`rmmod` cycles.
   - **`2,096 / 2,096` (100.0%)** 580.178.04 RM controls wired (`119/119` Unicorn binary oracles, `0` open gaps against stock `620.73.04` capture), **184 / 192 (95.8%)** first-open engine callbacks, plus full `nvidia-smi -q`, live `nvidia-smi -pl` power limits, and `/sys/class/hwmon` sensors.
 
+**Sustained inference caveat ([#1926](https://github.com/nvdriver/nvdriver/issues/1926)):**
+A separate eight-card V100-SXM2-32GB report on nvdriver `v0.4.0` at stock HBM clocks
+recorded Xid 8/31 on one GPU and Xid 8/48 on another. A stock `580.196.11` retest
+on the same host reported no Xids. The report did not establish whether the two
+GPUs' errors were causally related.
+
 ### 2. Bare-Metal 4× Tesla V100-SXM2-16GB Production Workloads (Merged in [#1196](https://github.com/nvdriver/nvdriver/pull/1196) & [#1216](https://github.com/nvdriver/nvdriver/pull/1216))
 - **Dynamic PMU V/F Scaling (`1530 MHz` Boost + Automatic P8 Idle):**
   - Reads each card's own **VBIOS V/F & voltage-limit tables** (supporting SXM2/PCIe 16 GB & 32 GB, Quadro GV100, and weak silicon bins without hardcoded curves).

@@ -128,7 +128,13 @@ def main(argv=None):
     plan=json.loads(a.plan.read_text())
     if not isinstance(plan, dict):
         p.error(f"{a.plan}: expected a JSON object")
-    result=compare(plan["entries"],a.root,a.case)
+    entries = plan.get("entries")
+    if not isinstance(entries, list):
+        p.error(f"{a.plan}: expected 'entries' to be a JSON array")
+    for index, entry in enumerate(entries, 1):
+        if not isinstance(entry, dict):
+            p.error(f"{a.plan}: expected entry {index} to be a JSON object")
+    result=compare(entries,a.root,a.case)
     with a.output.open("x") as f:
         json.dump(result,f,indent=2)
         f.write("\n")

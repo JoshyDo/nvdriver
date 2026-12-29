@@ -8,6 +8,23 @@ from pathlib import Path
 from paired_analysis import median_ci, compare, main
 
 class Tests(unittest.TestCase):
+    def test_invalid_entry_types_are_cli_errors_without_report(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = root / "plan.json"
+            out = root / "report.json"
+            for value, message in (
+                ('{"entries":null}', "expected 'entries' to be a JSON array"),
+                ('{"entries":[{"case":"stream-8-idle"},null]}', "expected entry 2 to be a JSON object"),
+            ):
+                with self.subTest(value=value):
+                    plan.write_text(value, encoding="utf-8")
+                    with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as raised:
+                        main(["--plan", str(plan), "--root", tmp, "--case", "stream-1-idle", "--output", str(out)])
+                    self.assertEqual(raised.exception.code, 2)
+                    self.assertIn(f"{plan}: {message}", stderr.getvalue())
+                    self.assertFalse(out.exists())
+
     def test_non_object_plan_is_a_cli_error_without_report(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

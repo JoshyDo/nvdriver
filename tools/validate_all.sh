@@ -115,7 +115,8 @@ skip_step() {
 #   cpus=N       CPUs it keeps busy on average (default 1); 0 for one that mostly waits
 #   gib=N        its peak memory in GiB (default 0)
 #   secs=N       roughly how long it takes; only decides which step starts first
-# Each run leaves the start and end of its steps, in seconds, in $LOGS/times.txt: `sort -n` shows what to improve next.
+# `$LOGS/times.txt` records start and end offsets in seconds for each step the scheduler observed ending.
+# Subtract the first column from the second to get duration; `sort -n` alone orders by start time.
 # A step may only refer to steps listed before it, so there are no cycles.
 unset needs gate lock cpus gib secs # not from the caller's environment
 NAME=() KIND=() CMD=() DEPS=() GATE=() LOCK=() CPUS=() GIB=() SECS=()

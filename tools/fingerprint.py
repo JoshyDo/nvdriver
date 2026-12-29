@@ -207,10 +207,16 @@ def run(repo: str, run_id: int, dry: bool, *, attempt: int | None = None) -> int
         view.extend(["--attempt", str(attempt)])
     info = json.loads(_gh([*view, "--json", "url,headSha,jobs"]))
     jobs = [j["name"] for j in info["jobs"] if j.get("conclusion") == "failure"]
-    log = _gh([*view, "--log-failed"])
     run_url = info["url"]
     if attempt is not None:
         run_url = f"{run_url.split('/attempts/', 1)[0]}/attempts/{attempt}"
+    try:
+        log = _gh([*view, "--log-failed"])
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        failed_jobs = ", ".join(sanitize(job) for job in jobs) or "unknown"
+        print(f"Cannot retrieve failed logs for {run_url} (failed jobs: {failed_jobs}): {exc}",
+              file=sys.stderr)
+        return 1
     fp = fingerprint(log, jobs)
     print(f"fingerprint {fp} jobs {jobs}")
     existing = all_labeled_issues(repo)

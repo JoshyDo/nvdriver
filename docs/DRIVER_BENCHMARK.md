@@ -34,6 +34,10 @@ select or omit several tests. `--reps N` changes the sample count and
 incomplete capture. A timed-out worker stops the run and retains completed
 samples.
 
+These repetition counts apply to repeated measurements. Module cycling,
+LLM model load time, and LLM model size each use one sample regardless of
+`--reps`.
+
 ### Match the GPU startup state
 
 On stock Linux drivers, the first open of an idle GPU can initialize it and

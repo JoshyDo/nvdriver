@@ -14,6 +14,7 @@ else:
 
 
 DRIVER = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
+MODESET = DRIVER.parents[1] / "nvidia-modeset/nvidia_rs_modeset.c"
 MOCK = r'''
 #include <assert.h>
 #include <errno.h>
@@ -24,6 +25,8 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef unsigned int pgprot_t;
 #define __iomem
+#define __force
+#define container_of(p, type, member) ((type *)((char *)(p) - offsetof(type, member)))
 #define VM_MAP 4UL
 #define PAGE_KERNEL 0U
 #define pgprot_writecombine(prot) (prot)
@@ -40,7 +43,7 @@ static void iosys_map_set_vaddr_iomem(struct iosys_map *map, void __iomem *io) {
 struct mutex { int held; };
 static void mutex_lock(struct mutex *lock) { assert(!lock->held); lock->held = 1; }
 static void mutex_unlock(struct mutex *lock) { assert(lock->held); lock->held = 0; }
-struct nv_rs_kms_device { int unused; };
+struct nv_rs_kms_device { u32 gpu_id; };
 struct nv_rs_kms_memory {
     bool is_vidmem, bar1_revoked;
     u64 bar1_phys, size;
@@ -48,6 +51,7 @@ struct nv_rs_kms_memory {
     struct page **pages;
     u32 page_count, cpu_cache;
     void *kmap_addr;
+    u32 refcount, bar1_cookie, vram_token;
 };
 struct nv_rs_drm_device { struct nv_rs_kms_device *kms_dev; struct mutex gem_lock; };
 struct drm_device { int unused; };
@@ -100,6 +104,32 @@ static void *vmap(struct page **pages, unsigned int count, unsigned long flags, 
 }
 static void *last_unmapped;
 static void vunmap(void *addr) { assert(addr); last_unmapped = addr; unmapped++; }
+
+struct nv_rs_kms_mem_entry {
+    struct nv_rs_kms_memory mem;
+    bool disowned, dma_unconfirmed, consumer_held, rm_pending;
+    void *sysmem_dma_sgt;
+    int link;
+};
+static struct mutex nv_rs_kms_lock;
+static int freed;
+static void list_del_init(int *link) { *link = 0; }
+static void kfree(struct nv_rs_kms_mem_entry *entry) { assert(!entry->mem.kmap_addr); freed++; }
+static void kms_destroy_mem_entry_sync(struct nv_rs_kms_mem_entry *entry) { (void)entry; }
+static void kms_release_sysmem_pages(struct nv_rs_kms_mem_entry *entry) { (void)entry; }
+static bool kms_release_entry_rm_handles(struct nv_rs_kms_device *dev,
+                                         struct nv_rs_kms_mem_entry *entry, bool vidmem) {
+    assert(!dev && entry->disowned && !vidmem);
+    return true;
+}
+/* This fixture only releases disowned system memory without a scanout DMA mapping. */
+#define kms_zap_mem_bar1_revokers(...) assert(0)
+#define iounmap(...) assert(0)
+#define nv_rs_modeset_bar1_unmap(...) assert(0)
+#define kms_retain_mem_entry(...) assert(0)
+#define kms_release_sysmem_dma(...) assert(0)
+#define spin_lock_irqsave(lock, flags) do { (void)sizeof(flags); assert(0); } while (0)
+#define spin_unlock_irqrestore(lock, flags) do { (void)sizeof(flags); assert(0); } while (0)
 '''
 CASES = r'''
 static void check(struct nv_rs_gem_object *gem, int pin, int table_error, int vmap) {
@@ -123,12 +153,13 @@ int main(void) {
     struct nv_rs_kms_device kms = { 0 };
     struct nv_rs_drm_device nv = { .kms_dev = &kms };
     struct drm_device dev = { 0 };
-    struct nv_rs_kms_memory sys = { .pages = pages, .page_count = 2 }, shared = sys, bare = { 0 };
+    struct nv_rs_kms_memory sys = { .pages = pages, .page_count = 2 }, bare = { 0 };
+    struct nv_rs_kms_mem_entry shared = { .mem = sys, .disowned = true };
     struct nv_rs_kms_memory vid = { .is_vidmem = true, .bar1_phys = 0x1000 };
     struct nv_rs_gem_object sysmem = { { &dev }, NV_RS_GEM_NVKMS, &nv, &sys };
     struct nv_rs_gem_object unbacked = { { &dev }, NV_RS_GEM_NVKMS, &nv, &bare };
     struct nv_rs_gem_object vidmem = { { &dev }, NV_RS_GEM_NVKMS, &nv, &vid };
-    struct nv_rs_gem_object one = { { &dev }, NV_RS_GEM_NVKMS, &nv, &shared }, two = one;
+    struct nv_rs_gem_object one = { { &dev }, NV_RS_GEM_NVKMS, &nv, &shared.mem }, two = one;
     struct iosys_map map = { 0 };
     struct nv_rs_gem_object user = { { &dev }, NV_RS_GEM_USERMEMORY, &nv, NULL, pages, 2 };
     struct nv_rs_gem_object dmabuf = { { &dev }, NV_RS_GEM_DMABUF, &nv };
@@ -155,9 +186,11 @@ int main(void) {
     check(&dmabuf, -EINVAL, -EINVAL, -ENODEV);
     assert(mapped == 1 && !unmapped); /* one mapping for all of sysmem's calls */
 
+    shared.mem.refcount = 2;
     vmap_fails = true;
     assert(nv_rs_gem_vmap(&one.base, &map) == -ENOMEM);
-    assert(!map.vaddr && !shared.kmap_addr && !sections && !nv.gem_lock.held);
+    assert(!map.vaddr && !shared.mem.kmap_addr && !sections && !nv.gem_lock.held);
+    assert(shared.mem.refcount == 2);
     assert(mapped == 1 && !unmapped);
     vmap_fails = false;
 
@@ -165,8 +198,16 @@ int main(void) {
      * that stays with the memory, and the other is unmapped. */
     meanwhile = &two;
     assert(!nv_rs_gem_vmap(&one.base, &map));
-    assert(map.vaddr == shared.kmap_addr && meanwhile_map.vaddr == shared.kmap_addr);
+    assert(map.vaddr == shared.mem.kmap_addr && meanwhile_map.vaddr == shared.mem.kmap_addr);
     assert(mapped == 3 && unmapped == 1 && last_unmapped == &mappings[2]);
+    assert(shared.mem.refcount == 2);
+
+    /* As in the disowned GEM release path, free each object's KMS reference without a device. */
+    kms_free_memory(NULL, one.kms_mem);
+    assert(shared.mem.refcount == 1 && shared.mem.kmap_addr == map.vaddr);
+    assert(unmapped == 1 && freed == 0);
+    kms_free_memory(NULL, two.kms_mem);
+    assert(!shared.mem.kmap_addr && unmapped == 2 && last_unmapped == map.vaddr && freed == 1);
 }
 '''
 
@@ -183,6 +224,11 @@ class PrimeAfterRemovalTests(unittest.TestCase):
             "static int nv_rs_gem_vmap_locked(",
             "static int nv_rs_gem_vmap(",
         )]
+        modeset = MODESET.read_text()
+        functions.extend(extract_function(modeset, signature) for signature in (
+            "static void kms_free_memory_entry(",
+            "static void kms_free_memory(",
+        ))
         with tempfile.TemporaryDirectory() as directory:
             probe = Path(directory) / "probe"
             subprocess.run([*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],

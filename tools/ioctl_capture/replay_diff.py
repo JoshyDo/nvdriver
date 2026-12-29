@@ -136,9 +136,9 @@ class CaptureOpenError(OSError):
     pass
 
 
-def open_capture(path):
+def open_capture(path, mode="r"):
     try:
-        return open(path)
+        return open(path, mode)
     except OSError as exc:
         raise CaptureOpenError(f"cannot open capture {path}: {exc.strerror or exc}") from exc
 
@@ -149,13 +149,15 @@ class CaptureRecordError(ValueError):
 
 def decode_capture_record(path, number, line):
     try:
-        return json.loads(line)
+        return json.loads(line.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        raise CaptureRecordError(f"{path}:{number}: invalid UTF-8: {exc.reason}") from exc
     except json.JSONDecodeError as exc:
         raise CaptureRecordError(f"{path}:{number}: invalid JSON: {exc.msg}") from exc
 
 
 def load_raw(path, *, keep_payload=False):
-    with open_capture(path) as f:
+    with open_capture(path, "rb") as f:
         return [
             step_of(decode_capture_record(path, number, line), keep_payload=keep_payload)
             for number, line in enumerate(f, 1) if line.strip()

@@ -11,6 +11,24 @@ SCRIPT = Path(__file__).resolve().parents[2] / "tools/ioctl_capture/replay_diff.
 
 
 class ReplayMissingInputTests(unittest.TestCase):
+    def test_invalid_utf8_reports_actual_line_and_preserves_report(self):
+        main = runpy.run_path(str(SCRIPT))["main"]
+        with TemporaryDirectory() as tmp:
+            golden, candidate, report = (Path(tmp) / name for name in ("golden", "candidate", "report"))
+            golden.write_text('{"workloads":{"sample":[]}}', encoding="utf-8")
+            candidate.write_bytes('{"note":"é"}\r\n{}\r\n\r\n'.encode("utf-8") + b'{"note":"\xff"}')
+            report.write_bytes(b"previous")
+            for args in (["diff", str(golden), "sample", str(candidate)],
+                         ["score", str(golden), f"sample:{candidate}"]):
+                with (self.subTest(mode=args[0]),
+                      patch.dict(main.__globals__, load_field_masks=lambda _: {}, step_of=lambda *_a, **_kw: {}),
+                      patch.object(Path, "write_text") as write,
+                      redirect_stderr(StringIO()) as errors):
+                    self.assertEqual(main([*args, "--json-report", str(report)]), 2)
+                    self.assertEqual(errors.getvalue(), f"error: {candidate}:4: invalid UTF-8: invalid start byte\n")
+                    write.assert_not_called()
+                    self.assertEqual(report.read_bytes(), b"previous")
+
     def test_truncated_record_reports_capture_path_and_physical_line(self):
         main = runpy.run_path(str(SCRIPT))["main"]
         with TemporaryDirectory() as tmp:

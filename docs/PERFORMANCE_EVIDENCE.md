@@ -46,8 +46,14 @@ environment, features and attestations). Keep original benchmark output
 separately for independent review. JSON ordering/whitespace is immaterial;
 field types and values must match. The verifier hashes and parses the same
 bytes and rejects duplicate keys, nonfinite values, wrong run identity or
-changed measurements. CLI schema 2 requires --artifact-dir. The result
-reports capture_contents_checked; an in-memory comparison alone is not
+changed measurements. The CLI requires `--artifact-dir` for schemas 2 and 3:
+
+```sh
+python3 tools/compare_performance_evidence.py manifest.json \
+  --artifact-dir "/path/to/captures"
+```
+
+The result reports `capture_contents_checked`; an in-memory comparison alone is not
 content verification. Schema 1 remains supported and reports false.
 This checks normalized capture consistency, not independent measurement
 authenticity, and does not prove that the producer ran the stated workload.

@@ -47,6 +47,24 @@ def structured_captures(manifest, root):
 
 
 class EvidenceTest(unittest.TestCase):
+    def test_artifact_symlink_loop_is_a_cli_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = structured_captures(fixture(), root)
+            artifact = root / manifest["pairs"][-1]["candidate"]["artifact_path"]
+            artifact.unlink()
+            artifact.symlink_to(artifact.name)
+            path = root / "manifest.json"
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, p.__file__, str(path), "--artifact-dir", str(root)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn(artifact.name, result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertEqual(result.stdout, "")
+
     def test_frame_math_and_paired_directions(self):
         f = p.frame_metrics([10.] * 99 + [100.])
         self.assertAlmostEqual(f["fps"], 1000/10.9)

@@ -299,8 +299,16 @@ def compare(manifest):
             "scope": "Caller-attested evidence consistency only; no authenticity, significance or whole-driver qualification claim. Investigate individual adverse pairs."}
 
 
+def resolve_artifact_path(path):
+    try:
+        return path.resolve(strict=True)
+    except RuntimeError as exc:
+        # pathlib reports symlink loops as RuntimeError before Python 3.13.
+        raise ValueError(f"{path}: {exc}") from exc
+
+
 def verify_artifacts(manifest, directory):
-    root = directory.resolve(strict=True)
+    root = resolve_artifact_path(directory)
     verified = 0
     for pair in manifest["pairs"]:
         for role in ("stock", "candidate"):
@@ -308,7 +316,7 @@ def verify_artifacts(manifest, directory):
             name = capture.get("artifact_path")
             if not nonempty(name) or Path(name).is_absolute():
                 raise ValueError(f"{pair['id']} {role}: expected a relative artifact_path")
-            path = (root / name).resolve(strict=True)
+            path = resolve_artifact_path(root / name)
             if not path.is_relative_to(root) or not path.is_file():
                 raise ValueError(f"{name}: expected an artifact file inside {root}")
             # For structured evidence, verify and parse the SAME bytes.

@@ -8,6 +8,13 @@ from driver_bench import load_capture
 
 
 class BenchmarkCaptureEncodingTests(unittest.TestCase):
+    def test_invalid_json_identifies_the_capture_and_line(self):
+        path = Mock()
+        path.__str__ = Mock(return_value="captures/candidate.json")
+        path.read_text.return_value = '{\n  "driver":\n}'
+        with self.assertRaisesRegex(ValueError, r"captures/candidate\.json: .*line 3 column 1"):
+            load_capture(path)
+
     def test_invalid_utf8_identifies_the_capture(self):
         path = Mock()
         path.__str__ = Mock(return_value="captures/candidate.json")

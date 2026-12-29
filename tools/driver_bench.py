@@ -1698,7 +1698,10 @@ def load_capture(path):
         text = path.read_text(encoding="utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError(f"{path}: invalid UTF-8: {exc.reason}") from exc
-    return loads(text)
+    try:
+        return loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
 
 
 def write_sharing_report(args):

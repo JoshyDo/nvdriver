@@ -2375,7 +2375,7 @@ def run_recorded(test, failfast):
 
 
 class ConcurrentSuite(unittest.TestSuite):
-    """A suite that runs concurrently when it holds only TestDevLoopScripts tests, and as usual otherwise."""
+    """Run nonempty TestDevLoopScripts-only batches in parallel unless debugging or buffering output."""
 
     def run(self, result, debug=False):
         if result.shouldStop:

@@ -205,14 +205,15 @@ ps() { return 0; }
             command = [
                 "bash", "-c",
                 f'{helpers}\nfind_nvidia_drm_card() {{ echo card1; }}\n'
-                'DRM_SYSFS_ROOT=$1 EXPECTED_MODE_PATTERN=800x600 run_connected_mode_probe',
+                'DRM_SYSFS_ROOT=$1 EXPECTED_MODE_PATTERN=$2 run_connected_mode_probe',
                 "test", str(drm),
             ]
-            self.assertEqual(subprocess.run(command, check=False).returncode, 1)
+            self.assertEqual(subprocess.run([*command, "800x600"], check=False).returncode, 1)
             (drm / "card1-DP-1/modes").write_text("1800x600\n")
-            self.assertEqual(subprocess.run(command, check=False).returncode, 1)
+            self.assertEqual(subprocess.run([*command, "800x600"], check=False).returncode, 1)
             (drm / "card1-DP-1/modes").write_text("800x600\n")
-            self.assertEqual(subprocess.run(command, check=False).returncode, 0)
+            self.assertEqual(subprocess.run([*command, "800x600"], check=False).returncode, 0)
+            self.assertEqual(subprocess.run([*command, "^800x"], check=False).returncode, 0)
 
     def test_hda_eld_probe_requires_the_selected_cards_audio_function(self) -> None:
         helpers = _source_helpers_snippet()

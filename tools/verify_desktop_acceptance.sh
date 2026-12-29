@@ -153,13 +153,17 @@ run_connected_mode_probe() {
     local card mode
     card="$(find_nvidia_drm_card)" || return 1
     local modes=()
+    local match_flags=(-qE)
+    if [[ $EXPECTED_MODE_PATTERN =~ ^[0-9]+x[0-9]+$ ]]; then
+        match_flags+=(-x)
+    fi
     shopt -s nullglob
     modes=("${DRM_SYSFS_ROOT}/${card}"-*/modes)
     shopt -u nullglob
     [ "${#modes[@]}" -gt 0 ] || return 1
     for mode in "${modes[@]}"; do
         if grep -qxF -- connected "${mode%/*}/status" 2>/dev/null &&
-           grep -qxE -- "${EXPECTED_MODE_PATTERN}" "$mode" 2>/dev/null; then
+           grep "${match_flags[@]}" -- "${EXPECTED_MODE_PATTERN}" "$mode" 2>/dev/null; then
             return 0
         fi
     done

@@ -181,6 +181,13 @@ class FedoraPackagingTests(unittest.TestCase):
         ):
             self.assertIn(required, installed_sources, f"%install does not copy {required}")
 
+        for required in ("kernel-open/compat_probes.mk", "utils.mk", "version.mk"):
+            source = REPO_ROOT / required
+            self.assertTrue(
+                source.is_file() and source.stat().st_size > 0,
+                f"missing or empty required DKMS include: {required}",
+            )
+
     def test_dkms_conf_awk_validates_version(self) -> None:
         dkms_path = REPO_ROOT / "dkms.conf"
         dkms = _parse_kv_file(dkms_path.read_text(encoding="utf-8"))

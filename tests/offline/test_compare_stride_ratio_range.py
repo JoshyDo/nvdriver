@@ -14,12 +14,15 @@ class RatioRangeTests(unittest.TestCase):
     def test_minimum_ratio_uses_unrounded_value_and_requires_finite_threshold(self):
         with tempfile.TemporaryDirectory() as tmp:
             a, b = (Path(tmp) / name for name in ("a.csv", "b.csv"))
-            for path, rate in ((a, "1"), (b, "0.99999")):
+            for path, rate in ((a, "2"), (b, "1.4999999999999998")):
                 path.write_text("section,span_bytes,stride_bytes,rep,mreads_per_s\n"
                                 f"sweep,1024,64,0,{rate}\n")
             with contextlib.redirect_stdout(io.StringIO()) as stdout:
-                self.assertEqual(main([str(a), str(b), "--expect-min-ratio", "1"]), 1)
-            self.assertIn("EXPECTATION FAILED: B/A 1.0000", stdout.getvalue())
+                self.assertEqual(main([str(a), str(b), "--expect-min-ratio", "0.75"]), 1)
+            self.assertIn(
+                "EXPECTATION FAILED: B/A 0.7499999999999999 at span 1 KiB, stride 64 B is below 0.75",
+                stdout.getvalue(),
+            )
 
             for threshold in ("nan", "inf", "-inf"):
                 with self.subTest(threshold=threshold), contextlib.redirect_stderr(io.StringIO()) as stderr:

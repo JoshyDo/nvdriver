@@ -221,7 +221,7 @@ def main(argv=None):
     failed = []
     if args.expect_min_ratio is not None and min(ratios.values()) < args.expect_min_ratio:
         worst = min(keys, key=lambda k: ratios[k])
-        failed.append(f"B/A {ratios[worst]:.4f} at span {size(worst[0])}, stride {size(worst[1])} "
+        failed.append(f"B/A {ratios[worst]} at span {size(worst[0])}, stride {size(worst[1])} "
                       f"is below {args.expect_min_ratio}")
     if expect_within:
         count = sum(within(v, expect_within[0]) for v in ratios.values())

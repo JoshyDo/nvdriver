@@ -780,8 +780,10 @@ fn retry_gsp_root_recovery_batch() {
 #[inline(never)]
 fn reclaim_page_directory_backings(iface: &mut UvmInterfaceRegistry, worker: bool) {
     if worker {
-        let needs_retry = crate::rmapi_node::with_uvm_backing(|engines, _| {
-            engines.retry_abandoned_uvm_page_directories()
+        let needs_retry = crate::rmapi_node::with_uvm_backing(|engines, node| {
+            engines.retry_abandoned_uvm_page_directories(node.map(|n| {
+                &n.classes.channels as &dyn nv_rs_core::rmapi::channel::RunlistOwner
+            }))
         });
         schedule_retirement_retry(needs_retry);
     }
@@ -3062,6 +3064,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_stop_channel(
                     let _ = crate::rmapi_node::stop_channel_context(client, handle, immediate);
                     #[cfg(nv_rs_edu_guest)]
                     let _ = (client, handle);
+                } else {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    crate::rmapi_node::reap_retiring_pinned_channel(retained_channel);
                 }
             },
             || iface_mut().stop_channel(retained_channel, immediate).0,

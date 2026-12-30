@@ -31,6 +31,11 @@ class DesktopGuestShutdownTests(unittest.TestCase):
         for failure in ("Kernel panic - not syncing: Attempted to kill init!", "NV_RS_DESKTOP_POWEROFF_FAIL"):
             with self.subTest(failure=failure):
                 self.assertTrue(validate_desktop_serial(serial + "\n" + failure))
+        for caller in ("[    T1]", "[    C0]"):
+            with self.subTest(caller=caller):
+                failure = f"NV_RS_DESKTOP_POW[    1.234567]{caller} message\nEROFF_FAIL"
+                self.assertIn("found error pattern: NV_RS_DESKTOP_POWEROFF_FAIL",
+                              validate_desktop_serial(serial + "\n" + failure))
 
 
 if __name__ == "__main__":

@@ -46,6 +46,7 @@ struct State {
     budget: RefCell<Option<level_guard::Budget>>,
     volt_pacing: RefCell<pmu_volt::VoltAskPacing>,
     status_shape: RefCell<Option<(u32, u16)>>,
+    pcie_input_rails: RefCell<bool>,
     replies_clean: RefCell<bool>,
     power_pacing: RefCell<pmu_volt::PowerReadPacing>,
     input_limits: RefCell<gv100_pmu_tables::PwrInputLimits>,
@@ -158,6 +159,7 @@ const GR_BUSY: u32 = 0x10_a518;
 
 struct Reg {
     retained_volt: Vec<gpu::PendingPmuVoltRestore>,
+    retained_p0: Option<SavedP0State>,
     cpuctl: Cell<u32>,
     pwm0: Cell<u32>,
     pwm1: Cell<u32>,
@@ -180,6 +182,8 @@ struct Reg {
     /// Each write to the GPC clock, and the rail at that time.
     gpc_writes: Vec<(u16, u32)>,
     hbm_celsius: Cell<Option<u8>>,
+    hbm_reads: Cell<usize>,
+    hbm_delay_ns: Cell<u64>,
 }
 
 impl RegisterIo for Reg {
@@ -233,6 +237,7 @@ impl Default for Reg {
     fn default() -> Self {
         Self {
             retained_volt: Vec::new(),
+            retained_p0: None,
             cpuctl: Cell::new(0),
             pwm0: Cell::new(0x00a0),
             pwm1: Cell::new(0x0043),
@@ -253,6 +258,8 @@ impl Default for Reg {
             p0_register_writes: Vec::new(),
             gpc_writes: Vec::new(),
             hbm_celsius: Cell::new(None),
+            hbm_reads: Cell::new(0),
+            hbm_delay_ns: Cell::new(0),
         }
     }
 }
@@ -284,9 +291,9 @@ impl Reg {
         gv100_p0_boost::vid_pwm_to_rail_uv(self.pwm0.get(), self.pwm1.get()).unwrap()
     }
 
-    fn retain_gv100_p0(&mut self, _: SavedP0State) {}
+    fn retain_gv100_p0(&mut self, saved: SavedP0State) { self.retained_p0 = Some(saved); }
 
-    fn clear_retained_gv100_p0(&mut self) {}
+    fn clear_retained_gv100_p0(&mut self) { self.retained_p0 = None; }
 
     fn retain_gv100_idle_pcie_gen(&mut self, _: nv_rs_core::gpu::pcie_bif::PcieSpeed) {}
 
@@ -305,7 +312,7 @@ impl Reg {
     }
 
     fn retained_gv100_p0(&self) -> Option<SavedP0State> {
-        None
+        self.retained_p0
     }
 
     fn reserve_gv100_recovery_slot(&mut self) -> bool {
@@ -369,6 +376,8 @@ thread_local! {
     static FAN_LOGS: RefCell<Vec<(u32, u32, bool)>> = const { RefCell::new(Vec::new()) };
     /// The last value that hwmon got: mask, pwm1, fan1_input.
     static HWMON_FAN: Cell<Option<(u32, u32, u32)>> = const { Cell::new(None) };
+    static HWMON_HBM_ACQUISITION: Cell<u64> = const { Cell::new(0) };
+    static HWMON_HBM: Cell<Option<(u32, u64, u64, Option<u8>)>> = const { Cell::new(None) };
     static POWER_UPLOADS: Cell<usize> = const { Cell::new(0) };
     static CLAMP_LOGS: RefCell<Vec<(u16, u16)>> = const { RefCell::new(Vec::new()) };
     static ENERGY_MJ: Cell<u64> = const { Cell::new(0) };
@@ -477,6 +486,8 @@ fn nv_rs_hwmon_update_fan(_: u32, mask: u32, pwm: u32, rpm: u32) {
     HWMON_FAN.set(Some((mask, pwm, rpm)));
 }
 
+fn runtime_gv100_thermal_status(_: &mut LockedGpuRegisters, _: u32, _: bool) {}
+
 fn nv_rs_fan_start_log(_: u32, step: u32, status: u32, open_fails: bool) {
     FAN_LOGS.with(|v| v.borrow_mut().push((step, status, open_fails)));
 }
@@ -485,6 +496,45 @@ thread_local! {
     /// What the group upload returns. With `None` it sends nothing.
     static POWER_ACCEPTED: Cell<Option<Option<(u32, u16, u32)>>> = const { Cell::new(None) };
     static POWER_BALANCE: Cell<bool> = const { Cell::new(false) };
+    static HWMON_POWER_ID: Cell<u64> = const { Cell::new(0) };
+    static HWMON_POWER: Cell<Option<(u64, u64, Option<u32>)>> = const { Cell::new(None) };
+    static HWMON_PCIE_ID: Cell<u64> = const { Cell::new(0) };
+    static HWMON_PCIE: Cell<[Option<(u64, u64, Option<u32>)>; 2]> = const { Cell::new([None; 2]) };
+}
+
+fn nv_rs_hwmon_worker_begin(gpu_id: u32, channel: HwmonChannel) -> u64 {
+    use HwmonChannel::*;
+    match channel {
+        Hbm => HWMON_HBM_ACQUISITION.get(),
+        Power => HWMON_POWER_ID.get(),
+        PcieSlot | PcieExt => {
+            assert_eq!(gpu_id, 0);
+            let base = HWMON_PCIE_ID.get();
+            if base == 0 { 0 } else { base + u64::from(matches!(channel, PcieExt)) }
+        }
+        Die | Hotspot | MaxAlarm => 0,
+    }
+}
+
+fn nv_rs_hwmon_worker_update(
+    gpu_id: u32, channel: HwmonChannel, id: u64, ns: u64, valid: bool, value: i64,
+) {
+    use HwmonChannel::*;
+    if let Hbm = channel {
+        HWMON_HBM.set(Some((gpu_id, id, ns, valid.then_some(value.try_into().unwrap()))));
+        return;
+    }
+    assert_eq!(gpu_id, 0);
+    let sample = Some((id, ns, valid.then_some(value.try_into().unwrap())));
+    match channel {
+        Power => HWMON_POWER.set(sample),
+        PcieSlot | PcieExt => {
+            let mut rails = HWMON_PCIE.get();
+            rails[usize::from(matches!(channel, PcieExt))] = sample;
+            HWMON_PCIE.set(rails);
+        }
+        _ => panic!("the PMU policy fixture has no thermal cache"),
+    }
 }
 
 fn nv_rs_v100_power_balance() -> bool {
@@ -667,14 +717,20 @@ mod rmapi_node {
     pub fn clear_gpu_vbios_power_limits(_: u32, _: [u32; 3], _: u32) {
         VBIOS_LIMIT_OPS.with(|v| v.borrow_mut().push(None));
     }
+    pub fn invalidate_voltage_for_hwmon(gpu_id: u32) {
+        crate::PROVENANCE_VOLTAGE_INVALIDATED.set(Some((
+            gpu_id, crate::PROVENANCE_PUBLISHED_VOLTAGE.get().is_some(),
+        )));
+    }
     pub fn update_live_telemetry(
         _: u32,
         _: u32,
         _: Option<nv_rs_core::gpu::pmu_pmgr::HwUtil>,
         _: Option<u32>,
-        _: Option<u32>,
+        confirmed_uv: Option<u32>,
         _: bool,
     ) {
+        crate::PROVENANCE_PUBLISHED_VOLTAGE.set(Some(confirmed_uv));
     }
 }
 
@@ -689,7 +745,9 @@ fn nv_rs_idle_pcie_gen() -> bool {
 }
 
 // These registers have no memory sensors; `gpu/hbm_temperature.rs` tests the reading.
-fn runtime_hbm_temperature(regs: &mut Reg) -> Option<u8> {
+fn runtime_hbm_temperature(regs: &mut Reg, _: u32) -> Option<u8> {
+    regs.hbm_reads.set(regs.hbm_reads.get() + 1);
+    clock::NS.set(clock::NS.get() + regs.hbm_delay_ns.get());
     regs.hbm_celsius.get()
 }
 
@@ -851,6 +909,7 @@ struct PmuIo<'a, 'b> {
     copy_out_read_fails: Option<u8>,
     /// The (channel, mW) that the PMU puts into each copy-out.
     copy_out_power: Vec<(u8, u32)>,
+    copy_out_types: [u32; 2],
     claim_loss_on_reply: Option<ClaimLoss>,
     /// How long the PMU takes for an answer. With `None` neither an answer nor a timeout moves the clock.
     reply_ns: Option<u64>,
@@ -979,6 +1038,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             number: 1,
             copy_out_read_fails: None,
             copy_out_power: Vec::new(),
+            copy_out_types: [0; 2],
             claim_loss_on_reply: None,
             reply_ns: None,
             power_reply_ns: None,
@@ -1070,7 +1130,8 @@ impl<'a, 'b> PmuIo<'a, 'b> {
 
     fn bar2_read_bytes(&mut self, off: u32, out: &mut [u8]) -> Result<(), NvStatus> {
         let off = off - self.space.surface_offset().unwrap();
-        if self.copy_out_read_fails.map(gv100_pmu_tables::copy_out_power_at) == Some(off) {
+        let failed = self.copy_out_read_fails.map(gv100_pmu_tables::copy_out_power_at);
+        if failed.is_some_and(|at| (off..off + out.len() as u32).contains(&at)) {
             return Err(NvStatus(0xffff));
         }
         if off >= BASE && off < BASE + SIZE {
@@ -1317,6 +1378,10 @@ impl Io for PmuIo<'_, '_> {
             for &(channel, mw) in &self.copy_out_power {
                 let row = gv100_pmu_tables::COPY_OUT.surface as usize + 0x10 + 0x60 * usize::from(channel);
                 self.surface[row + 0xc..][..4].copy_from_slice(&mw.to_le_bytes());
+            }
+            for (rail, word) in gv100_pmu_tables::PcieInputRail::ALL.into_iter().zip(self.copy_out_types) {
+                let at = rail.copy_out_offset() as usize;
+                self.surface[at..][..4].copy_from_slice(&word.to_le_bytes());
             }
         }
         if copy_out == 1 && self.surface[at + 0x10] == 0x19 {
@@ -3011,6 +3076,132 @@ fn the_clock_floor_is_logged_once_when_it_starts_and_once_when_it_ends() {
 }
 
 #[test]
+fn hwmon_power_uses_the_existing_copy_out_and_its_acquisition_time() {
+    let state = State::default();
+    let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+    let mut io = PmuIo::started(&state, &rpc);
+    state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
+    io.power_reply_ns = Some(125_000_000);
+    clock::NS.set(0);
+
+    let cases = [
+        (0, 41_629, false, None), // Unqualified provider still gets the same worker result.
+        (71, 88_535, false, Some(Some(88_535))),
+        (72, 0, false, Some(Some(0))),
+        (73, 450_001, false, Some(None)), // Only the hwmon sample is filtered.
+        (74, 88_535, true, Some(None)),
+    ];
+    for (i, (id, mw, fail_read, published)) in cases.into_iter().enumerate() {
+        HWMON_POWER_ID.set(id);
+        io.copy_out_power = vec![(0, mw), (3, 12_345)];
+        io.copy_out_read_fails = fail_read.then_some(0);
+        let before = clock::NS.get();
+        assert_eq!(pmu_power_read(&mut io), (!fail_read).then_some(mw));
+        assert_eq!(clock::NS.get(), before + 125_000_000);
+        assert_eq!(HWMON_POWER.take(), published.map(|value| (id, before, value)));
+        assert_eq!(io.posts.len(), i + 1);
+        assert!(is_power_read(io.posts.last().unwrap()));
+    }
+    assert_eq!(pmu_power_read(&mut io), None, "unchanged backoff after a failed read");
+    assert_eq!(io.posts.len(), 5);
+    assert_eq!(HWMON_POWER.take(), None);
+    HWMON_POWER_ID.set(0);
+}
+
+#[test]
+fn hwmon_pcie_rails_reuse_one_copy_out_and_accept_independent_gaps() {
+    let state = State::default();
+    let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+    let mut io = PmuIo::started(&state, &rpc);
+    state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
+    *state.status_shape.borrow_mut() = Some((0x83ff, 7));
+    io.copy_out_types = [3, 1];
+    io.copy_out_power = vec![(0, 41_629), (3, 12_411), (6, 29_218)];
+    io.power_reply_ns = Some(125_000_000);
+    HWMON_PCIE_ID.set(80);
+    clock::NS.set(1_000_000_000);
+
+    assert_eq!(pmu_power_read(&mut io), Some(41_629));
+    assert_eq!(HWMON_PCIE.take(), [None; 2], "unqualified ROM has no rail publications");
+    *state.pcie_input_rails.borrow_mut() = true;
+    let acquired = clock::NS.get();
+    assert_eq!(pmu_power_read(&mut io), Some(41_629));
+    assert_eq!(HWMON_PCIE.take(), [
+        Some((80, acquired, Some(12_411))),
+        Some((81, acquired, Some(29_218))),
+    ]);
+
+    io.copy_out_read_fails = Some(6);
+    let acquired = clock::NS.get();
+    assert_eq!(pmu_power_read(&mut io), Some(41_629));
+    assert_eq!(HWMON_PCIE.take(), [Some((80, acquired, Some(12_411))), Some((81, acquired, None))]);
+
+    io.copy_out_read_fails = None;
+    io.next_ack_error = Some(pmu_fbq::INVALID_STATE);
+    let acquired = clock::NS.get();
+    assert_eq!(pmu_power_read(&mut io), None);
+    assert_eq!(HWMON_PCIE.take(), [Some((80, acquired, None)), Some((81, acquired, None))]);
+    assert_eq!(io.posts.len(), 4);
+    assert!(io.posts.iter().all(is_power_read));
+    HWMON_PCIE_ID.set(0);
+}
+
+#[test]
+fn confirmed_halt_during_voltage_get_removes_the_last_hwmon_power_input() {
+    for (cpuctl, halted) in [(0, false), (u32::MAX, false), (0xbad0_0010, false), (0x10, true)] {
+        let state = State::default();
+        let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+        let mut io = PmuIo::started(&state, &rpc);
+        state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
+        clock::NS.set(1_000_000_000);
+        *state.status_shape.borrow_mut() = Some((0x83ff, 7));
+        *state.pcie_input_rails.borrow_mut() = true;
+        io.copy_out_types = [3, 1];
+        io.copy_out_power = vec![(0, 88_535), (3, 19_044), (6, 69_491)];
+        HWMON_PCIE_ID.set(80);
+        HWMON_POWER_ID.set(71);
+        assert_eq!(pmu_power_read(&mut io), Some(88_535));
+        let sample = Some((71, clock::NS.get(), Some(88_535)));
+        assert_eq!(HWMON_POWER.get(), sample);
+        let rail_samples = HWMON_PCIE.get();
+        assert_eq!(rail_samples.map(|rail| rail.unwrap().2), [Some(19_044), Some(69_491)]);
+
+        io.registers.cpuctl.set(cpuctl);
+        io.fw_on_func = Some((pmu_volt::FUNC_VOLT_RAIL_GET_VOLTAGE, 0x41));
+        HWMON_POWER_ID.set(72);
+        HWMON_PCIE_ID.set(90);
+        let (status, voltage) = runtime_pmu_volt_get_live_uv_status(&mut io, 0);
+        assert_ne!(status, 0, "CPUCTL {cpuctl:#x}");
+        assert_eq!(voltage, None);
+        assert_eq!(io.posts.len(), 2);
+        assert_eq!(state.transport.borrow().is_falcon_halted(), halted);
+        let after_get = if halted { Some((72, clock::NS.get(), None)) } else { sample };
+        assert_eq!(HWMON_POWER.get(), after_get, "CPUCTL {cpuctl:#x} before next power tick");
+        let rails_after_get = if halted {
+            [Some((90, clock::NS.get(), None)), Some((91, clock::NS.get(), None))]
+        } else {
+            rail_samples
+        };
+        assert_eq!(HWMON_PCIE.get(), rails_after_get);
+
+        clock::NS.set(clock::NS.get() + 50_000_000);
+        io.registers.cpuctl.set(0);
+        HWMON_POWER_ID.set(73);
+        assert_eq!(pmu_power_read(&mut io), (!halted).then_some(88_535));
+        assert_eq!(io.posts.len(), if halted { 2 } else { 3 });
+        let next_tick = if halted { after_get } else { Some((73, clock::NS.get(), Some(88_535))) };
+        assert_eq!(HWMON_POWER.take(), next_tick);
+        if halted {
+            assert_eq!(HWMON_PCIE.get(), rails_after_get);
+            assert!(!*state.pcie_input_rails.borrow());
+        }
+        HWMON_PCIE.take();
+    }
+    HWMON_POWER_ID.set(0);
+    HWMON_PCIE_ID.set(0);
+}
+
+#[test]
 fn power_reads_start_again_after_a_failure_unless_the_pmu_is_silent_or_halted() {
     const S: u64 = 1_000_000_000;
     let state = State::default();
@@ -3812,7 +4003,7 @@ fn start_up(io: &mut PmuIo<'_, '_>) -> (RuntimeP0State, bool, Option<u32>) {
 
 fn start_up_with(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (RuntimeP0State, bool, Option<u32>) {
     let mut st = RuntimeP0State {
-        baseline: Some(SavedP0State {
+        baseline: (!io.registers.clocks.contains_key(&gv100_p0_boost::PMC_BOOT_0)).then(|| SavedP0State {
             vid_pwm0: io.registers.pwm0.get(),
             vid_pwm1: io.registers.pwm1.get(),
             ldiv0: 0x8710_0404,
@@ -3821,9 +4012,12 @@ fn start_up_with(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (RuntimeP0State, boo
             max_gpc_ndiv: 0,
             cur_gpc_ndiv: 0,
             cur_vid_duty: 0,
+            fabric_cap: u16::MAX,
+            fabric_retry_lower_only: false,
             tier: ThermalTier::Full,
             fabric_pending: false,
-        }),
+        }).or_else(|| io.registers.retained_gv100_p0()
+            .or_else(|| gv100_p0_boost::snapshot_gv100_p0_baseline(&mut io.registers))),
         touched: false,
         boost_dirty: false,
         pending_pmu_volt: io.registers.retained_gv100_pmu_volt(),
@@ -4099,6 +4293,125 @@ fn unload(io: &mut PmuIo<'_, '_>, run: &Runtime) {
     let RuntimeP0State { restore, baseline, touched, pending_pmu_volt, pmu_volt_loaded, .. } = &run.p0_state;
     let (restore, baseline) = (restore.as_ref(), baseline.as_ref());
     teardown_gv100_p0_and_volt(io, restore, baseline, *touched, pending_pmu_volt.as_ref(), *pmu_volt_loaded);
+}
+
+fn runtime_pmu_volt_restore_to(io: &mut PmuIo<'_, '_>, cur: u32, target: u32, loaded: bool) -> Result<(), u32> {
+    restore_to_measured_rail(io, cur, target, loaded).map(drop)
+}
+
+fn runtime_pmu_volt_init_and_scale(io: &mut PmuIo<'_, '_>, target: u32, saved: Option<u32>) -> pmu_volt::PmuVoltInitResult {
+    init_and_scale_with_baseline(io, target, saved, None)
+}
+
+#[test]
+fn startup_and_voltage_only_rollback_require_four_safe_clocks() {
+    let domains = [NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC];
+    for (base, ndiv) in domains.into_iter().zip([155, 145, 150, 172]) {
+        runtime_case(700_000, |io| {
+            io.registers.set_boot_clocks();
+            io.registers.clocks.insert(base + NAFLL_OFF_SW_FREQ_REQ, ndiv << 4);
+            let (st, raised, _) = start_up_to(io, 800_000);
+            assert!(!raised && io.set_rpcs.is_empty());
+            assert!(st.pending_pmu_volt.is_none() && st.start_volt_tries == 0);
+        });
+    }
+    runtime_case(700_000, |io| {
+        io.registers.set_boot_clocks();
+        let (_, raised, _) = start_up_to(io, 800_000);
+        assert!(raised);
+        let pending = io.registers.retained_gv100_pmu_volt().unwrap();
+        io.set_rpcs.clear();
+        for base in domains {
+            let req = base + NAFLL_OFF_SW_FREQ_REQ;
+            for (ctrl, word) in [(0, 74 << 4), (gv100_p0_boost::NAFLL_LOCKED_MASK, 204 << 4),
+                                 (gv100_p0_boost::NAFLL_LOCKED_MASK, 0xbad0_0001)] {
+                io.registers.clocks.insert(base, ctrl);
+                io.registers.clocks.insert(req, word);
+                teardown_gv100_p0_and_volt(io, None, None, false, None, true);
+                assert!(io.set_rpcs.is_empty(), "{base:x}/{ctrl:x}/{word:x}");
+                assert_eq!(io.registers.retained_gv100_pmu_volt(), Some(pending));
+            }
+            io.registers.set_boot_clocks();
+        }
+        teardown_gv100_p0_and_volt(io, None, None, false, None, true);
+        assert_eq!((io.registers.rail_uv(), io.registers.retained_gv100_pmu_volt()), (700_000, None));
+    });
+}
+
+#[test]
+fn split_rail_limits_startup_and_rollback_clocks() {
+    // PWM rounds to 700 mV. GPC limits are 154 there, 149 at 695 mV and 148 at the rollback floor.
+    for (ndiv, final_ndiv) in [(149, 149), (154, 148)] {
+        runtime_case(695_000, |io| {
+            io.registers.set_boot_clocks();
+            assert_eq!(io.registers.rail_uv(), 700_000);
+            io.registers.clocks.insert(GPC_REQUEST, ndiv << 4);
+            let (_, raised, _) = start_up_to(io, 800_000);
+            assert!(!raised && io.set_rpcs.is_empty());
+            assert!(io.registers.retained_gv100_pmu_volt().is_none());
+
+            io.registers.retain_gv100_pmu_volt(gpu::PendingPmuVoltRestore {
+                cur_uv: 800_000,
+                target_uv: 700_000,
+            });
+            teardown_gv100_p0_and_volt(io, None, None, false, None, true);
+            assert!(io.registers.retained_gv100_pmu_volt().is_some());
+            assert!(io.set_rpcs.is_empty());
+
+            let saved = gv100_p0_boost::snapshot_gv100_p0_baseline(&mut io.registers).unwrap();
+            teardown_gv100_p0_and_volt(io, Some(&saved), None, false, None, true);
+            assert_eq!(io.registers.gpc_ndiv(), final_ndiv);
+            assert_eq!(io.registers.retained_gv100_p0(), (ndiv > 149).then_some(saved));
+            assert_eq!(io.registers.retained_gv100_pmu_volt().is_some(), ndiv > 149);
+        });
+    }
+}
+
+#[test]
+fn failed_voltage_only_close_retains_the_original_snapshot() {
+    runtime_case(700_000, |io| {
+        io.registers.set_boot_clocks();
+        io.registers.fan_source = 0; // This fixture has no fan tables.
+        let (st, raised, _) = start_up_to(io, 800_000);
+        assert!(raised && !st.touched && st.restore.is_none());
+        assert!(st.baseline.is_some() && st.pending_pmu_volt.is_some());
+        assert!(io.registers.retained_gv100_p0().is_none());
+        io.registers.fail_read = Some(gv100_p0_boost::PMC_BOOT_0);
+        teardown_gv100_p0_and_volt(
+            io,
+            st.restore.as_ref(),
+            st.baseline.as_ref(),
+            st.touched,
+            st.pending_pmu_volt.as_ref(),
+            st.pmu_volt_loaded,
+        );
+        assert_eq!(io.registers.retained_gv100_p0(), st.baseline);
+        assert_eq!(io.registers.retained_gv100_pmu_volt(), st.pending_pmu_volt);
+    });
+}
+
+#[test]
+fn inherited_rollback_uses_the_measured_rail_and_preserves_an_unsafe_baseline() {
+    for (live, saved_ndiv, final_ndiv, boot_fault) in
+        [(650_000, 90, 90, false), (825_000, 193, 148, false), (825_000, 193, 193, true)]
+    {
+        runtime_case(live, |io| {
+            io.registers.set_boot_clocks();
+            let mut saved = gv100_p0_boost::snapshot_gv100_p0_baseline(&mut io.registers).unwrap();
+            saved.vid_pwm1 = 84; // Stale raised duty, even when the later session starts in P8.
+            saved.orig_ndiv[3] = saved_ndiv;
+            let pending = saved_ndiv == 193;
+            io.registers.clocks.insert(GPC_REQUEST, (if pending { 193 } else { 18 }) << 4);
+            io.registers.fail_read = boot_fault.then_some(gv100_p0_boost::PMC_BOOT_0);
+            io.registers.retain_gv100_p0(saved);
+            io.registers.retain_gv100_pmu_volt(gpu::PendingPmuVoltRestore { cur_uv: 825_000, target_uv: 700_000 });
+            teardown_gv100_p0_and_volt(io, Some(&SavedP0State { orig_ndiv: [74, 74, 74, 154], ..saved }), None, false, None, false);
+            assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv(), io.registers.pwm_writes), (if boot_fault { live } else { 700_000 }, final_ndiv, 0));
+            assert!(!boot_fault || (io.set_rpcs.is_empty() && io.registers.p0_register_writes.is_empty()));
+            assert_eq!(io.registers.retained_gv100_p0(), pending.then_some(saved));
+            assert_eq!(io.registers.retained_gv100_pmu_volt().is_some(), pending);
+        });
+    }
 }
 
 type Writer = (&'static str, fn(&mut PmuIo<'_, '_>, &mut Runtime));
@@ -6010,6 +6323,7 @@ fn a_power_reading_cut_short_by_the_tick_deadline_does_not_end_power_polling() {
 #[test]
 fn hot_memory_lowers_the_clock_through_the_runtime_tick_and_recovers() {
     use nv_rs_core::gpu::thermal_power::{NvTemp, ThermalPowerLimit, ThermalPowerPolicy};
+    HWMON_HBM_ACQUISITION.set(1);
     runtime_case(750_000, |io| {
         let mut run = started(io, 750_000);
         let policy = ThermalPowerPolicy {
@@ -6023,14 +6337,40 @@ fn hot_memory_lowers_the_clock_through_the_runtime_tick_and_recovers() {
         for _ in 0..5 { tick_once(io, &mut run); }
         let hot_ndiv = io.registers.gpc_ndiv();
         assert!(hot_ndiv < 172, "hot memory must lower GPC clock: {hot_ndiv}");
+        assert_eq!(HWMON_HBM.get().unwrap().3, Some(87));
         io.registers.hbm_celsius.set(None);
         for _ in 0..5 { tick_once(io, &mut run); }
         assert!(io.registers.gpc_ndiv() <= hot_ndiv, "missing temp must not raise clock");
+        assert_eq!(HWMON_HBM.get().unwrap().3, None);
         io.registers.hbm_celsius.set(Some(79));
         io.copy_out_power = vec![(0, 100_000)];
         seconds(io, &mut run, 10);
         assert_eq!(io.registers.gpc_ndiv(), 172);
+        assert_eq!(HWMON_HBM.get().unwrap().3, Some(79));
     });
+    HWMON_HBM_ACQUISITION.set(0);
+}
+
+#[test]
+fn hbm_hwmon_uses_one_existing_acquisition_and_keeps_zero() {
+    runtime_case(750_000, |io| {
+        let gpu_id = 0x300;
+        io.registers.hbm_delay_ns.set(500);
+        for (acquisition, sample) in [(0, Some(63)), (17, Some(0)), (18, None)] {
+            HWMON_HBM_ACQUISITION.set(acquisition);
+            HWMON_HBM.set(None);
+            io.registers.hbm_celsius.set(sample);
+            clock::NS.set(0);
+            let started = clock::NS.get();
+            let reads = io.registers.hbm_reads.get();
+            assert_eq!(runtime_hbm_temp_and_limit(io, gpu_id, 250_000, None, false), 250_000);
+            assert_eq!(io.registers.hbm_reads.get() - reads, 1);
+            assert_eq!(clock::NS.get() - started, 500);
+            let expected = (acquisition != 0).then_some((gpu_id, acquisition, started, sample));
+            assert_eq!(HWMON_HBM.get(), expected);
+        }
+    });
+    HWMON_HBM_ACQUISITION.set(0);
 }
 
 #[test]

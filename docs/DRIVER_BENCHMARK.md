@@ -1,6 +1,6 @@
 # Driver benchmark
 
-Run from the repository root on Linux with Python 3.10 or newer, an NVIDIA GPU,
+Capture from the repository root on Linux with Python 3.10 or newer, an NVIDIA GPU,
 and a working driver with its userspace CUDA library (`libcuda.so.1`). The
 regular tests use Python’s standard library and the CUDA driver API. The
 command-timing tests use `nvidia-smi` and `vulkaninfo` if they are installed.
@@ -23,6 +23,14 @@ Use `--libcuda /absolute/path/to/libcuda.so.1` to select a specific library.
 
    ```sh
    python3 tools/driver_bench.py run --out nvdriver.json
+   ```
+
+3. With both raw schema-1 captures available, compare them from the repository
+   root on a Unix-like system with Python 3.10 or newer (including the standard
+   library's `fcntl` module). The comparison also works on macOS and does not
+   require an NVIDIA GPU or CUDA.
+
+   ```sh
    python3 tools/driver_bench.py compare stock.json nvdriver.json
    ```
 
@@ -33,6 +41,48 @@ select or omit several tests. `--reps N` changes the sample count and
 `--timeout S` limits each test, including all its repetitions. Ctrl-C saves an
 incomplete capture. A timed-out worker stops the run and retains completed
 samples.
+
+Use `run --only managed_untouched` to measure allocation and free latency
+separately for a 64 MiB managed range that neither the CPU nor GPU touches.
+
+### GPU access to pageable memory (HMM)
+
+Start with `run --only hmm_16_mib --quick`. The test requires pageable memory
+access without host page tables. It skips GPUs that lack this support or use
+host page tables (ATS). No CUDA toolkit or root access is required.
+
+For a before/after comparison, run the capture once on each driver build,
+changing the output filename on the second run. Keep the GPU, kernel, CUDA
+userspace, migration setting and competing workloads the same.
+
+```sh
+python3 tools/driver_bench.py run --only hmm_16_mib --reps 100 --timeout 120 --out before.json
+python3 tools/driver_bench.py compare before.json after.json
+```
+
+The other opt-in sizes are `hmm_1_mib`, `hmm_64_mib` and `hmm_256_mib`.
+Allow more time for large ranges on drivers with slow fault handling.
+Each size runs complete warmup trials for at least half a second to reduce the
+effect of GPU clock changes after idle. Each warmup and measured trial gets a
+fresh private anonymous mapping. Timings cover launch through context
+synchronization. The kernel reads each 32-bit word, adds `0x01010101` and
+writes it back. The three results in microseconds are
+
+* `first_touch_us` for the first GPU access to untouched pages
+* `retouch_us` for the same operation again without an intervening CPU access
+* `after_cpu_write_us` for the same operation after the CPU rewrites the range
+
+Metric names include the size, for example `hmm_16_mib_first_touch_us`. The CPU
+checks every byte after the first two passes together and again after the third.
+Mapping, CPU reads and writes, validation and teardown are outside the timings.
+An incorrect result invalidates all three samples for that trial.
+
+Compare first-touch median and p95 alongside retouch and CPU-write results.
+These are end-to-end latencies including GPU work and launch overhead. They
+cannot identify individual fault service times or prove page residency.
+`driver.hmm_migration` records the configured `uvm_hmm_migration` (nvdriver)
+or the inverse of `uvm_disable_sam_migration` (stock). Compare leaves different
+settings unranked. If both are `unknown`, confirm the settings separately.
 
 ### Match the GPU startup state
 
@@ -317,6 +367,11 @@ remaining answer consisting only of `[end of text]` is invalid; the literal
 is preserved as part of other answer text. Older hashes can include the
 framing and may differ for identical answers.
 
+Both rate measurements are required. If `llama-bench` returns a `pp512`
+rate but omits `tg128`, the capture rejects the response before recording
+either rate. When comparing saved captures, a rate present on only one
+side has no throughput delta.
+
 The LLM test is an end-to-end indicator, not a driver micro-benchmark.
 The default workload uses a pinned third-party llama.cpp build and model.
 Compare pp512/tg128 speed and the output hash across drivers. Model load time
@@ -330,6 +385,8 @@ excluded from improvement and regression counts and rankings.
 
 The grouped tables show the median and 95th percentile (p95) to three
 significant digits, and the ratio B/A.
+Bandwidth uses decimal GB/s (1 GB = 1,000,000,000 bytes). Memory sizes
+use binary MiB or GiB (1 MiB = 1,048,576 bytes; 1 GiB = 1,024 MiB).
 Incomplete rows show the successful/requested sample count when they have a
 measurement. JSON retains the original numbers and units. Higher is better
 for bandwidth and token rates. Lower is better for latency. A complete,
@@ -363,8 +420,13 @@ python3 tools/driver_bench.py report nvdriver.json --field-report --out-dir shar
 ```
 
 The field report links to the result from `docs/` by default. Use
-`--field-report --result-link ./<slug>.json` when the field report sits next
-to the JSON file.
+`--field-report --result-link ./result.json` when keeping the generated
+field report next to the generated JSON file.
+
+For a repository field report under `docs/`, omit `--result-link` and
+copy `result.json` to the exact suggested repository path printed by the
+tool. If you already generated a local report with `./result.json`, regenerate
+it without the override before using it under `docs/`.
 
 The tool never uploads results. Use the Benchmark field of the existing
 GPU bring-up issue form, or include the result in a field report PR.

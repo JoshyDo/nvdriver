@@ -12806,6 +12806,8 @@ mod tests {
 
         trees.as_mut_slice()[0].hold = TreeHold::Normal;
         TLB_FLUSHES.with(|f| f.borrow_mut().clear());
+        // SAFETY: the test fixture is single-threaded and owns the RM API lock state that
+        // `with_rmapi_lock` takes, so the drain runs under the same lock as the earlier calls.
         let _ = unsafe { with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()) };
         assert_eq!(flushed(), [3]);
         for index in [slot, second] {

@@ -714,6 +714,141 @@ fn a_copy_in_front_does_not_hide_the_channels() {
     );
 }
 
+/// A copied group record ahead of the state-owning record in `groups` must not cause
+/// UVM unpin or deferred channel retirement to miss a live GR object on the owning group
+/// and prematurely release the shared RM GR context.
+#[test]
+fn a_copy_in_front_does_not_release_live_rm_gr_ctx() {
+    let mut world = World::new();
+    world.engine.default_pdb = Some(DIRECTORY.address);
+    let client = world.client;
+    let rm_space = 0x5c00_7300;
+    let obj_a = 0x5c00_7301;
+    assert_eq!(
+        world
+            .alloc(DEVICE, rm_space, vaspace::CLASS_VASPACE, &[0u8; 0x38])
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(DEVICE, TSG, channel::CLASS_GROUP, &group_params(0, 0, 1))
+            .0,
+        0
+    );
+    assert_eq!((world.copy(TSG, COPY), world.free(TSG)), (0, 0));
+    assert_eq!((world.copy(COPY, COPY2), world.copy(COPY, TSG)), (0, 0));
+    let first = world
+        .node
+        .classes
+        .channels
+        .groups
+        .iter()
+        .flatten()
+        .next()
+        .unwrap();
+    assert_eq!((first.handle, first.copy_of), (TSG, Some(COPY)));
+
+    assert_eq!(
+        world
+            .alloc(
+                COPY,
+                SHARE,
+                channel::CLASS_SHARE,
+                &share_params(rm_space, 1, 0)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                COPY,
+                SHARE1,
+                channel::CLASS_SHARE,
+                &share_params(SPACE, 1, 0)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(COPY, CH0, &ChannelParams::workload(0, rm_space, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(COPY, CH1, &ChannelParams::workload(1, SPACE, SHARE1))
+            .0,
+        0
+    );
+    assert_eq!(world.alloc(CH0, obj_a, channel::CLASS_3D_VOLTA, &[]).0, 0);
+    let gid = world.node.classes.channels.group(client, COPY).unwrap().id;
+    assert!(world.engine.rm_active_groups.contains(&gid));
+
+    // Path 1: UVM unpin of sibling CH1 while CH0 still holds a live GR object.
+    let tok = world
+        .node
+        .classes
+        .channels
+        .uvm_pin_native(client, CH1)
+        .unwrap();
+    world
+        .node
+        .classes
+        .channels
+        .uvm_unpin_with_engine(&mut world.engine, tok);
+    assert!(
+        world.engine.rm_active_groups.contains(&gid),
+        "UVM unpin released live RM GR context when a copied group stood before the owner"
+    );
+
+    // Path 2: Deferred retirement of sibling CH1 while CH0 still holds a live GR object.
+    for ch in [CH0, CH1] {
+        assert_eq!(
+            world
+                .control(ch, channel::CMD_CHANNEL_BIND, &1u32.to_le_bytes())
+                .0,
+            0
+        );
+    }
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH1, true));
+    assert_eq!(world.control(COPY, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world.engine.fail = Some(("preempt", status::TIMEOUT));
+    assert_eq!(world.free(CH1), 0);
+    world.engine.fail = None;
+    let has_retiring = |world: &World| {
+        world
+            .node
+            .classes
+            .channels
+            .channels
+            .iter()
+            .flatten()
+            .any(|ch| ch.retire_pending && ch.gpu == GPU && ch.group_id == gid)
+    };
+    assert!(has_retiring(&world));
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(!has_retiring(&world));
+    assert!(
+        world.engine.rm_active_groups.contains(&gid),
+        "deferred channel retirement released live RM GR context when a copied group stood before the owner"
+    );
+
+    // Once the live GR object is freed, the shared RM GR context is released normally.
+    assert_eq!(world.free(obj_a), 0);
+    assert!(!world.engine.rm_active_groups.contains(&gid));
+}
+
 /// PROMOTE_CTX and EVICT_CTX name the group in their parameters, and a copy stands for the group there too.
 #[test]
 fn the_context_controls_take_a_copy() {

@@ -626,7 +626,7 @@ fn dev_gr_1110(params: &mut [u8]) -> NvStatus {
 }
 
 /// `0x20800124` without a class database for this engine (`gpu.rs` answers pre-Turing
-/// and R580 AD10x GR0): `u32@0 == 0 || u32@0 == 0xffffffff` -> `INVALID_ARGUMENT`,
+/// and supported R580 AD10x engines): `u32@0 == 0 || u32@0 == 0xffffffff` -> `INVALID_ARGUMENT`,
 /// else `INVALID_POINTER`.
 #[inline(never)]
 fn gpu_0124_ms(params: &mut [u8]) -> NvStatus {
@@ -947,3 +947,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
     };
     Some(st)
 }
+
+#[cfg(test)]
+#[path = "ctrl_ext3_tests.rs"]
+mod tests;

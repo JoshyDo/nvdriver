@@ -243,8 +243,10 @@ fn init_exceptions<I: Io>(io: &mut I, topology: &Topology) -> Result<(), NvStatu
                 (0x224, 0xc000_0000),
                 (0x084, 0xc000_0000),
                 (0x430, 0xc000_0000),
-                (0x644, 0x00df_fffe),
-                (0x64c, 0x105),
+                // Warp and global ESR report masks as stock 580.178.04 leaves them on a Tesla
+                // P100 (docs/FIELD-REPORT-tesla-p100-stock-baseline.md, section 4).
+                (0x644, 0x00d3_eff2),
+                (0x64c, 0x17f),
             ] {
                 io.write32(base + offset, value);
             }

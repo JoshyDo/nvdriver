@@ -195,10 +195,12 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
         sm = None if m else SMOKE_LINE_RE.match(s)
         if not (m or sm):
             m = COLON_LINE_RE.match(s)
+        marker = False  # a bare completion marker, not an individual check
         if sm:
             name = sm.group(1) or sm.group(3) or sm.group(4)
             status = "FAIL" if sm.group(2) == "FAIL" or sm.group(4) else "PASS"
             detail = sm.group(5).strip()
+            marker = sm.group(3) is not None
             m = None
         unparsed = not (m or sm) and re.match(r"FAIL\b", s) is not None  # a FAIL line of any other shape is still a failure
         dm = DEVICE_LINE_RE.match(s)
@@ -216,6 +218,8 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
             escaped = name.replace("%", "%25").replace("#", "%23")
             key = escaped if n == 1 else f"{escaped}#{n}"
             checks[key] = {"status": status, "detail": detail}
+            if marker:
+                checks[key]["marker"] = True
     gsp_match = GSP_INIT_RE.search(log_text)
     # Older logs used "up" even on failure. Require both the success label
     # and a zero GSP_INIT_DONE status, without falling through to another GPU.
@@ -815,8 +819,8 @@ def compare_artifacts(
     def _exercised(wl: dict[str, Any]) -> bool:
         # A smoke completion marker is a suite verdict, not an individual check.
         return any(
-            check["status"] == "PASS" and name.partition("#")[0] != "GA10X_CUDA_SMOKE_PASS"
-            for name, check in wl["checks"].items()
+            check["status"] == "PASS" and not check.get("marker")
+            for check in wl["checks"].values()
         ) or (
             bool(wl["suite_jsons"]) and not wl["suite_failed"])
 

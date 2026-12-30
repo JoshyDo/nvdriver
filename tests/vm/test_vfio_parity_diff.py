@@ -1224,6 +1224,8 @@ class VfioParityDiffTests(unittest.TestCase):
         self.assertFalse(_compare(run, log, run, log)["passed"])
         log = "PINNED_HOST_ASYNC: OK\n" + log
         self.assertTrue(_compare(run, log, run, log)["passed"])
+        log = "GA10X_CUDA_SMOKE_PASS: OK\n" + _smi_block("1 MHz")
+        self.assertTrue(_compare(run, log, run, log)["passed"])
 
     def test_smoke_script_output_forms_are_recognised(self) -> None:
         # The literal statements printed by tools/vm/ga10x_cuda_smoke.py.

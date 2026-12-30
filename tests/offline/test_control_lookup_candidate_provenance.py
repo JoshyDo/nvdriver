@@ -10,11 +10,16 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from git_isolation import isolate_git_env
+
 
 SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "bench_control_lookup.py"
 
 
 class CandidateProvenanceTests(unittest.TestCase):
+    def setUp(self):
+        isolate_git_env(self)
+
     def test_new_lookup_is_measurable_but_unreadable_head_is_an_error(self):
         main = runpy.run_path(str(SCRIPT))["main"]
         bench = main.__globals__
@@ -33,7 +38,7 @@ class CandidateProvenanceTests(unittest.TestCase):
                 path.write_bytes(name.encode())
             git("add", ".")
             git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                "commit", "-qm", "Fixture without lookup")
+                "-c", "commit.gpgsign=false", "commit", "-qm", "Fixture without lookup")
             head = git("rev-parse", "HEAD")
             (root / bench["LOOKUP"]).write_bytes(b"new local lookup")
             cases = "first early_7 early_15 early_31 middle last miss mixed".split()
@@ -88,7 +93,7 @@ class CandidateProvenanceTests(unittest.TestCase):
                 path.write_bytes(name.encode())
             git("add", ".")
             git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                "commit", "-qm", "Fixture")
+                "-c", "commit.gpgsign=false", "commit", "-qm", "Fixture")
             head = git("rev-parse", "HEAD")
             lookup = root / bench["LOOKUP"]
 

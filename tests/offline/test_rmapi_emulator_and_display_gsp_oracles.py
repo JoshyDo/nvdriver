@@ -4,7 +4,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -15,9 +14,15 @@ def _load_module(relpath: str, name: str):
     spec = importlib.util.spec_from_file_location(name, ROOT / relpath)
     mod = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
-    with warnings.catch_warnings():
-        spec.loader.exec_module(mod)
+    spec.loader.exec_module(mod)
     return mod
+
+
+def _tools_on_path(case):
+    if str(ROOT / "tools") not in sys.path:
+        path = mock.patch.object(sys, "path", [str(ROOT / "tools"), *sys.path])
+        path.start()
+        case.addCleanup(path.stop)
 
 
 class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
@@ -28,6 +33,7 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
             import unicorn  # noqa: F401
         except ImportError:
             self.skipTest("Unicorn unavailable")
+        _tools_on_path(self)
         import check_rmapi_binary as production
         state = (production.E, production.HOOKS, production.SERVER, production.SYSTEM_SLOT)
         attempts = {"hook": 0}
@@ -112,10 +118,7 @@ class TestRmapiEmulatorAndDisplayGspOracles(unittest.TestCase):
 
     def test_matches_digest_rejects_large_unverified_object_with_bounded_memory(self):
         import tracemalloc
-        if str(ROOT / "tools") not in sys.path:
-            path = mock.patch.object(sys, "path", [str(ROOT / "tools"), *sys.path])
-            path.start()
-            self.addCleanup(path.stop)
+        _tools_on_path(self)
         emu_mod = _load_module("tools/rmapi_binary_emulator.py", "rmapi_bounded_digest")
         with tempfile.TemporaryDirectory() as directory:
             candidate = Path(directory) / "oversized.o"

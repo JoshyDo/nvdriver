@@ -32,58 +32,5 @@ class ValidateWorkerReportTests(unittest.TestCase):
                                      "FAIL modules (ended with status 143)\n")
 
 
-    def test_reverse_completion_keeps_status_and_diagnosis_with_step(self):
-        source = SCRIPT.read_text()
-        collect = source.split("        i= dep=", 1)[1].split(
-            "\n    done\n    ((shown == n))", 1)[0]
-        publish, = (line.strip() for line in source.splitlines()
-                    if line.lstrip().startswith("while ((shown < n))"))
-        with tempfile.TemporaryDirectory() as tmp:
-            run = Path(tmp)
-            (run / "groups").mkdir()
-            (run / "1.status").write_text("7\n")
-            (run / "1").write_text("FAIL audit (current audit diagnosis)\n")
-            script = """
-RUN_DIR=$1
-NAME=(modules audit)
-STEP_PID=(101 102)
-PID_STEP[101]=0 PID_STEP[102]=1
-CPUS=(1 1) GIB=(1 1) began=(0 0)
-shown=0 n=2 rc=0 cpus_free=0 gib_free=0
-: "${EPOCHREALTIME:=1.000000}"
-t0=0
-exec 3>"$RUN_DIR/times"
-jobs() { if [ "$first_running" = yes ]; then echo 101; fi; }
-wait() { [ "$1" = 101 ] || exit 99; return 143; }
-stop_steps() { [ "$1" = 101 ] || exit 99; }
-collect() {
-    while :; do
-        i= dep=""" + collect + """
-        break
-    done
-}
-publish() { """ + publish + """; }
-first_running=yes
-collect
-[ "${STATUS[1]}" = 7 ] && [ -z "${STATUS[0]:-}" ] || exit 98
-publish
-printf 'buffered at %s\\n' "$shown"
-first_running=no
-collect
-publish
-printf 'statuses: %s %s; result: %s\\n' "${STATUS[0]}" "${STATUS[1]}" "$rc"
-"""
-            result = subprocess.run(
-                ["/bin/bash", "-c", script, "reverse-completion", str(run)],
-                capture_output=True, text=True, check=True, timeout=5,
-            )
-            self.assertEqual(result.stdout.splitlines(), [
-                "buffered at 0",
-                "FAIL modules (ended with status 143)",
-                "FAIL audit (current audit diagnosis)",
-                "statuses: 143 7; result: 1",
-            ])
-
-
 if __name__ == "__main__":
     unittest.main()

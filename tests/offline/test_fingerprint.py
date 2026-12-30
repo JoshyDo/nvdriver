@@ -1,8 +1,11 @@
 import datetime
 import importlib.util
+import io
 import json
+import subprocess
 import time
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -318,8 +321,6 @@ class EventAttemptTests(unittest.TestCase):
 
         def gh(args):
             if args[:2] == ["run", "view"]:
-                if "--attempt" not in args:
-                    return json.dumps({**metadata, "jobs": []}) if "--json" in args else LOG_B
                 self.assertEqual(args[2:7], ["42", "-R", repo, "--attempt", "1"])
                 return json.dumps(metadata) if "--json" in args else LOG_A
             self.assertEqual(args[:2], ["issue", "comment"])
@@ -334,6 +335,52 @@ class EventAttemptTests(unittest.TestCase):
         ]):
             self.assertEqual(fp.main(["--repo", repo, "--run", "42"]), 0)
             self.assertEqual(api.call_count, 3)
+
+
+class EventFailureTests(unittest.TestCase):
+    def test_log_failure_reports_attempt_and_stops(self):
+        repo = "example/project"
+        url = "https://example.invalid/runs/42"
+        metadata = {
+            "url": url, "headSha": "a" * 40,
+            "jobs": [{"name": "build", "conclusion": "failure"}],
+        }
+        event = json.dumps({"workflow_run": {"id": 42, "run_attempt": 1}})
+
+        def gh(args):
+            if "--log-failed" in args:
+                raise subprocess.CalledProcessError(1, ["gh", *args])
+            self.assertIn("--json", args)
+            return json.dumps(metadata)
+
+        err = io.StringIO()
+        with patch.dict(fp.os.environ, {
+            "GITHUB_EVENT_NAME": "workflow_run", "GITHUB_EVENT_PATH": "event.json",
+        }), patch.object(fp.Path, "read_text", return_value=event), patch.object(
+            fp, "_gh", side_effect=gh,
+        ) as api, patch.object(fp, "all_labeled_issues") as issues, redirect_stderr(err):
+            self.assertEqual(fp.main(["--repo", repo, "--run", "42"]), 1)
+        self.assertIn(f"{url}/attempts/1", err.getvalue())
+        self.assertIn("build", err.getvalue())
+        self.assertEqual(api.call_count, 2)
+        issues.assert_not_called()
+
+    def test_invalid_event_is_rejected_before_any_call(self):
+        repo = "example/project"
+        for event in [
+            {"workflow_run": {"id": 7, "run_attempt": 1}},
+            {"workflow_run": {"id": 42, "run_attempt": 0}},
+            {"workflow_run": {"id": 42, "run_attempt": "1"}},
+            {"workflow_run": {"id": 42}},
+        ]:
+            with self.subTest(event=event), patch.dict(fp.os.environ, {
+                "GITHUB_EVENT_NAME": "workflow_run", "GITHUB_EVENT_PATH": "event.json",
+            }), patch.object(fp.Path, "read_text", return_value=json.dumps(event)), patch.object(
+                fp, "_gh",
+            ) as api, redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    fp.main(["--repo", repo, "--run", "42"])
+                api.assert_not_called()
 
 
 class RateLimit(unittest.TestCase):

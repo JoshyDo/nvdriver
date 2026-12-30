@@ -616,7 +616,8 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
         observed = {"completed": "false", "incomplete": False,
                     "worker_result_state": "returned", "earlier_callbacks_context": []}
         rendered = first_open_coverage.markdown(self.report_for(observed))
-        self.assertIn("incomplete (", rendered)
+        self.assertIn("incomplete (invalid completion value): ", rendered)
+        self.assertNotIn("earlier-callback context not returned", rendered)
         self.assertNotIn("completes without earlier same-class callbacks", rendered)
 
     def test_explicit_false_with_missing_context_is_consistently_incomplete(self) -> None:

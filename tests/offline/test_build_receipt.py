@@ -81,6 +81,20 @@ class BuildReceiptTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.capture()
 
+    def test_audit_failures_name_the_audit_file(self):
+        for text, error in (
+            ("{", "Expecting"),
+            ('{"passed":true,"passed":true}', "duplicate evidence JSON key: passed"),
+            ("[]", "build audit is not a JSON object"),
+            (json.dumps(dict(self.audit, checks={})), "kernel audit incomplete or failed"),
+            (json.dumps(dict(self.audit, object_sha256="f" * 64)), "kernel audit binary digests mismatch"),
+        ):
+            with self.subTest(error=error):
+                (self.root/"audit").write_text(text)
+                with self.assertRaisesRegex(ValueError, "'audit': " + error):
+                    self.capture()
+        (self.root/"audit").write_text(json.dumps(self.audit))
+
     def test_actual_metadata_must_agree_with_receipt(self):
         receipt = self.capture()
         for field, value, error in (

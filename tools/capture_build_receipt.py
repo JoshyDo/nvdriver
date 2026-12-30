@@ -101,7 +101,11 @@ def validate(receipt, root, commit, module_sha256, kernel):
     raw = paths["audit"].read_bytes()
     require(hashlib.sha256(raw).hexdigest() == artifacts["audit"]["sha256"],
             f"{artifacts['audit']['path']!r}: build audit changed while reading")
-    audit = load_evidence(raw)
+    try:
+        audit = load_evidence(raw)
+    except ValueError as exc:
+        raise ValueError(f"{artifacts['audit']['path']!r}: {exc}") from exc
+    require(isinstance(audit, dict), f"{artifacts['audit']['path']!r}: build audit is not a JSON object")
     require(audit.get("passed") is True and audit.get("module_checks_run") is True and
             isinstance(audit.get("checks"), dict) and CHECKS <= audit["checks"].keys() and
             all(v is True for v in audit["checks"].values()),

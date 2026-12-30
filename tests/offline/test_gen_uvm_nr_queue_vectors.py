@@ -31,20 +31,24 @@ class QueueVectorTests(unittest.TestCase):
                     if push:
                         self.assertEqual((first, count), (write_cursor, done))
                         write_cursor += count
+                        self.assertEqual(put, (previous_put + done) % capacity)
                         if done == 0:
                             covered.add("full")
                         elif done < push:
                             covered.add("partial push")
-                        if put < previous_put:
+                        if done and previous_put + done >= capacity:
                             covered.add("put wrap")
                     else:
                         self.assertEqual(count, 0)
+                        self.assertEqual(get, (previous_get + done) % capacity)
                         if done == 0:
                             covered.add("empty")
-                        if get < previous_get:
+                        if done and previous_get + done >= capacity:
                             covered.add("get wrap")
                     self.assertLess(get, capacity)
                     self.assertLess(put, capacity)
                     previous_get, previous_put = get, put
-                self.assertEqual(write_cursor, len(writes.splitlines()))
+                tuples = re.findall(r"^    \(\d+, \[(?:0x[0-9a-f]{8}, ){7}0x[0-9a-f]{8}\]\),$",
+                                    writes, re.M)
+                self.assertEqual(write_cursor, len(tuples))
         self.assertEqual(covered, {"full", "partial push", "empty", "put wrap", "get wrap"})

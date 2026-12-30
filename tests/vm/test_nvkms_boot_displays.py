@@ -84,6 +84,7 @@ class BootDisplaysTests(unittest.TestCase):
             "#define NV0073_CMD_SYSTEM_GET_BOOT_DISPLAYS"))
         query = function(source, "static long nv_rs_modeset_query_disp(")
         wrapper = r"""
+static u32 first_result;
 u32 run(u32 mask, u32 status, u32 connected) {
     u32 req[43] = {1, 1};
     struct nv_rs_kms_ioctl_params p = {(uintptr_t)req, sizeof(req)};
@@ -96,13 +97,14 @@ u32 run(u32 mask, u32 status, u32 connected) {
     current_connections = 7;
     assert(nv_rs_modeset_query_disp(&file, &p) == 0);
     assert(req[2] == 7 && req[6] == 3);
-    assert(req[3] == (status ? 0U : mask));
+    first_result = req[3];
     current_connections = connected;
     req[3] = ~(status ? 0U : mask); /* The second query must write its own result. */
     assert(nv_rs_modeset_query_disp(&file, &p) == 0);
     assert(req[2] == 7 && req[6] == 3);
     return req[3];
 }
+u32 first_query(void) { return first_result; }
 u32 num_probes(void) { return probes; }
 """
         with tempfile.TemporaryDirectory() as tmp:
@@ -116,6 +118,7 @@ u32 num_probes(void) { return probes; }
                 for connected in [0, 1, 2, 7]:
                     with self.subTest(mask=mask, status=status, connected=connected):
                         self.assertEqual(test.run(mask, status, connected), 0 if status else mask)
+                        self.assertEqual(test.first_query(), 0 if status else mask)
                         self.assertEqual(test.num_probes(), 1)
 
 

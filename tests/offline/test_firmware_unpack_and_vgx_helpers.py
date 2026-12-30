@@ -4,6 +4,7 @@ test_gpu_firmware_unpack.py, test_timer_timeout_vgx.py, and
 timer-timeout-provenance-report.py.
 """
 import importlib.util
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -58,6 +59,49 @@ class FirmwareUnpackAndVgxPortabilityTest(unittest.TestCase):
                     "tools/timer-timeout-provenance-report.py",
                 )
                 self.assertEqual(mod.ANALYSIS_ROOT, Path(tmp))
+
+    def test_provenance_write_replaces_report_and_keeps_mode(self):
+        mod = _load(
+            "timer_timeout_provenance_report",
+            "tools/timer-timeout-provenance-report.py",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "report.json"
+            destination.write_text("prior\n", encoding="utf-8")
+            mod.write_atomic(destination, json.dumps({"ok": True}, indent=2) + "\n")
+            self.assertEqual(json.loads(destination.read_text(encoding="utf-8")), {"ok": True})
+            self.assertEqual(os.listdir(tmp), ["report.json"])
+            umask = os.umask(0)
+            os.umask(umask)
+            self.assertEqual(destination.stat().st_mode & 0o777, 0o666 & ~umask)
+
+    def test_provenance_write_preserves_prior_report_on_partial_write(self):
+        mod = _load(
+            "timer_timeout_provenance_report",
+            "tools/timer-timeout-provenance-report.py",
+        )
+        real_named_temporary_file = mod.NamedTemporaryFile
+
+        def partial_writer(*args, **kwargs):
+            stream = real_named_temporary_file(*args, **kwargs)
+            real_write = stream.write
+
+            def write_half_then_fail(text):
+                real_write(text[: len(text) // 2])
+                stream.flush()
+                raise OSError("injected partial write")
+
+            stream.write = write_half_then_fail
+            return stream
+
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = Path(tmp) / "report.json"
+            destination.write_text("prior\n", encoding="utf-8")
+            with mock.patch.object(mod, "NamedTemporaryFile", partial_writer):
+                with self.assertRaises(OSError):
+                    mod.write_atomic(destination, '{"new": true}\n' * 100)
+            self.assertEqual(destination.read_text(encoding="utf-8"), "prior\n")
+            self.assertEqual(os.listdir(tmp), ["report.json"])
 
 
 if __name__ == "__main__":

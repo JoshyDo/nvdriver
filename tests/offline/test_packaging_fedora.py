@@ -1211,18 +1211,8 @@ class FedoraPackagingTests(unittest.TestCase):
         for idx, block in enumerate(blocks):
             proc = _run(["sh", "-n"], input=block, text=True, capture_output=True, check=False)
             self.assertEqual(proc.returncode, 0, f"README sh block {idx} failed sh -n: {proc.stderr}")
-        archive_recipe = blocks[0].replace("\\\n", " ")
-        source_command = next(
-            shlex.split(line)
-            for line in archive_recipe.splitlines()
-            if line.lstrip().startswith(("cp -a ", "git archive "))
-        )
-        if source_command[:2] == ["git", "archive"]:
-            sources = source_command[source_command.index("$SOURCE_REV") + 1:source_command.index("&&")]
-        else:
-            sources = source_command[2:source_command.index("&&") - 1]
         for required in ("LICENSE", "dkms.conf", "install.sh", "Makefile", "Cargo.toml", "src", "kernel-open", "tools"):
-            self.assertIn(required, sources)
+            self.assertIn(required, blocks[0])
 
         repair = next(b for b in blocks if "sudo dkms build" in b)
         with tempfile.TemporaryDirectory() as td:

@@ -24,13 +24,27 @@ def _run(cmd, *, check=False, timeout=SUBPROCESS_TIMEOUT, **kwargs):
 
 def toolchain_channel(text):
     # Read the repository's simple [toolchain] table without a TOML dependency.
-    table = re.search(r"^[ \t]*\[[ \t]*toolchain[ \t]*\][ \t]*(?:#[^\n]*)?\n"
-                      r"((?:(?![ \t]*\[)[^\n]*(?:\n|$))*)", text, re.M)
-    if table:
-        channel = re.search(r"""^[ \t]*channel[ \t]*=[ \t]*(?:"([^"\n]+)"|'([^'\n]+)')[ \t]*(?:#[^\n]*)?$""",
-                            table.group(1), re.M)
-        if channel:
-            return channel.group(1) or channel.group(2)
+    # Lines inside multiline strings are skipped, so their text never reads as a table or key.
+    in_table = False
+    string_end = None
+    for line in text.splitlines():
+        if string_end:
+            if string_end in line:
+                string_end = None
+            continue
+        if re.match(r"[ \t]*\[[ \t]*toolchain[ \t]*\][ \t]*(?:#.*)?$", line):
+            in_table = True
+            continue
+        if re.match(r"[ \t]*\[", line):
+            in_table = False
+        if in_table:
+            channel = re.match(r"""[ \t]*channel[ \t]*=[ \t]*(?:"([^"\n]+)"|'([^'\n]+)')[ \t]*(?:#.*)?$""", line)
+            if channel:
+                return channel.group(1) or channel.group(2)
+        for end in ('"""', "'''"):
+            if line.count(end) % 2:
+                string_end = end
+                break
     raise ValueError("rust-toolchain.toml: expected a channel in [toolchain]")
 
 
@@ -49,6 +63,23 @@ def setUpModule():
 def tearDownModule():
     if _saved_toolchain is None:
         os.environ.pop("RUSTUP_TOOLCHAIN", None)
+
+
+class ToolchainChannelTests(unittest.TestCase):
+    def test_reads_channel_from_toolchain_table(self):
+        self.assertEqual(toolchain_channel('[toolchain]\nchannel = "1.80.0"\n'), "1.80.0")
+        self.assertEqual(toolchain_channel("[ toolchain ]  # pin\n  channel='1.80.0' # note\n"), "1.80.0")
+        self.assertEqual(toolchain_channel('[package]\nchannel = "x"\n[toolchain]\nchannel = "1.80"\n'), "1.80")
+
+    def test_ignores_toolchain_text_inside_multiline_string(self):
+        text = 'description = """\n[toolchain]\nchannel = "bogus"\n"""\n[toolchain]\nchannel = "1.80"\n'
+        self.assertEqual(toolchain_channel(text), "1.80")
+        with self.assertRaisesRegex(ValueError, "toolchain"):
+            toolchain_channel('[toolchain]\nnote = """\nchannel = "bad"\n"""\n')
+
+    def test_missing_channel_raises(self):
+        with self.assertRaisesRegex(ValueError, "toolchain"):
+            toolchain_channel('[package]\nchannel = "x"\n')
 
 
 @unittest.skipUnless(all(shutil.which(t) for t in ("cargo", "rustc", "git")),

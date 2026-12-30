@@ -206,7 +206,10 @@ except OSError as error:
     initial_status, initial_error, initial_lines = kernel_log()
     if initial_status == 0:
         log_before = len(initial_lines)
-    report["kernel_log_anchor"] = f"line count: /dev/kmsg not writable ({error})"
+        report["kernel_log_anchor"] = f"line count: /dev/kmsg not writable ({error})"
+    else:
+        report["kernel_log_anchor"] = (f"none: /dev/kmsg not writable ({error}); initial dmesg failed "
+                                       f"(exit {initial_status}), no line-count anchor established")
 failure = None
 loaded = False
 released = None  # not known yet

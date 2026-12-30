@@ -81,6 +81,9 @@ class FirstOpenReportTests(unittest.TestCase):
                           kernel_log=lambda: next(reads))
                 exec(code, ns)
                 self.assertEqual(ns["target_lines"], expected)
+                if marker_error:
+                    anchor = ns["report"]["kernel_log_anchor"]
+                    self.assertIn("line count" if status == 0 else "no line-count anchor", anchor)
                 if status and not earlier:
                     self.assertIn("synthetic read failure", ns["failure"])
                 else:

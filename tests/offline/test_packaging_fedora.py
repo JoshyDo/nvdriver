@@ -1004,7 +1004,11 @@ class FedoraPackagingTests(unittest.TestCase):
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
                 calls = [shlex.split(line) for line in log_path.read_text().splitlines()]
-                kernel_targets = [args[args.index("-k") + 1] for args in calls if "-k" in args]
+                kernel_targets = []
+                for args in calls:
+                    targets = [args[i + 1] for i, arg in enumerate(args[:-1]) if arg == "-k"]
+                    self.assertLessEqual(len(targets), 1, args)
+                    kernel_targets.extend(targets)
                 self.assertNotIn(other, kernel_targets)
                 self.assertIn(["install", "--force", "-m", "nvdriver", "-v", "9.9.9", "-k", owned], calls)
 

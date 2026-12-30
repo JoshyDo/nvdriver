@@ -134,7 +134,7 @@ We recommend signing off every commit: `git commit -s` adds a `Signed-off-by:` l
 GitHub may hold the first workflow run of a first-time contributor until a maintainer approves it, so `build-gate` can show as pending or missing for a while. This is not a rejection. Maintainers also look more closely at changes to `.github/`, `install.sh`, `dkms.conf`, `packaging/` and the scripts in `tools/`, because these run on other people's machines or in CI.
 
 In the **kernel module build (nvidia_rs)** job, check the **IBT rule status of this module** step.
-`ibt_gate_enforced=true` means the IBT data-relocation rule was checked on the built module.
+`ibt_gate_enforced=true` means the IBT data-relocation rule was checked on the Rust object (`nv-rust.o_binary`), not on the linked `.ko`.
 With `false`, the job and `build-gate` can still pass; the IBT fixture tests in `make check`
 do not establish IBT coverage for that module.
 

@@ -79,6 +79,12 @@ class DriverBenchTest(unittest.TestCase):
             self.assertIn(f"**{label}**", bench.render_tables(run))
             run["llm"] = {"cuda": {"output_sha256": "a" * 64}}
             self.assertEqual(next(bench.digest_rows(run))[-1], label)
+        run = capture("nvidia", {"init_us": samples([40] * 5)})
+        del run["driver"]["module"]
+        bench.validate(run)
+        self.assertIn("**no stock baseline**", bench.render_tables(run))
+        run["llm"] = {"cuda": {"output_sha256": "a" * 64}}
+        self.assertEqual(next(bench.digest_rows(run))[-1], "no stock baseline")
 
     def test_compare_directions_noise_and_unavailable(self):
         left = capture("nvidia", {

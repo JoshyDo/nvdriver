@@ -1548,7 +1548,7 @@ def digest_rows(a, b=None, context=None):
 
 
 def single_run_note(run):
-    return "stock only" if run["driver"]["module"] == "nvidia" else "no stock baseline"
+    return "stock only" if run["driver"].get("module") == "nvidia" else "no stock baseline"
 
 
 def render_tables(a, b=None, min_effect=DEFAULT_MIN_EFFECT, context=None):

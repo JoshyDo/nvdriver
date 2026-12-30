@@ -1939,16 +1939,16 @@ def main() -> int:
         },
         "entries": all_entries,
     }
-    json_bytes = (json.dumps(report, indent=2) + "\n").encode("utf-8")
-    md_bytes = render_markdown(report).encode("utf-8")
+    json_text = json.dumps(report, indent=2) + "\n"
+    md_text = render_markdown(report)
     json_path = ROOT / "reports" / "parity_ledger_580.json"
     md_path = ROOT / "docs" / "PARITY_LEDGER.md"
 
     if args.check:
         diffs = []
-        if not json_path.exists() or json_path.read_bytes() != json_bytes:
+        if not json_path.exists() or json_path.read_text() != json_text:
             diffs.append(str(json_path))
-        if not md_path.exists() or md_path.read_bytes() != md_bytes:
+        if not md_path.exists() or md_path.read_text() != md_text:
             diffs.append(str(md_path))
         if diffs:
             print("ERROR: parity ledger out of sync (re-run python3 tools/build_parity_ledger.py):", file=sys.stderr)
@@ -1957,8 +1957,8 @@ def main() -> int:
             return 4
         print("OK: parity ledger JSON and Markdown are up-to-date and strict-clean.")
     else:
-        json_path.write_bytes(json_bytes)
-        md_path.write_bytes(md_bytes)
+        json_path.write_text(json_text)
+        md_path.write_text(md_text)
 
     print("=== Closed-World 580.178.04 Parity Ledger Summary ===")
     for dom, counts in by_domain.items():

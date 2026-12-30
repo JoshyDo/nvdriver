@@ -408,3 +408,13 @@ class EvidenceTest(unittest.TestCase):
             pair["stock"]["metrics"] = {"throughput": 100, "energy_j": 10}
             pair["candidate"]["metrics"] = {"throughput": 120, "energy_j": 9}
         self.assertTrue(p.compare(f)["passes_declared_checks"])
+
+    def test_deeply_nested_manifest_exits_2_with_diagnostic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            path.write_text('{"schema": 1, "pairs": ' + "[" * 1100 + "]" * 1100 + "}")
+            cmd = [sys.executable, p.__file__, str(path)]
+            refused = subprocess.run(cmd, check=False, capture_output=True, text=True)
+            self.assertEqual(refused.returncode, 2)
+            self.assertEqual(refused.stdout, "")
+            self.assertIn("recursion", refused.stderr)

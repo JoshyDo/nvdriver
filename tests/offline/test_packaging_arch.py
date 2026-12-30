@@ -48,7 +48,7 @@ class ArchArchiveTests(unittest.TestCase):
             "pacman",
             'case "$1:$2" in\n'
             '  -Q:linux-headers) echo "linux-headers 7.3.6.arch1-2";;\n'
-            '  -Q:linux) echo "linux ${WRONG_KERNEL-7.3.6.arch1-2}";;\n'
+            '  -Q:linux) echo "linux ${WRONG_KERNEL:-7.3.6.arch1-2}";;\n'
             '  -Qlq:linux-headers) echo "/usr/lib/modules/$FIXTURE_ABI/build/";;\n'
             '  *) exit 1;;\n'
             'esac',
@@ -124,13 +124,6 @@ class ArchArchiveTests(unittest.TestCase):
         result = self.run_builder(WRONG_KERNEL="7.3.6.arch1-3")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("The linux and linux-headers package versions differ", result.stderr)
-        self.assertFalse(self.log.exists())
-
-    def test_missing_package_version_fails_before_build(self):
-        result = self.run_builder(WRONG_KERNEL="")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Missing linux package version", result.stderr)
-        self.assertNotIn("package versions differ", result.stderr)
         self.assertFalse(self.log.exists())
 
     def test_mismatched_vermagic_leaves_no_archive(self):

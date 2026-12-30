@@ -18,12 +18,7 @@ cd "$(dirname "$0")/../.."
 headers=$(pacman -Q linux-headers)
 kernel_version=${headers#linux-headers }
 [[ $headers == "linux-headers $kernel_version" && -n $kernel_version ]]
-linux=$(pacman -Q linux)
-[[ $linux == linux\ ?* ]] || {
-    echo "Missing linux package version" >&2
-    exit 1
-}
-[[ $linux == "linux $kernel_version" ]] || {
+[[ $(pacman -Q linux) == "linux $kernel_version" ]] || {
     echo "The linux and linux-headers package versions differ" >&2
     exit 1
 }

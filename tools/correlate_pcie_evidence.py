@@ -107,7 +107,7 @@ def main():
     args = parser.parse_args()
     try:
         result = correlate(json.loads(args.transfers.read_text()), json.loads(args.profile.read_text()))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, indent=2, allow_nan=False))
 

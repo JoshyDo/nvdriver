@@ -1,5 +1,9 @@
+import contextlib
 import importlib.util
+import io
 from pathlib import Path
+import sys
+import tempfile
 import unittest
 
 spec = importlib.util.spec_from_file_location("correlate", Path(__file__).resolve().parents[2] / "tools/correlate_pcie_evidence.py")
@@ -68,3 +72,19 @@ class CorrelationTest(unittest.TestCase):
         l["samples"][1]["monotonic_end_s"] = 0.
         with self.assertRaisesRegex(ValueError, "reversed"):
             p.correlate(t,l)
+
+    def test_deeply_nested_input_exits_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transfers = Path(tmp) / "transfers.json"
+            profile = Path(tmp) / "profile.json"
+            transfers.write_text("[" * 200000 + "]" * 200000)
+            profile.write_text("{}")
+            argv = sys.argv
+            sys.argv = ["correlate", str(transfers), str(profile)]
+            try:
+                with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(io.StringIO()) as err:
+                    p.main()
+            finally:
+                sys.argv = argv
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("recursion", err.getvalue().lower())

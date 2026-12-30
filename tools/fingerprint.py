@@ -214,7 +214,7 @@ def run(repo: str, run_id: int, dry: bool) -> int:
         if dry:
             return 0
         issue_body = (hit["body"] or "").splitlines()
-        if issue_body[3:4] == [f"- Run: {info['url']}"]:
+        if f"- Run: {info['url']}" in issue_body:
             return 0
         comments = _gh(["api", "--paginate",
                         f"repos/{repo}/issues/{hit['number']}/comments?per_page=100",

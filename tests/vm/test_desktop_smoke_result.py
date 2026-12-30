@@ -1,11 +1,70 @@
 """Verify the structured result from the desktop guest smoke executable."""
+import io
 import json
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/vm"))
+import run_desktop_drm_guest as guest
 from run_desktop_drm_guest import read_smoke_result
+
+
+class DesktopGuestReportTests(unittest.TestCase):
+    def test_non_utf8_diagnostics_preserve_smoke_result_and_exit_status(self):
+        smoke = {"passed": True, "checks": {"atomic_modeset_vblank": True},
+                 "counts": {"crtcs": 1, "encoders": 1, "connectors": 1}}
+        serial = (
+            "NV_RS_DESKTOP_VM_START\nNV_RS_DESKTOP_MODULES_LOADED\n"
+            f"NV_RS_DESKTOP_JSON {json.dumps(smoke)}\nNV_RS_DESKTOP_SMOKE_OK\n"
+            "NV_RS_DESKTOP_OUTPUT card0-DP-1 connected 1920x1080\nNV_RS_DESKTOP_CLEAN_UNLOAD\n"
+        )
+        run = subprocess.run
+
+        def fake_command(args, **kwargs):
+            if args[0] == "gcc":
+                return
+            self.assertEqual(args[0], "fixture-qemu")
+            # Exercise subprocess decoding on both pipes with the runner's own options.
+            return run([sys.executable, "-c",
+                        r"import os, sys; os.write(1, b'guest:\xc3\xa5\xff\n' + sys.argv[1].encode()); "
+                        r"os.write(2, b'qemu:\xfe\n'); sys.exit(int(sys.argv[2]))",
+                        serial, args[1]], **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tools").mkdir()
+            (root / "tools/desktop_drm_smoke.c").touch()
+            (root / "kernel-open").mkdir()
+            for name in guest.PROJECT_MODULES:
+                (root / "kernel-open" / name).touch()
+            for status in (0, 7):
+                with (
+                    self.subTest(status=status),
+                    mock.patch.object(guest, "ROOT", root),
+                    mock.patch.object(guest, "OUT", root / "target"),
+                    mock.patch.object(guest.os, "uname"),
+                    mock.patch.dict(guest.os.environ, NV_RS_VMLINUZ=str(root / "kernel")),
+                    mock.patch.object(guest.shutil, "copy2"),
+                    mock.patch.object(guest, "resolve_kernel_dep_closure", return_value=[]),
+                    mock.patch.object(guest, "stage_busybox"),
+                    mock.patch.object(guest, "write_initramfs"),
+                    mock.patch.object(guest, "qemu_command", return_value=["fixture-qemu", str(status)]),
+                    mock.patch.object(subprocess, "run", fake_command),
+                    mock.patch.object(sys, "argv", ["guest"]),
+                    mock.patch.object(sys, "stdout", new_callable=io.StringIO) as output,
+                ):
+                    self.assertEqual(guest.main(), 0 if status == 0 else 1)
+                    report = json.loads(output.getvalue())
+                    self.assertEqual(report["smoke_result"], smoke)
+                    self.assertEqual(report["exit_code"], status)
+                    self.assertIs(report["passed"], status == 0)
+                    log = root / "reports/vm-desktop-drm-serial.log"
+                    expected = "guest:\u00e5\ufffd\n" + serial + "qemu:\ufffd\n"
+                    self.assertEqual(log.read_text(encoding="utf-8"), expected)
 
 
 class DesktopSmokeResultTests(unittest.TestCase):
@@ -27,6 +86,34 @@ class DesktopSmokeResultTests(unittest.TestCase):
                 self.assertIsNone(read_smoke_result(invalid, errors))
                 self.assertTrue(errors)
 
+    def test_skipped_nvkms_cannot_be_a_full_smoke_pass(self):
+        for fields, expected in (
+            ({"passed": True, "nvkms_skipped": True}, ["desktop smoke result cannot pass with nvkms_skipped=true"]),
+            ({"passed": True, "nvkms_skipped": False}, []),
+            ({"passed": True}, []),
+            ({"passed": False, "nvkms_skipped": True}, []),
+        ):
+            with self.subTest(fields=fields):
+                result = {**fields, "checks": {"atomic_modeset_vblank": True}}
+                serial = "NV_RS_DESKTOP_JSON " + json.dumps(result)
+                errors = []
+                self.assertEqual(read_smoke_result(serial, errors), result)
+                self.assertEqual(errors, expected)
+
+    def test_printk_caller_tags_can_interrupt_a_result(self):
+        serial = (
+            'NV_RS_DESK[    0.901338][    T1] init: starting\n'
+            'TOP_JSON {"passed":tr[    1.153489][    C0] fb0: switching to drm\nue,'
+            '"checks":{"atomic_modeset_vblank":true}}\n'
+        )
+        errors = []
+        expected = {"passed": True, "checks": {"atomic_modeset_vblank": True}}
+        self.assertEqual(read_smoke_result(serial, errors), expected)
+        self.assertEqual(errors, [])
+        kernel_only = '[    1.153489][T123456] driver: NV_RS_DESKTOP_JSON {"passed":true}\n'
+        self.assertIsNone(read_smoke_result(kernel_only, errors))
+        self.assertTrue(errors)
+
     def test_requires_one_object_with_a_boolean_passed_field(self):
         for payload in ('{"passed":"false"}', '{"passed":1}', '{}', '[1]', 'null',
                         'invalid', '{"passed":false}\nNV_RS_DESKTOP_JSON {"passed":true}'):
@@ -37,6 +124,30 @@ class DesktopSmokeResultTests(unittest.TestCase):
         errors = []
         self.assertIsNone(read_smoke_result("no result\n", errors))
         self.assertTrue(errors)
+
+    def test_one_smoke_result_cannot_cover_a_second_guest_boot(self):
+        boot = "NV_RS_DESKTOP_VM_START\nNV_RS_DESKTOP_MODULES_LOADED\n"
+        result = (
+            'NV_RS_DESKTOP_JSON {"passed":true,"checks":{"atomic_modeset_vblank":true},'
+            '"counts":{"crtcs":1,"encoders":1,"connectors":1}}\n'
+            "NV_RS_DESKTOP_SMOKE_OK\nNV_RS_DESKTOP_OUTPUT card0-DP-1 connected 1920x1080\n"
+            "NV_RS_DESKTOP_CLEAN_UNLOAD\n"
+        )
+        complete = boot + result
+        interrupted = boot.replace("VM_START", "VM[    1.234567] message\n_START")
+        for serial in (complete + boot, complete + interrupted + "NV_RS_DESKTOP_JSON ",
+                       boot + complete, result + boot):
+            with self.subTest(serial=serial):
+                errors = []
+                self.assertIsNone(read_smoke_result(serial, errors, expected_heads=1))
+                self.assertTrue(errors)
+        for preamble in ("", "driver: NV_RS_DESKTOP_VM_START", "NV_RS_DESKTOP_VM_START_PENDING",
+                         "NV_RS_DESKTOP_VM_START pending", "NV_RS_DESKTOP_DIAGNOSTIC ready"):
+            with self.subTest(preamble=preamble):
+                errors = []
+                serial = preamble + "\n" + interrupted + result
+                self.assertTrue(read_smoke_result(serial, errors, expected_heads=1)["passed"])
+                self.assertEqual(errors, [])
 
     @staticmethod
     def route(index, rc=3, **changes):

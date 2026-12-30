@@ -6,6 +6,7 @@
 //! copy the parameter block and the escape block back. Like `nvidia_ioctl`, the ioctl result
 //! is `-EINVAL` when the dispatcher refuses the request and 0 otherwise, with the NV status
 //! inside the escape block; the block is copied back in both cases.
+use crate::gpu::gsp_pointer_controls as pointers;
 use crate::gpu_nice::GpuNiceTable;
 use crate::inventory;
 use crate::mmu::ramin::Aperture;
@@ -330,6 +331,13 @@ struct DmaMapExecPlan {
     dma_sparse: bool,
     mem: memory::Object,
     dma_va_slot: Option<(usize, Option<memory::DmaMapping>)>,
+}
+
+struct DmaMapPrepAux {
+    va_space_handle: u32,
+    pte_adjust: u64,
+    virt_range: Option<memory::Extent>,
+    fixed_va: Option<u64>,
 }
 
 pub struct ControlNode<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
@@ -1306,6 +1314,78 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status_offset(escape::RM_CONTROL, top.len()).is_some_and(|offset| word(top, offset) == 0)
     }
 
+    fn device_caps_v1(cmd: u32) -> bool {
+        use crate::rmapi::ctrl_ext3::{
+            CMD_DEV_FB_1301, CMD_DEV_FIFO_1701, CMD_DEV_GR_1102, CMD_DEV_HOST_1401,
+        };
+        matches!(
+            cmd,
+            CMD_DEV_GR_1102 | CMD_DEV_FB_1301 | CMD_DEV_HOST_1401 | CMD_DEV_FIFO_1701
+        )
+    }
+
+    /// Native R580 GET_CAPS uses a 16-byte header with an embedded NvP64.
+    fn r580_caps_v1_header(top: &[u8]) -> bool {
+        top.len() == 0x20
+            && word(top, 12) & server::CONTROL_FLAG_SERIALIZED == 0
+            && word(top, 24) == 16
+            && crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R580
+    }
+
+    /// Use the issuing file or its registered target. With no file record the
+    /// legacy R580 ABI applies even when the host advertises another release.
+    fn r580_caps_v1_user(&self, file_owner: u64, owner: u64) -> bool {
+        owner != server::KERNEL_MODESET_OWNER
+            && self
+                .caller_negotiated_major(file_owner, owner, 0, None)
+                .is_none_or(|major| major == 580)
+    }
+
+    fn r580_ce_caps_v1(top: &[u8]) -> bool {
+        Self::r580_caps_v1_header(top) && word(top, 8) == crate::rmapi::ctrl_ext6::CMD_CE_2A01
+    }
+
+    /// The same file's ABI must admit both the embedded copy and the subsequent dispatch.
+    pub fn r580_ce_caps_v1_for_file(&self, file_owner: u64, owner: u64, top: &[u8]) -> bool {
+        Self::r580_ce_caps_v1(top) && self.r580_caps_v1_user(file_owner, owner)
+    }
+
+    fn empty_device_caps_v1(top: &[u8], params: &[u8]) -> bool {
+        params.len() == 16
+            && word(params, 0) == 0
+            && Self::r580_caps_v1_header(top)
+            && Self::device_caps_v1(word(top, 8))
+    }
+
+    /// Stock R580 clears the embedded pointer on zero-size GR, FB, HOST and FIFO
+    /// requests. The individual handlers still decide the control status.
+    pub fn clear_empty_device_caps_v1(
+        &self,
+        file_owner: u64,
+        owner: u64,
+        top: &[u8],
+        params: &mut [u8],
+    ) {
+        if Self::empty_device_caps_v1(top, params) && self.r580_caps_v1_user(file_owner, owner) {
+            set_quad(params, 8, 0);
+        }
+    }
+
+    /// Candidate userspace table only. The adapter must check the issuing file's release before
+    /// using it. Leave the stateless planner (also used for kernel pointers) unchanged.
+    pub fn ce_caps_v1_nested(top: &[u8], params: &[u8]) -> Option<Nested> {
+        if params.len() != 16 || !Self::r580_ce_caps_v1(top) {
+            return None;
+        }
+        // ctrl2080ce.h: ceEngineType, capsTblSize, capsTbl. Only the two-byte table is valid.
+        let ptr = quad(params, 8);
+        (word(params, 4) == 2 && ptr != 0).then_some(Nested {
+            input: ptr,
+            output: ptr,
+            len: 2,
+        })
+    }
+
     /// Whether the adapter copies the parameter block of the request `top` (escape `escape`) back out.
     /// A control that failed keeps the caller's bytes unless its method is exported with
     /// `RMCTRL_FLAGS_COPYOUT_ON_ERROR`: `serverControlApiCopyOut` (620.85.02 `control.c:314-318`) marks the
@@ -1318,9 +1398,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(offset) = status_offset(escape, top.len()) else {
             return true;
         };
-        word(top, offset) == 0
-            || server::control_info(word(top, 8))
-                .is_some_and(|method| method.flags & server::RMCTRL_COPYOUT_ON_ERROR != 0)
+        word(top, offset) == 0 || server::control_copies_out_on_error(word(top, 8))
+    }
+
+    /// Stock 580.178.04 TU102 and AD102 return the cleared GET_CAPS header despite
+    /// INVALID_ARGUMENT. Only copy a device header when the pointer actually changed:
+    /// an already-null table may belong to another release. CE has its size at +4.
+    pub fn params_copy_out_for_block(
+        escape: u32,
+        top: &[u8],
+        params: &[u8],
+        had_nonzero_tail: bool,
+    ) -> bool {
+        Self::params_copy_out(escape, top)
+            || (params.len() == 16
+                && quad(params, 8) == 0
+                && ((had_nonzero_tail && Self::empty_device_caps_v1(top, params))
+                    || (Self::r580_ce_caps_v1(top) && word(params, 4) == 0))
+                && word(top, 28) == status::INVALID_ARGUMENT.0)
     }
 
     /// The nested buffers of a control request, when the command has some: 0x80170d
@@ -1333,6 +1428,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return None;
         }
         let cmd = word(top, 8);
+        if cmd == pointers::SET_MSA_PROPERTIES && word(top, 12) == 0 {
+            let ptr = pointers::msa_debug_ptr(params)?;
+            return (ptr != 0).then_some(Nested {
+                input: ptr,
+                output: ptr,
+                len: pointers::MSA_DEBUG_BYTES,
+            });
+        }
         if cmd == channel::CMD_CHANNEL_LIST && params.len() == 24 {
             let count = word(params, 0);
             return (count != 0 && count <= CHANNEL_LIST_MAX).then(|| Nested {
@@ -1391,7 +1494,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: 8 * count as usize,
             });
         }
-        if matches!(cmd, 0x80_1102 | 0x80_1301 | 0x80_1401 | 0x80_1701) && params.len() == 16 {
+        if Self::device_caps_v1(cmd) && params.len() == 16 {
             // NV0080_CTRL_CMD_{GR,FB,HOST,FIFO}_GET_CAPS: { u32 capsTblSize; u32 pad; NvP64 capsTbl; }
             let len = word(params, 0);
             let ptr = quad(params, 8);
@@ -1725,6 +1828,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             return status::INSUFFICIENT_RESOURCES;
         }
+        // The legacy shares of a channel group, by its GPU. Read here: `rollback` holds the engine.
+        let group = self.classes.channels.group(src_client, src_handle);
+        let shares =
+            channel::legacy_share_count(group.map_or(0, |group| engine.max_subcontexts(group.gpu)));
         let obj = match self.server.commit_dup(validated, &mut dst_handle) {
             Ok(obj) => obj,
             Err(st) => return st,
@@ -1791,7 +1898,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return st;
         }
         if src_entry.kind == Kind::ChannelGroup {
-            let st = self.copy_channel_group(src_client, src_handle, &obj, same_device);
+            let st = self.copy_channel_group(src_client, src_handle, &obj, same_device, shares);
             if st != status::OK {
                 rollback(self);
                 return st;
@@ -1806,7 +1913,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// `kchangrpapiCopyConstruct_IMPL` (`_nv039886rm`): `copy` refers to the same group, with its own
-    /// internal children. After a failure the caller frees `copy`, and with it what is made here.
+    /// internal children. After a failure the caller frees `copy`, and with it what is made here. `shares`: how many
+    /// legacy shares a handle has on the group's chip.
     #[inline(never)]
     fn copy_channel_group(
         &mut self,
@@ -1814,6 +1922,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         handle: u32,
         copy: &server::ObjectRef,
         same_device: bool,
+        shares: usize,
     ) -> NvStatus {
         let Some(source) = self.classes.channels.group(client, handle) else {
             return status::INVALID_STATE;
@@ -1823,8 +1932,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::NOT_SUPPORTED;
         }
         // Stock copies the two legacy shares too, and one that the client freed is not there. So no copy
-        // makes its own shares with an id that a share of the client took.
-        if source.legacy_shares.is_some_and(|own| own.contains(&0)) {
+        // makes its own shares with an id that a share of the client took. An ASYNC share that the chip does not have
+        // is not missing: "Some chips won't have an ASYNC kctxshare" (kernel_channel_group_api.c, 580.178.04).
+        let mut own = source.legacy_shares.into_iter().flatten().take(shares);
+        if own.any(|share| share == 0) {
             return status::OBJECT_NOT_FOUND;
         }
         let mut children = [0; 2];
@@ -2452,6 +2563,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// `NV_ESC_RM_MAP_MEMORY_DMA` (`_nv000659rm`, NVOS46_PARAMETERS, 64 bytes, [`nvos46`]).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn rm_reserved_va_conflict(
+        classes: &super::gpu::GpuClasses<R, A>,
+        engine: &dyn channel::Engine,
+        is_gsp_rm: bool,
+        client: u32,
+        va_space_handle: u32,
+        gpu: u32,
+        space_pdb: u64,
+        va_lo: u64,
+        va_hi: u64,
+    ) -> bool {
+        (va_lo <= 0x0000_00ff_ffff_ffff && va_hi >= 0x0000_00f0_0000_0000)
+            || (!is_gsp_rm
+                && va_lo <= 0x1_01ff_ffff
+                && va_hi >= 0x1_0000_0000
+                && classes.has_active_rm_gr_global_va(
+                    engine,
+                    client,
+                    va_space_handle,
+                    gpu,
+                    space_pdb,
+                ))
+    }
+
     fn map_memory_dma(
         &mut self,
         os: &mut dyn OsMemory,
@@ -2519,10 +2656,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }) => (space, range, pte_kind, sparse),
                 _ => (0, None, 0, false),
             };
-        let (space_dir_gpu, mut space_pdb) = match self
-            .classes
-            .resolve_space_page_dir_checked_with_gpu(client, va_space_handle, dev_handle, dma)
-        {
+        let (space_dir_gpu, space_pdb) = match self.classes.resolve_space_page_dir_checked_with_gpu(
+            client,
+            va_space_handle,
+            dev_handle,
+            dma,
+        ) {
             Ok(Some((_, dir))) if dir.sysmem => return status::NOT_SUPPORTED,
             Ok(Some((dir_gpu, dir))) => (dir_gpu, dir.address),
             Ok(None) => (0, 0),
@@ -2635,19 +2774,76 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             return status::INVALID_ARGUMENT;
         }
+        let mut plan = DmaMapExecPlan {
+            client,
+            dma,
+            handle,
+            mem_h,
+            gpu,
+            phys_gpu,
+            space_pdb,
+            space_id,
+            va_aligned: 0,
+            out_va: 0,
+            mem_off_aligned,
+            map_len,
+            map_len_aligned,
+            size,
+            flags,
+            kind_override,
+            virt_kind,
+            turing_plus: false,
+            dma_sparse,
+            mem,
+            dma_va_slot: None,
+        };
+        let aux = DmaMapPrepAux {
+            va_space_handle,
+            pte_adjust,
+            virt_range,
+            fixed_va,
+        };
+        let st = self.reserve_map_memory_dma_va(os, engine, &mut plan, &aux);
+        if st != status::OK {
+            return st;
+        }
+        self.finish_map_memory_dma(os, engine, top, &plan)
+    }
+
+    #[inline(never)]
+    fn reserve_map_memory_dma_va(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        plan: &mut DmaMapExecPlan,
+        aux: &DmaMapPrepAux,
+    ) -> NvStatus {
+        let client = plan.client;
+        let dma = plan.dma;
+        let handle = plan.handle;
+        let gpu = plan.gpu;
+        let phys_gpu = plan.phys_gpu;
+        let space_id = plan.space_id;
+        let map_len_aligned = plan.map_len_aligned;
+        let va_space_handle = aux.va_space_handle;
+        let pte_adjust = aux.pte_adjust;
+        let virt_range = aux.virt_range;
+        let fixed_va = aux.fixed_va;
+        let backing = plan.mem.backing;
         // P0-3: on a pre-GSP GPU an explicit native space (`native_default_root`) gets its own
         // root page directory in VRAM instead of sharing the GPU default root, so two clients
         // cannot collide at the same VA (0x51 NO_MEMORY in the shared default root). This runs
         // before any VA accounting so records key `(gpu, space_pdb)` per space.
         let st = self.reserve_native_space_pdb(
             ((client as u64) << 32) | va_space_handle as u64,
-            &mut space_pdb,
+            &mut plan.space_pdb,
             gpu,
             engine,
         );
         if st != status::OK {
             return st;
         }
+        let space_pdb = plan.space_pdb;
         // Without GSP-RM, scope cross-client overlap checks to the target hardware page
         // directory: `(gpu, 0)` is the shared default directory, while `(gpu, space_pdb)`
         // isolates independent externally-owned UVM page directories.
@@ -2655,6 +2851,46 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Some(f) if f.uses_gsp_rm() => None,
             _ => Some((gpu, space_pdb)),
         };
+        let (is_gsp_rm, reserves_kernel_ctx_va) =
+            self.gpus.facts_mut(gpu).map_or((false, false), |f| {
+                let gsp = f.is_gsp_rm() || f.uses_gsp_rm();
+                (gsp, gsp || f.is_gv100() || f.arch()[0] >= 0x130)
+            });
+        let externally_owned = va_space_handle != 0
+            && self
+                .classes
+                .space(client, va_space_handle)
+                .is_some_and(|s| s.externally_owned);
+        if !is_gsp_rm && reserves_kernel_ctx_va && !externally_owned {
+            let _ = self.classes.retry_and_check_rm_gr_global_va(
+                engine,
+                client,
+                va_space_handle,
+                gpu,
+                space_pdb,
+            );
+        }
+        if let Some(va_raw) = fixed_va
+            && map_len_aligned != 0
+            && reserves_kernel_ctx_va
+            && !externally_owned
+        {
+            let aligned = va_raw & !0xfff;
+            let end_incl = aligned.saturating_add(map_len_aligned - 1);
+            if Self::rm_reserved_va_conflict(
+                &self.classes,
+                engine,
+                is_gsp_rm,
+                client,
+                va_space_handle,
+                gpu,
+                space_pdb,
+                aligned,
+                end_incl,
+            ) {
+                return status::INVALID_ARGUMENT;
+            }
+        }
         let map_len_for_va = map_len_aligned.max(0x1000);
         let (va_aligned, dma_va_slot) = if let Some(va_raw) = fixed_va {
             let aligned = va_raw & !0xfff;
@@ -2743,25 +2979,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             rollback_va_table(self);
             return status::INVALID_ARGUMENT;
         };
-        if map_len_aligned != 0
-            && self
-                .gpus
-                .facts_mut(gpu)
-                .is_some_and(|f| f.is_gsp_rm() || f.uses_gsp_rm())
-        {
+        if map_len_aligned != 0 && reserves_kernel_ctx_va {
             let va_end_incl = va_aligned.saturating_add(map_len_aligned - 1);
-            if virt_range.is_none() && va_aligned <= 0x1_1fff_ffff && va_end_incl >= 0x1_0000_0000 {
+            if is_gsp_rm
+                && virt_range.is_none()
+                && va_aligned <= 0x1_1fff_ffff
+                && va_end_incl >= 0x1_0000_0000
+            {
                 rollback_va_table(self);
                 return status::INVALID_ARGUMENT;
             }
-            let externally_owned = va_space_handle != 0
-                && self
-                    .classes
-                    .space(client, va_space_handle)
-                    .is_some_and(|s| s.externally_owned);
             if !externally_owned
-                && va_aligned <= 0x0000_00ff_ffff_ffff
-                && va_end_incl >= 0x0000_00f0_0000_0000
+                && Self::rm_reserved_va_conflict(
+                    &self.classes,
+                    engine,
+                    is_gsp_rm,
+                    client,
+                    va_space_handle,
+                    gpu,
+                    space_pdb,
+                    va_aligned,
+                    va_end_incl,
+                )
             {
                 rollback_va_table(self);
                 return status::INVALID_ARGUMENT;
@@ -2777,10 +3016,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             && memory::backing_is_empty(backing)
             && !memory::empty_backing_kind_ok(
                 turing_plus,
-                flags,
-                kind_override,
+                plan.flags,
+                plan.kind_override,
                 pte_kind,
-                virt_kind,
+                plan.virt_kind,
             )
         {
             rollback_va_table(self);
@@ -2820,30 +3059,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status::INSUFFICIENT_RESOURCES;
             }
         }
-        let plan = DmaMapExecPlan {
-            client,
-            dma,
-            handle,
-            mem_h,
-            gpu,
-            phys_gpu,
-            space_pdb,
-            space_id,
-            va_aligned,
-            out_va,
-            mem_off_aligned,
-            map_len,
-            map_len_aligned,
-            size,
-            flags,
-            kind_override,
-            virt_kind,
-            turing_plus,
-            dma_sparse,
-            mem,
-            dma_va_slot,
-        };
-        self.finish_map_memory_dma(os, engine, top, &plan)
+        plan.va_aligned = va_aligned;
+        plan.out_va = out_va;
+        plan.turing_plus = turing_plus;
+        plan.dma_va_slot = dma_va_slot;
+        status::OK
     }
 
     /// The stand-in memory object that lets `NV_ESC_RM_MAP_MEMORY_DMA` map a compute object
@@ -3253,7 +3473,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             phys_backing: Some(phys_backing),
             pending_cleanup: true,
             hw_mapped: false,
-            mem_mapper_cleanup: true,
+            mem_mapper: true,
             dma_sparse: false,
             made: None,
         };
@@ -3261,7 +3481,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .classes
             .reserve_unconfirmed_dma_map(record)
             .ok_or(status::NO_MEMORY)?;
-        if !self.classes.memory.pin_export(phys_gpu, phys_backing) {
+        if !self.classes.memory.pin_bind(phys_gpu, phys_backing) {
             self.classes.discard_unconfirmed_dma_map(slot);
             // The discarded cleanup record can be the last reference to a deferred native root.
             self.classes.retry_pending_native_root_releases(engine);
@@ -3285,7 +3505,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.classes.retry_pending_native_root_releases(engine);
     }
 
-    /// Completes a checked MAP and transfers the pin if rollback remains unconfirmed.
+    /// Completes a checked MAP: the reserved record, with its pin, becomes that of the bind, or of what a rollback left.
     #[inline(never)]
     pub fn complete_mem_mapper_dma_map(
         &mut self,
@@ -3293,21 +3513,47 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         pin: MemMapperMapPin,
         dma_sparse: bool,
-        outcome: Result<(), (NvStatus, u64, bool)>,
+        outcome: Result<crate::rmapi::gpu::BoundMemory, (NvStatus, u64, bool)>,
     ) -> Result<bool, u32> {
-        if let Err((_, touched, false)) = outcome {
-            self.record_unconfirmed_dma_map(os, engine, pin, touched, dma_sparse);
-        } else {
-            if outcome.is_ok() {
-                // Neither a pin nor a record tells eviction of these entries (stock divergence SD-243).
-                let (gpu, backing) = self.classes.unconfirmed_dma_map_backing(pin.slot);
-                self.classes.memory.keep_in_place(gpu, backing);
+        match outcome {
+            Ok(bound) => self.classes.commit_bind(pin.slot, bound, dma_sparse),
+            Err((_, touched, false)) => {
+                self.record_unconfirmed_dma_map(os, engine, pin, touched, dma_sparse);
             }
-            self.release_mem_mapper_map_pin(os, engine, pin);
+            Err(_) => self.release_mem_mapper_map_pin(os, engine, pin),
         }
         super::mem_mapper::classify_mm_map_result(
-            outcome.map_err(|(st, _, confirmed)| (st, confirmed)),
+            outcome
+                .map(|_| ())
+                .map_err(|(st, _, confirmed)| (st, confirmed)),
         )
+    }
+
+    /// A memory mapper's unmap of `range` in the virtual `object`, (client, handle): `unmap` clears the entries and invalidates the TLB. If it fails the
+    /// binds stay on record, and hold their memory.
+    #[inline(never)]
+    pub fn unbind_mem_mapper(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        object: (u32, u32),
+        space: (u32, u64, u64),
+        range: core::ops::Range<u64>,
+        unmap: impl FnOnce() -> Result<(), u32>,
+    ) -> Result<(), u32> {
+        let (va, end) = (range.start, range.end);
+        let split = self
+            .classes
+            .split_bind(object, space, va, end)
+            .map_err(|st| st.0)?;
+        if let Err(st) = unmap() {
+            if let Some(split) = split {
+                self.classes.join_bind(split);
+            }
+            return Err(st);
+        }
+        self.classes.cut_binds(os, engine, space, va, end);
+        Ok(())
     }
 
     /// Transfers the pre-acquired pin to the part of the reserved range touched by a failed MAP.
@@ -3814,7 +4060,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             phys_backing: Some(plan.mem.backing),
             pending_cleanup: true,
             hw_mapped: engine.has_engine(),
-            mem_mapper_cleanup: false,
+            mem_mapper: false,
             dma_sparse: plan.dma_sparse,
             made: None,
         }
@@ -3895,9 +4141,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     phys_backing: Some(backing),
                     pending_cleanup: false,
                     hw_mapped: engine.has_engine(),
-                    mem_mapper_cleanup: false,
+                    mem_mapper: false,
                     dma_sparse: plan.dma_sparse,
-                    made: crate::rmapi::gpu::DmaMapMade::new(plan.mem_off_aligned, plan.flags),
+                    made: crate::rmapi::gpu::DmaMapMade::new(
+                        plan.mem_off_aligned,
+                        plan.flags,
+                        plan.kind_override,
+                    ),
                 };
                 if engine.defers_dma_map_commit(plan.gpu) {
                     self.pending_post_dma_record = Some(record);
@@ -4488,37 +4738,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             word(top, 12),
             word(top, 16),
         );
-        // `_rmAllocMemoryLocalPrivileged` (`0x3f`): requires `NVOS02_FLAGS_ALLOC_NONE`
-        // (`(flags >> 16) & 3 == 1`), writes `limit = 0xffff_ffff`, allocates class `0x3f`.
-        if class == 0x3f {
-            if ((flags >> 16) & 3) != 1 {
-                return status::INVALID_FLAGS;
-            }
-            crate::le::idx::zero(&mut top[24..32]);
-            set_quad(top, 32, 0xffff_ffff);
-            let mut alloc = Alloc {
-                root,
-                parent,
-                new,
-                class: 0x3f,
-                flags: 0,
-            };
-            let mut bound = Bound {
-                classes: &mut self.classes,
-                gpus: &mut self.gpus,
-                nice: &mut self.gpu_nice,
-                os,
-                engine,
-                nested: &mut [],
-            };
-            let rc = self
-                .server
-                .alloc(caller, &mut alloc, false, &mut [], &mut bound);
-            if rc == status::OK {
-                set_word(top, 8, alloc.new);
-            }
-            return rc;
-        }
         // `_rmAllocMemoryLocalUser` (`0x40` with `NVOS02_FLAGS_ALLOC_NONE`, REA `0x133050`):
         // tries `0xc2` (24-byte params) first; on `NV_ERR_INSUFFICIENT_PERMISSIONS` (`0x1b`,
         // non-admin caller), falls back to `_rmAllocGetHeapSize` + class `0x70`
@@ -5420,6 +5639,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let result = self.control(
                     os, engine, caller, file_owner, &request, params, nested, writes,
                 );
+                if !kernel && result == status::INVALID_ARGUMENT {
+                    self.clear_empty_device_caps_v1(file_owner, caller.owner, top, params);
+                }
                 if result == status::OK {
                     // The key is taken after the handler, as the original stores at
                     // copy-out; an object without a GPU attribute stores nothing.
@@ -5494,10 +5716,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 rc
             }
             escape::RM_ALLOC_MEMORY
-                if matches!(
-                    word(top, 12),
-                    memory::CLASS_SYSTEM | 0x3f | memory::CLASS_VIDEO
-                ) =>
+                if matches!(word(top, 12), memory::CLASS_SYSTEM | memory::CLASS_VIDEO) =>
             {
                 let st = self.alloc_legacy_memory(os, engine, caller, top);
                 if st == status::OK {
@@ -7259,7 +7478,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             engine,
             nested: &mut [],
         };
-        self.server.close_owner(owner, &mut bound)
+        let freed = self.server.close_owner(owner, &mut bound);
+        self.classes.reap_semsurfs(os, engine);
+        freed
     }
 
     /// Detaches `client` from its closing file owner onto `retained_owner` while purging its
@@ -7450,6 +7671,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         minor: u32,
         values: &[u32; ATTACH_REGISTERS.len()],
     ) -> Result<(), i32> {
+        self.gpu_attach_registers_with_raw_ecc(minor, values, values[22])
+    }
+
+    /// [`Self::gpu_attach_registers`] with the unmodified `0x9a050c` attach word for raw
+    /// hardware ECC provenance when `values[22]` carries the `disable_ecc=1` reporting override.
+    pub fn gpu_attach_registers_with_raw_ecc(
+        &mut self,
+        minor: u32,
+        values: &[u32; ATTACH_REGISTERS.len()],
+        raw_ecc_ctl: u32,
+    ) -> Result<(), i32> {
         let facts = self
             .gpus
             .gpu_id_of_minor(minor)
@@ -7512,6 +7744,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let gpc_mask = crate::rmapi::gpu::GrFloorsweeping::read_gpc_mask(fs_words[0], fs_words[2]);
         facts.gpc_mask = gpc_mask.or(facts.gpc_mask);
         facts.update_ecc_enabled(values[22]);
+        facts.update_raw_ecc_enabled(raw_ecc_ctl);
         let mut active_nvlink_mask = 0u32;
         for (link, &val) in values[23..29].iter().enumerate() {
             if failed(val) {
@@ -7798,6 +8031,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
 #[cfg(test)]
 mod version_negotiation_tests {
+    extern crate std;
     use super::*;
     use nv_rs_abi::{RmApiVersion, Wire};
 
@@ -7809,6 +8043,12 @@ mod version_negotiation_tests {
             gpu_access: 0,
             pinned: false,
         }
+    }
+
+    /// A node made in a frame of its own: three do not fit on the stack of a test thread.
+    #[inline(never)]
+    fn boxed_node() -> std::boxed::Box<ControlNode<0, 0>> {
+        std::boxed::Box::new(ControlNode::new())
     }
 
     fn read_cstr(bytes: &[u8]) -> &[u8] {
@@ -8287,6 +8527,50 @@ mod version_negotiation_tests {
     }
 
     #[test]
+    fn r580_caps_v1_uses_file_release_even_on_a_host_advertising_r620() {
+        use crate::rmapi::abi::{self, Abi};
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, true, b"620.85.02");
+        let (quiet, r570, r580, r595, r620) = (1, 2, 3, 4, 5);
+        for (fd, version) in [
+            (r570, &b"570.124.06"[..]),
+            (r580, b"580.178.04"),
+            (r595, b"595.44.02"),
+            (r620, b"620.85.02"),
+        ] {
+            assert_eq!(run_version_ioctl(&mut node, fd, true, 0, version).0, 0);
+        }
+        assert_eq!(node.negotiated_major(quiet), Some(620));
+        let cases = [
+            (quiet, quiet, true),
+            (quiet, r580, true),
+            (quiet, r620, false),
+            (r580, r620, true),
+            (r620, r580, false),
+            (r570, r580, false),
+            (r595, r580, false),
+            (r580, server::KERNEL_MODESET_OWNER, false),
+        ];
+        abi::set_thread_override(Some(Abi::R580));
+        let results = cases.map(|(file, owner, _)| {
+            let mut top = [0u8; 32];
+            set_word(&mut top, 24, 16);
+            set_word(&mut top, 8, crate::rmapi::ctrl_ext6::CMD_CE_2A01);
+            let stage_ce = node.r580_ce_caps_v1_for_file(file, owner, &top);
+            set_word(&mut top, 8, crate::rmapi::ctrl_ext3::CMD_DEV_HOST_1401);
+            let mut params = [0u8; 16];
+            set_quad(&mut params, 8, 0x1234_0000);
+            node.clear_empty_device_caps_v1(file, owner, &top, &mut params);
+            (stage_ce, quad(&params, 8))
+        });
+        abi::set_thread_override(None);
+        for ((file, owner, enabled), result) in cases.into_iter().zip(results) {
+            let pointer = if enabled { 0 } else { 0x1234_0000 };
+            assert_eq!(result, (enabled, pointer), "file {file}, owner {owner}");
+        }
+    }
+
+    #[test]
     fn build_version_0x101_reply_selects_r620_after_probe_fd_close() {
         let mut node: ControlNode<0, 0> = ControlNode::new();
         node.configure_version_for_test(false, true, b"620.73.04");
@@ -8428,7 +8712,7 @@ mod version_negotiation_tests {
         // non-negotiating R620 and R580 libcuda processes probing 0x101 against the
         // same loaded driver each receive their own build version and channel layout
         // (376 vs 368 bytes), without mutating the global fallback or breaking #1581.
-        let mut node: ControlNode<0, 0> = ControlNode::new();
+        let mut node = boxed_node();
         node.configure_version_for_test(false, true, b"580.178.04");
         let mut ga102 = ga102_gpu();
         ga102.facts = Some(crate::rmapi::gpu::GpuFacts::new(
@@ -8617,7 +8901,7 @@ mod version_negotiation_tests {
         node.close(explicit_620_fd);
 
         // 8. Pinned driver_version (non-auto) and strict_version_check=1 both ignore caller hints.
-        let mut pinned: ControlNode<0, 0> = ControlNode::new();
+        let mut pinned = boxed_node();
         pinned.configure_version_for_test(false, false, b"580.178.04");
         assert_eq!(
             pinned.hint_caller_build_version(0x9601, 6202, b"620.73.04"),
@@ -8625,7 +8909,7 @@ mod version_negotiation_tests {
         );
         assert_eq!(pinned.negotiated_major(0x9601), Some(580));
 
-        let mut strict: ControlNode<0, 0> = ControlNode::new();
+        let mut strict = boxed_node();
         strict.configure_version_for_test(true, true, b"580.178.04");
         assert_eq!(
             strict.hint_caller_build_version(0x9602, 6203, b"620.73.04"),

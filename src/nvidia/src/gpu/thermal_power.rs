@@ -12,6 +12,17 @@ use crate::gpu::gr_golden::is_pri_error;
 /// verified in `_nv059300rm`, `_nv059302rm`, `_nv059303rm`).
 pub const NV_THERM_TEMP1_SENSOR_TSENSE_BASE: u32 = 0x0002_0460;
 
+/// Read one GV100 indexed temperature at the selected provider.
+pub fn gv100_tsense(provider: u8, read: impl FnOnce(u32) -> Option<u32>) -> Option<NvTemp> {
+    // The stock GV100 HAL exposes ten indices (`_nv058972rm`).
+    if provider >= 10 {
+        return None;
+    }
+    DieSensor::Indexed.decode(read(
+        NV_THERM_TEMP1_SENSOR_TSENSE_BASE + u32::from(provider) * 4,
+    )?)
+}
+
 /// Single-sensor BAR0 register `NV_THERM_TEMP1_SENSOR_TSENSE_0` (`0x200f8`,
 /// verified in `_nv059301rm`).
 pub const NV_THERM_TEMP1_SENSOR_TSENSE_0: u32 = 0x0002_00f8;
@@ -2379,10 +2390,12 @@ mod tests {
         assert_eq!(gap.record(400 * MS, Some(100_000)), 40_000);
 
         // Sustained outage (> 1 s) adds 0 while absent and discards the stale anchor on recovery.
-        let mut outage = EnergyAccumulator::new(0, Some(200_000));
-        assert_eq!(outage.record(1_500 * MS, None), 0);
-        assert_eq!(outage.record(2_000 * MS, Some(50_000)), 0);
-        assert_eq!(outage.record(2_200 * MS, Some(50_000)), 10_000);
+        for gap in [2_000 * MS, 5_000 * MS] {
+            let mut outage = EnergyAccumulator::new(0, Some(200_000));
+            assert_eq!(outage.record(gap / 2, None), 0);
+            assert_eq!(outage.record(gap, Some(50_000)), 0);
+            assert_eq!(outage.record(gap + 200 * MS, Some(50_000)), 10_000);
+        }
 
         let mut same_time = EnergyAccumulator::new(0, Some(40_000));
         assert_eq!(same_time.record(0, Some(100_000)), 0);

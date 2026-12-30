@@ -412,14 +412,9 @@ fn apply_pcie_gen_override_with_upstream_inner<R: RegisterIo>(
 }
 
 #[inline]
-const fn is_valid_bar0_reg(val: u32) -> bool {
-    val != u32::MAX && (val >> 20) != 0xbad
-}
-
-#[inline]
 fn read_valid_bar0<R: RegisterIo>(io: &mut R, offset: u32) -> Result<u32, NvStatus> {
     let val = io.read32(offset)?;
-    if !is_valid_bar0_reg(val) {
+    if super::bar0_poll::is_pri_fault_word(val) {
         return Err(NvStatus(0x56));
     }
     Ok(val)
@@ -500,7 +495,7 @@ const fn pascal_link_rate_bits(speed: PcieSpeed) -> u32 {
     }
 }
 
-/// Pascal `NV_XP_PL_LINK_CONFIG_0_TARGET_TX_WIDTH` (`[22:20]`, `_nv017102rm`).
+/// Pascal `NV_XP_PL_LINK_CONFIG_0_TARGET_TX_WIDTH` (`[22:20]`, `_nv017105rm`).
 #[inline]
 const fn pascal_lane_width_bits(lanes: u8) -> u32 {
     match lanes {
@@ -1218,7 +1213,7 @@ fn poll_xp_link_config_idle<R: RegisterIo>(
 ) -> Result<u32, NvStatus> {
     for _ in 0..200 {
         let val = io.read32(NV_XP_PL_LINK_CONFIG_0)?;
-        if is_valid_bar0_reg(val) && (val & 0x1f) == 0 {
+        if !super::bar0_poll::is_pri_fault_word(val) && (val & 0x1f) == 0 {
             return Ok(val);
         }
         delay_us(250);
@@ -2176,6 +2171,10 @@ impl PcieBifState {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "pcie_bif_link_tests.rs"]
+mod link_tests;
 
 #[cfg(test)]
 mod tests {

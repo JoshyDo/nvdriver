@@ -9,6 +9,8 @@
 //! words and the notification record. Runlist entries are `fifo::single_channel_runlist`
 //! (the 16-byte formats of fifo.md 3.4); no schedule is in the record yet.
 use crate::fifo::{self, RamfcParameters, RunlistChannel};
+use crate::gpu::legacy_hal::chip::ChipId;
+use crate::gpu::legacy_hal::mmu_v1::{self, PdeAperture};
 use crate::mmu::ramin::Aperture;
 use crate::rmapi::channel::{ContextBuffer, Instance, PageDir, MAX_SUBCONTEXTS};
 use crate::rmapi::status;
@@ -79,6 +81,46 @@ impl PdbWords {
             lo,
             hi: (directory.address >> 32) as u32,
         }
+    }
+
+    /// `gmmuInstBlkInitPdb_GM10X` (`_nv040835rm`) / `gmmuInstBlkInitPdb_GM20X` (`_nv040836rm`)
+    /// and `_nv040839rm` (40-bit VA limit at `+0x208`): delegates encoding to
+    /// [`mmu_v1::encode_inst_pdb`], setting bit 11 (`PDB_BIG_PAGE_64K`) only on Maxwell Gen2
+    /// (`GM20x`) when `big_page_64k` is true, with no `PDB_VER2` or fault-replay bits. Rejects
+    /// physical PDB addresses `>= 1 << 40` or misaligned to 4 KiB rather than silently truncating.
+    pub fn new_v1(
+        chip: ChipId,
+        directory: &PageDir,
+        big_page_64k: bool,
+        va_limit: u64,
+    ) -> Result<(Self, u64), NvStatus> {
+        if directory.address >= (1u64 << 40) {
+            return Err(status::INVALID_ADDRESS);
+        }
+        if directory.address & 0xfff != 0 {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        let aperture = if directory.sysmem {
+            PdeAperture::SysMemCoh
+        } else {
+            PdeAperture::VideoMemory
+        };
+        let encoded = mmu_v1::encode_inst_pdb(
+            chip,
+            directory.address,
+            aperture,
+            directory.sysmem,
+            big_page_64k,
+            0,
+            va_limit,
+        );
+        Ok((
+            Self {
+                lo: encoded.word_200,
+                hi: encoded.word_204,
+            },
+            encoded.va_limit_208,
+        ))
     }
 }
 
@@ -308,4 +350,66 @@ pub fn context_buffer_total(buffers: &[ContextBuffer]) -> u64 {
         });
     }
     total
+}
+
+#[cfg(test)]
+mod mmu_v1_tests {
+    use super::*;
+
+    #[test]
+    fn pdb_words_v1_delegates_to_legacy_hal_for_gm10x_and_gm20x() {
+        let dir = PageDir {
+            address: 0x34_5678_9000,
+            entries: 0,
+            sysmem: false,
+        };
+        let (gm107, limit_107) =
+            PdbWords::new_v1(ChipId::Gm107, &dir, true, 0x0001_ffff_ffff_ffff).unwrap();
+        assert_eq!(gm107.lo, 0x5678_9000);
+        assert_eq!(gm107.hi, 0x34);
+        assert_eq!(limit_107, 0x00ff_ffff_ffff);
+
+        let dir_sys = PageDir {
+            address: 0x34_5678_9000,
+            entries: 0,
+            sysmem: true,
+        };
+        let (gm200_64k, limit_200) =
+            PdbWords::new_v1(ChipId::Gm200, &dir_sys, true, 0x00ff_1234_5000).unwrap();
+        assert_eq!(
+            gm200_64k.lo,
+            0x5678_9000 | PDB_BIG_PAGE_64K | PDB_TARGET_SYS_COHERENT | PDB_VOLATILE
+        );
+        assert_eq!(gm200_64k.hi, 0x34);
+        assert_eq!(limit_200, 0x00ff_1234_5fff);
+
+        let (gm200_128k, _) =
+            PdbWords::new_v1(ChipId::Gm200, &dir_sys, false, 0x00ff_ffff_ffff).unwrap();
+        assert_eq!(
+            gm200_128k.lo,
+            0x5678_9000 | PDB_TARGET_SYS_COHERENT | PDB_VOLATILE
+        );
+    }
+
+    #[test]
+    fn pdb_words_v1_rejects_above_40_bit_and_unaligned() {
+        let too_high = PageDir {
+            address: 1u64 << 40,
+            entries: 0,
+            sysmem: false,
+        };
+        assert_eq!(
+            PdbWords::new_v1(ChipId::Gm107, &too_high, false, 0x00ff_ffff_ffff),
+            Err(status::INVALID_ADDRESS)
+        );
+        let unaligned = PageDir {
+            address: 0x34_5678_9001,
+            entries: 0,
+            sysmem: false,
+        };
+        assert_eq!(
+            PdbWords::new_v1(ChipId::Gm107, &unaligned, false, 0x00ff_ffff_ffff),
+            Err(status::INVALID_ARGUMENT)
+        );
+    }
 }

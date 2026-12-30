@@ -15,6 +15,7 @@
 //! - AN0 discovery token write/read (`_nv038387rm`, `_nv038383rm`)
 //! - HSHUB peer routing (`_nv035877rm`, `0x1fbc00..0x1fbc08`)
 
+use super::bar0_poll::is_pri_fault_word;
 use super::registers::RegisterIo;
 
 /// Packed firmware descriptor for the GV100 MINION ucode image (bundle `0x1143968`, tag `0x23`).
@@ -1286,18 +1287,12 @@ pub const fn gv100_ce_pmc_enable_bit_for_runlist(runlist: u32) -> u32 {
     }
 }
 
-/// A register word that was actually read: not all ones (a failed read, see [`rd`]) and not
-/// a PRI error word (`0xbadxxxxx`).
-fn valid_word(raw: u32) -> bool {
-    raw != u32::MAX && (raw >> 20) != 0xbad
-}
-
 /// Returns `true` when `NV_CE_PCE2LCE_CONFIG(0..8)` and `NV_CE_GRCE_CONFIG(0..1)` already
 /// hold `entry` and none of the register reads return `u32::MAX` or a PRI error (`0xbadxxxxx`).
 pub fn gv100_pce2lce_matches<R: RegisterIo>(regs: &mut R, entry: &Gv100PceLceTopoEntry) -> bool {
     let pce_ok = entry.pce2lce.iter().enumerate().all(|(pce, &lce)| {
         let raw = rd(regs, CE_PCE2LCE_CONFIG_BASE + (pce as u32) * 4);
-        valid_word(raw) && (raw & 0xf) == (lce & 0xf)
+        !is_pri_fault_word(raw) && (raw & 0xf) == (lce & 0xf)
     });
     if !pce_ok {
         return false;
@@ -1305,8 +1300,8 @@ pub fn gv100_pce2lce_matches<R: RegisterIo>(regs: &mut R, entry: &Gv100PceLceTop
     let grce_mask = CE_GRCE_SHARED | 0xf;
     let g0 = rd(regs, CE_GRCE_CONFIG_0);
     let g1 = rd(regs, CE_GRCE_CONFIG_1);
-    valid_word(g0)
-        && valid_word(g1)
+    !is_pri_fault_word(g0)
+        && !is_pri_fault_word(g1)
         && (g0 & grce_mask) == (entry.grce_config[0] & grce_mask)
         && (g1 & grce_mask) == (entry.grce_config[1] & grce_mask)
 }
@@ -1378,6 +1373,52 @@ fn write_and_verify_gv100_ce_map<R: RegisterIo>(
     false
 }
 
+/// Writes `entry`'s PCE2LCE and GRCE words with CE0..CE8 held in reset via `NV_PMC_ENABLE`,
+/// verifies readback while still in reset, and releases them back out of reset (`PMC_ENABLE_ALL_CE`
+/// when `always_enable`, or the caller's prior CE enable bits otherwise).
+/// Leaves CE0..CE8 held in reset on readback failure so engines never come up on an unverified map.
+fn reset_and_write_gv100_ce_map<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    entry: &Gv100PceLceTopoEntry,
+    always_enable: bool,
+    mut delay_us: D,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    let pmc = regs.read32(PMC_ENABLE)?;
+    if pmc == u32::MAX {
+        return Err(crate::rmapi::status::INVALID_STATE);
+    }
+    let needs_reprogram = !gv100_pce2lce_matches(regs, entry);
+    let target_ce = if always_enable {
+        PMC_ENABLE_ALL_CE
+    } else {
+        pmc & PMC_ENABLE_ALL_CE
+    };
+    let ce_needs_enable = (pmc & target_ce) != target_ce;
+    if needs_reprogram {
+        regs.write32(PMC_ENABLE, pmc & !PMC_ENABLE_ALL_CE)?;
+        let held = regs.read32(PMC_ENABLE)?;
+        if held == u32::MAX || (held & PMC_ENABLE_ALL_CE) != 0 {
+            return Err(crate::rmapi::status::INVALID_STATE);
+        }
+        delay_us(20);
+        if !write_and_verify_gv100_ce_map(regs, entry) {
+            // Keep CE0..CE8 held in reset when map readback verification fails so engines
+            // never come out of reset with an unconfirmed PCE-to-LCE mapping.
+            return Err(crate::rmapi::status::INVALID_STATE);
+        }
+    }
+    if (needs_reprogram && target_ce != 0) || ce_needs_enable {
+        let release = (pmc & !PMC_ENABLE_ALL_CE) | target_ce;
+        regs.write32(PMC_ENABLE, release)?;
+        let after = regs.read32(PMC_ENABLE)?;
+        if after == u32::MAX || (after & target_ce) != target_ce {
+            return Err(crate::rmapi::status::INVALID_STATE);
+        }
+        delay_us(20);
+    }
+    Ok(())
+}
+
 /// Programs `entry` like `configure_gv100_ce_pce2lce_for_topology`. When the hardware map
 /// differs, it first writes the PCE2LCE and GRCE words with CE0..CE8 held in reset through
 /// `NV_PMC_ENABLE`, confirms readback while still in reset, then releases them and runs the
@@ -1392,35 +1433,9 @@ fn write_and_verify_gv100_ce_map<R: RegisterIo>(
 pub fn reset_and_configure_gv100_ce_pce2lce<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     entry: &Gv100PceLceTopoEntry,
-    mut delay_us: D,
+    delay_us: D,
 ) -> Result<u32, nv_rs_abi::NvStatus> {
-    let pmc = regs.read32(PMC_ENABLE)?;
-    if pmc == u32::MAX {
-        return Err(crate::rmapi::status::INVALID_STATE);
-    }
-    let needs_reprogram = !gv100_pce2lce_matches(regs, entry);
-    let ce_in_reset = (pmc & PMC_ENABLE_ALL_CE) != PMC_ENABLE_ALL_CE;
-    if needs_reprogram {
-        regs.write32(PMC_ENABLE, pmc & !PMC_ENABLE_ALL_CE)?;
-        let held = regs.read32(PMC_ENABLE)?;
-        if held == u32::MAX || (held & PMC_ENABLE_ALL_CE) != 0 {
-            return Err(crate::rmapi::status::INVALID_STATE);
-        }
-        delay_us(20);
-        if !write_and_verify_gv100_ce_map(regs, entry) {
-            // Keep CE0..CE8 held in reset when map readback verification fails so engines
-            // never come out of reset with an unconfirmed PCE-to-LCE mapping.
-            return Err(crate::rmapi::status::INVALID_STATE);
-        }
-    }
-    if needs_reprogram || ce_in_reset {
-        regs.write32(PMC_ENABLE, pmc | PMC_ENABLE_ALL_CE)?;
-        let after = regs.read32(PMC_ENABLE)?;
-        if after == u32::MAX || (after & PMC_ENABLE_ALL_CE) != PMC_ENABLE_ALL_CE {
-            return Err(crate::rmapi::status::INVALID_STATE);
-        }
-        delay_us(20);
-    }
+    reset_and_write_gv100_ce_map(regs, entry, true, delay_us)?;
     // Option/prod registers land on running engines; never rewrite the already-verified
     // PCE2LCE/GRCE map after releasing CE reset.
     write_gv100_ce_opt_regs_checked(regs)?;
@@ -1461,11 +1476,11 @@ fn gv100_ce_map_is_known<R: RegisterIo>(regs: &mut R) -> bool {
 
 /// The `NV_PMC_ENABLE` value teardown writes back, given the value `saved` when the start
 /// began. It is `saved`, except on a GV100 where that write would take a CE out of reset onto
-/// a map nobody verified: a failed [`reset_and_configure_gv100_ce_pce2lce`] returns with
-/// CE0..CE8 held and the map possibly half written. Those CE bits stay clear unless the map
-/// reads back as the 1:1 default or one of [`GV100_PCE2LCE_TOPOLOGY_TABLE`]'s entries. The
-/// next start then finds the CEs disabled, and prebond writes and verifies the map before
-/// they run.
+/// a map nobody verified: a failed [`reset_and_configure_gv100_ce_pce2lce`] or
+/// [`restore_gv100_ce_pce2lce_default`] returns with CE0..CE8 held and the map possibly half
+/// written. Those CE bits stay clear unless the map reads back as the 1:1 default or one of
+/// [`GV100_PCE2LCE_TOPOLOGY_TABLE`]'s entries. The next start then finds the CEs disabled, and
+/// prebond writes and verifies the map before they run.
 ///
 /// CEs that already run are not affected, nor is a chip whose `NV_PMC_BOOT_0` reads as a
 /// valid ID of another chip. A failed read proves nothing: an unreadable `NV_PMC_BOOT_0` is
@@ -1475,11 +1490,12 @@ pub fn gv100_ce_teardown_pmc_enable<R: RegisterIo>(regs: &mut R, saved: u32) -> 
     if saved & PMC_ENABLE_ALL_CE == 0 {
         return saved;
     }
-    if matches!(regs.read32(0), Ok(boot0) if valid_word(boot0) && boot0 != PMC_BOOT_0_GV100) {
+    if matches!(regs.read32(0), Ok(boot0) if !is_pri_fault_word(boot0) && boot0 != PMC_BOOT_0_GV100)
+    {
         return saved;
     }
     let held = match regs.read32(PMC_ENABLE) {
-        Ok(now) if valid_word(now) => saved & PMC_ENABLE_ALL_CE & !now,
+        Ok(now) if !is_pri_fault_word(now) => saved & PMC_ENABLE_ALL_CE & !now,
         _ => saved & PMC_ENABLE_ALL_CE,
     };
     if held == 0 {
@@ -1492,13 +1508,14 @@ pub fn gv100_ce_teardown_pmc_enable<R: RegisterIo>(regs: &mut R, saved: u32) -> 
     }
 }
 
-/// Restores GV100 `NV_CE_PCE2LCE_CONFIG(0..8)` and `NV_CE_GRCE_CONFIG(0..1)` to 1:1 reset defaults.
-pub fn restore_gv100_ce_pce2lce_default<R: RegisterIo>(regs: &mut R) {
-    wr(regs, CE_GRCE_CONFIG_0, 0);
-    wr(regs, CE_GRCE_CONFIG_1, 0);
-    for pce in 0u32..9u32 {
-        wr(regs, CE_PCE2LCE_CONFIG_BASE + pce * 4, pce);
-    }
+/// Restores GV100 `NV_CE_PCE2LCE_CONFIG(0..8)` and `NV_CE_GRCE_CONFIG(0..1)` to 1:1 reset defaults
+/// with CE0..CE8 held in reset and readback verified (#735). Leaves CE0..CE8 held in reset on
+/// readback failure so neither teardown nor startup releases engines onto an unverified map.
+pub fn restore_gv100_ce_pce2lce_default<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    delay_us: D,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    reset_and_write_gv100_ce_map(regs, &GV100_CE_DEFAULT_MAP, false, delay_us)
 }
 
 /// Encodes a unique 64-bit AN0 discovery token for `(gpu_id, link)`.
@@ -1930,6 +1947,55 @@ mod tests {
         assert!(regs.log[..regs.n]
             .iter()
             .all(|&(off, _, _)| off != PMC_ENABLE));
+    }
+
+    #[test]
+    fn restore_default_holds_ce_reset_and_verifies_readback() {
+        // 1. Active CEs with NVLink map: holds CE0..CE8 in reset during writes, verifies readback, releases.
+        let mut regs = CeRegs {
+            pmc: 0x1fec_dff1,
+            pce2lce: GV100_NVLINK_PCE2LCE,
+            grce: GV100_NVLINK_GRCE,
+            log: [(0, 0, 0); 32],
+            n: 0,
+        };
+        let mut delays = 0;
+        restore_gv100_ce_pce2lce_default(&mut regs, |_| delays += 1).unwrap();
+        assert_eq!(delays, 2);
+        assert_eq!(regs.pce2lce, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(regs.grce, [0, 0]);
+        assert_eq!(regs.pmc, 0x1fec_dff1);
+        // Every PCE2LCE/GRCE write occurred while CE0..CE8 were held in reset.
+        for &(off, _, pmc_during) in &regs.log[..regs.n] {
+            if off == CE_GRCE_CONFIG_0
+                || off == CE_GRCE_CONFIG_1
+                || (CE_PCE2LCE_CONFIG_BASE..CE_PCE2LCE_CONFIG_BASE + 36).contains(&off)
+            {
+                assert_eq!(pmc_during & PMC_ENABLE_ALL_CE, 0, "off={off:#x}");
+            }
+        }
+
+        // 2. Already 1:1 default: no reset, no delays.
+        regs.n = 0;
+        delays = 0;
+        restore_gv100_ce_pce2lce_default(&mut regs, |_| delays += 1).unwrap();
+        assert_eq!(delays, 0);
+        assert_eq!(regs.n, 0);
+
+        // 3. Readback failure leaves CE0..CE8 held in reset and returns INVALID_STATE.
+        let mut bad = flaky(0x1fec_dff1, GV100_NVLINK_PCE2LCE, GV100_NVLINK_GRCE, 2);
+        assert_eq!(
+            restore_gv100_ce_pce2lce_default(&mut bad, |_| {}),
+            Err(crate::rmapi::status::INVALID_STATE)
+        );
+        assert_eq!(bad.regs.pmc & PMC_ENABLE_ALL_CE, 0);
+
+        // 4. Already-held CEs stay held after a successful restore.
+        let held = 0x1fec_dff1 & !PMC_ENABLE_ALL_CE;
+        let mut held_regs = flaky(held, GV100_NVLINK_PCE2LCE, GV100_NVLINK_GRCE, 0);
+        restore_gv100_ce_pce2lce_default(&mut held_regs, |_| {}).unwrap();
+        assert_eq!(held_regs.regs.pce2lce, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(held_regs.regs.pmc, held);
     }
 
     #[test]

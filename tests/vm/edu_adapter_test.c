@@ -26,6 +26,7 @@
 #include "irq_adapter.h"
 #include "thread_adapter.h"
 #include "gpu_owner.h"
+#include "hwmon_adapter.h"
 #include "event_work_adapter.h"
 #include "system_memory_bridge.h"
 #include "rom_fw_test.h"
@@ -39,6 +40,10 @@
 #include <asm/unaligned.h>
 #endif
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev) { (void)dev; }
+/* The emulated PCI device has no hwmon registration. */
+void nv_rs_hwmon_worker_stop(struct device *dev) { (void)dev; }
+void nv_rs_hwmon_worker_session_open(struct device *dev) { (void)dev; }
+void nv_rs_hwmon_worker_ready(struct device *dev) { (void)dev; }
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
 void nv_rs_uvm_cond_resched(void);
@@ -399,6 +404,7 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count,u64 page,bool contiguous,u32 cache,u64 
 u32 nv_rs_rmapi_os_alloc_gtt(u32 gpu_id,u64 count,u64 *token);
 bool nv_rs_rmapi_gtt_coherent(u32 gpu_id,u64 token);
 void nv_rs_rmapi_os_free_pages(u64 token);
+void nv_rs_rmapi_free_gtt_late(bool late);
 u32 nv_rs_rmapi_os_page_phys(u64 token,u64 page_index,u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id,u64 token,u64 page_index,u64 *dma_out);
 u32 nv_rs_rmapi_os_kernel_write(u32 gpu_id,u64 token,u64 offset,const u8 *bytes,size_t length);
@@ -458,6 +464,20 @@ static bool rmapi_page_cache_is(u64 phys,u32 cache)
 {
  return rmapi_pte_cache_is((unsigned long)page_address(pfn_to_page(phys>>PAGE_SHIFT)),rmapi_expected_linear_mode(cache));
 }
+struct rmapi_free_work{struct work_struct work;u64 token;};
+static void rmapi_free_work_fn(struct work_struct *work)
+{
+ nv_rs_rmapi_os_free_pages(container_of(work,struct rmapi_free_work,work)->token);
+}
+/* Frees `token` from another task. */
+static void rmapi_free_elsewhere(u64 token)
+{
+ struct rmapi_free_work free={.token=token};
+ INIT_WORK_ONSTACK(&free.work,rmapi_free_work_fn);
+ schedule_work(&free.work);
+ flush_work(&free.work);
+ destroy_work_on_stack(&free.work);
+}
 /* The guest sets a 1 MiB cap. Cross multiple DMA batches and exhaust it across two records. */
 static int rmapi_gtt_check(u32 gpu_id)
 {
@@ -469,8 +489,16 @@ static int rmapi_gtt_check(u32 gpu_id)
  if(!e&&nv_rs_rmapi_os_page_dma(gpu_id,second,half-1,&dma))e=-EIO;
  if(!e&&!nv_rs_rmapi_gtt_coherent(gpu_id,second))e=-EIO;
  if(!e&&nv_rs_rmapi_os_alloc_gtt(gpu_id,1,&extra)!=0x51)e=-EINVAL;
+ /* a late free ends the record at once, and gives its pages back with the second call */
+ nv_rs_rmapi_free_gtt_late(true);
  if(first)nv_rs_rmapi_os_free_pages(first);
  if(!e&&nv_rs_rmapi_gtt_coherent(gpu_id,first))e=-EINVAL;
+ if(!e&&nv_rs_rmapi_os_alloc_gtt(gpu_id,1,&extra)!=0x51)e=-EINVAL;
+ /* what another task frees meanwhile gives its pages back at once */
+ if(second)rmapi_free_elsewhere(second);
+ second=0;
+ if(!e&&nv_rs_rmapi_os_alloc_gtt(gpu_id,half,&second))e=-ENOMEM;
+ nv_rs_rmapi_free_gtt_late(false);
  if(!e&&nv_rs_rmapi_os_alloc_gtt(gpu_id,half,&extra))e=-ENOMEM;
  if(extra)nv_rs_rmapi_os_free_pages(extra);
  if(second)nv_rs_rmapi_os_free_pages(second);

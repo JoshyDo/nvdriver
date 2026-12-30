@@ -5,9 +5,9 @@ import re
 import unittest
 
 if __package__:
-    from ._pmu_bringup_harness import BRINGUP_RS, compile_and_run
+    from ._pmu_bringup_harness import BRINGUP_RS, compile_and_run, rust_function, worker_channels
 else:
-    from _pmu_bringup_harness import BRINGUP_RS, compile_and_run
+    from _pmu_bringup_harness import BRINGUP_RS, compile_and_run, rust_function, worker_channels
 
 FUNCTIONS = [
     "pmu_write_copy_out",
@@ -22,10 +22,15 @@ FUNCTIONS = [
     "pmu_power_read_has_no_time",
     "pmu_tick_is_short",
     "pmu_power_read_blocked",
+    "publish_hwmon_power",
+    "begin_hwmon_pcie_inputs",
+    "publish_hwmon_pcie_inputs",
     "pmu_power_read",
     "pmu_check_input_limits",
     "pmu_has_input_limits",
     "pmu_inputs_unwatched",
+    "runtime_hwmon_die_temperature",
+    "runtime_hwmon_hbm_temperature",
     "runtime_hbm_temp_and_limit",
     "startup_gpc_within_power_cap",
     "board_inputs_unwatched", "seed_power_cap_gov", "pmu_upload_groups_sequence",
@@ -160,16 +165,16 @@ def extract_tick(source: str) -> str:
 
 def extract_production(bringup_path: Path) -> str:
     source = bringup_path.read_text(encoding="utf-8")
-    chunks = []
+    chunks = [worker_channels(source)]
     for name in dict.fromkeys((*FUNCTIONS, "pmu_send_built")):
-        marker = f"fn {name}("
-        start = source.index(marker)
-        end = source.index("\n}", start) + 2
-        body = source[start:end]
+        body = rust_function(source, name)
         body = body.replace("io.parts.fixed.surface_bytes", "io.surface.len() as u64")
         body = body.replace("crate::clock::", "clock::")
         body = body.replace("fan_cooler_words(io.registers)", "fan_cooler_words(&mut io.registers)")
-        body = body.replace("runtime_hbm_temperature(io.registers)", "runtime_hbm_temperature(&mut io.registers)")
+        body = body.replace("runtime_hwmon_hbm_temperature(io.registers,", "runtime_hwmon_hbm_temperature(&mut io.registers,")
+        body = body.replace("runtime_gv100_thermal_status(io.registers,", "runtime_gv100_thermal_status(&mut io.registers,")
+        if name == "runtime_hwmon_hbm_temperature":
+            body = body.replace("regs: &mut LockedGpuRegisters", "regs: &mut Reg")
         # The host fixture owns its registers. The kernel PmuIo borrows them.
         body = re.sub(r"(read_vid0_pwm_(?:pair|with_retry)\()io\.registers\)", r"\1&mut io.registers)", body)
         body = body.replace(
@@ -210,7 +215,8 @@ def extract_production(bringup_path: Path) -> str:
             end_io = body.index("\n        };", start_io) + len("\n        };")
             body = body[:start_io] + "let pio = io;" + body[end_io:]
             body = body.replace("runtime_pmu_volt_step_dir(&mut pio,", "runtime_pmu_volt_step_dir(pio,")
-        chunks.append(body)
+        chunks.append(body.replace("runtime_pmu_volt_restore_to(", "restore_to_measured_rail(")
+                      .replace("runtime_pmu_volt_init_and_scale(", "init_and_scale_with_baseline("))
     start = source.index("fn pmu_unload_step(")
     start = source.index("    let mut io = PmuIo { registers, parts };\n", start)
     entry = source[source.index("\n", start):source.index("    let state =", start)]
@@ -246,7 +252,8 @@ def extract_production(bringup_path: Path) -> str:
         assert source.count(check) == 1, check
     bar1 = (bringup_path.parent / "bar1_bringup.rs").read_text(encoding="utf-8")
     gate = bar1[bar1.index("        // The first wait below lets the opener go on.\n"):]
-    gate = gate[:gate.index("        let startup = startup.and_then(")].replace("io.registers", "io")
+    assert gate.index("        let startup = startup.map(") < gate.index("        let startup = startup.and_then(")
+    gate = gate[:gate.index("        let startup = startup.map(")].replace("io.registers", "io")
     chunks.append(
         "fn bar1_pre_park_gate(startup: Result<(), i32>, io: &mut PmuIo<'_, '_>,\n"
         "    on_active: &dyn Fn(&mut PmuIo<'_, '_>) -> bool) -> Result<(), i32> {\n"
@@ -397,6 +404,8 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         self.assertLess(source.index("let mut work_us = tick_aux.busy_watch.work_us_since_last(regs);"), source.index("if is_1hz_tick || lock_changed {"))
         self.assertEqual((source.count("work_us = work_us.saturating_add(tick_aux.busy_watch.reset_hw_idle_counters(regs));"), source.count("pmu_pmgr::reset_hw_idle_counters")), (2, 0))
         harness = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
+        for cases in ("test_gv100_fan_hwmon.rs", "test_gv100_telemetry_provenance.rs"):
+            harness += "\n" + Path(__file__).with_name(cases).read_text(encoding="utf-8")
         compile_and_run(
             harness.replace("/* PRODUCTION */", production),
             "volt_rail_status",
@@ -409,6 +418,14 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         steps = owner[owner.index("void nv_rs_fan_start_log("):].split("steps[] = {", 1)[1].split("}", 1)[0]
         names = "v100_fan_control=0|no VBIOS tables|unknown fan tables|THERM groups|cooler group|policy group|FAN_LOAD"
         self.assertEqual(re.findall(r'"(.*?)"', steps), names.split("|"))
+
+    def test_hwmon_channel_abi(self):
+        header = (BRINGUP_RS.parents[3] / "kernel-open/nvidia/hwmon_adapter.h").read_text()
+        channels = header.split("enum nv_rs_hwmon_worker_channel {")[1].split("};")[0]
+        names = re.findall(r"NV_RS_HWMON_WORKER_(\w+),", channels)
+        rust = worker_channels(BRINGUP_RS.read_text()).split("enum HwmonChannel {")[1].split("}")[0]
+        self.assertEqual([name.replace("_", "").lower() for name in names],
+                         [name.strip().lower() for name in rust.split(",") if name.strip()] + ["count"])
 
     def test_hwmon_fan_bits(self):
         header = (Path(__file__).parents[2] / "kernel-open/nvidia/hwmon_adapter.h").read_text(encoding="utf-8")

@@ -704,7 +704,7 @@ class CorpusCheckTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.lstat(root).st_mode), 0o700)
             stale = stale_run(root, dead_pid())
             (root / "other").mkdir()
-            with self.assertRaisesRegex(RuntimeError, "^synthetic staging failure$"), vcc.staging() as (d, _):
+            with self.assertRaisesRegex(RuntimeError, r"^synthetic staging failure\Z"), vcc.staging() as (d, _):
                 self.assertEqual(sorted(os.listdir(d)), ["lock"])
                 self.assertEqual(stat.S_IMODE(os.lstat(d / "lock").st_mode), 0o600)
                 self.assertEqual(vcc.reclaim_one(d), "held")          # its own lock is taken

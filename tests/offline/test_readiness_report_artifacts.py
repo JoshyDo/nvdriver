@@ -39,7 +39,9 @@ class ReadinessReportTests(unittest.TestCase):
         self.assertEqual(artifact["lines"], 2)
 
     def fixture(self, stdout):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         generation = mock.Mock()
         generation.observe.return_value = {"class_observation": {"evidence": {}}, "components": []}
         generation.check.return_value = {"decisions": {"unknown": 11}}
@@ -48,8 +50,8 @@ class ReadinessReportTests(unittest.TestCase):
         generation.run_cargo.return_value = SimpleNamespace(stdout=stdout)
         with mock.patch.dict(sys.modules, generation_integration=generation):
             verify = runpy.run_path(str(SCRIPT))["verify"]
-        self.enterContext(mock.patch.dict(verify.__globals__, ROOT=root))
-        self.enterContext(mock.patch.dict("os.environ", CARGO_TARGET_DIR=str(root / "target")))
-        self.enterContext(mock.patch("subprocess.check_output", return_value="synthetic\n"))
-        output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        stack.enter_context(mock.patch.dict(verify.__globals__, ROOT=root))
+        stack.enter_context(mock.patch.dict("os.environ", CARGO_TARGET_DIR=str(root / "target")))
+        stack.enter_context(mock.patch("subprocess.check_output", return_value="synthetic\n"))
+        output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         return output, lambda: verify(SimpleNamespace(json=True)), rendered

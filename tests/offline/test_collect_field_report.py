@@ -351,6 +351,25 @@ class FieldReportCollectorTests(unittest.TestCase):
                     collector.main(["--dmesg-lines", "0"])
             self.assertEqual(ctx.exception.code, 2)
 
+    def test_os_release_decodes_double_quote_escapes_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            etc_root = Path(td) / "etc"
+            etc_root.mkdir()
+            (etc_root / "os-release").write_text(
+                r'PRETTY_NAME="Say \"hi\" \\ \$X \`y\` a\nb"' + "\n" + "ID=test\n",
+                encoding="utf-8",
+            )
+            os_info = collector.parse_os_release(etc_root)
+            self.assertEqual(os_info["pretty_name"], r'Say "hi" \ $X `y` a\nb')
+            self.assertEqual(os_info["id"], "test")
+
+            (etc_root / "os-release").write_text(
+                r"PRETTY_NAME='Say \"hi\" \\ \$X'" + "\n",
+                encoding="utf-8",
+            )
+            os_info = collector.parse_os_release(etc_root)
+            self.assertEqual(os_info["pretty_name"], r'Say \"hi\" \\ \$X')
+
     def test_os_release_usr_lib_fallback_and_userspace_filters(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

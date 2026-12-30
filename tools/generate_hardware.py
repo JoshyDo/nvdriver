@@ -20,6 +20,8 @@ def rust_string(value):
             parts.append(escapes[char])
         elif ' ' <= char <= '~':
             parts.append(char)
+        elif 0xD800 <= ord(char) <= 0xDFFF:
+            raise ValueError(f'lone surrogate U+{ord(char):04X} cannot be a Rust char literal')
         else:
             parts.append(f'\\u{{{ord(char):x}}}')
     parts.append('"')

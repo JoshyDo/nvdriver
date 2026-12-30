@@ -2860,6 +2860,7 @@ TEST_HARNESS_C = textwrap.dedent(
         M.ext_object = 0x0b000002u;
         M.ext_offset = 0x2000ULL;
         /* An RM rejection is reported in NV_STATUS without returning a file descriptor. */
+        ep.fd = 91; /* sentinel: the handler must write -1, not keep the caller's value */
         M.export_dmabuf_rc = -EINVAL;
         M.export_dmabuf_status = 0x56u; /* NV_ERR_NOT_SUPPORTED */
         assert(fops->unlocked_ioctl(&va_file, 0x4e520001u, (unsigned long)(uintptr_t)&ep) == 0);

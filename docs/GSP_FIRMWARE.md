@@ -266,12 +266,17 @@ Firmware persistence lets userspace packages update without deleting retained
 GSP images. Userspace compatibility continues to depend on the selected
 RM/UVM profile and its implemented protocol coverage.
 
-From the repository root, run the offline regression on a Unix system with
-Python 3.9 or newer, Bash, and a C11 compiler. The test and installer use
+From the repository root, run the offline regression on Linux with
+Python 3.9 or newer, Bash 4.2 or newer, GNU coreutils and findutils (`stat -c`,
+`stat -Lc`, `find -printf`), util-linux `flock`, `/proc`, and a C11 compiler.
+The drop-in uses `[[ -v ]]` and `{var}` file-descriptor redirection, so BSD and
+macOS userlands are not supported. The test and installer use
 `os.geteuid()`, `os.fchmod()`, `fcntl.flock()` (including directory locking),
 and `os.open()` with `O_DIRECTORY` and `O_NOFOLLOW`. The concurrency tests
 require Python's `multiprocessing` `fork` start method. The test compiles a
-temporary fixture using `CC` (default: `cc`).
+temporary fixture using `CC` (default: `cc`) and runs it from a temporary
+directory, so that directory must allow execution (not mounted `noexec`). Set
+`TMPDIR` to an executable directory to override the default location.
 
 ```sh
 python3 tests/offline/test_gsp_firmware_store.py

@@ -251,8 +251,8 @@ run_steps() {
         cpus_free=$((cpus_free + CPUS[i])) gib_free=$((gib_free + GIB[i]))
         [ -z "${LOCK[i]}" ] || unset "held[${LOCK[i]}]"
         [ "$status" -eq 0 ] || rc=1
-        # A worker killed before reporting may not have opened the step log in this run.
-        [ "$status" -eq 0 ] || [ -s "$RUN_DIR/$i" ] || echo "FAIL ${NAME[i]} (ended with status $status)" >"$RUN_DIR/$i"
+        # A worker killed before reporting links its step log only if this run opened it: its report file was created at launch, so a newer log is this run's.
+        [ "$status" -eq 0 ] || [ -s "$RUN_DIR/$i" ] || echo "FAIL ${NAME[i]} (ended with status $status$([ "$LOGS/${NAME[i]}.log" -nt "$RUN_DIR/$i" ] && echo ", see $LOGS/${NAME[i]}.log"))" >"$RUN_DIR/$i"
     done
     ((shown == n)) || { echo "error: only $shown of $n steps ran" >&2; exit 2; }
     echo "$rc ${STATUS[INDEX[test]]}" >"$RUN_DIR/result"

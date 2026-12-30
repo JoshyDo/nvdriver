@@ -51,6 +51,18 @@ class FetchOpen(unittest.TestCase):
                 ])
 
 
+class PaginateHost(unittest.TestCase):
+    def test_host_prefixed_repo_uses_hostname_for_pages(self):
+        listing = [{"number": 12, "title": "test", "changedFiles": 2, "files": [{"path": "a"}]}]
+        pages = [{"filename": "a"}, {"filename": "b"}]
+        with patch.object(pd, "_gh", side_effect=[json.dumps(listing), json.dumps([pages])]) as gh:
+            self.assertEqual(pd.fetch_open("ghe.example/example/repo"), [pr(12, ["a", "b"], "test")])
+            self.assertEqual(gh.call_args.args[0], [
+                "api", "--hostname", "ghe.example", "--paginate", "--slurp",
+                "repos/example/repo/pulls/12/files?per_page=100",
+            ])
+
+
 class Pairs(unittest.TestCase):
     def test_identical_sets_are_found(self):
         pairs = pd.find_pairs([pr(1, ["a", "b"]), pr(2, ["b", "a"])])

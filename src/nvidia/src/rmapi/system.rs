@@ -6,14 +6,17 @@ use crate::gpu::chip_arch::ArchFamily;
 use crate::gpu::vbios_devinit::{PblEntries, INFOROM_PBL_MAX_ENTRIES};
 use crate::inventory::{CardInventory, InventoryCard};
 use crate::rmapi::client::{
-    AttachedGpu, HostCpuInfo, IdFlags, ProbedGpu, SystemView, INVALID_ID, MAX_GPUS,
+    AttachedGpu, HostCpuInfo, IdFlags, PcieP2pStatus, ProbedGpu, SystemView, FORCE_P2P_DEFAULT,
+    INVALID_ID, MAX_GPUS,
 };
 use crate::rmapi::clock_log::ClockLog;
-use crate::rmapi::gpu::{GpuFacts, SystemProps};
+use crate::rmapi::gpu::{CeState, GpuFacts, PciePort, SystemProps};
 use crate::rmapi::power_log::PowerLog;
+use crate::rmapi::providers::kernel_ce::{CeMapping, LCE_COUNT, REGISTERS};
 use crate::rmapi::server::Caller;
 use crate::rmapi::status;
 use crate::rmapi::util_log::UtilLog;
+use core::sync::atomic::{AtomicU32, Ordering};
 use nv_rs_abi::{CardInfo, NvStatus};
 
 pub const EINVAL: i32 = -22;
@@ -23,6 +26,7 @@ pub const ENOENT: i32 = -2;
 pub const ENOMEM: i32 = -12;
 
 const NO_SLOT: u8 = u8::MAX;
+const GV100_FIRST_PEER_LCE: usize = 4;
 
 pub const ESC_CARD_INFO: u32 = 0xc8;
 pub const ESC_CHECK_VERSION_STR: u32 = 0xd2;
@@ -67,6 +71,14 @@ pub struct GpuTable {
     /// Per-GPU flag set when the device sits behind a translating IOMMU (non-identity domain),
     /// where raw physical BAR0/BAR1 PCIe P2P DMA would trigger IOMMU faults.
     translating_iommu: [bool; MAX_GPUS],
+    /// Probe-time root port for each GPU, indexed by slot.
+    root_ports: [PciePort; MAX_GPUS],
+    /// Per-GPU flag set when PCIe AtomicOp requester/completer and intervening switch routing
+    /// (without egress block) are enabled for this device.
+    atomic_requester: [bool; MAX_GPUS],
+    /// Per-GPU flag set when the GPU's root port also advertises `PCI_EXP_DEVCAP2_ATOMIC_ROUTE`
+    /// for cross-root-port peer-to-peer AtomicOp routing.
+    atomic_root_route: [bool; MAX_GPUS],
     /// Board id per slot (`pGpu->boardId`): the GPU id until [`Self::set_board_id`].
     board_ids: [u32; MAX_GPUS],
     /// Monotonic non-zero GPU instance generation assigned on each [`add`], so deferred
@@ -90,6 +102,9 @@ pub struct GpuTable {
     /// (`gpumgrUnregisterGpuId`, `gpu_mgr.c:812-832`, leaves both fields). Indexed like `gpus`, whose slots
     /// are taken and freed as stock's are (the first free one on add).
     init_status: [Option<NvStatus>; MAX_GPUS],
+    /// The peer reserved on each GV100 LCE by _nv039751rm. System controls
+    /// share this table under the RMAPI lock and receive it by shared reference.
+    nvlink_ce_peers: [[AtomicU32; LCE_COUNT - GV100_FIRST_PEER_LCE]; MAX_GPUS],
     /// Per-GPU utilisation readings since the last activation (`0x20802096`).
     util_logs: [UtilLog; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
@@ -114,6 +129,9 @@ impl GpuTable {
             short_names: [[0; 64]; MAX_GPUS],
             rusd_poll_dirty: [false; MAX_GPUS],
             translating_iommu: [false; MAX_GPUS],
+            root_ports: [PciePort::ABSENT; MAX_GPUS],
+            atomic_requester: [false; MAX_GPUS],
+            atomic_root_route: [false; MAX_GPUS],
             board_ids: [0; MAX_GPUS],
             instance_gens: [0; MAX_GPUS],
             next_instance_gen: 1,
@@ -122,9 +140,12 @@ impl GpuTable {
             clock_logs: [const { ClockLog::EMPTY }; MAX_GPUS],
             power_logs: [const { PowerLog::EMPTY }; MAX_GPUS],
             init_status: [None; MAX_GPUS],
+            nvlink_ce_peers: [const {
+                [const { AtomicU32::new(INVALID_ID) }; LCE_COUNT - GV100_FIRST_PEER_LCE]
+            }; MAX_GPUS],
             util_logs: [const { UtilLog::EMPTY }; MAX_GPUS],
             imex_channels: 0,
-            force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
+            force_p2p: FORCE_P2P_DEFAULT,
             props: SystemProps::new(),
         }
     }
@@ -138,6 +159,7 @@ impl GpuTable {
         let slot = self.gpus.iter().position(Option::is_none).ok_or(ENOSPC)?;
         let position = self.len();
         self.board_ids[slot] = gpu.card.gpu_id;
+        self.clear_nvlink_ce_peers(slot);
         self.gpus[slot] = Some(gpu);
         self.order[position] = slot as u8;
         let mut i = 0usize;
@@ -147,6 +169,9 @@ impl GpuTable {
         }
         self.rusd_poll_dirty[slot] = false;
         self.translating_iommu[slot] = false;
+        self.root_ports[slot] = PciePort::ABSENT;
+        self.atomic_requester[slot] = false;
+        self.atomic_root_route[slot] = false;
         let instance_gen = if self.next_instance_gen == 0 {
             1
         } else {
@@ -175,6 +200,7 @@ impl GpuTable {
             .iter()
             .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
             .ok_or(ENOENT)?;
+        self.clear_nvlink_ce_reservations_of(gpu_id);
         self.gpus[slot] = None;
         let mut i = 0usize;
         while i < 64 {
@@ -183,6 +209,8 @@ impl GpuTable {
         }
         self.rusd_poll_dirty[slot] = false;
         self.translating_iommu[slot] = false;
+        self.atomic_requester[slot] = false;
+        self.atomic_root_route[slot] = false;
         self.instance_gens[slot] = 0;
         self.kernel_clients[slot] = 0;
         // The GPU is gone: its PBL entries must not answer for a GPU later reusing the slot.
@@ -257,6 +285,23 @@ impl GpuTable {
             self.translating_iommu[slot] = flag;
         }
     }
+    pub fn set_pcie_root_port(&mut self, gpu_id: u32, port: PciePort) {
+        if let Some(slot) = self.slot_of_gpu(gpu_id) {
+            self.root_ports[slot] = port;
+        }
+    }
+    /// Records whether the PCIe AtomicOp requester/completer & path are enabled on `gpu_id`.
+    pub fn set_atomic_requester(&mut self, gpu_id: u32, flag: bool) {
+        if let Some(slot) = self.slot_of_gpu(gpu_id) {
+            self.atomic_requester[slot] = flag;
+        }
+    }
+    /// Records whether `gpu_id`'s root port advertises `PCI_EXP_DEVCAP2_ATOMIC_ROUTE`.
+    pub fn set_atomic_root_route(&mut self, gpu_id: u32, flag: bool) {
+        if let Some(slot) = self.slot_of_gpu(gpu_id) {
+            self.atomic_root_route[slot] = flag;
+        }
+    }
     /// Returns the non-zero instance generation of the live GPU `gpu_id`, if present.
     pub fn instance_gen(&self, gpu_id: u32) -> Option<u32> {
         let slot = self
@@ -290,21 +335,55 @@ impl GpuTable {
         }
         Some(handle)
     }
-    fn translating_iommu_flag(&self, gpu_id: u32) -> Option<bool> {
-        self.slot_of_gpu(gpu_id)
-            .map(|slot| self.translating_iommu[slot])
-    }
     pub fn has_translating_iommu(&self, gpu_id: u32) -> bool {
-        self.translating_iommu_flag(gpu_id).unwrap_or(false)
+        self.slot_of_gpu(gpu_id)
+            .is_some_and(|slot| self.translating_iommu[slot])
     }
-    /// Returns `true` when raw physical BAR0/BAR1 PCIe P2P is permitted between `gpu_a` and
-    /// `gpu_b` (`force_p2p` enabled, both GPUs registered, both chips have the mailbox it
-    /// goes through, and neither GPU sits behind a translating IOMMU).
+
+    /// Whether raw physical BAR0/BAR1 PCIe P2P is permitted for this pair.
     pub fn pcie_p2p_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
-        (self.force_p2p & crate::rmapi::client::FORCE_P2P_DEFAULT) != 0
-            && self.translating_iommu_flag(gpu_a) == Some(false)
-            && self.translating_iommu_flag(gpu_b) == Some(false)
-            && !(self.lacks_p2p_mailbox(gpu_a) || self.lacks_p2p_mailbox(gpu_b))
+        self.pcie_p2p_status(gpu_a, gpu_b) == PcieP2pStatus::Allowed
+    }
+
+    /// Whether the opt-in `v100_bar1_p2p` routes peer video memory between `gpu_a` and `gpu_b` through
+    /// the owner's BAR1 window instead of the P2P mailbox (stock divergence SD-5488): the option is
+    /// on, both GPUs are GV100, PCIe P2P is allowed for the pair and neither has an active NVLink to the
+    /// other (NVLink peers keep the peer aperture).
+    pub fn v100_bar1_p2p_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        let is_gv100 = |gpu_id: u32| {
+            self.slot_of_gpu(gpu_id)
+                .and_then(|slot| self.gpus[slot].as_ref()?.facts.as_ref())
+                .is_some_and(|facts| facts.is_gv100())
+        };
+        self.props.v100_bar1_p2p
+            && gpu_a != gpu_b
+            && is_gv100(gpu_a)
+            && is_gv100(gpu_b)
+            && self.pcie_p2p_allowed_pair(gpu_a, gpu_b)
+            && SystemView::nvlink_link_mask(self, gpu_a, gpu_b) == 0
+            && SystemView::nvlink_link_mask(self, gpu_b, gpu_a) == 0
+    }
+
+    /// Whether PCIe P2P hardware atomics (`force_p2p=0x211`) are opted in and permitted
+    /// between `gpu_a` and `gpu_b`: both peers must have AtomicOp requester/completer &
+    /// switch-path support enabled, and peers under different (or unknown) root ports also
+    /// require `PCI_EXP_DEVCAP2_ATOMIC_ROUTE` on both root ports.
+    pub fn pcie_p2p_atomics_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        if !self.pcie_p2p_allowed_pair(gpu_a, gpu_b)
+            || (self.force_p2p & crate::rmapi::client::FORCE_P2P_ATOMICS_BIT) == 0
+        {
+            return false;
+        }
+        let Some((a, b)) = self.slot_of_gpu(gpu_a).zip(self.slot_of_gpu(gpu_b)) else {
+            return false;
+        };
+        if !self.atomic_requester[a] || !self.atomic_requester[b] {
+            return false;
+        }
+        let same_root_port = self.root_ports[a].vendor != 0
+            && self.root_ports[b].vendor != 0
+            && self.root_ports[a].bdf == self.root_ports[b].bdf;
+        same_root_port || (self.atomic_root_route[a] && self.atomic_root_route[b])
     }
 }
 
@@ -603,58 +682,109 @@ impl GpuTable {
         gpu.facts = Some(facts);
         Ok(())
     }
-    /// Attempts to refresh every GPU currently in `CeState::Invalidated` via `read_words`,
-    /// returning `true` if any registered GPU (active or parked) still remains invalidated.
+    /// Attempts to refresh every GPU currently needing a CE refresh (`CeState::Invalidated`, or
+    /// `CeState::Unknown` on GV100) via `read_words`, returning `true` if any registered GPU
+    /// (active or parked) still needs a refresh.
     pub fn refresh_invalidated_ce(
         &mut self,
-        mut read_words: impl FnMut(u32) -> Option<[u32; 11]>,
+        mut read_words: impl FnMut(u32) -> Option<[u32; REGISTERS.len()]>,
     ) -> bool {
         let mut any_remaining = false;
-        for gpu in self.gpus.iter_mut().flatten() {
-            let gpu_id = gpu.card.gpu_id;
-            let Some(facts) = gpu.facts.as_mut() else {
+        for slot in 0..MAX_GPUS {
+            let Some(gpu) = self.gpus.get(slot).and_then(Option::as_ref) else {
                 continue;
             };
-            if facts.ce != super::gpu::CeState::Invalidated {
+            let gpu_id = gpu.card.gpu_id;
+            if !gpu.facts.as_ref().is_some_and(GpuFacts::ce_needs_refresh) {
                 continue;
             }
-            if let Some((mapping, words)) = read_words(gpu_id).and_then(|words| {
-                super::providers::kernel_ce::CeMapping::from_registers_for_arch(
-                    facts.arch(),
-                    &words,
-                )
-                .map(|mapping| (mapping, words))
-            }) {
-                facts.publish_ce(mapping, &words);
-            } else {
-                any_remaining = true;
-            }
+            any_remaining |= !self.try_refresh_ce_map(gpu_id, read_words(gpu_id).as_ref());
         }
         any_remaining
+    }
+    /// Publishes a snapshot read from a live CE register window if it is usable.
+    pub fn try_refresh_ce_map(
+        &mut self,
+        gpu_id: u32,
+        words: Option<&[u32; REGISTERS.len()]>,
+    ) -> bool {
+        let Some((facts, words)) = self.facts(gpu_id).zip(words) else {
+            return false;
+        };
+        let Some(mapping) = CeMapping::from_registers_for_arch(facts.arch(), words) else {
+            return false;
+        };
+        self.publish_ce_map(gpu_id, mapping, words);
+        true
+    }
+    pub(super) fn publish_ce_map(
+        &mut self,
+        gpu_id: u32,
+        mapping: CeMapping,
+        words: &[u32; REGISTERS.len()],
+    ) {
+        if let Some(slot) = self.slot_of_gpu(gpu_id)
+            && let Some(facts) = self.gpus[slot].as_mut().and_then(|gpu| gpu.facts.as_mut())
+        {
+            let changed = facts.is_gv100()
+                && match &facts.ce {
+                    CeState::Loaded(old) => old
+                        .pce2lce
+                        .iter()
+                        .chain(&old.grce)
+                        .zip(mapping.pce2lce.iter().chain(&mapping.grce))
+                        .any(|(before, after)| before != after),
+                    _ => true,
+                };
+            facts.publish_ce(mapping, words);
+            // Stock _nv039743rm clears assigned NVLink peers when the mapping changes.
+            if changed {
+                self.clear_nvlink_ce_peers(slot);
+            }
+        }
     }
     /// Marks a single registered GPU's CE mapping as `Invalidated` so the next refresh
     /// reconciles its published mapping from live BAR0 CE registers.
     pub fn invalidate_ce_for_gpu(&mut self, gpu_id: u32) {
-        if let Some(facts) = self.facts_mut(gpu_id) {
-            facts.ce = super::gpu::CeState::Invalidated;
+        if let Some(slot) = self.slot_of_gpu(gpu_id)
+            && let Some(facts) = self.gpus[slot].as_mut().and_then(|gpu| gpu.facts.as_mut())
+        {
+            facts.ce = CeState::Invalidated;
+            self.clear_nvlink_ce_peers(slot);
+        }
+    }
+    fn clear_nvlink_ce_peers(&mut self, slot: usize) {
+        for peer in &mut self.nvlink_ce_peers[slot] {
+            *peer.get_mut() = INVALID_ID;
+        }
+    }
+    fn clear_nvlink_ce_reservations_of(&mut self, gpu_id: u32) {
+        let own = self.slot_of_gpu(gpu_id);
+        for (slot, peers) in self.nvlink_ce_peers.iter_mut().enumerate() {
+            for peer in peers {
+                if own == Some(slot) || *peer.get_mut() == gpu_id {
+                    *peer.get_mut() = INVALID_ID;
+                }
+            }
         }
     }
     /// At a runtime start of `gpu_id` without NVLink training: a GV100's published CE map
     /// belongs to the runtime that read it, and this start's bring-up may have installed a
     /// different one (record 0, or the 1:1 fallback when MINION is not ready). A `Loaded` map
     /// is marked `Invalidated` so the caller's [`Self::refresh_invalidated_ce`] re-reads it
-    /// from the live registers; if that read fails it stays `Invalidated`, which blocks the CE
-    /// queries and copy-class admission instead of serving the earlier runtime's map. Other
-    /// chips keep their board map, and a map not loaded yet is left to the attach read.
+    /// from the live registers; an `Unknown` GV100 map is also reported as needing refresh so a
+    /// failed initial read recovers once the runtime is active (#735). Other chips keep their
+    /// board map, and a map not loaded yet is left to the attach read.
     /// Returns whether the GPU's CE map now needs that refresh.
     pub fn invalidate_gv100_ce_from_earlier_runtime(&mut self, gpu_id: u32) -> bool {
-        let Some(facts) = self.facts_mut(gpu_id) else {
+        let Some(facts) = self.facts(gpu_id) else {
             return false;
         };
-        if facts.arch()[0] == 0x140 && matches!(facts.ce, super::gpu::CeState::Loaded(_)) {
-            facts.ce = super::gpu::CeState::Invalidated;
+        if facts.is_gv100() && matches!(facts.ce, CeState::Loaded(_)) {
+            self.invalidate_ce_for_gpu(gpu_id);
+            return true;
         }
-        facts.ce == super::gpu::CeState::Invalidated
+        facts.ce_needs_refresh()
     }
     /// The runtime of `gpu_id` has ended, or the GPU was removed: its NVLinks are down, and so is
     /// the other end of each on the GPUs that were linked to it. A link between two other GPUs
@@ -666,6 +796,7 @@ impl GpuTable {
     /// a CE map without NVLink, so its mask goes. The other GPUs keep theirs, because their CE map
     /// stays as it was programmed, as on stock. A GP100 keeps the mask it read at its first open.
     pub fn drop_nvlinks_of(&mut self, gpu_id: u32) {
+        self.clear_nvlink_ce_reservations_of(gpu_id);
         for gpu in self.gpus.iter_mut().flatten() {
             let own = gpu.card.gpu_id == gpu_id;
             let Some(facts) = gpu.facts.as_mut() else {
@@ -681,14 +812,14 @@ impl GpuTable {
             }
         }
     }
-    /// Returns `true` if any registered GPU (active or parked) currently has
-    /// `CeState::Invalidated`.
+    /// Returns `true` if any registered GPU (active or parked) currently needs a CE refresh
+    /// (`CeState::Invalidated`, or `CeState::Unknown` on GV100).
     pub fn any_ce_invalidated(&self) -> bool {
         self.gpus
             .iter()
             .flatten()
             .filter_map(|gpu| gpu.facts.as_ref())
-            .any(|f| f.ce == super::gpu::CeState::Invalidated)
+            .any(super::gpu::GpuFacts::ce_needs_refresh)
     }
     /// GPU ID of an attached GPU instance (`device_id` in class `0x80` alloc params).
     pub fn gpu_id_of_instance(&self, instance: u32) -> Option<u32> {
@@ -901,8 +1032,27 @@ impl SystemView for GpuTable {
             .and_then(|gpu| gpu.facts.as_ref()?.maxwell_pascal_chip())
             .is_some_and(|chip| !chip.id.has_p2p_mailbox())
     }
-    fn pcie_p2p_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
-        self.pcie_p2p_allowed_pair(gpu_a, gpu_b)
+    fn pcie_p2p_status(&self, gpu_a: u32, gpu_b: u32) -> PcieP2pStatus {
+        let Some((a, b)) = self.slot_of_gpu(gpu_a).zip(self.slot_of_gpu(gpu_b)) else {
+            return PcieP2pStatus::Unsupported;
+        };
+        if self.root_ports[a].blocks_cross_root_p2p(self.root_ports[b]) {
+            return PcieP2pStatus::RootPortErratum;
+        }
+        // Stock divergence SD-5181: product, switch allowlist and passthrough gates remain unlocked.
+        if (self.force_p2p & FORCE_P2P_DEFAULT) == 0
+            || self.translating_iommu[a]
+            || self.translating_iommu[b]
+            || self.lacks_p2p_mailbox(gpu_a)
+            || self.lacks_p2p_mailbox(gpu_b)
+        {
+            PcieP2pStatus::Unsupported
+        } else {
+            PcieP2pStatus::Allowed
+        }
+    }
+    fn pcie_p2p_atomics_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        self.pcie_p2p_atomics_allowed_pair(gpu_a, gpu_b)
     }
     fn has_egm_peer_ids(&self, gpu_id: u32) -> bool {
         self.gpus
@@ -931,6 +1081,53 @@ impl SystemView for GpuTable {
             }
         }
         mask
+    }
+    fn nvlink_optimal_ce_mask(&self, local_gpu: u32, remote_gpu: u32) -> Option<u32> {
+        let slot = self.slot_of_gpu(local_gpu)?;
+        let facts = self.gpus[slot].as_ref()?.facts.as_ref()?;
+        if !facts.is_gv100() {
+            return None;
+        }
+        // Until a verified map is loaded there is no assignment to report.
+        let super::gpu::CeState::Loaded(mapping) = &facts.ce else {
+            return None;
+        };
+
+        // 580.178.04 _nv039751rm (direct NVLink): use an assigned peer LCE
+        // first. Otherwise reserve the first exact-width LCE, the first
+        // narrower LCE, or the largest remaining LCE, in that order.
+        let links = self.nvlink_link_mask(local_gpu, remote_gpu).count_ones();
+        let peers = &self.nvlink_ce_peers[slot];
+        let mut exact = None;
+        let mut narrower = None;
+        let mut largest = None;
+        let mut largest_width = 0;
+        for (index, peer) in peers.iter().enumerate() {
+            let lce = GV100_FIRST_PEER_LCE + index;
+            let width = mapping.pce_mask_for_lce(lce).count_ones();
+            if width == 0 {
+                continue;
+            }
+            match peer.load(Ordering::Relaxed) {
+                id if id == remote_gpu => return Some(1 << lce),
+                INVALID_ID => {}
+                _ => continue,
+            }
+            if width > largest_width {
+                largest_width = width;
+                largest = Some(index);
+            }
+            if width == links {
+                exact.get_or_insert(index);
+            } else if width < links {
+                narrower.get_or_insert(index);
+            }
+        }
+        let Some(index) = exact.or(narrower).or(largest) else {
+            return Some(0);
+        };
+        peers[index].store(remote_gpu, Ordering::Relaxed);
+        Some(1 << (GV100_FIRST_PEER_LCE + index))
     }
     fn fabric(&self) -> [bool; 3] {
         self.props.fabric
@@ -1393,6 +1590,80 @@ mod tests {
     }
 
     #[test]
+    fn gv100_ce_mask_defers_to_fixed_policy_until_map_loads() {
+        use crate::rmapi::client::SystemView;
+        const A: u32 = 0x0400;
+        const B: u32 = 0x0600;
+        let mut table = GpuTable::new();
+        for (minor, bus) in [4, 6].into_iter().enumerate() {
+            table
+                .add(Gpu {
+                    card: card(bus, minor as u32),
+                    extra: 0,
+                    excluded: false,
+                    attached: None,
+                    facts: Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1)),
+                    opens: 0,
+                })
+                .unwrap();
+        }
+        // A fresh GV100 has no loaded CE map, so it reports the fixed policy.
+        assert_eq!(table.nvlink_optimal_ce_mask(A, B), None);
+        table.invalidate_ce_for_gpu(A);
+        assert_eq!(table.nvlink_optimal_ce_mask(A, B), None);
+    }
+
+    #[test]
+    fn gv100_ce_reservations_follow_mapping_changes_and_removal() {
+        const A: u32 = 0x0400;
+        const B: u32 = 0x0600;
+        const C: u32 = 0x0700;
+        let mut table = GpuTable::new();
+        for (minor, bus) in [4, 6, 7].into_iter().enumerate() {
+            table
+                .add(Gpu {
+                    card: card(bus, minor as u32),
+                    extra: 0,
+                    excluded: false,
+                    attached: None,
+                    facts: Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1)),
+                    opens: 0,
+                })
+                .unwrap();
+        }
+        let reserved = |table: &GpuTable, slot: usize, lce: usize| {
+            table.nvlink_ce_peers[slot][lce].load(Ordering::Relaxed)
+        };
+        let mut words = [0; REGISTERS.len()];
+        words[0] = 4;
+        assert!(table.try_refresh_ce_map(A, Some(&words)));
+        table.nvlink_ce_peers[0][0].store(B, Ordering::Relaxed);
+        table.nvlink_ce_peers[1][0].store(A, Ordering::Relaxed);
+        assert!(table.try_refresh_ce_map(A, Some(&words)));
+        assert_eq!(reserved(&table, 0, 0), B);
+
+        words[1] = 4; // Add another PCE to an LCE that still exists.
+        assert!(table.try_refresh_ce_map(A, Some(&words)));
+        assert_eq!(reserved(&table, 0, 0), INVALID_ID);
+        assert_eq!(reserved(&table, 1, 0), A);
+
+        table.nvlink_ce_peers[0][0].store(B, Ordering::Relaxed);
+        assert!(table.invalidate_gv100_ce_from_earlier_runtime(A));
+        assert_eq!(reserved(&table, 0, 0), INVALID_ID);
+        assert!(table.try_refresh_ce_map(A, Some(&words)));
+
+        table.nvlink_ce_peers[0][0].store(B, Ordering::Relaxed);
+        table.nvlink_ce_peers[1][1].store(C, Ordering::Relaxed);
+        table.nvlink_ce_peers[2][0].store(A, Ordering::Relaxed);
+        table.nvlink_ce_peers[2][1].store(B, Ordering::Relaxed);
+        table.remove(B).unwrap();
+        for (slot, lce) in [(0, 0), (1, 0), (1, 1), (2, 1)] {
+            assert_eq!(reserved(&table, slot, lce), INVALID_ID);
+        }
+        assert_eq!(reserved(&table, 2, 0), A);
+    }
+
+    #[test]
     fn parked_invalidated_ce_gpu_stays_tracked_and_recovers_on_reactivation() {
         use super::super::gpu::CeState;
         let mut table = GpuTable::new();
@@ -1488,6 +1759,117 @@ mod tests {
         assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x0400));
         assert_eq!(table.facts(0x0400).unwrap().ce, CeState::NotLoaded);
         assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x9900));
+    }
+
+    #[test]
+    fn unknown_gv100_ce_map_is_retried_and_recovers() {
+        use super::super::gpu::CeState;
+        let mut table = GpuTable::new();
+        for (minor, bus, boot0) in [(0u32, 0x04u8, 0x1400_00a1u32), (1, 0x06, 0x1300_00a1)] {
+            let mut facts = GpuFacts::new(boot0, 0x1db5_10de, 0x1249_10de, 0xa1);
+            facts.ce = CeState::Unknown;
+            let gpu = Gpu {
+                card: card(bus, minor),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            };
+            assert_eq!(table.add(gpu), Ok(minor as usize));
+        }
+        // Only GV100 needs refresh when Unknown; Pascal has an arch default and stays untouched.
+        assert!(table.any_ce_invalidated());
+        assert!(table.invalidate_gv100_ce_from_earlier_runtime(0x0400));
+        assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x0600));
+        assert!(table.refresh_invalidated_ce(|_| None));
+        assert_eq!(table.facts(0x0400).unwrap().ce, CeState::Unknown);
+
+        let one_to_one = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0];
+        let mut queried = [0u32; 2];
+        let mut qn = 0usize;
+        let remaining = table.refresh_invalidated_ce(|gid| {
+            queried[qn] = gid;
+            qn += 1;
+            Some(one_to_one)
+        });
+        assert!(!remaining);
+        assert!(!table.any_ce_invalidated());
+        assert_eq!(&queried[..qn], &[0x0400]);
+        assert!(matches!(
+            table.facts(0x0400).unwrap().ce,
+            CeState::Loaded(_)
+        ));
+        assert_eq!(table.facts(0x0600).unwrap().ce, CeState::Unknown);
+    }
+
+    /// `v100_bar1_p2p` (stock divergence SD-5488): off by default; on, only a PCIe-allowed pair of
+    /// two GV100s without NVLink between them takes the BAR1 route. A GP100, a pair with an active
+    /// NVLink, `force_p2p=0`, a translating IOMMU and one GPU with itself keep the stock peer aperture.
+    #[test]
+    fn v100_bar1_p2p_takes_only_pcie_gv100_pairs_and_is_off_by_default() {
+        use crate::gpu::nvlink::NvlinkLiveLinkInfo;
+        const A: u32 = 0x0400;
+        const B: u32 = 0x0500;
+        const C: u32 = 0x0600;
+        const D: u32 = 0x0700;
+        let down = NvlinkLiveLinkInfo::default();
+        let to = |remote_gpu_id: u32| NvlinkLiveLinkInfo {
+            active: true,
+            remote_gpu_id,
+            remote_link: 0,
+        };
+        let mut table = GpuTable::new();
+        // A and B: GV100 over PCIe only (the V100-PCIE pair). C: GV100 with an NVLink to A. D: GP100.
+        for (minor, (boot0, links, mask)) in [
+            (0x1400_00a1u32, [down; 6], 0u32),
+            (0x1400_00a1, [down; 6], 0),
+            (0x1400_00a1, [to(A), down, down, down, down, down], 0x01),
+            (0x1300_00a1, [down; 6], 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut facts = GpuFacts::new(boot0, 0x1db4_10de, 0x1214_10de, 0xa1);
+            facts.nvlink_links = links;
+            facts.active_nvlink_mask = mask;
+            let gpu = Gpu {
+                card: card(0x04 + minor as u8, minor as u32),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            };
+            assert_eq!(table.add(gpu), Ok(minor));
+        }
+        assert!(table.pcie_p2p_allowed_pair(A, B));
+        // Default: the option is off, every pair keeps the P2P mailbox.
+        assert!(!table.v100_bar1_p2p_pair(A, B));
+        assert!(!table.v100_bar1_p2p_pair(B, A));
+
+        table.props.v100_bar1_p2p = true;
+        assert!(table.v100_bar1_p2p_pair(A, B));
+        assert!(table.v100_bar1_p2p_pair(B, A));
+        assert!(!table.v100_bar1_p2p_pair(A, A));
+        // One end with an NVLink to the other keeps the peer aperture, in both directions.
+        assert!(!table.v100_bar1_p2p_pair(C, A));
+        assert!(!table.v100_bar1_p2p_pair(A, C));
+        // A GV100 without a link to C is a PCIe pair.
+        assert!(table.v100_bar1_p2p_pair(B, C));
+        // A GP100 is not a GV100; an unknown GPU is not one either.
+        assert!(!table.v100_bar1_p2p_pair(A, D));
+        assert!(!table.v100_bar1_p2p_pair(A, 0x9900));
+
+        // Whatever refuses PCIe P2P refuses the BAR1 route too.
+        table.force_p2p = 0;
+        assert!(!table.v100_bar1_p2p_pair(A, B));
+        table.force_p2p = FORCE_P2P_DEFAULT;
+        assert!(table.v100_bar1_p2p_pair(A, B));
+        table.set_translating_iommu(B, true);
+        assert!(!table.v100_bar1_p2p_pair(A, B));
+        table.set_translating_iommu(B, false);
+        assert!(table.v100_bar1_p2p_pair(A, B));
     }
 
     /// Four GPUs, A to D: A is linked to B and C, B also to C, and D is a GP100 on its own.

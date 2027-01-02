@@ -16,7 +16,7 @@ const PSTATE_CLOCKS: usize = super::gp100_clock_tables::DOMAIN_COUNT;
 const PSTATE_BYTES: usize = 3 + PSTATE_CLOCKS * 6;
 const BASE_CLOCK_BYTES: usize = 1 + 4 * 10;
 const MAX_BASE_CLOCKS: usize = 16;
-const MAX_VARIABLES: usize = 16;
+pub const MAX_VARIABLES: usize = 16;
 const MAX_EQUATIONS: usize = 255;
 const VARIABLE_BYTES: usize = 0x19;
 const EQUATION_BYTES: usize = 0x18;
@@ -208,6 +208,7 @@ pub const VAR_VOLTAGE: u8 = 2;
 pub const VAR_SENSED_TEMP: u8 = 3;
 pub const VAR_SENSED_FUSE: u8 = 4;
 pub const VAR_PRODUCT: u8 = 5;
+pub const VAR_SUM: u8 = 6;
 
 /// VFE 3.x equation types (nvgpu `VBIOS_VFE_3X_EQU_ENTRY_TYPE_*`).
 pub const EQU_DISABLED: u8 = 0;

@@ -82,16 +82,25 @@ class GlxProbeTests(unittest.TestCase):
 
         self.gl.glReadPixels.side_effect = read
 
-    def test_direct_glx_reads_two_distinct_pixels(self):
+    def test_direct_glx_reads_each_primary(self):
         self.assertEqual(self.probe.probe(self.x, self.gl), "NVIDIA Test")
-        self.assertEqual(self.gl.glReadPixels.call_count, 2)
-        first, second = self.gl.glClearColor.call_args_list
-        self.assertNotEqual(first.args, second.args)
+        self.assertEqual(self.gl.glReadPixels.call_count, 3)
+        self.assertCountEqual([call.args for call in self.gl.glClearColor.call_args_list],
+                              [(0, 1, 0, 1), (1, 0, 0, 1), (0, 0, 1, 1)])
         self.gl.glXMakeContextCurrent.assert_called_with(1, 0, 0, None)
         self.gl.glXDestroyContext.assert_called_once_with(1, 4)
         self.gl.glXDestroyPbuffer.assert_called_once_with(1, 3)
         self.x.XFree.assert_called_once()
         self.x.XCloseDisplay.assert_called_once_with(1)
+
+    def test_swapped_red_and_blue_fails_readback(self):
+        def swapped(x, y, width, height, fmt, typ, buffer):
+            red, green, blue, alpha = self.gl.glClearColor.call_args.args
+            buffer[:] = bytes(int(v * 255) for v in (blue, green, red, alpha))
+
+        self.gl.glReadPixels.side_effect = swapped
+        with self.assertRaisesRegex(RuntimeError, "GLX pixel mismatch"):
+            self.probe.probe(self.x, self.gl)
 
     def test_stale_pixel_fails_and_releases_resources(self):
         def stale(*args):
@@ -100,6 +109,7 @@ class GlxProbeTests(unittest.TestCase):
         self.gl.glReadPixels.side_effect = stale
         with self.assertRaisesRegex(RuntimeError, "pixel"):
             self.probe.probe(self.x, self.gl)
+        self.assertEqual(self.gl.glReadPixels.call_count, 2)
         self.gl.glXDestroyContext.assert_called_once()
         self.gl.glXDestroyPbuffer.assert_called_once()
         self.x.XCloseDisplay.assert_called_once()

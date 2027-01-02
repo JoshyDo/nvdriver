@@ -82,6 +82,41 @@ fn every_ad10x_chip_has_a_database() {
 }
 
 #[test]
+fn tu104_class_list_is_turing() {
+    // engines of a TU104 GeForce under GSP-RM: GR0, COPY0..COPY4 in FIFO, NVDEC0 (NV2080 type 19) and NVENC0
+    // (type 27) in the caps; illustrative until a stock 615 capture on the card exists
+    struct Tu104;
+    impl Engines for Tu104 {
+        fn in_fifo(&self, t: u32) -> bool {
+            matches!(t, 1 | 9..=13)
+        }
+        fn in_caps(&self, t: u32) -> bool {
+            matches!(t, 1 | 9..=13 | 19 | 27)
+        }
+    }
+    let profile = crate::profile::PROFILES
+        .iter()
+        .find(|p| p.version == "615.71.09")
+        .copied()
+        .unwrap();
+    let db = local_class_db(profile, 0x160, 4).expect("TU104 admitted");
+    let mut out = [0u32; CLASSLIST_MAX];
+    let n = class_list(db, &Tu104, &mut out).unwrap();
+    let list = &out[..n];
+    for turing in [
+        0xc597, 0xc5c0, 0xc5b5, 0xc46f, 0xc57d, 0xc57e, 0xc570, 0xc4b0, 0xc4b7,
+    ] {
+        assert!(list.contains(&turing), "{turing:#x}");
+    }
+    for ada in [0xc997, 0xc9c0, 0xc7b5, 0xc56f, 0xc77d] {
+        assert!(!list.contains(&ada), "{ada:#x}");
+    }
+    for implementation in [2, 4, 6, 7, 8] {
+        assert!(local_class_db(profile, 0x160, implementation).is_some());
+    }
+}
+
+#[test]
 fn exact_profile_lookup_preserves_all_current_databases() {
     for profile in crate::profile::PROFILES {
         for row in profile.class_db {
@@ -256,20 +291,35 @@ fn repeated_emitted_class_skips_redundant_engine_queries() {
 }
 
 #[test]
-fn local_class_route_matches_previous_gate_for_all_boot42_tuples() {
+fn local_class_route_admits_exactly_the_reviewed_chips_for_all_boot42_tuples() {
+    // PMC_BOOT_42 architecture | implementation: AD102..AD107 and TU102/TU104/TU106/TU116/TU117 in every profile,
+    // GB202..GB207 in those whose class database has them
+    const EVERYWHERE: [u32; 10] = [
+        0x192, 0x193, 0x194, 0x196, 0x197, 0x162, 0x164, 0x166, 0x168, 0x167,
+    ];
+    const WHERE_EXTRACTED: [u32; 5] = [0x1b2, 0x1b3, 0x1b5, 0x1b6, 0x1b7];
     for profile in crate::profile::PROFILES {
         for arch in 0..64u32 {
             for implementation in 0..16u32 {
-                let old = if arch == 0x19 {
-                    profile
-                        .class_db
-                        .iter()
-                        .find(|r| r.chip_id == 0x190 | implementation)
-                        .map(|r| r.classes)
-                } else {
-                    None
-                };
-                assert_eq!(local_class_db(profile, arch << 4, implementation), old);
+                let chip = (arch << 4) | implementation;
+                let row = profile.class_db.iter().find(|r| r.chip_id == chip);
+                let got = local_class_db(profile, arch << 4, implementation);
+                let admitted = EVERYWHERE.contains(&chip)
+                    || (WHERE_EXTRACTED.contains(&chip) && row.is_some());
+                assert_eq!(
+                    got.is_some(),
+                    admitted,
+                    "{} chip {chip:#x}",
+                    profile.version
+                );
+                if got.is_some() {
+                    assert_eq!(
+                        got,
+                        row.map(|r| r.classes),
+                        "{} chip {chip:#x}",
+                        profile.version
+                    );
+                }
             }
         }
     }
@@ -408,6 +458,45 @@ fn removals_580_follow_the_engines() {
     for class in [0xc997, 0xc77f, 0xc572, 0xc56f] {
         assert!(list.contains(&class), "{class:#x}");
     }
+}
+
+#[test]
+fn gb203_620_class_db_filters_sec2_by_caps() {
+    use crate::gpu::gsp_engine_topology::EngineTopology;
+
+    let p = crate::profile::PROFILES
+        .iter()
+        .find(|p| p.version == "620.85.02")
+        .expect("620.85.02 profile");
+    let db = local_class_db(p, 0x1b0, 3).expect("GB203 class_db admitted in 620.85.02");
+    assert!(db.iter().any(|&(c, e)| c == 0xcba2 && e == Eng::Sec2));
+
+    let runlists = [0u8; 64];
+    let mut valid = [false; 64];
+    for idx in [1usize, 9, 13, 14] {
+        valid[idx] = true;
+    }
+    // Recorded live 620.85.02 GB203 (RTX 5070 Ti) engine_caps words (NV2080-indexed; SEC2 = 0x26 -> word 1 bit 6).
+    let gb203_caps = [0x3008_6202u32, 0x0008_1044, 0];
+    let with_sec2 = EngineTopology::new(&runlists, &valid, &gb203_caps);
+    let mut out = [0u32; CLASSLIST_MAX];
+    let n_with = class_list(db, &with_sec2, &mut out).unwrap();
+    assert!(out[..n_with].contains(&0xcba2));
+
+    let no_sec2_caps = [gb203_caps[0], gb203_caps[1] & !(1u32 << (0x26 - 32)), 0];
+    let without_sec2 = EngineTopology::new(&runlists, &valid, &no_sec2_caps);
+    let n_without = class_list(db, &without_sec2, &mut out).unwrap();
+    assert!(!out[..n_without].contains(&0xcba2));
+
+    // Verify production EngineTopology also preserves RTX 4090 (615.71.09) NVENC1/2 (bits 0x1c, 0x1d -> 0xc9b7).
+    let mut valid_4090 = [false; 64];
+    for idx in [1usize, 9, 10, 11, 12, 13] {
+        valid_4090[idx] = true;
+    }
+    let rtx4090_caps = [0x3008_3e02u32, 0x0008_0044, 0];
+    let topo_4090 = EngineTopology::new(&runlists, &valid_4090, &rtx4090_caps);
+    let n_4090 = class_list(ad10x_db(2).unwrap(), &topo_4090, &mut out).unwrap();
+    assert!(out[..n_4090].contains(&0xc9b7));
 }
 
 #[test]

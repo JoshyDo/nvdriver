@@ -12,6 +12,17 @@ use crate::gpu::gr_golden::is_pri_error;
 /// verified in `_nv059300rm`, `_nv059302rm`, `_nv059303rm`).
 pub const NV_THERM_TEMP1_SENSOR_TSENSE_BASE: u32 = 0x0002_0460;
 
+/// Read one GV100 indexed temperature at the selected provider.
+pub fn gv100_tsense(provider: u8, read: impl FnOnce(u32) -> Option<u32>) -> Option<NvTemp> {
+    // The stock GV100 HAL exposes ten indices (`_nv058972rm`).
+    if provider >= 10 {
+        return None;
+    }
+    DieSensor::Indexed.decode(read(
+        NV_THERM_TEMP1_SENSOR_TSENSE_BASE + u32::from(provider) * 4,
+    )?)
+}
+
 /// Single-sensor BAR0 register `NV_THERM_TEMP1_SENSOR_TSENSE_0` (`0x200f8`,
 /// verified in `_nv059301rm`).
 pub const NV_THERM_TEMP1_SENSOR_TSENSE_0: u32 = 0x0002_00f8;
@@ -191,10 +202,16 @@ pub const fn temperature_register(sensor: Option<DieSensor>) -> u32 {
 
 /// The GPU temperature in whole degrees (`GpuFacts::temp_celsius`) from the word of
 /// [`temperature_register`]. `read` is called once, with that register. `None` when the word
-/// is no reading or the degrees are outside 1..=125. Degrees are rounded down, as
+/// is no reading or the signed fixed-point temperature is outside `-40.0..=125.0` °C (or
+/// `1..=125` °C for legacy unsigned [`I2CS_SENSOR`]). Degrees are rounded down, as
 /// `NvTemp::whole_celsius` does, so the 1/32 °C fraction is not kept. One read, no retry:
 /// stock's `_nv059099rm` spins on an invalid word until the GPU timeout, which the callers
 /// (holding the RM API lock) do not (`reports/therm-sensor-rea/README.md`).
+/// Lowest plausible signed die temperature accepted from hardware TSENSE sensors (-40 °C).
+pub const DIE_TEMP_MIN_C: i32 = -40;
+/// Highest plausible signed die temperature accepted from hardware TSENSE sensors (+125 °C).
+pub const DIE_TEMP_MAX_C: i32 = 125;
+
 pub fn die_temperature_celsius(
     sensor: Option<DieSensor>,
     read: impl FnOnce(u32) -> u32,
@@ -203,8 +220,10 @@ pub fn die_temperature_celsius(
     let Some(sensor) = sensor else {
         return i2cs_celsius(raw);
     };
-    let celsius = sensor.decode(raw)?.whole_celsius();
-    (1..=125).contains(&celsius).then_some(celsius)
+    let temp = sensor.decode(raw)?;
+    (NvTemp::from_celsius(DIE_TEMP_MIN_C)..=NvTemp::from_celsius(DIE_TEMP_MAX_C))
+        .contains(&temp)
+        .then_some(temp.whole_celsius())
 }
 
 /// Maps `0x20802069` (`_nv058425rm`) public utilization domain (`1` = GPU/GPC, `2` = FB/MCLK)
@@ -1001,6 +1020,15 @@ impl TickPace {
     const FAST_TICKS: u8 = 4;
     const SLOW_WORK: u8 = 5 * Self::FAST_TICKS;
 
+    /// Normal governor interval, including while a faster P8 activity poll is armed.
+    pub const fn interval_us(&self) -> u32 {
+        if self.fast {
+            Self::NORMAL_TICK_US / Self::FAST_TICKS as u32
+        } else {
+            Self::NORMAL_TICK_US
+        }
+    }
+
     /// Starts a tick. Returns whether it is the one of this second that does the slow work.
     pub const fn start(&mut self) -> bool {
         self.elapsed += if self.fast { 1 } else { Self::FAST_TICKS };
@@ -1546,15 +1574,21 @@ mod tests {
         assert_eq!(read(GA102, 0x2000_1f08).1, None);
         // Chips outside the profiles and the GSP sensor table keep the integer 0x20400 sensor.
         assert_eq!(read(GV100, 0x1f), (I2CS_SENSOR, Some(31)));
-        // No reading: bits 30:29 clear, a PRI error, all ones, or outside 1..=125 degrees.
+        // No reading: bits 30:29 clear, a PRI error, all ones, or outside -40.0..=125.0 degrees.
         assert_eq!(read(GM107, 0x0000_1f08).1, None);
         assert_eq!(read(GM107, 0xbadf_1100).1, None);
         assert_eq!(read(GP104, 0xbadf_5040).1, None);
         assert_eq!(read(GM107, u32::MAX).1, None);
         assert_eq!(read(GM107, 0x2000_0000 | (126 << 8)).1, None);
+        assert_eq!(read(GM107, 0x2000_7d08).1, None); // +125.03125 C above +125.0 C bound
         assert_eq!(read(GM107, 0x2000_0000 | (125 << 8)).1, Some(125));
         assert_eq!(read(GM107, 0x2000_0000 | (1 << 8)).1, Some(1));
-        assert_eq!(read(GM107, 0x2000_0000 | 0xf8).1, None);
+        assert_eq!(read(GM107, 0x2000_0000 | 0xf8).1, Some(0)); // +0.96875 C rounds down to 0 C
+        assert_eq!(read(GP104, 0x2000_0000).1, Some(0)); // 0.0 C valid
+        assert_eq!(read(GP104, 0x2001_ff00).1, Some(-1)); // -1.0 C valid
+        assert_eq!(read(GP104, 0x2001_d800).1, Some(-40)); // -40.0 C lower bound
+        assert_eq!(read(GP104, 0x2001_d7f8).1, None); // -40.03125 C below -40.0 C bound
+        assert_eq!(read(GP104, 0x2001_d700).1, None); // -41.0 C out of range
         assert_eq!(read(GV100, 0).1, None);
         assert_eq!(read(GV100, 0xbadf_5040).1, None);
     }
@@ -2379,10 +2413,12 @@ mod tests {
         assert_eq!(gap.record(400 * MS, Some(100_000)), 40_000);
 
         // Sustained outage (> 1 s) adds 0 while absent and discards the stale anchor on recovery.
-        let mut outage = EnergyAccumulator::new(0, Some(200_000));
-        assert_eq!(outage.record(1_500 * MS, None), 0);
-        assert_eq!(outage.record(2_000 * MS, Some(50_000)), 0);
-        assert_eq!(outage.record(2_200 * MS, Some(50_000)), 10_000);
+        for gap in [2_000 * MS, 5_000 * MS] {
+            let mut outage = EnergyAccumulator::new(0, Some(200_000));
+            assert_eq!(outage.record(gap / 2, None), 0);
+            assert_eq!(outage.record(gap, Some(50_000)), 0);
+            assert_eq!(outage.record(gap + 200 * MS, Some(50_000)), 10_000);
+        }
 
         let mut same_time = EnergyAccumulator::new(0, Some(40_000));
         assert_eq!(same_time.record(0, Some(100_000)), 0);

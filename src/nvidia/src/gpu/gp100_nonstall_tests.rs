@@ -64,7 +64,7 @@ impl Bar0 for Mock {
 
 fn routing() -> Routing {
     let t = ptop();
-    Routing::from_ptop(|i| t[i as usize], 0x07)
+    Routing::from_ptop(|i| Some(t[i as usize]), 0x07).expect("valid PTOP")
 }
 
 /// Registers with plain write semantics plus W1C on `NV_PFIFO_INTR_0` and the PBDMA status
@@ -219,10 +219,10 @@ fn pci_present_mask_limits_lces_to_the_pcie_p100_only() {
     assert_eq!(pci_present_mask(u32::MAX), u32::MAX);
     assert_eq!(pci_present_mask(0), u32::MAX);
     let t = ptop();
-    let read = |i: u32| t[i as usize];
-    let p100 = Routing::from_ptop(read, pci_present_mask(0x15f8_10de));
+    let read = |i: u32| Some(t[i as usize]);
+    let p100 = Routing::from_ptop(read, pci_present_mask(0x15f8_10de)).expect("valid PTOP");
     assert_eq!(&p100.ce_bit[..4], &[5, 6, 7, u32::MAX]);
-    let other = Routing::from_ptop(read, pci_present_mask(0x15f9_10de));
+    let other = Routing::from_ptop(read, pci_present_mask(0x15f9_10de)).expect("valid PTOP");
     assert_eq!(other.ce_bit[..6], [5, 6, 7, 10, 11, 13]);
     assert_eq!(other.ce_bit[6..], [u32::MAX, u32::MAX, u32::MAX]);
     assert_eq!(p100.gr_bit, other.gr_bit);
@@ -240,13 +240,10 @@ fn ptop_decodes_gr_and_present_lces_only() {
 }
 
 #[test]
-fn ptop_all_ones_or_empty_decodes_nothing() {
-    let r = Routing::from_ptop(|_| u32::MAX, 0x07);
-    assert_eq!(r, Routing::NONE);
-    assert_eq!(r.nonstall_mask(), 0);
-    assert_eq!(r.gr_stall_mask(), 0);
-    assert_eq!(r.stall_mask(), PFIFO_STALL_BIT);
-    let r = Routing::from_ptop(|_| 0, 0x07);
+fn ptop_all_ones_fails_closed_and_empty_table_decodes_nothing() {
+    let r = Routing::from_ptop(|_| Some(u32::MAX), 0x07);
+    assert_eq!(r, Err(PtopError::Bar0Failed));
+    let r = Routing::from_ptop(|_| Some(0), 0x07).expect("empty table");
     assert_eq!(r, Routing::NONE);
 }
 
@@ -454,7 +451,8 @@ fn rearm_enables_the_stall_bit_after_one_clean_service() {
         Rearm {
             enabled: true,
             services: 1,
-            races: 0
+            races: 0,
+            faulted: false,
         }
     );
     assert_eq!(n, 1);
@@ -473,7 +471,8 @@ fn rearm_services_a_trap_that_arrived_after_the_service_instead_of_parking_it() 
         Rearm {
             enabled: true,
             services: 2,
-            races: 1
+            races: 1,
+            faulted: false,
         }
     );
     assert_eq!(n, 2);
@@ -489,7 +488,8 @@ fn rearm_takes_back_a_trap_that_raced_the_enable() {
         Rearm {
             enabled: true,
             services: 2,
-            races: 1
+            races: 1,
+            faulted: false,
         }
     );
     assert_eq!(
@@ -569,4 +569,123 @@ fn every_park_and_kick_note_stops_at_the_cap() {
     assert_eq!((notes, taken), (EVERY_NOTE_CAP, EVERY_NOTE_CAP));
     assert_eq!(note_take(u32::MAX), None);
     const { assert!(note::KICK != note::PARK && note::KICK > note::FIRST_PARK) };
+}
+
+#[test]
+fn top_and_rearm_treat_pri_fault_words_as_faulted() {
+    let mut routing = Routing {
+        gr_bit: 12,
+        ce_bit: [u32::MAX; MAX_LCE],
+    };
+    routing.ce_bit[0] = 5;
+    let nonstall_mask = (1 << 12) | (1 << 5);
+    let stall_mask = 1 << 12;
+
+    // PRI fault on PMC_INTR_STALL or non-stall without stall pending: unclaimed, no writes.
+    for (stall_word, raw_word) in [
+        (0xbadf_5002, 0),
+        (0, 0xbadf_5002),
+        (0xbad0_1000, 0xbad0_1000),
+    ] {
+        let mut io = Mock::default();
+        io.set(PMC_INTR_STALL, stall_word);
+        io.set(PMC_INTR_EN_STALL, 1 << 8);
+        io.set(PMC_INTR_NONSTALL, raw_word);
+        let t = top(&mut io, &routing, nonstall_mask, stall_mask);
+        assert_eq!(t, Top::default());
+        assert!(io.writes.is_empty());
+    }
+
+    // Valid owned stall pending with a PRI-faulted PMC_INTR_NONSTALL still claims and masks stall.
+    {
+        let mut io = Mock::default();
+        io.set(PMC_INTR_STALL, stall_mask);
+        io.set(PMC_INTR_EN_STALL, stall_mask);
+        io.set(PMC_INTR_NONSTALL, 0xbadf_5002);
+        let t = top(&mut io, &routing, nonstall_mask, stall_mask);
+        assert!(t.claimed && t.stall);
+        assert_eq!(t.slots, 0);
+        assert_eq!(t.stuck, 0);
+        assert_eq!(
+            io.writes.as_slice(),
+            &[(PMC_INTR_EN_CLEAR_STALL, stall_mask)]
+        );
+    }
+
+    // Valid non-stall pending with a non-0xffff_ffff PRI-faulted PMC_INTR_STALL still drains non-stall
+    // without touching stall enable or synthesizing foreign stall bits.
+    {
+        let mut io = Mock::default();
+        io.set(PMC_INTR_STALL, 0xbad0_0000 | stall_mask);
+        io.set(PMC_INTR_EN_STALL, 1 << 8);
+        io.set(PMC_INTR_NONSTALL, 1 << 12);
+        io.set(GR_NONSTALL_STATUS, NONSTALL_BIT);
+        let t = top(&mut io, &routing, nonstall_mask, stall_mask);
+        assert!(t.claimed && !t.stall);
+        assert_eq!(t.foreign, 0);
+        assert_eq!(t.slots, 1 << SLOT_GR0);
+        assert_eq!(t.stuck, 0);
+        assert_eq!(io.writes.as_slice(), &[(GR_NONSTALL_STATUS, NONSTALL_BIT)]);
+    }
+
+    // PRI fault on PMC_INTR_EN_STALL: does not synthesize foreign stall bits.
+    {
+        let mut io = Mock::default();
+        io.set(PMC_INTR_STALL, 1 << 3);
+        io.set(PMC_INTR_EN_STALL, 0xbadf_5008);
+        io.set(PMC_INTR_NONSTALL, 0);
+        let t = top(&mut io, &routing, nonstall_mask, stall_mask);
+        assert_eq!(t.foreign, 0);
+        assert!(!t.claimed);
+    }
+
+    // PRI fault on GR_NONSTALL_STATUS and CE_INTR_STATUS with bit 1 set (0xbadf_5002):
+    // must NOT write W1C or report event slots; masks both stuck bits instead.
+    {
+        let mut io = Mock::default();
+        io.set(PMC_INTR_STALL, 0);
+        io.set(PMC_INTR_EN_STALL, 0);
+        io.set(PMC_INTR_NONSTALL, nonstall_mask);
+        io.set(GR_NONSTALL_STATUS, 0xbadf_5002);
+        io.set(CE_INTR_STATUS, 0xbad0_0002);
+        let t = top(&mut io, &routing, nonstall_mask, stall_mask);
+        assert!(t.claimed);
+        assert_eq!(t.slots, 0);
+        assert_eq!(t.stuck, nonstall_mask);
+        assert_eq!(
+            io.writes.as_slice(),
+            &[(PMC_INTR_EN_CLEAR_NONSTALL, nonstall_mask)]
+        );
+    }
+
+    // Non-u32::MAX PRI fault on first PMC_INTR_STALL read stops retrying after 1 service (no enable write, no fake races).
+    let mut io = Script::new(&[0xbadf_5000 | GR]);
+    let r = service_and_rearm(&mut io, GR, 4, |_| {});
+    assert_eq!(
+        r,
+        Rearm {
+            enabled: false,
+            services: 1,
+            races: 0,
+            faulted: true,
+        }
+    );
+    assert!(io.wrote().is_empty());
+
+    // Clean first read followed by PRI-faulted post-enable read re-masks stall and stops retrying after 1 service.
+    let mut io = Script::new(&[0, 0xbadf_5000]);
+    let r = service_and_rearm(&mut io, GR, 4, |_| {});
+    assert_eq!(
+        r,
+        Rearm {
+            enabled: false,
+            services: 1,
+            races: 0,
+            faulted: true,
+        }
+    );
+    assert_eq!(
+        io.wrote(),
+        &[(PMC_INTR_EN_SET_STALL, GR), (PMC_INTR_EN_CLEAR_STALL, GR)]
+    );
 }

@@ -780,8 +780,10 @@ fn retry_gsp_root_recovery_batch() {
 #[inline(never)]
 fn reclaim_page_directory_backings(iface: &mut UvmInterfaceRegistry, worker: bool) {
     if worker {
-        let needs_retry = crate::rmapi_node::with_uvm_backing(|engines, _| {
-            engines.retry_abandoned_uvm_page_directories()
+        let needs_retry = crate::rmapi_node::with_uvm_backing(|engines, node| {
+            engines.retry_abandoned_uvm_page_directories(node.map(|n| {
+                &n.classes.channels as &dyn nv_rs_core::rmapi::channel::RunlistOwner
+            }))
         });
         schedule_retirement_retry(needs_retry);
     }
@@ -815,11 +817,32 @@ fn reclaim_page_directory_backings(iface: &mut UvmInterfaceRegistry, worker: boo
     }
 }
 
-#[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
+#[cfg(all(not(nv_rs_edu_guest), any(test, not(feature = "host"))))]
 pub(crate) fn notify_backing_retirement() {
     if HAS_PENDING_BACKINGS.load(Ordering::Relaxed) {
         queue_backing_reclaim();
     }
+}
+
+#[cfg(all(test, feature = "host", not(nv_rs_edu_guest)))]
+pub(crate) fn test_reclaim_frozen_root(gpu_id: u32, retire: impl FnOnce()) {
+    let va_space = u64::MAX;
+    let root = UvmPageDirectoryRoot { phys: 0x50_0000, vidmem: true };
+    {
+        // SAFETY: The fixture runs on the sole RM test task and starts outside the RM locks.
+        let _api = unsafe { LockGuard::acquire() };
+        crate::rmapi_node::with_uvm_backing(|_, _| {
+            PageDirectoryBacking::pin(va_space, va_space, gpu_id, root).unwrap();
+        });
+    }
+    let queued = TEST_BACKING_RECLAIM_QUEUE_COUNT.get();
+    retire();
+    assert!(TEST_BACKING_RECLAIM_QUEUE_COUNT.get() > queued);
+    // SAFETY: The fixture runs the queued reclaimer on the sole RM test task without holding any RM locks.
+    unsafe { nv_rs_uvm_reclaim_backings() };
+    assert!(!crate::rmapi_node::with_uvm_backing(|engines, _| {
+        fb_pinned(engines, gpu_id, root.phys..root.phys + 0x1000)
+    }));
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -885,13 +908,19 @@ pub(crate) unsafe fn test_iface_registry() -> &'static mut UvmInterfaceRegistry 
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
-mod test_locks {
+pub(crate) mod test_locks {
+    std::thread_local! {
+        pub(crate) static API_TRYLOCK_BUSY_COUNT: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    }
+
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rm_api_lock() {}
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rm_api_trylock() -> bool {
-        true
+        let remaining = API_TRYLOCK_BUSY_COUNT.get();
+        API_TRYLOCK_BUSY_COUNT.set(remaining.saturating_sub(1));
+        remaining == 0
     }
 
     #[unsafe(no_mangle)]
@@ -912,20 +941,44 @@ unsafe fn register_live_gpu_inner(
     uuid: [u8; 16],
     pci_device_id: u32,
     fb_size_bytes: u64,
-    legacy_arch: Option<(nv_rs_core::gpu::chip_arch::ArchFamily, u32, u32, bool)>,
+    legacy_arch: Option<(
+        nv_rs_core::gpu::chip_arch::ArchFamily,
+        u32,
+        u32,
+        bool,
+        Option<[Option<u8>; 9]>,
+    )>,
     pci_dev_cookie: usize,
     bar0_vaddr: usize,
     fault_ring_cpu: usize,
     fault_ring_size: u32,
     pma_window: (u64, u64),
+    active_nvlink_mask: u32,
 ) {
+    // SAFETY: caller holds `nv_rs_rm_api_lock`, serializing `iface_mut()` and `nv_rs_rmapi_gpu_dma_bits`.
     unsafe {
         let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
-        if let Some((family, gpu_arch, gpu_implementation, ecc_enabled)) = legacy_arch {
+        desc.active_nvlink_mask = active_nvlink_mask;
+        if let Some((family, gpu_arch, gpu_implementation, ecc_enabled, copy_runlists)) =
+            legacy_arch
+        {
             desc.family = family;
             desc.gpu_arch = gpu_arch;
             desc.gpu_implementation = gpu_implementation;
             desc.ecc_enabled = ecc_enabled;
+            desc.copy_runlists = copy_runlists;
+            desc.set_ce_mapping(crate::rmapi_node::with_gpu_facts(Some(gpu_id), |facts| {
+                facts.and_then(|f| match f.ce {
+                    nv_rs_core::rmapi::gpu::CeState::Loaded(m) => Some(m),
+                    nv_rs_core::rmapi::gpu::CeState::Unknown => {
+                        nv_rs_core::rmapi::providers::kernel_ce::CeMapping::default_for_arch(
+                            f.arch(),
+                        )
+                    }
+                    nv_rs_core::rmapi::gpu::CeState::NotLoaded
+                    | nv_rs_core::rmapi::gpu::CeState::Invalidated => None,
+                })
+            }));
         }
         desc.gpu_id = gpu_id;
         desc.pci_dev_cookie = pci_dev_cookie;
@@ -964,7 +1017,9 @@ pub(crate) unsafe fn register_live_gv100(
     fault_ring_cpu: usize,
     fault_ring_size: u32,
     pma_window: (u64, u64),
+    active_nvlink_mask: u32,
 ) {
+    // SAFETY: caller guarantees `nv_rs_rm_api_lock` is held per this function's safety contract.
     unsafe {
         register_live_gpu_inner(
             gpu_id,
@@ -977,6 +1032,7 @@ pub(crate) unsafe fn register_live_gv100(
             fault_ring_cpu,
             fault_ring_size,
             pma_window,
+            active_nvlink_mask,
         );
     }
 }
@@ -999,22 +1055,26 @@ pub(crate) unsafe fn register_live_legacy_gpu(
     gpu_arch: u32,
     gpu_implementation: u32,
     ecc_enabled: bool,
+    copy_runlists: Option<[Option<u8>; 9]>,
+    active_nvlink_mask: u32,
     pci_dev_cookie: usize,
     bar0_vaddr: usize,
     pma_window: (u64, u64),
 ) {
+    // SAFETY: caller guarantees `nv_rs_rm_api_lock` is held per this function's safety contract.
     unsafe {
         register_live_gpu_inner(
             gpu_id,
             uuid,
             pci_device_id,
             fb_size_bytes,
-            Some((family, gpu_arch, gpu_implementation, ecc_enabled)),
+            Some((family, gpu_arch, gpu_implementation, ecc_enabled, copy_runlists)),
             pci_dev_cookie,
             bar0_vaddr,
             0,
             0,
             pma_window,
+            active_nvlink_mask,
         );
     }
 }
@@ -2096,7 +2156,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_tsg_allocate(
             return NvStatus::INVALID_ARGUMENT.0;
         }
         let _guard = LockGuard::acquire();
-        match iface_mut().tsg_allocate(va_space, *params) {
+        let iface = iface_mut();
+        let gpu_id = iface.vas_gpu_id(va_space);
+        match crate::rmapi_node::with_gpu_facts(gpu_id, |facts| {
+            iface.tsg_allocate_with_rm(va_space, *params, facts)
+        }) {
             Ok(h) => {
                 *tsg_out = h;
                 NvStatus::OK.0
@@ -3062,6 +3126,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_stop_channel(
                     let _ = crate::rmapi_node::stop_channel_context(client, handle, immediate);
                     #[cfg(nv_rs_edu_guest)]
                     let _ = (client, handle);
+                } else {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    crate::rmapi_node::reap_retiring_pinned_channel(retained_channel);
                 }
             },
             || iface_mut().stop_channel(retained_channel, immediate).0,
@@ -3425,13 +3492,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                     if is_peer_vram {
                         // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): always uncached in local L2 (`VOL=1`),
                         // even if the caller passes `caching_type=2` (`ForceCached`).
-                        // Preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`) over NVLink 2.0 peers (`uvm_volta_mmu.c:178-251`),
-                        // and downgrade to `ReadWrite` (`ATOMIC_DISABLE=1`) only for PCIe P2P peers.
+                        // Preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`) over NVLink 2.0 peers (`uvm_volta_mmu.c:178-251`)
+                        // and when opt-in PCIe P2P atomics (`force_p2p=0x211`) are enabled for this pair;
+                        // downgrade to `ReadWrite` (`ATOMIC_DISABLE=1`) otherwise.
                         cached = false;
-                        let has_nvlink =
-                            crate::rmapi_node::nvlink_link_count(vas_gpu_id, mem_gpu_id) > 0
-                                && crate::rmapi_node::nvlink_link_count(mem_gpu_id, vas_gpu_id) > 0;
-                        prot = mmu_v2::peer_protection(prot, has_nvlink);
+                        let allow_atomics =
+                            crate::rmapi_node::peer_atomics_allowed(vas_gpu_id, mem_gpu_id);
+                        prot = mmu_v2::peer_protection(prot, allow_atomics);
                     }
                     let kind = backing.external_pte_kind(vas_gpu_id, format_type);
                     if let Err(st) = write_external_pages(

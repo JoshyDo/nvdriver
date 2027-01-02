@@ -1,13 +1,20 @@
 """Deterministic host C tests for runtime HSHUB serialization, snapshots, and queued ordering."""
 from __future__ import annotations
 
-import os
 import subprocess
-import tempfile
+import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/kernel-module-gate"))
+from c_fixture import compiled_c_harness
+
+if __package__:
+    from ._modeset_source import extract_function
+else:
+    from _modeset_source import extract_function
+
 HARNESS = """#include <assert.h>
 #include <errno.h>
 #include <pthread.h>
@@ -18,14 +25,23 @@ HARNESS = """#include <assert.h>
 typedef uint32_t u32; typedef uint64_t u64; typedef struct { int v; } atomic_t;
 typedef struct { bool held; } spinlock_t; typedef struct { int d; } wait_queue_head_t;
 struct mutex { bool held; int w; }; struct completion { unsigned done; int w; };
+struct work_struct { int unused; };
 struct delayed_work { int d; }; struct miscdevice { int d; }; struct nv_rs_gpu_key { int d; };
 struct nv_rs_pci { int id; }; struct task_struct { int id; };
 /*STRUCT*/
 #define READ_ONCE(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
 #define WRITE_ONCE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELAXED)
 #define smp_store_release(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define smp_load_acquire(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define NV_RS_WAIT_TIMEOUT(mod, exp, ...) (exp)
 #define wait_event_idle_timeout(wq, cond, ms) do { (void)(wq); (void)(cond); (void)(ms); } while (0)
+#define NSEC_PER_MSEC 1000000UL
+#define TASK_IDLE 0x402
+#define ns_to_ktime(ns) (ns)
+#define __wait_event_hrtimeout(wq, cond, ns, state) do { \
+    assert((ns) == NSEC_PER_MSEC && (state) == TASK_IDLE); \
+    wait_event_idle_timeout(wq, cond, (ns) / NSEC_PER_MSEC); \
+} while (0)
 static int atomic_read(atomic_t *p) { return __atomic_load_n(&p->v, 0); }
 static int atomic_read_acquire(atomic_t *p) { return __atomic_load_n(&p->v, 2); }
 static void atomic_set_release(atomic_t *p, int v) { __atomic_store_n(&p->v, v, 3); }
@@ -56,7 +72,11 @@ static unsigned long wait_for_completion_timeout(struct completion *c, unsigned 
     while (!c->done) { c->w++; comp_w++; pthread_cond_broadcast(&cv); swait(); c->w--; comp_w--; }
     c->done--; pthread_mutex_unlock(&mu); return 1;
 }
-static int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *p, void (*cb)(void *), void *x) { (void)p; if (cb) cb(x); return 0; }
+static int nv_rs_pci_call_while_operational(struct nv_rs_pci *p, void (*cb)(void *), void *x) { (void)p; if (cb) cb(x); return 0; }
+static bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *p) { (void)p; return false; }
+struct device;
+static struct device *nv_rs_pci_device(struct nv_rs_pci *p) { (void)p; return NULL; }
+static void nv_rs_hwmon_worker_ready(struct device *dev) { (void)dev; }
 static void nv_rs_rm_api_unlock(void) {} static void nv_rs_rm_api_lock(void) {}
 static void nv_rs_pci_power_put_autosuspend(struct nv_rs_pci *p) { (void)p; }
 static void nv_rs_pci_power_get_noresume(struct nv_rs_pci *p) { (void)p; }
@@ -81,6 +101,7 @@ int main(int argc, char **argv) {
     g_owner = (struct nv_rs_gpu_owner){ .pci = &g_pci, .runtime_task = &g_worker, .runtime_parked = true };
     nv_rs_runtime_owners[0] = &g_owner; current = &g_worker; u32 got[4] = { 0 };
     if (!strcmp(argv[1], "timeout")) {
+        g_owner.runtime_idle_poll = true;
         mode = 1; waits = 0; assert(H(0x11, 0x22, 0x33, 0x66) == -ETIMEDOUT && waits == 1 && PW() == 3);
         GA(got); assert(got[0] == 0x11 && got[1] == 0x22 && got[2] == 0x33 && got[3] == 0x66); HC(0); assert(PW() == 2);
         mode = 0; struct req c = { { 0x71, 0x72, 0x73, 0x76 }, 0, 0 }; pthread_t tc; assert(!pthread_create(&tc, NULL, thr, &c));
@@ -124,15 +145,16 @@ int main(int argc, char **argv) {
 class GpuOwnerHshubRaceTests(unittest.TestCase):
     def _run_mode(self, mode: str) -> None:
         owner = (ROOT / "kernel-open/nvidia/gpu_owner.c").read_text(encoding="utf-8")
-        i, fn_s = owner.index("struct nv_rs_gpu_owner {"), owner.index("static struct nv_rs_gpu_owner *find_runtime_owner(")
-        s_end = owner.index("\n", owner.index("NV_RS_RUNTIME_FAST_TICK_MS", i))
+        i = owner.index("enum nv_rs_worker_state {")
+        fn_s = owner.index("static struct nv_rs_gpu_owner *find_runtime_owner(")
+        s_end = owner.index("\n", owner.index("NV_RS_RUNTIME_IDLE_POLL_NS", i))
         fn_e = owner.index("\n}\n", owner.index("int nv_rs_runtime_request_gr_reset(", fn_s)) + 3
-        c_src = HARNESS.replace("/*STRUCT*/", owner[i:s_end]).replace("/*FUNCS*/", owner[fn_s:fn_e])
-        with tempfile.TemporaryDirectory() as tmp:
-            src, exe = Path(tmp) / "hshub_race.c", Path(tmp) / "hshub_race"
-            src.write_text(c_src, encoding="utf-8")
-            cc = [*os.environ.get("CC", "cc").split(), "-D_POSIX_C_SOURCE=200809L", "-DNV_RS_MAX_RUNTIME_OWNERS=2", "-O2", "-UNDEBUG", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread"]
-            subprocess.run([*cc, str(src), "-o", str(exe)], check=True)
+        aer = extract_function(owner, "bool nv_rs_gpu_owner_aer_recovering(")
+        allowed = extract_function(owner, "static bool nv_rs_runtime_hwmon_allowed(")
+        funcs = "\n".join([aer, allowed, owner[fn_s:fn_e]])
+        c_src = HARNESS.replace("/*STRUCT*/", owner[i:s_end]).replace("/*FUNCS*/", funcs)
+        flags = ("-D_POSIX_C_SOURCE=200809L", "-DNV_RS_MAX_RUNTIME_OWNERS=2", "-O2", "-std=c11", "-pthread")
+        with compiled_c_harness("hshub_race", c_src, flags) as exe:
             subprocess.run([str(exe), mode], check=True, timeout=5)
 
     def test_timeouts_and_ordering_preserve_claimed_and_latest_words(self) -> None: self._run_mode("timeout")

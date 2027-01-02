@@ -201,6 +201,8 @@ impl CeMapping {
     /// GP100..GP108) when the GV100 9-PCE crossbar register set does not apply.
     pub fn default_for_arch(arch: [u32; 3]) -> Option<Self> {
         match arch[0] {
+            // Kepler (GK104): CE0, CE1, CE2 (present=0x07).
+            0x0e0 => Some(Self::from_present_mask(0x07, 0)),
             // Maxwell1 (GM107/GM108): async CE0 + GRCE CE2 (present=0x05; stock 580 M10 #245).
             0x110 => Some(Self::from_present_mask(0x05, 0)),
             // Maxwell2: GM206 exposes CE0 + GRCE CE2 (0x05); GM200/GM204 expose CE0/CE1 + CE2 (0x07).
@@ -208,17 +210,29 @@ impl CeMapping {
                 let mask = if arch[1] == 6 { 0x05 } else { 0x07 };
                 Some(Self::from_present_mask(mask, 0))
             }
-            // Pascal: GP100/GP102/GP104/GP106 default to 2 shared GRCEs + 2 async CEs (0x0f);
-            // GP107/GP108 expose GRCE0 + async CE2 (0x05).
+            // Pascal: GP100/GP102/GP104/GP106 default to 2 shared GRCEs (sharing async
+            // LCE2/LCE3) + 2 async CEs (0x0f); GP107/GP108 expose GRCE0 (sharing LCE2) +
+            // async CE2 (0x05).
             0x130 => {
                 if arch[1] >= 7 {
-                    Some(Self::from_present_mask(0x05, 0x01))
+                    let mut m = Self::from_present_mask(0x05, 0x01);
+                    m.grce[0] = GRCE_SHARED | 2;
+                    Some(m)
                 } else {
-                    Some(Self::from_present_mask(0x0f, 0x03))
+                    let mut m = Self::from_present_mask(0x0f, 0x03);
+                    m.grce[0] = GRCE_SHARED | 2;
+                    m.grce[1] = GRCE_SHARED | 3;
+                    Some(m)
                 }
             }
-            // Tegra194 Xavier (GV11B, no NVLink): 2 shared GRCEs + 2 async CEs (0x0f).
-            0x150 => Some(Self::from_present_mask(0x0f, 0x03)),
+            // Tegra194 Xavier (GV11B, no NVLink): 2 shared GRCEs (sharing LCE2/LCE3) +
+            // 2 async CEs (0x0f).
+            0x150 => {
+                let mut m = Self::from_present_mask(0x0f, 0x03);
+                m.grce[0] = GRCE_SHARED | 2;
+                m.grce[1] = GRCE_SHARED | 3;
+                Some(m)
+            }
             _ => None,
         }
     }
@@ -268,7 +282,7 @@ impl CeMapping {
         let all = (1u32 << REGISTERS.len()) - 1;
         let grce = all & !((1u32 << PCE_COUNT) - 1);
         match arch[0] {
-            0x110 | 0x120 => 0,
+            0x0e0 | 0x110 | 0x120 => 0,
             0x130 | 0x150 => ((1u32 << Self::pce_window(arch).0) - 1) | grce,
             _ => all,
         }
@@ -307,7 +321,7 @@ impl CeMapping {
         values: &[u32; PCE_COUNT + GRCE_COUNT],
     ) -> Option<Self> {
         match arch[0] {
-            0x110 | 0x120 => Self::default_for_arch(arch),
+            0x0e0 | 0x110 | 0x120 => Self::default_for_arch(arch),
             0x130 | 0x150 => {
                 let (pce_count, max_lce) = Self::pce_window(arch);
                 Self::decode_partial_pce(arch, values, pce_count, max_lce)
@@ -377,6 +391,52 @@ impl CeMapping {
             g += 1;
         }
         false
+    }
+
+    /// Packs the 9 4-bit `pce2lce` targets and 2 5-bit `(GRCE_SHARED | target)` entries
+    /// into a single `u64` (with bit 63 set as presence tag) so descriptors such as
+    /// `UvmGpuDescriptor` carry the exact hardware PCE-to-LCE map without enlarging
+    /// stack frames or triggering LLVM `memcpy` libcalls.
+    pub const fn to_packed(&self) -> u64 {
+        let mut bits = 1u64 << 63;
+        let mut i = 0usize;
+        while i < PCE_COUNT {
+            bits |= ((self.pce2lce[i] & 0xf) as u64) << (i * 4);
+            i += 1;
+        }
+        let mut g = 0usize;
+        while g < GRCE_COUNT {
+            let val = ((self.grce[g] & 0xf) as u64)
+                | if (self.grce[g] & GRCE_SHARED) != 0 {
+                    0x10
+                } else {
+                    0
+                };
+            bits |= val << (36 + g * 5);
+            g += 1;
+        }
+        bits
+    }
+
+    /// Inverse of [`Self::to_packed`]; returns `None` when bit 63 is clear.
+    pub const fn from_packed(bits: u64) -> Option<Self> {
+        if (bits & (1u64 << 63)) == 0 {
+            return None;
+        }
+        let mut pce2lce = [0u32; PCE_COUNT];
+        let mut i = 0usize;
+        while i < PCE_COUNT {
+            pce2lce[i] = ((bits >> (i * 4)) & 0xf) as u32;
+            i += 1;
+        }
+        let mut grce = [0u32; GRCE_COUNT];
+        let mut g = 0usize;
+        while g < GRCE_COUNT {
+            let val = ((bits >> (36 + g * 5)) & 0x1f) as u32;
+            grce[g] = (val & 0xf) | if (val & 0x10) != 0 { GRCE_SHARED } else { 0 };
+            g += 1;
+        }
+        Some(Self { pce2lce, grce })
     }
 }
 
@@ -481,6 +541,46 @@ pub fn engines_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvSt
     }
     crate::le::idx::put_u32(params, 0, count as u32);
     status::OK
+}
+
+/// 0x20800123 `NV2080_CTRL_CMD_GPU_GET_ENGINES` (v1 nested list) for one chip: the engines of
+/// [`engine_types`] through [`engines_v1`]. The caller makes the check of [`engines_v1_request`].
+pub fn engines_v1_for_arch(
+    arch: [u32; 3],
+    stage: Stage,
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> NvStatus {
+    if params.len() < 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    engines_v1(engine_types(arch, stage), params, nested)
+}
+
+/// 0x20800124 `NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST` (v1 nested list) for one chip: the classes
+/// of [`engine_descriptor`] through [`class_db::engine_class_list_for_arch`]. An unknown engine
+/// type is refused, and a list without room for every class is refused by that function.
+pub fn engine_classlist_for_arch(
+    arch: [u32; 3],
+    stage: Stage,
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> NvStatus {
+    if params.len() < 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(descriptor) = engine_descriptor(crate::le::idx::u32(params, 0)) else {
+        return status::INVALID_ARGUMENT;
+    };
+    let capacity = crate::le::idx::u32(params, 4);
+    let list = (crate::le::idx::u64(params, 8) != 0).then_some(nested);
+    match class_db::engine_class_list_for_arch(arch, stage, descriptor, capacity, list) {
+        Ok(count) => {
+            crate::le::idx::put_u32(params, 4, count);
+            status::OK
+        }
+        Err(st) => st,
+    }
 }
 
 /// The engine types that 0x20800170 answers, in its order.
@@ -643,5 +743,101 @@ mod tests {
 
         // Volta (GV100) still fails closed on any 0xbad register word.
         assert!(CeMapping::from_registers_for_arch([0x140, 0, 0xa1], &gp102_regs).is_none());
+    }
+
+    #[test]
+    fn kepler_ce_topology_and_v1_engine_queries() {
+        let gk104 = [0x0e0, 4, 0xa1];
+        assert_eq!(CeMapping::words_used(gk104), 0);
+        let ce = CeMapping::default_for_arch(gk104).expect("gk104 default ce");
+        assert_eq!((!ce.stubbed()) & 0x07, 0x07);
+
+        let stage = Stage::Loaded(DisplayFuse { jtag: 0, fuse: 0 }, ce.stubbed());
+        let mut params = [0u8; 16];
+        let mut nested = [0u8; 256];
+        assert_eq!(
+            engines_v1_for_arch(gk104, stage, &mut params, &mut []),
+            status::OK
+        );
+        let count = crate::le::idx::u32(&params, 0) as usize;
+        assert!(count > 0);
+
+        // A list with no room for any engine is refused, and nothing is written.
+        let mut short = [0u8; 16];
+        crate::le::idx::put_u64(&mut short, 8, 0x1000);
+        assert_eq!(
+            engines_v1_for_arch(gk104, stage, &mut short, &mut nested),
+            status::BUFFER_TOO_SMALL
+        );
+        assert_eq!(crate::le::idx::u32(&short, 0), 0);
+
+        // A list with room for the count but no buffer behind it is refused.
+        crate::le::idx::put_u32(&mut params, 0, count as u32);
+        crate::le::idx::put_u64(&mut params, 8, 0x1000);
+        assert_eq!(
+            engines_v1_for_arch(gk104, stage, &mut params, &mut []),
+            status::INVALID_POINTER
+        );
+        assert_eq!(
+            engines_v1_for_arch(gk104, stage, &mut params, &mut nested),
+            status::OK
+        );
+        assert_eq!(crate::le::idx::u32(&params, 0) as usize, count);
+
+        // First engine classlist query (with GR engine type 0x1).
+        let mut cls_params = [0u8; 16];
+        crate::le::idx::put_u32(&mut cls_params, 0, 0x1);
+        assert_eq!(
+            engine_classlist_for_arch(gk104, stage, &mut cls_params, &mut []),
+            status::OK
+        );
+        let classes = crate::le::idx::u32(&cls_params, 4);
+        assert!(classes > 0);
+
+        // With a list of the same size every class is written and counted.
+        crate::le::idx::put_u32(&mut cls_params, 4, classes);
+        crate::le::idx::put_u64(&mut cls_params, 8, 0x1000);
+        assert_eq!(
+            engine_classlist_for_arch(gk104, stage, &mut cls_params, &mut nested),
+            status::OK
+        );
+        assert_eq!(crate::le::idx::u32(&cls_params, 4), classes);
+
+        // A list with no room for a class is refused rather than cut short.
+        let mut small = [0u8; 16];
+        crate::le::idx::put_u32(&mut small, 0, 0x1);
+        crate::le::idx::put_u64(&mut small, 8, 0x1000);
+        assert_eq!(
+            engine_classlist_for_arch(gk104, stage, &mut small, &mut nested),
+            status::INVALID_PARAM_STRUCT
+        );
+
+        // An engine type the table does not know is refused.
+        let mut unknown = [0u8; 16];
+        crate::le::idx::put_u32(&mut unknown, 0, 0x1000);
+        assert_eq!(
+            engine_classlist_for_arch(gk104, stage, &mut unknown, &mut []),
+            status::INVALID_ARGUMENT
+        );
+
+        // The copy-engine alias 0x40 is a known engine type.
+        let mut alias = [0u8; 16];
+        crate::le::idx::put_u32(&mut alias, 0, 0x40);
+        assert_eq!(
+            engine_classlist_for_arch(gk104, stage, &mut alias, &mut []),
+            status::OK
+        );
+
+        // Kepler must not advertise Volta-only access counter (0xc365) or fault buffer (0xc369) classes.
+        let mut got_classes = [0u32; 64];
+        let n = (classes as usize).min(got_classes.len());
+        for (i, dst) in got_classes[..n].iter_mut().enumerate() {
+            *dst = crate::le::idx::u32(&nested, 4 * i);
+        }
+        let got_classes = &got_classes[..n];
+        assert!(!got_classes.contains(&0xc365));
+        assert!(!got_classes.contains(&0xc369));
+        assert!(got_classes.contains(&0xa0c0));
+        assert!(got_classes.contains(&0xa097));
     }
 }

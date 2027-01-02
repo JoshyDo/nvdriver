@@ -30,6 +30,12 @@ use crate::gpu::gsp_boot::{
 };
 use crate::gpu::gsp_hs_falcon::{flcn_off, FalconRegs};
 use crate::gpu::msix::{GFW_BOOT, GFW_BOOT_PLM};
+use crate::gpu::rom_descriptors::lookup_base;
+use crate::gpu::rom_prom::read_formatted;
+use crate::gpu::rom_validate::{
+    is_header_signature, is_image_signature, npde_revision_supported, SafetyError,
+};
+use nv_rs_abi::NvStatus;
 
 pub const fn is_turing(family: GspFirmwareChipFamily) -> bool {
     matches!(
@@ -165,7 +171,7 @@ pub fn display_fused_off(family: GspFirmwareChipFamily, mut read: impl FnMut(u32
         crate::gpu::display::REG_FUSE_STATUS_OPT_DISPLAY_GA100
     };
     let v = read(reg);
-    v >> 20 != 0xbad && v & 1 != 0
+    !super::bar0_poll::is_pri_error_word(v) && v & 1 != 0
 }
 
 /// Whether `family` is an integrated `ZERO_FB` Blackwell SoC (`GB10B`/`GB20B`/`GB20C`,
@@ -1075,6 +1081,9 @@ pub enum VfTlbInvalidate {
     SysmemPdb(u64, bool),
     TuringBar1(u64),
     AmpereBar1(u64),
+    /// Stock leaves out the BAR1 downgrade's SYSMEMBAR and ACK for BAR2 (`kgmmuInvalidateTlb_GM107`,
+    /// kern_gmmu_gm107.c:226-236).
+    TuringBar2(u64),
 }
 
 impl VfTlbInvalidate {
@@ -1114,6 +1123,7 @@ impl VfTlbInvalidate {
             ),
             Self::TuringBar1(pdb) => (Some(pdb), 0, crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
             Self::AmpereBar1(pdb) => (Some(pdb), 0, TRIGGER_ALL_VA | HUBTLB_ONLY | NON_LINK_TLBS),
+            Self::TuringBar2(pdb) => (Some(pdb), 0, TRIGGER_ALL_VA | HUBTLB_ONLY),
         };
         wait()?;
         if let Some(pdb) = pdb {
@@ -1134,36 +1144,81 @@ impl VfTlbInvalidate {
     }
 }
 
-/// GB20x PF: sysmembar, dirty writeback, then invalidate clean sysmem lines.
-/// The request read starts each operation. Stock memdescFlushGpuCaches ignores
-/// operation status, including a timeout, but attachment loss ends MMIO.
-pub fn gb20x_evict_sysmem(
+/// Hopper+ (`GH100`/`GB10x`/`GB20x`/`GR100`) `NV_XAL_EP_ZB_UFLUSH_L2_FLUSH_DIRTY`
+/// (`XAL_BASE 0x10_f000 + 0x810`, `_COMPLETED` at `+4`).
+pub const XAL_UFLUSH_L2_FLUSH_DIRTY: u32 = 0x10_f810;
+/// Hopper+ `NV_VIRTUAL_FUNCTION_PRIV_FUNC_L2_SYSMEM_INVALIDATE`
+/// (`VF 0xb8_0000 + 0xf10`, `_COMPLETED` at `+4`).
+pub const VF_L2_SYSMEM_INVALIDATE: u32 = 0xb8_0f10;
+
+/// Polls Hopper+ XAL/VF UFLUSH token register pairs `(req, req + 4)` (`kmemsysDoCacheOp_GH100`,
+/// `kern_mem_sys_gh100.c:45-185`): reading `req` starts the operation and yields the start token;
+/// `req + 4` is polled until [`xal_uflush_completed`]. A failed or bus-lost (`u32::MAX`) read stops
+/// immediately; a timed-out register is recorded (first stuck register wins) while remaining
+/// registers still execute, matching stock `kmemsysCacheOp_GH100`.
+fn xal_uflush_evict_regs(
+    regs: &[u32],
     mut read: impl FnMut(u32) -> Option<u32>,
     mut expired: impl FnMut() -> bool,
-) -> bool {
-    let mut completed = true;
+) -> Option<u32> {
+    let mut stuck = None;
     let mut read = |reg| read(reg).filter(|&value| value != u32::MAX);
-    for request in [XAL_UFLUSH_FB_FLUSH, 0x10_f810, 0xb8_0f10] {
+    for &request in regs {
         let Some(start) = read(request) else {
-            return false;
+            return stuck.or(Some(request));
         };
         let mut last = false;
         loop {
             let Some(done) = read(request + 4) else {
-                return false;
+                return stuck.or(Some(request + 4));
             };
             if xal_uflush_completed(start, done) {
                 break;
             }
             if last {
-                completed = false;
+                stuck = stuck.or(Some(request));
                 break;
             }
             last = expired();
             core::hint::spin_loop();
         }
     }
-    completed
+    stuck
+}
+
+/// GB20x PF: sysmembar, dirty writeback, then invalidate clean sysmem lines.
+/// The request read starts each operation. Stock memdescFlushGpuCaches ignores
+/// operation status, including a timeout, but attachment loss ends MMIO.
+pub fn gb20x_evict_sysmem(
+    read: impl FnMut(u32) -> Option<u32>,
+    expired: impl FnMut() -> bool,
+) -> bool {
+    xal_uflush_evict_regs(
+        &[
+            XAL_UFLUSH_FB_FLUSH,
+            XAL_UFLUSH_L2_FLUSH_DIRTY,
+            VF_L2_SYSMEM_INVALIDATE,
+        ],
+        read,
+        expired,
+    )
+    .is_none()
+}
+
+/// The L2 operations of `kmemsysCacheOp_GH100` for a GPU-cacheable system-memory free/unmap
+/// (`FB_CACHE_EVICT`) on Hopper, Blackwell 1/2, and Rubin after `kbusSendSysmembarSingle` (the
+/// caller's `fb_flush`): `NV_XAL_EP_ZB_UFLUSH_L2_FLUSH_DIRTY` (`0x10_f810`), then
+/// `NV_VIRTUAL_FUNCTION_PRIV_FUNC_L2_SYSMEM_INVALIDATE` (`0xb8_0f10`). Returns the first register
+/// that timed out or failed due to bus/attachment loss.
+pub fn hopper_evict_sysmem(
+    read: impl FnMut(u32) -> Option<u32>,
+    expired: impl FnMut() -> bool,
+) -> Option<u32> {
+    xal_uflush_evict_regs(
+        &[XAL_UFLUSH_L2_FLUSH_DIRTY, VF_L2_SYSMEM_INVALIDATE],
+        read,
+        expired,
+    )
 }
 
 /// The L2 operations of `kmemsysCacheOp_GM200` for a GPU-cacheable system-memory free (`FB_CACHE_EVICT`),
@@ -1215,11 +1270,6 @@ const FB_FLUSH_FAST_READS: u32 = 1000;
 /// (`kmemsysDoCacheOp_GM107`).
 const FB_FLUSH_TIMEOUT_US: u64 = 100_000;
 
-#[inline]
-const fn is_legacy_flush_pri_error(word: u32) -> bool {
-    (word & 0xfff0_0000) == 0xbad0_0000
-}
-
 /// Waits for an FB flush started by writing 1 to [`UFLUSH_FB_FLUSH`]: [`FB_FLUSH_FAST_READS`] reads without the
 /// clock, then up to [`FB_FLUSH_TIMEOUT_US`] with `pause` between reads. The second loop is the kernel's
 /// `poll_busy`, taken here so host tests can drive the clock. Returns `Ok(())` once idle, `Err(EIO)` if
@@ -1233,8 +1283,8 @@ pub fn fb_flush_wait(
 ) -> Bar1Result {
     // The wait's result once a read settles it, `None` while busy.
     let mut settled = || match read() {
-        u32::MAX => Some(Err(ETIMEDOUT)),
-        v if is_legacy_flush_pri_error(v) => Some(Err(EIO)),
+        v if super::bar0_poll::is_bus_loss_word(v) => Some(Err(ETIMEDOUT)),
+        v if super::bar0_poll::is_pri_error_word(v) => Some(Err(EIO)),
         v if v & FB_FLUSH_BUSY == 0 => Some(Ok(())),
         _ => None,
     };
@@ -1730,17 +1780,225 @@ const NPDE: u32 = 0x4544_504e;
 /// `s_vbiosParseFwsecUcodeDescFromBit` accepts.
 const FALCON_APP_FWSEC: [u8; 2] = [0x05, 0x85];
 
-/// Where the PCI ROM image starts in the PROM. Some boards (A100 PCIe) wrap the PROM in an `"NVGI"` header and put
-/// the first `0x55aa` image at a later 512-byte boundary; every other PROM starts with the image at 0. `rd32` reads
-/// the little-endian word at a 4-byte-aligned PROM offset below `len`.
-pub fn pci_rom_offset(rd32: impl Fn(usize) -> u32, len: usize) -> usize {
-    if len < 4 || rd32(0) != u32::from_le_bytes(*b"NVGI") {
-        return 0;
+/// Bytes `kgspExtractVbiosFromRom_TU102` may address: `s_getBaseBiosMaxSize_TU102`, also the PROM window.
+pub const VBIOS_MAX_BYTES: u32 = 0x10_0000;
+const NV_ERR_INVALID_DATA: NvStatus = NvStatus(0x25);
+const NV_ERR_INVALID_OFFSET: NvStatus = NvStatus(0x37);
+
+/// The VBIOS copy `kgspExtractVbiosFromRom_TU102` (580.178.04 `_nv041266rm`) takes from the PROM: `size` bytes
+/// from PROM offset `base`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VbiosExtent {
+    pub base: u32,
+    pub size: u32,
+    pub expansion_rom_offset: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VbiosExtentError {
+    /// The NV status the original returns.
+    Status(NvStatus),
+    /// A non-last image of length 0: the original loops forever on it (stock divergence SD-1173v).
+    NonProgressing,
+}
+
+impl From<SafetyError> for VbiosExtentError {
+    /// An offset that does not fit 32 bits is one past the PROM window.
+    fn from(error: SafetyError) -> Self {
+        match error {
+            SafetyError::Bounds => Self::Status(NV_ERR_INVALID_OFFSET),
+            SafetyError::NonProgressing => Self::NonProgressing,
+        }
     }
-    (0x200..=len - 4)
-        .step_by(0x200)
-        .find(|&o| rd32(o) & 0xffff == u32::from(ROM_SIG))
-        .unwrap_or(0)
+}
+
+impl VbiosExtent {
+    /// The PROM range to copy: whole words inside the PROM window, never empty. The original copies an empty or
+    /// window-crossing range without checking (stock divergence SD-1173v).
+    pub fn copy_range(&self) -> Result<(u32, usize)> {
+        let end = self.base.checked_add(self.size).ok_or(Error::BadLayout)?;
+        if self.size == 0 || !(self.base | self.size).is_multiple_of(4) || end > VBIOS_MAX_BYTES {
+            return Err(Error::BadLayout);
+        }
+        Ok((self.base, self.size as usize))
+    }
+}
+
+/// `s_locateExpansionRoms`: walks the image chain from `pci` (PCI data `IMAGE_LEN`, or an `"NPDE"` rev 1.0/1.1
+/// extension's `SUBIMAGE_LEN` and last-image bit) to the last image; returns the chain's bytes and the expansion
+/// ROM offset. `read(offset, width)` is the formatted PROM read. The reads and their order are the original's;
+/// `_nv060125rm` (`rom_prom`) reads more of each image, so the two walks stay apart.
+fn locate_expansion_roms(
+    read: &mut impl FnMut(u32, u32) -> core::result::Result<u32, VbiosExtentError>,
+    pci: u32,
+) -> core::result::Result<(u32, u32), VbiosExtentError> {
+    let mut read = |base: u32, offset: u32, width: u32| {
+        read(base.checked_add(offset).ok_or(SafetyError::Bounds)?, width)
+    };
+    // The plain sums below cannot wrap: a read at or past the 1 MiB window fails before its result is added.
+    let mut block = pci;
+    let (mut ext_rom, mut base_rom) = (0u32, 0u32);
+    loop {
+        let header = block.wrapping_add(read(block, 0x18, 2)?);
+        if !is_header_signature(read(header, 0, 4)?) {
+            return Err(VbiosExtentError::Status(NV_ERR_INVALID_DATA));
+        }
+        let mut last = read(header, 0x15, 1)? & 0x80 != 0;
+        let image_len = read(header, 0x10, 2)?;
+        let mut sub_len = image_len;
+        let npde = header.wrapping_add(read(header, 0xa, 2)?).wrapping_add(0xf) & !0xf;
+        if read(npde, 0, 4)? == NPDE && npde_revision_supported(read(npde, 4, 2)?) {
+            let len = read(npde, 6, 2)?;
+            sub_len = read(npde, 8, 2)?;
+            if len > 0xa {
+                last = read(npde, 0xa, 1)? & 0x80 != 0;
+            } else if sub_len < image_len {
+                last = false;
+            }
+        }
+        let code_type = read(header, 0x14, 1)?;
+        let offset = block.wrapping_sub(pci);
+        let size = sub_len * 512;
+        if ext_rom == 0 && code_type == 0xe0 {
+            ext_rom = offset;
+        } else if base_rom == 0 && code_type == 0 {
+            base_rom = size;
+        }
+        if last {
+            let expansion = if ext_rom > 0 && base_rom > 0 {
+                ext_rom.wrapping_sub(base_rom)
+            } else {
+                0
+            };
+            return Ok((offset.wrapping_add(size), expansion));
+        }
+        if size == 0 {
+            return Err(VbiosExtentError::NonProgressing);
+        }
+        block = block.wrapping_add(size);
+    }
+}
+
+/// `NV_PBUS_SW_GLOBAL_EROT_GRANT` (`NV_PBUS_SW_SCRATCH(0)`, 580 `ad102/dev_bus_addendum.h`).
+pub const NV_PBUS_SW_GLOBAL_EROT_GRANT: u32 = 0x0000_1400;
+/// `NV_PBUS_SW_GLOBAL_EROT_GRANT_VALID` (bit 3): 0 means no eRoT EEPROM arbitrator is present.
+pub const EROT_GRANT_VALID: u32 = 1 << 3;
+/// `NV_PBUS_SW_GLOBAL_EROT_GRANT_REQUEST` (bit 4): set by the driver to request EEPROM access.
+pub const EROT_GRANT_REQUEST: u32 = 1 << 4;
+/// `NV_PBUS_SW_GLOBAL_EROT_GRANT_ALLOW` (bit 5): set by preOs/eRoT when EEPROM access is granted.
+pub const EROT_GRANT_ALLOW: u32 = 1 << 5;
+/// Stock `gpuTimeoutCondWait` default timeout (4 s) used by `kbifPreOsGlobalErotGrantRequest_AD102`.
+pub const EROT_GRANT_TIMEOUT_US: u64 = 4_000_000;
+
+/// Whether stock RM wires the eRoT grant request for this `PMC_BOOT_42` chip id (`g_kernel_bif_nvoc.c:996`):
+/// AD102 (`0x192`), AD103 (`0x193`), AD104 (`0x194`), AD106 (`0x196`) and AD107 (`0x197`). AD105 and other chips are not.
+pub const fn ad10x_erot_grant_wired(chip_id: u32) -> bool {
+    matches!(chip_id, 0x192 | 0x193 | 0x194 | 0x196 | 0x197)
+}
+
+/// Outcome of `kbifPreOsGlobalErotGrantRequest_AD102` (`NV_PBUS_SW_GLOBAL_EROT_GRANT`, `0x1400`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErotGrantOutcome {
+    /// `VALID == 0`: board has no eRoT EEPROM arbitrator; proceed directly.
+    NoErot,
+    /// `VALID == 1` and `ALLOW == 1` already set before requesting.
+    AlreadyAllowed,
+    /// `REQUEST` was written and `ALLOW` became set within the timeout.
+    Granted,
+}
+
+/// Failure of [`request_ad10x_erot_grant`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErotGrantError {
+    /// BAR0 read returned PCIe bus-loss (`0xffff_ffff`) or PRI error (`0xbad0_0000..=0xbadf_ffff`).
+    PriFault(u32),
+    /// `ALLOW` did not become set before the timeout expired (carries the last register value).
+    Timeout(u32),
+}
+
+/// `kbifPreOsGlobalErotGrantRequest_AD102` (580 `kernel_bif_ad102.c`):
+/// asks preOs/eRoT to hand over EEPROM access before reading the PROM VBIOS window (`0x30_0000`).
+/// Wired in stock RM (`g_kernel_bif_nvoc.c`) only for AD102/AD103/AD104/AD106/AD107.
+pub fn request_ad10x_erot_grant(
+    mut rd: impl FnMut(u32) -> u32,
+    mut wr: impl FnMut(u32, u32),
+    poll: impl FnOnce(&mut dyn FnMut() -> bool) -> bool,
+) -> core::result::Result<ErotGrantOutcome, ErotGrantError> {
+    let reg = rd(NV_PBUS_SW_GLOBAL_EROT_GRANT);
+    if super::bar0_poll::is_pri_fault_word(reg) {
+        return Err(ErotGrantError::PriFault(reg));
+    }
+    if reg & EROT_GRANT_VALID == 0 {
+        return Ok(ErotGrantOutcome::NoErot);
+    }
+    if reg & EROT_GRANT_ALLOW != 0 {
+        return Ok(ErotGrantOutcome::AlreadyAllowed);
+    }
+    wr(NV_PBUS_SW_GLOBAL_EROT_GRANT, reg | EROT_GRANT_REQUEST);
+    let mut last = reg | EROT_GRANT_REQUEST;
+    let mut fault = None;
+    let mut cond = || {
+        let v = rd(NV_PBUS_SW_GLOBAL_EROT_GRANT);
+        last = v;
+        if super::bar0_poll::is_pri_fault_word(v) {
+            fault = Some(v);
+            return true;
+        }
+        v & EROT_GRANT_ALLOW != 0
+    };
+    let ok = poll(&mut cond);
+    if let Some(bad) = fault {
+        return Err(ErotGrantError::PriFault(bad));
+    }
+    if ok {
+        Ok(ErotGrantOutcome::Granted)
+    } else {
+        Err(ErotGrantError::Timeout(last))
+    }
+}
+
+/// `kgspExtractVbiosFromRom_TU102` up to the copy: the PCI ROM signature at 0, else at the offset the IFR header
+/// names (`s_romImgFindPciHeader_TU102`, the same decode as `_nv059939rm`), then the image chain's length, refused
+/// above [`VBIOS_MAX_BYTES`]. `rd32` reads the word at a 4-byte-aligned PROM offset below [`VBIOS_MAX_BYTES`].
+pub fn vbios_extent(
+    mut rd32: impl FnMut(u32) -> u32,
+) -> core::result::Result<VbiosExtent, VbiosExtentError> {
+    let mut read = |offset: u32, width: u32| {
+        read_formatted(
+            VBIOS_MAX_BYTES as usize,
+            offset,
+            width,
+            VbiosExtentError::Status(NV_ERR_INVALID_OFFSET),
+            |aligned| Ok(rd32(aligned)),
+        )
+    };
+    let mut base = 0;
+    let mut sig = read(0, 2)?;
+    if !is_image_signature(sig) {
+        // The shared decode refuses a version 3 directory offset that wraps where the original's 32-bit sum
+        // goes on with the wrapped offset (stock divergence SD-1173v).
+        base = match lookup_base(true, &mut read)? {
+            Ok(base) => base,
+            // Where `_nv059939rm` calls an IFR version unsupported, this caller returns invalid data.
+            Err(NvStatus::NOT_SUPPORTED) => {
+                return Err(VbiosExtentError::Status(NV_ERR_INVALID_DATA))
+            }
+            Err(status) => return Err(VbiosExtentError::Status(status)),
+        };
+        sig = read(base, 2)?;
+    }
+    if !is_image_signature(sig) {
+        return Err(VbiosExtentError::Status(NV_ERR_INVALID_DATA));
+    }
+    let (size, expansion_rom_offset) = locate_expansion_roms(&mut read, base)?;
+    if size > VBIOS_MAX_BYTES {
+        return Err(VbiosExtentError::Status(NV_ERR_INVALID_DATA));
+    }
+    Ok(VbiosExtent {
+        base,
+        size,
+        expansion_rom_offset,
+    })
 }
 
 /// Walks the PCI images, finds the BIT table, its falcon-ucode table (`'p'` version 2) and FWSEC's descriptor in
@@ -1801,8 +2059,11 @@ fn find_fwsec_inner(rom: &[u8], want_v2: Option<bool>) -> Result<VbiosFwsec> {
                 .ok_or(Error::Truncated)?
                 & !0xf;
             if kind != 0x70 && rd32(rom, n).ok() == Some(NPDE) {
-                size = u32::from(rd16(rom, n.checked_add(8).ok_or(Error::Truncated)?)?) * 512;
-                last = rd8(rom, n.checked_add(0xa).ok_or(Error::Truncated)?)? & 0x80 != 0;
+                let rev = rd16(rom, n.checked_add(4).ok_or(Error::Truncated)?)?;
+                if npde_revision_supported(u32::from(rev)) {
+                    size = u32::from(rd16(rom, n.checked_add(8).ok_or(Error::Truncated)?)?) * 512;
+                    last = rd8(rom, n.checked_add(0xa).ok_or(Error::Truncated)?)? & 0x80 != 0;
+                }
             }
             Ok((size, kind, last))
         })();
@@ -2350,7 +2611,7 @@ pub struct FbLayout {
 /// `LOWER_MAG` (9:4) << (`LOWER_SCALE` (3:0) + 20) bytes, 15/16 of it with `ECC_MODE` (30) on. A priv error reads 0
 /// (refused by [`fb_layout`]).
 pub fn local_memory_range_mb(reg: u32) -> u32 {
-    if reg & 0xfff0_0000 == 0xbad0_0000 || reg == u32::MAX {
+    if super::bar0_poll::is_pri_fault_word(reg) {
         return 0;
     }
     let bytes = u64::from((reg >> 4) & 0x3f) << ((reg & 0xf) + 20);
@@ -2376,7 +2637,7 @@ pub fn fb_layout_for_family(
     vga_workspace: u32,
     has_frts: bool,
 ) -> Result<FbLayout> {
-    if usable_fb_mb == 0 || usable_fb_mb == u32::MAX || usable_fb_mb & 0xbad0_0000 == 0xbad0_0000 {
+    if usable_fb_mb == 0 || super::bar0_poll::is_pri_fault_word(usable_fb_mb) {
         return Err(Error::BadLayout);
     }
     let fb_size = u64::from(usable_fb_mb) << 20;
@@ -2961,6 +3222,12 @@ pub const fn control_copies_params_on_error(cmd: u32, st: u32) -> bool {
         && st != crate::rmapi::status::NOT_SUPPORTED.0
 }
 
+/// `rmapiRpcFlags` (+0x14) of a flat `GSP_RM_CONTROL` request: bit 0 (`RMAPI_RPC_FLAGS_COPYOUT_ON_ERROR`) iff the
+/// method is exported with `RMCTRL_FLAGS_COPYOUT_ON_ERROR` (0x800) (580.178.04 `rpc.c:10987`; `_nv054867rm`).
+pub fn control_rpc_flags(cmd: u32) -> u32 {
+    crate::rmapi::server::control_copies_out_on_error(cmd) as u32
+}
+
 /// The transport a large RPC runs on.
 pub trait LargeRpcIo {
     /// Takes the next RPC sequence.
@@ -3415,6 +3682,23 @@ pub const fn nv2080_to_rm_engine_type(nv2080: u32) -> Option<usize> {
     Some(rm as usize)
 }
 
+/// Inverse of [`nv2080_to_rm_engine_type`]: converts GSP-RM's internal `RM_ENGINE_TYPE_*`
+/// into the client/guest `NV2080_ENGINE_TYPE_*` (`cl2080_notification.h`), mapping
+/// `RM_ENGINE_TYPE_COPY0..19` (`0x09..=0x1c`) to plain `NV2080_ENGINE_TYPE_COPY*`.
+pub const fn rm_to_nv2080_engine_type(rm: u32) -> Option<u32> {
+    let nv2080 = match rm {
+        0x00..=0x12 => rm,        // NULL, GR0..7, COPY0..9
+        0x13..=0x1c => rm + 0x21, // COPY10..19 -> 0x34..0x3d
+        0x1d..=0x27 => rm - 0x0a, // NVDEC0..7, NVENC0..2 -> 0x13..0x1d
+        0x28 => 0x3f,             // NVENC3
+        0x29..=0x3d => rm - 0x0b, // VP..FBFLCN, NVJPEG0..7 -> 0x1e..0x32
+        0x3e => 0x33,             // OFA0
+        0x3f => 0x3e,             // OFA1
+        _ => return None,
+    };
+    Some(nv2080)
+}
+
 /// Maps `NV2080_ENGINE_TYPE_*` for video/media Falcons to `ENGDESCRIPTOR`
 /// (`MKENGDESC(classId(OBJ*), inst)` from `g_eng_desc_nvoc.h`, 580.126.09).
 pub const fn media_eng_desc(nv2080_engine: u32) -> Option<u32> {
@@ -3500,6 +3784,9 @@ pub trait V3Tables {
     fn wr64(&mut self, pa: u64, v: u64);
     /// A zeroed 4 KiB table; `None` when there is no room.
     fn alloc_table(&mut self) -> Option<u64>;
+    /// Gives up the page table `pa`, which the caller is about to unlink; it stays intact until the TLB has been
+    /// invalidated. `false`, with nothing changed, when it is not a table of this space or there is no room to note it.
+    fn release_table(&mut self, pa: u64) -> bool;
     /// `true` when page directory/table allocations reside in local VRAM (`PDE_APERTURE_VIDEO_MEMORY`),
     /// `false` on `ZERO_FB` SoC GPUs where tables reside in coherent system memory.
     fn tables_in_vidmem(&self) -> bool {
@@ -3558,52 +3845,205 @@ fn v3_split_sparse_pde<T: V3Tables>(t: &mut T, t_pa: u64, off: u64, depth: usize
     Some(child)
 }
 
-/// Sets the `n` 4 KiB entries from `va` in the version 3 space `root` to `entry(page index, old entry)`.
+/// Writes both halves of the PD0 entry at `slot`. A 2 MiB PTE lives in the low (big-page) half and the MMU ignores the
+/// high half beside it, so the valid PTE is written first when it comes and last when it goes: in between the entry
+/// reads as the old or the new mapping of the whole 2 MiB.
+fn v3_set_slot<T: V3Tables>(t: &mut T, slot: u64, low: u64, high: u64) {
+    if low & crate::uvm::mmu_v3::PTE_VALID_TRUE != 0 {
+        t.wr64(slot, low);
+        t.wr64(slot + 8, high);
+    } else {
+        t.wr64(slot + 8, high);
+        t.wr64(slot, low);
+    }
+}
+
+/// Replaces the 2 MiB PTE `leaf` at the PD0 entry `slot` by a 4 KiB page table with the same translations.
+fn v3_split_leaf<T: V3Tables>(t: &mut T, slot: u64, leaf: u64) -> Option<u64> {
+    use crate::uvm::mmu_v3;
+    let pt = t.alloc_table()?;
+    for page in 0..512usize {
+        t.wr64(pt + page as u64 * 8, mmu_v3::split_2m_pte(leaf, page));
+    }
+    let pde = mmu_v3::make_single_pde(Some((pt, t.tables_in_vidmem())), false);
+    v3_set_slot(t, slot, 0, pde);
+    Some(pt)
+}
+
+/// Sets the `n` 4 KiB entries from `va` in the version 3 space `root` to `entry(tables, page index, entry address)`.
+/// An entry is not read first: in video memory each read is a PCIe round trip. A caller that needs the old value reads it.
 /// `create`: make each missing directory and page table (splitting sparse PDEs into sparse-filled
 /// child tables so sibling pages stay sparse); otherwise pages without a page table are skipped.
-/// An entry that is a leaf PTE above the page table is never replaced. `Err` carries the pages already set.
+/// A 2 MiB PTE in the way is split. A larger leaf PTE is never replaced. `Err` carries the pages already set.
 pub fn v3_set_4k<T: V3Tables>(
     t: &mut T,
     root: u64,
     va: u64,
     n: u64,
     create: bool,
-    mut entry: impl FnMut(u64, u64) -> u64,
+    entry: impl FnMut(&T, u64, u64) -> u64,
+) -> core::result::Result<(), u64> {
+    v3_set(t, root, va, n, create, |_| None, entry)
+}
+
+/// Maps `n` contiguous pages from `va`, `pte` being the 4 KiB PTE of the first: a 2 MiB PTE for each 2 MiB that `va`
+/// and the memory are both aligned to, 4 KiB PTEs elsewhere. Stock's PD0 level takes
+/// PTEs too (`kgmmuFmtInitLevels_GH10X`, `pLevels[4].bPageTable`).
+pub fn v3_map_contiguous<T: V3Tables>(
+    t: &mut T,
+    root: u64,
+    va: u64,
+    n: u64,
+    pte: u64,
+) -> core::result::Result<(), u64> {
+    use crate::uvm::mmu_v3;
+    let at = |i: u64| pte + (i << 12);
+    let whole = |i: u64| {
+        (at(i) & mmu_v3::PDE_ADDRESS)
+            .is_multiple_of(mmu_v3::PAGE_2M)
+            .then_some((at(i), 0))
+    };
+    v3_set(t, root, va, n, true, whole, |_, i, _| at(i))
+}
+
+/// Splits a 2 MiB leaf PTE at the PD0 slot containing `va` into an equivalent 4 KiB page table,
+/// leaving all translations unchanged. Returns `Ok(())` if the slot has no 2 MiB leaf PTE.
+fn v3_ensure_split_2m_leaf<T: V3Tables>(
+    t: &mut T,
+    root: u64,
+    va: u64,
+) -> core::result::Result<(), ()> {
+    use crate::uvm::mmu_v3;
+    let dirs = v3_dirs(va);
+    let mut table = root;
+    for (depth, off) in dirs.into_iter().enumerate() {
+        let e = t.rd64(table + off);
+        if let Some(child) = mmu_v3::pde_child(e) {
+            table = child;
+            continue;
+        }
+        if depth == 4 {
+            let slot = table + off - 8;
+            let low = t.rd64(slot);
+            if low & mmu_v3::PTE_VALID_TRUE != 0 {
+                v3_split_leaf(t, slot, low).ok_or(())?;
+            }
+        }
+        return Ok(());
+    }
+    Ok(())
+}
+
+/// Clears `n` pages from `va`, to sparse entries or to none. A 2 MiB PTE or a page table that the range covers goes
+/// whole without allocating; any 2 MiB PTE cut by the start or end boundary is split before any entry is cleared so
+/// allocation failure preserves all translations.
+pub fn v3_clear<T: V3Tables>(
+    t: &mut T,
+    root: u64,
+    va: u64,
+    n: u64,
+    sparse: bool,
+) -> core::result::Result<(), u64> {
+    use crate::uvm::mmu_v3;
+    if n == 0 {
+        return Ok(());
+    }
+    let last = va + ((n - 1) << 12);
+    if (va & 0x1f_ffff) != 0 || n < 512 {
+        v3_ensure_split_2m_leaf(t, root, va).map_err(|()| 0u64)?;
+    }
+    if (last & 0x1f_ffff) != 0x1f_f000 && (last >> 21) != (va >> 21) {
+        v3_ensure_split_2m_leaf(t, root, last).map_err(|()| 0u64)?;
+    }
+    let (pde, pte) = if sparse {
+        (
+            mmu_v3::make_sparse_single_pde(false),
+            mmu_v3::make_sparse_pte(),
+        )
+    } else {
+        (0, 0)
+    };
+    v3_set(t, root, va, n, false, |_| Some((pde, pde)), |_, _, _| pte)
+}
+
+/// [`v3_set_4k`], and `whole(page index)`: the PD0 entry (low, high) to write instead of 512 pages where the range
+/// covers a 2 MiB slot, whose page table is then released. With `create` unset a slot that maps nothing is left alone.
+fn v3_set<T: V3Tables>(
+    t: &mut T,
+    root: u64,
+    va: u64,
+    n: u64,
+    create: bool,
+    mut whole: impl FnMut(u64) -> Option<(u64, u64)>,
+    mut entry: impl FnMut(&T, u64, u64) -> u64,
 ) -> core::result::Result<(), u64> {
     use crate::uvm::mmu_v3;
     let vidmem = t.tables_in_vidmem();
-    let mut pt_for = (u64::MAX, None);
-    for i in 0..n {
-        let cur = va + (i << 12);
-        if cur >> 21 != pt_for.0 {
-            let mut table = Some(root);
-            for (depth, off) in v3_dirs(cur).into_iter().enumerate() {
-                let Some(t_pa) = table else { break };
-                let e = t.rd64(t_pa + off);
-                table = match mmu_v3::pde_child(e) {
-                    Some(child) => Some(child),
-                    None if e & mmu_v3::PTE_VALID_TRUE != 0 && create => return Err(i),
-                    None if !create => None,
-                    None if mmu_v3::is_sparse_single_pde(e) => {
-                        Some(v3_split_sparse_pde(t, t_pa, off, depth).ok_or(i)?)
-                    }
-                    None => {
-                        let child = t.alloc_table().ok_or(i)?;
-                        t.wr64(
-                            t_pa + off,
-                            mmu_v3::make_single_pde(Some((child, vidmem)), false),
-                        );
-                        Some(child)
-                    }
-                };
+    let mut done = 0;
+    while done < n {
+        let cur = va + (done << 12);
+        let first = (cur >> 12) & 0x1ff;
+        let chunk = (n - done).min(512 - first);
+        let dirs = v3_dirs(cur);
+        let mut table = Some(root);
+        for (depth, off) in dirs.into_iter().enumerate() {
+            let Some(t_pa) = table else { break };
+            let e = t.rd64(t_pa + off);
+            table = mmu_v3::pde_child(e);
+            if let Some(pt) = table {
+                if depth == 4
+                    && chunk == 512
+                    && let Some((low, high)) = whole(done)
+                    && t.release_table(pt)
+                {
+                    v3_set_slot(t, t_pa + off - 8, low, high);
+                    table = None;
+                }
+                continue;
             }
-            pt_for = (cur >> 21, table);
+            if e & mmu_v3::PTE_VALID_TRUE != 0 && create {
+                return Err(done);
+            }
+            if depth == 4 {
+                let slot = t_pa + off - 8;
+                let low = t.rd64(slot);
+                let leaf = low & mmu_v3::PTE_VALID_TRUE != 0;
+                if !leaf && !create {
+                    break;
+                }
+                if chunk == 512
+                    && let Some((low, high)) = whole(done)
+                {
+                    v3_set_slot(t, slot, low, high);
+                    break;
+                }
+                if leaf {
+                    table = Some(v3_split_leaf(t, slot, low).ok_or(done)?);
+                    continue;
+                }
+            }
+            if !create {
+                break;
+            }
+            table = if mmu_v3::is_sparse_single_pde(e) {
+                Some(v3_split_sparse_pde(t, t_pa, off, depth).ok_or(done)?)
+            } else {
+                let child = t.alloc_table().ok_or(done)?;
+                t.wr64(
+                    t_pa + off,
+                    mmu_v3::make_single_pde(Some((child, vidmem)), false),
+                );
+                Some(child)
+            };
         }
-        if let Some(pt) = pt_for.1 {
-            let a = pt + ((cur >> 12) & 0x1ff) * 8;
-            let old = t.rd64(a);
-            t.wr64(a, entry(i, old));
+        if let Some(pt) = table {
+            for i in 0..chunk {
+                let a = pt + (first + i) * 8;
+                let e = entry(t, done + i, a);
+                t.wr64(a, e);
+            }
         }
+        done += chunk;
     }
     Ok(())
 }
@@ -3712,7 +4152,8 @@ pub fn v3_sparsify<T: V3Tables>(
             done += chunk;
             continue;
         }
-        v3_set_4k(t, root, cur, chunk, true, |_, old| {
+        v3_set_4k(t, root, cur, chunk, true, |t, _, at| {
+            let old = t.rd64(at);
             if old == 0 {
                 sparse_pte
             } else {
@@ -3795,6 +4236,8 @@ pub fn v3_unsparsify<T: V3Tables>(
             for idx in pt_idx..pt_idx + step {
                 t.wr64(pt + idx * 8, 0);
             }
+        } else if big & mmu_v3::PTE_VALID_TRUE != 0 {
+            v3_clear(t, root, cur, step, false).map_err(|_| done)?;
         }
         done += step;
     }
@@ -4887,6 +5330,63 @@ mod tests {
     }
 
     #[test]
+    fn hopper_evict_sysmem_order_timeout_and_bus_loss() {
+        // Normal completion: XAL L2 dirty writeback (0x10_f810/+4), then VF sysmem invalidate (0xb8_0f10/+4).
+        let mut reads = [
+            (XAL_UFLUSH_L2_FLUSH_DIRTY, 10),
+            (XAL_UFLUSH_L2_FLUSH_DIRTY + 4, XAL_UFLUSH_STATUS_BUSY | 10),
+            (XAL_UFLUSH_L2_FLUSH_DIRTY + 4, 10), // IDLE
+            (VF_L2_SYSMEM_INVALIDATE, 0x7fff_ffff),
+            (VF_L2_SYSMEM_INVALIDATE + 4, XAL_UFLUSH_STATUS_BUSY), // wrapped token 0 > 0x7fff_ffff
+        ]
+        .into_iter();
+        let res = hopper_evict_sysmem(
+            |reg| {
+                let (expected, val) = reads.next().unwrap();
+                assert_eq!(reg, expected);
+                Some(val)
+            },
+            || false,
+        );
+        assert_eq!(res, None);
+        assert_eq!(reads.len(), 0);
+
+        // Timeout on dirty writeback still executes VF sysmem invalidate and reports the first stuck reg.
+        let mut reads = [
+            (XAL_UFLUSH_L2_FLUSH_DIRTY, 1),
+            (XAL_UFLUSH_L2_FLUSH_DIRTY + 4, XAL_UFLUSH_STATUS_BUSY | 1),
+            (XAL_UFLUSH_L2_FLUSH_DIRTY + 4, XAL_UFLUSH_STATUS_BUSY | 1),
+            (VF_L2_SYSMEM_INVALIDATE, 2),
+            (VF_L2_SYSMEM_INVALIDATE + 4, 2),
+        ]
+        .into_iter();
+        let res = hopper_evict_sysmem(
+            |reg| {
+                let (expected, val) = reads.next().unwrap();
+                assert_eq!(reg, expected);
+                Some(val)
+            },
+            || true,
+        );
+        assert_eq!(res, Some(XAL_UFLUSH_L2_FLUSH_DIRTY));
+        assert_eq!(reads.len(), 0);
+
+        // Attachment/bus loss (None or u32::MAX) stops immediately without touching the second register.
+        assert_eq!(
+            hopper_evict_sysmem(|_| None, || panic!("polled after detach")),
+            Some(XAL_UFLUSH_L2_FLUSH_DIRTY)
+        );
+        let mut loss_reads = [Some(5), Some(u32::MAX)].into_iter();
+        assert_eq!(
+            hopper_evict_sysmem(
+                |_| loss_reads.next().unwrap(),
+                || panic!("polled after bus loss"),
+            ),
+            Some(XAL_UFLUSH_L2_FLUSH_DIRTY + 4)
+        );
+    }
+
+    #[test]
     fn fb_flush_wait_idle_completes_on_first_read() {
         assert_eq!(run_fb_flush_wait(0, 0b01), (Ok(()), 1, 0));
     }
@@ -5261,6 +5761,9 @@ mod tests {
                 self.next += 0x1000;
                 Some(pa)
             }
+            fn release_table(&mut self, _: u64) -> bool {
+                false
+            }
             fn tables_in_vidmem(&self) -> bool {
                 false
             }
@@ -5270,7 +5773,7 @@ mod tests {
             words: std::collections::BTreeMap::new(),
         };
         let root = sys_mem.alloc_table().unwrap();
-        v3_set_4k(&mut sys_mem, root, 0x1000_0000, 1, true, |_, _| {
+        v3_set_4k(&mut sys_mem, root, 0x1000_0000, 1, true, |_, _, _| {
             mmu_v3::make_rm_pte(0x8000_0000, true, 0, false, false)
         })
         .unwrap();
@@ -5282,44 +5785,367 @@ mod tests {
         assert!(mmu_v3::pde_child(pd4_entry).is_some());
     }
 
-    #[test]
-    fn nvgi_wrapped_prom_starts_at_the_first_pci_rom_image() {
-        // A100 PCIe 40 GB PROM: an "NVGI" header, then the PCI ROM image (0x55aa) at 0x5e00.
-        let mut prom = vec![0u8; 0x1_0000];
-        prom[..4].copy_from_slice(b"NVGI");
-        prom[0x5dc..0x5de].copy_from_slice(&[0x55, 0xaa]); // unaligned 0x55aa bytes inside the header area
-        prom[0x5e00..0x5e02].copy_from_slice(&[0x55, 0xaa]);
-        let rd32 = |p: &[u8], o: usize| u32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]]);
-        assert_eq!(pci_rom_offset(|o| rd32(&prom, o), prom.len()), 0x5e00);
-        // A plain ROM (and an NVGI header with no PCI image) keeps offset 0.
-        let mut plain = vec![0u8; 0x1000];
-        plain[..2].copy_from_slice(&[0x55, 0xaa]);
-        assert_eq!(pci_rom_offset(|o| rd32(&plain, o), plain.len()), 0);
-        let mut bare = vec![0u8; 0x1000];
-        bare[..4].copy_from_slice(b"NVGI");
-        assert_eq!(pci_rom_offset(|o| rd32(&bare, o), bare.len()), 0);
+    /// One PCI ROM image at `at`: PCIR at `at + 0x1c` (length 0x18), an optional NPDE at `at + 0x40`
+    /// (`rev`, `len`, `SUBIMAGE_LEN`, last-image byte).
+    fn rom_image(
+        rom: &mut [u8],
+        at: usize,
+        blocks: u16,
+        code_type: u8,
+        last: bool,
+        npde: Option<(u16, u16, u16, u8)>,
+    ) {
+        rom[at..at + 2].copy_from_slice(&[0x55, 0xaa]);
+        rom[at + 0x18..at + 0x1a].copy_from_slice(&0x1cu16.to_le_bytes());
+        let h = at + 0x1c;
+        rom[h..h + 4].copy_from_slice(b"PCIR");
+        rom[h + 0xa..h + 0xc].copy_from_slice(&0x18u16.to_le_bytes());
+        rom[h + 0x10..h + 0x12].copy_from_slice(&blocks.to_le_bytes());
+        rom[h + 0x14] = code_type;
+        rom[h + 0x15] = if last { 0x80 } else { 0 };
+        if let Some((rev, len, sub, last)) = npde {
+            let n = at + 0x40;
+            rom[n..n + 4].copy_from_slice(b"NPDE");
+            rom[n + 4..n + 6].copy_from_slice(&rev.to_le_bytes());
+            rom[n + 6..n + 8].copy_from_slice(&len.to_le_bytes());
+            rom[n + 8..n + 0xa].copy_from_slice(&sub.to_le_bytes());
+            rom[n + 0xa] = last;
+        }
+    }
+
+    /// `vbios_extent` over `rom`, and every PROM word offset it read.
+    fn extent_of(
+        rom: &[u8],
+    ) -> (
+        core::result::Result<VbiosExtent, VbiosExtentError>,
+        Vec<u32>,
+    ) {
+        let mut reads = Vec::new();
+        let r = vbios_extent(|o| {
+            assert_eq!(o % 4, 0, "unaligned PROM read");
+            assert!(o < VBIOS_MAX_BYTES, "PROM read past the window");
+            reads.push(o);
+            let o = o as usize;
+            rom.get(o..o + 4)
+                .map_or(0xffff_ffff, |w| u32::from_le_bytes(w.try_into().unwrap()))
+        });
+        (r, reads)
     }
 
     #[test]
-    fn short_prom_reads_only_whole_words_below_len() {
-        // `rd32` may read only a whole word below `len`; a reader that indexes the slice panics otherwise.
-        let rd32 = |p: &[u8], o: usize| {
-            u32::from_le_bytes(p[o..o + 4].try_into().expect("read past the PROM"))
+    fn vbios_extent_is_the_image_chain_with_npde_subimages() {
+        // GA10x layout: base image (type 0) whose PCIR says 0x80 blocks but whose NPDE says 0x40 and not last,
+        // an EFI image (type 3), then the 0xe0 expansion image whose NPDE carries the last-image bit.
+        let mut rom = vec![0u8; 0x10_0000];
+        rom_image(&mut rom, 0, 0x80, 0, true, Some((0x101, 0x14, 0x40, 0)));
+        rom_image(&mut rom, 0x8000, 0x30, 3, false, None);
+        rom_image(
+            &mut rom,
+            0xe000,
+            0x200,
+            0xe0,
+            false,
+            Some((0x100, 0x14, 0x100, 0x80)),
+        );
+        let (r, reads) = extent_of(&rom);
+        assert_eq!(
+            r,
+            Ok(VbiosExtent {
+                base: 0,
+                size: 0xe000 + 0x100 * 512,
+                expansion_rom_offset: 0xe000 - 0x8000,
+            })
+        );
+        assert!(reads.iter().all(|&o| o < 0xe000 + 0x60), "{reads:x?}");
+        assert_eq!(r.unwrap().copy_range(), Ok((0, 0x2e000)));
+    }
+
+    #[test]
+    fn vbios_extent_npde_revision_and_short_npde_rules() {
+        // NPDE rev 0x102 is ignored: the PCIR length and last bit stand.
+        let mut rom = vec![0u8; 0x4000];
+        rom_image(&mut rom, 0, 4, 0, true, Some((0x102, 0x14, 1, 0)));
+        assert_eq!(extent_of(&rom).0.map(|e| e.size), Ok(4 * 512));
+        // A short NPDE (len <= 0xa) with a smaller subimage clears the PCIR last bit: the walk goes on.
+        let mut rom = vec![0u8; 0x4000];
+        rom_image(&mut rom, 0, 4, 0, true, Some((0x100, 0xa, 2, 0x80)));
+        rom_image(&mut rom, 0x400, 2, 0xe0, true, None);
+        assert_eq!(
+            extent_of(&rom).0,
+            Ok(VbiosExtent {
+                base: 0,
+                size: 0x800,
+                expansion_rom_offset: 0
+            })
+        );
+        // A short NPDE whose subimage is not smaller keeps the PCIR last bit.
+        let mut rom = vec![0u8; 0x4000];
+        rom_image(&mut rom, 0, 4, 0, true, Some((0x100, 0xa, 4, 0)));
+        assert_eq!(extent_of(&rom).0.map(|e| e.size), Ok(0x800));
+    }
+
+    #[test]
+    fn vbios_extent_refuses_wrapped_ifr_v3_directory_before_reading_it() {
+        // Stock's 32-bit LEA wraps 0xffff_f800 + 0x1000 to 0x800 and accepts
+        // this directory. This is an intentional hardening deviation, not an
+        // original-equality vector.
+        let mut rom = vec![0u8; 0x1_0000];
+        rom[..4].copy_from_slice(b"NVGI");
+        rom[4..8].copy_from_slice(&(3u32 << 8).to_le_bytes());
+        rom[8..12].copy_from_slice(&0x20u32.to_le_bytes());
+        rom[0x20..0x24].copy_from_slice(&0xffff_f800u32.to_le_bytes());
+        rom[0x800..0x804].copy_from_slice(b"RFRD");
+        rom[0x808..0x80c].copy_from_slice(&0x6000u32.to_le_bytes());
+        rom_image(&mut rom, 0x6000, 8, 0, true, None);
+        let (result, reads) = extent_of(&rom);
+        assert_eq!(result, Err(VbiosExtentError::Status(NV_ERR_INVALID_OFFSET)));
+        assert!(!reads.contains(&0x800));
+    }
+
+    #[test]
+    fn vbios_extent_finds_the_image_through_the_ifr_header() {
+        let ifr = |version: u32, rom: &mut [u8]| {
+            rom[..4].copy_from_slice(b"NVGI");
+            rom[4..8].copy_from_slice(&((0x10 << 16) | (version << 8)).to_le_bytes());
+            rom[8..12].copy_from_slice(&0x20u32.to_le_bytes());
         };
-        for len in 0..4 {
-            let p = vec![0u8; len];
-            assert_eq!(pci_rom_offset(|o| rd32(&p, o), len), 0);
+        // IFR v1/v2: the image offset is at FIXED_DATA_SIZE + 4.
+        for v in [1, 2] {
+            let mut rom = vec![0u8; 0x1_0000];
+            ifr(v, &mut rom);
+            rom[0x14..0x18].copy_from_slice(&0x5e00u32.to_le_bytes());
+            rom_image(&mut rom, 0x5e00, 8, 0, true, None);
+            assert_eq!(
+                extent_of(&rom).0,
+                Ok(VbiosExtent {
+                    base: 0x5e00,
+                    size: 0x1000,
+                    expansion_rom_offset: 0
+                })
+            );
         }
-        // An NVGI PROM of 0x201 bytes: the word at 0x200 does not fit, so it is not read.
-        let mut p = vec![0u8; 0x201];
-        p[..4].copy_from_slice(b"NVGI");
-        p[0x200] = 0x55;
-        assert_eq!(pci_rom_offset(|o| rd32(&p, o), p.len()), 0);
-        // The last whole word fits: an image at 0x200 in a 0x204-byte PROM is found.
-        let mut p = vec![0u8; 0x204];
-        p[..4].copy_from_slice(b"NVGI");
-        p[0x200..0x202].copy_from_slice(&[0x55, 0xaa]);
-        assert_eq!(pci_rom_offset(|o| rd32(&p, o), p.len()), 0x200);
+        // IFR v3: TOTAL_DATA_SIZE -> flash status offset; ROM directory 4 KiB later, "RFRD", image offset at +8.
+        let mut rom = vec![0u8; 0x1_0000];
+        ifr(3, &mut rom);
+        rom[0x20..0x24].copy_from_slice(&0x1000u32.to_le_bytes());
+        rom[0x2000..0x2004].copy_from_slice(b"RFRD");
+        rom[0x2008..0x200c].copy_from_slice(&0x6000u32.to_le_bytes());
+        rom_image(&mut rom, 0x6000, 8, 0, true, None);
+        assert_eq!(
+            extent_of(&rom).0.map(|e| (e.base, e.size)),
+            Ok((0x6000, 0x1000))
+        );
+        // A wrong directory signature, an unknown IFR version and a misaligned offset are refused.
+        let mut bad = rom.clone();
+        bad[0x2000] = 0;
+        assert_eq!(
+            extent_of(&bad).0,
+            Err(VbiosExtentError::Status(NvStatus(0x25)))
+        );
+        for v in [0, 4] {
+            let mut bad = vec![0u8; 0x1_0000];
+            ifr(v, &mut bad);
+            assert_eq!(
+                extent_of(&bad).0,
+                Err(VbiosExtentError::Status(NvStatus(0x25)))
+            );
+        }
+        let mut bad = vec![0u8; 0x1_0000];
+        ifr(1, &mut bad);
+        bad[0x14..0x18].copy_from_slice(&0x5e02u32.to_le_bytes());
+        assert_eq!(
+            extent_of(&bad).0,
+            Err(VbiosExtentError::Status(NvStatus(0x1e)))
+        );
+        // No ROM signature and no IFR header: offset 0, still no signature.
+        assert_eq!(
+            extent_of(&[0u8; 0x1000]).0,
+            Err(VbiosExtentError::Status(NvStatus(0x25)))
+        );
+    }
+
+    #[test]
+    fn vbios_extent_bounded_failures() {
+        // A bad PCI data signature.
+        let mut rom = vec![0u8; 0x4000];
+        rom_image(&mut rom, 0, 4, 0, true, None);
+        rom[0x1c] = b'X';
+        assert_eq!(
+            extent_of(&rom).0,
+            Err(VbiosExtentError::Status(NvStatus(0x25)))
+        );
+        // A chain that runs off the PROM window: the next header read is refused before it is made.
+        let mut rom = vec![0u8; 0x10_0000];
+        rom_image(&mut rom, 0, 0x7ff, 0, false, None);
+        rom_image(&mut rom, 0x7ff * 512, 1, 0xe0, false, None);
+        let (r, reads) = extent_of(&rom);
+        assert_eq!(r, Err(VbiosExtentError::Status(NvStatus(0x37))));
+        assert!(reads.iter().all(|&o| o < VBIOS_MAX_BYTES));
+        // A last image that reaches past 1 MiB.
+        let mut rom = vec![0u8; 0x10_0000];
+        rom_image(&mut rom, 0, 0x800 + 1, 0, true, None);
+        assert_eq!(
+            extent_of(&rom).0,
+            Err(VbiosExtentError::Status(NvStatus(0x25)))
+        );
+        // A non-last image of length 0 ends the walk instead of looping on it.
+        let mut rom = vec![0u8; 0x4000];
+        rom_image(&mut rom, 0, 0, 0, false, None);
+        assert_eq!(extent_of(&rom).0, Err(VbiosExtentError::NonProgressing));
+        // A last image of length 0 and a chain ending past the window copy nothing.
+        let mut rom = vec![0u8; 0x4000];
+        rom_image(&mut rom, 0, 0, 0, true, None);
+        assert_eq!(
+            extent_of(&rom).0.map(|e| e.copy_range()),
+            Ok(Err(Error::BadLayout))
+        );
+        let e = VbiosExtent {
+            base: 0x5e00,
+            size: 0x10_0000,
+            expansion_rom_offset: 0,
+        };
+        assert_eq!(e.copy_range(), Err(Error::BadLayout));
+        // Whole PROM words only: an unaligned base is refused, an aligned range may end at the window's end.
+        let e = VbiosExtent {
+            base: 2,
+            size: 4,
+            expansion_rom_offset: 0,
+        };
+        assert_eq!(e.copy_range(), Err(Error::BadLayout));
+        let e = VbiosExtent {
+            base: VBIOS_MAX_BYTES - 4,
+            size: 4,
+            expansion_rom_offset: 0,
+        };
+        assert_eq!(e.copy_range(), Ok((VBIOS_MAX_BYTES - 4, 4)));
+    }
+
+    struct VbiosExtentCase {
+        name: &'static str,
+        len: usize,
+        images: &'static [(usize, u16, u8, bool, Option<(u16, u16, u16, u8)>)],
+        words: &'static [(usize, u32)],
+        bytes: &'static [(usize, u8)],
+        status: u32,
+        base: u32,
+        size: u32,
+        expansion_rom_offset: u32,
+        window_crossing: bool,
+        trace_count: usize,
+        trace_digest: u64,
+    }
+
+    include!("vbios_extent_vectors.rs");
+
+    #[test]
+    fn vbios_extent_matches_the_original_instructions() {
+        for c in VBIOS_EXTENT_CASES {
+            let mut rom = vec![0u8; c.len];
+            for &(at, blocks, code_type, last, npde) in c.images {
+                rom_image(&mut rom, at, blocks, code_type, last, npde);
+            }
+            for &(at, v) in c.words {
+                rom[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            for &(at, v) in c.bytes {
+                rom[at] = v;
+            }
+            let (r, reads) = extent_of(&rom);
+            let digest = reads
+                .iter()
+                .flat_map(|o| o.to_le_bytes())
+                .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+                    (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+                });
+            assert_eq!(
+                (reads.len(), digest),
+                (c.trace_count, c.trace_digest),
+                "{}",
+                c.name
+            );
+            match r {
+                Ok(e) => {
+                    assert_eq!(c.status, 0, "{}", c.name);
+                    assert_eq!(
+                        (e.base, e.size, e.expansion_rom_offset),
+                        (c.base, c.size, c.expansion_rom_offset),
+                        "{}",
+                        c.name
+                    );
+                    assert_eq!(
+                        e.copy_range().is_err(),
+                        c.window_crossing || c.size == 0,
+                        "{}",
+                        c.name
+                    );
+                }
+                Err(VbiosExtentError::Status(s)) => assert_eq!(s.0, c.status, "{}", c.name),
+                Err(VbiosExtentError::NonProgressing) => panic!("{}: not an original case", c.name),
+            }
+        }
+    }
+
+    #[test]
+    fn fwsec_offsets_past_the_copied_chain_are_refused() {
+        // The copy ends at the chain: a FWSEC image past it is an error, not zeros.
+        let extent = VbiosExtent {
+            base: 0,
+            size: 0x800,
+            expansion_rom_offset: 0,
+        };
+        let (_, copied) = extent.copy_range().unwrap();
+        let mut prom = vec![0u8; 0x1000];
+        let v = VbiosFwsec {
+            desc: 0x100,
+            ..VbiosFwsec::default()
+        };
+        // One signature after the 0x2c-byte descriptor, so the image starts at 0x2ac.
+        wr32(
+            &mut prom,
+            0x100,
+            (0x2c + FWSEC_SIG_BYTES) << 16 | 3 << 8 | 1,
+        )
+        .unwrap();
+        wr32(&mut prom, 0x100 + 20, 0x300).unwrap();
+        wr32(&mut prom, 0x100 + 36, 1 << 24).unwrap();
+        // IMEM + DMEM end exactly at the copied end, then four bytes past it.
+        wr32(&mut prom, 0x100 + 32, 0x254).unwrap();
+        assert!(parse_fwsec(&prom[..copied], &v).is_ok());
+        wr32(&mut prom, 0x100 + 32, 0x258).unwrap();
+        assert!(matches!(
+            parse_fwsec(&prom[..copied], &v),
+            Err(Error::Truncated)
+        ));
+        assert!(parse_fwsec(&prom, &v).is_ok());
+    }
+
+    #[test]
+    fn fwsec_npde_revisions_match_extent_discovery() {
+        for (rev, size) in [(0x100, 0x8000), (0x101, 0x8000), (0x102, 0x1_0000)] {
+            let mut rom = rom_with_fwsec();
+            rom_image(&mut rom, 0, 0x80, 0, true, Some((rev, 0x14, 0x40, 0x80)));
+            let (extent, reads) = extent_of(&rom);
+            let extent =
+                extent.unwrap_or_else(|e| panic!("rev {rev:#x}: {e:?}, reads {reads:#x?}"));
+            assert_eq!(extent.size, size, "rev {rev:#x}");
+            assert_eq!(find_fwsec(&rom).unwrap().image0_size, size, "rev {rev:#x}");
+        }
+    }
+
+    #[test]
+    fn fwsec_parser_uses_the_discovered_copy_boundary() {
+        let mut rom = rom_with_fwsec();
+        rom_image(&mut rom, 0, 0x80, 0, true, Some((0x101, 0x14, 0x40, 0x80)));
+        let extent = extent_of(&rom).0.unwrap();
+        let (base, bytes) = extent.copy_range().unwrap();
+        let copied = &rom[base as usize..][..bytes];
+        assert_eq!(copied.len(), 0x8000);
+        assert!(find_fwsec(copied).is_ok());
+
+        wr32(&mut rom, 0x306, 0x7ff0).unwrap();
+        wr32(&mut rom, 0x7ff0, 44 << 16 | 3 << 8 | 1).unwrap();
+        let copied = &rom[base as usize..][..bytes];
+        assert!(find_fwsec(copied).is_err());
     }
 
     #[test]
@@ -5862,7 +6688,12 @@ mod tests {
         assert_eq!((l.heap_addr, l.heap_size), (0x5_f350_0000, 0x810_0000));
         assert_eq!(l.wpr2_addr, 0x5_f340_0000);
         assert_eq!(l.nonwpr_addr, 0x5_f330_0000);
+        assert!(fb_layout(0, 1).is_err());
+        assert!(fb_layout(u32::MAX, 1).is_err());
+        assert!(fb_layout(0xbad0_0000, 1).is_err());
         assert!(fb_layout(0xbadf_5040, 1).is_err());
+        // Non-PRI words that merely have the 0xbad0_0000 bits set must not match as PRI errors.
+        assert!(fb_layout(0xbfd0_0000, 1).is_ok());
     }
 
     #[test]
@@ -6766,6 +7597,107 @@ mod tests {
         assert!(is_gsp_media_class(0xc4d1)); // Ampere NVJPG
         assert!(is_gsp_media_class(0xc6fa)); // Ampere OFA
         assert!(!is_gsp_media_class(0xc7c0)); // Compute, not media
+    }
+
+    #[test]
+    fn ad10x_erot_grant_protocol_matches_stock_ad102_hal() {
+        // 1. VALID == 0 -> NoErot, no write performed.
+        let mut writes = Vec::new();
+        let res = request_ad10x_erot_grant(
+            |off| {
+                assert_eq!(off, NV_PBUS_SW_GLOBAL_EROT_GRANT);
+                0x0000_0004
+            },
+            |off, v| writes.push((off, v)),
+            |_| panic!("poll must not run when VALID == 0"),
+        );
+        assert_eq!(res, Ok(ErotGrantOutcome::NoErot));
+        assert!(writes.is_empty());
+
+        // 2. VALID == 1 and ALLOW == 1 -> AlreadyAllowed, no write performed.
+        let mut writes = Vec::new();
+        let res = request_ad10x_erot_grant(
+            |_| 0x0000_003c,
+            |off, v| writes.push((off, v)),
+            |_| panic!("poll must not run when ALLOW == 1"),
+        );
+        assert_eq!(res, Ok(ErotGrantOutcome::AlreadyAllowed));
+        assert!(writes.is_empty());
+
+        // 3. L4 (#3765): starts at 0x0c (VALID, no REQUEST, no ALLOW), writes 0x1c,
+        // polls until preOs sets ALLOW (0x3c).
+        let mut writes = Vec::new();
+        let mut seq = [0x0cu32, 0x1cu32, 0x1cu32, 0x3cu32].into_iter();
+        let res = request_ad10x_erot_grant(
+            |off| {
+                assert_eq!(off, NV_PBUS_SW_GLOBAL_EROT_GRANT);
+                seq.next().unwrap()
+            },
+            |off, v| writes.push((off, v)),
+            |cond| {
+                while !cond() {}
+                true
+            },
+        );
+        assert_eq!(res, Ok(ErotGrantOutcome::Granted));
+        assert_eq!(writes, vec![(NV_PBUS_SW_GLOBAL_EROT_GRANT, 0x1c)]);
+
+        // 4. Timeout waiting for ALLOW -> Timeout(last_value).
+        let mut writes = Vec::new();
+        let mut reads = 0u32;
+        let res = request_ad10x_erot_grant(
+            |_| {
+                let v = if reads == 0 { 0x0c } else { 0x1c };
+                reads += 1;
+                v
+            },
+            |off, v| writes.push((off, v)),
+            |cond| {
+                let _ = cond();
+                false
+            },
+        );
+        assert_eq!(res, Err(ErotGrantError::Timeout(0x1c)));
+        assert_eq!(writes, vec![(NV_PBUS_SW_GLOBAL_EROT_GRANT, 0x1c)]);
+
+        // 5. Initial bus loss (0xffff_ffff) or PRI error (0xbadf_0001) fails closed.
+        for bad in [u32::MAX, 0xbadf_0001] {
+            let mut writes = Vec::new();
+            let res = request_ad10x_erot_grant(
+                |_| bad,
+                |off, v| writes.push((off, v)),
+                |_| panic!("poll must not run on initial PRI fault"),
+            );
+            assert_eq!(res, Err(ErotGrantError::PriFault(bad)));
+            assert!(writes.is_empty());
+        }
+
+        // 6. Bus loss during poll fails closed (must not interpret 0xffff_ffff as ALLOW=1).
+        let mut first = true;
+        let res = request_ad10x_erot_grant(
+            |_| {
+                if first {
+                    first = false;
+                    0x0c
+                } else {
+                    u32::MAX
+                }
+            },
+            |_, _| {},
+            |cond| cond(),
+        );
+        assert_eq!(res, Err(ErotGrantError::PriFault(u32::MAX)));
+    }
+
+    #[test]
+    fn ad10x_erot_grant_wired_chips_are_the_stock_ad102_set() {
+        for chip_id in [0x192, 0x193, 0x194, 0x196, 0x197] {
+            assert!(ad10x_erot_grant_wired(chip_id), "{chip_id:#x}");
+        }
+        // AD105 and the other chips are not wired in stock `g_kernel_bif_nvoc.c:996`.
+        for chip_id in [0x195, 0x198, 0x172, 0x177, 0x1a0] {
+            assert!(!ad10x_erot_grant_wired(chip_id), "{chip_id:#x}");
+        }
     }
 
     #[test]
@@ -8482,6 +9414,23 @@ mod tests {
     }
 
     #[test]
+    fn ga10x_control_rpc_flags_follow_copyout_on_error_exports() {
+        for cmd in [
+            0x0073_0108,
+            0x0073_1341,
+            0x0073_1343,
+            0x0073_137d,
+            0x0073_1383,
+            0x2080_1238,
+        ] {
+            assert_eq!(control_rpc_flags(cmd), 1, "{cmd:#x}");
+        }
+        for cmd in [0x0073_1360, 0x0073_1362, 0x2080_0102, 0xdead_beef] {
+            assert_eq!(control_rpc_flags(cmd), 0, "{cmd:#x}");
+        }
+    }
+
+    #[test]
     fn ga10x_control_aux_retry_copies_error_replies_of_copyout_on_error_controls() {
         use crate::rmapi::status;
         let busy = status::BUSY_RETRY.0;
@@ -10081,6 +11030,7 @@ mod tests {
             "pm_runtime_allow(",
             "pm_runtime_put_autosuspend(",
             "nv_rs_rmapi_set_rtd3_enabled(",
+            "nv_rs_idle_arm(",
         ] {
             assert!(
                 enabled.contains(call),
@@ -10091,7 +11041,14 @@ mod tests {
                 "probe calls {call} with RTD3 off"
             );
         }
-        const ALLOWED: [(&str, &str, usize); 12] = [
+        const ALLOWED: [(&str, &str, usize); 13] = [
+            (
+                // The idle sleep (`rtd3_idle`, armed by probe only with RTD3 on), balancing a get in each case. It
+                // saves the used video memory, and its wake-up zeroes the free heap (`zero_heap_after_sleep`).
+                "kernel-open/nvidia/idle_power.c",
+                "pm_runtime_put_noidle(",
+                2,
+            ),
             (
                 // `release_retained_store`, balancing its own pm_runtime_resume_and_get on a GPU without a driver.
                 "kernel-open/nvidia/pci_driver.c",
@@ -10211,11 +11168,58 @@ mod tests {
         assert!(eld.contains("pm_runtime_put_autosuspend(&hda_pdev->dev)"));
     }
 
+    fn assert_rmapi_unlock_contract(rmapi: &str) -> &'static str {
+        const DIRECT: &str = "mutex_unlock(&nv_rs_rmapi_lock);";
+        let body = c_code(glue_fn(rmapi, "void nv_rs_rmapi_node_unlock(void)\n{"));
+        // Binding paths release the mutex directly until the node publishes snapshots.
+        if body.trim() == DIRECT {
+            return DIRECT;
+        }
+        let statements = body.lines().map(str::trim).filter(|line| !line.is_empty());
+        assert!(
+            statements.eq([
+                "#ifndef NV_RS_PCI_TEST_EDU",
+                "nv_rs_rmapi_commit_client_vram();",
+                "#endif",
+                DIRECT,
+            ]),
+            "RM node unlock must publish before releasing the mutex: {body}"
+        );
+        "nv_rs_rmapi_node_unlock();"
+    }
+
+    #[test]
+    fn rmapi_unlock_contract_requires_the_wrapper_for_publication() {
+        let unlock = assert_rmapi_unlock_contract(
+            "void nv_rs_rmapi_node_unlock(void)\n{
+             #ifndef NV_RS_PCI_TEST_EDU
+             nv_rs_rmapi_commit_client_vram();
+             #endif
+             mutex_unlock(&nv_rs_rmapi_lock);
+}\n",
+        );
+        assert_eq!(unlock, "nv_rs_rmapi_node_unlock();");
+    }
+
+    #[test]
+    #[should_panic(expected = "RM node unlock must publish before releasing the mutex")]
+    fn rmapi_unlock_contract_rejects_publication_after_unlock() {
+        assert_rmapi_unlock_contract(
+            "void nv_rs_rmapi_node_unlock(void)\n{
+             mutex_unlock(&nv_rs_rmapi_lock);
+             #ifndef NV_RS_PCI_TEST_EDU
+             nv_rs_rmapi_commit_client_vram();
+             #endif
+}\n",
+        );
+    }
+
     /// The raw BAR1 export wakes the GPU through the owner it admitted under the node lock, which
     /// the unbind waits for, so it cannot wake a GPU bound later on the same PCI function.
     #[test]
     fn raw_bar1_export_wakes_only_the_binding_it_admitted() {
         let rmapi = include_str!("../../../../kernel-open/nvidia/rmapi_node.c");
+        let unlock = assert_rmapi_unlock_contract(rmapi);
         let export = c_code(glue_fn(
             rmapi,
             "static noinline int nv_rs_rmapi_export_dmabuf(",
@@ -10230,9 +11234,12 @@ mod tests {
         assert_glue_order(
             raw,
             [
+                "nv_rs_rmapi_lock_acquire();",
                 "nv_rs_gpu_slot_is_live_gen((u32)gpu, context->generation)",
+                "pci_dev_get(pdev);",
+                "owner = nv_rs_rmapi_gpu_nodes[gpu].owner;",
                 "atomic_inc(&nv_rs_rmapi_gpu_nodes[gpu].runtime_start_users);",
-                "mutex_unlock(&nv_rs_rmapi_lock);",
+                unlock,
                 "nv_rs_rmapi_owner_pm_hold(owner, &wake)",
                 "nv_rs_dmabuf_export_bar1(",
                 "nv_rs_rmapi_start_done(",
@@ -10311,12 +11318,17 @@ mod tests {
     #[test]
     fn kernel_open_and_close_stay_on_one_binding() {
         let rmapi = include_str!("../../../../kernel-open/nvidia/rmapi_node.c");
+        let unlock = assert_rmapi_unlock_contract(rmapi);
         let open = c_code(glue_fn(rmapi, "int nv_rs_rmapi_kernel_open_gpu("));
         assert_glue_order(
             &open,
             [
+                "nv_rs_rmapi_lock_acquire();",
+                "generation = nv_rs_rmapi_gpu_nodes[minor].generation;",
+                "owner = nv_rs_rmapi_gpu_nodes[minor].owner;",
                 "pci = nv_rs_gpu_owner_pci_get(owner);",
-                "mutex_unlock(&nv_rs_rmapi_lock);",
+                "atomic_inc(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users);",
+                unlock,
                 "nv_rs_pci_power_get(pci)",
                 "nv_rs_rmapi_node_is_same(node, owner, generation)",
                 "nv_rs_rmapi_gpu_open(",
@@ -10327,8 +11339,10 @@ mod tests {
         assert_glue_order(
             &close,
             [
-                "pci = nv_rs_gpu_owner_pci_get(",
-                "mutex_unlock(&nv_rs_rmapi_lock);",
+                "nv_rs_rmapi_lock_acquire();",
+                "pci = nv_rs_gpu_owner_pci_get(nv_rs_rmapi_gpu_nodes[minor].owner);",
+                "nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, (u32)minor);",
+                unlock,
                 "nv_rs_pci_power_put_autosuspend(pci);",
             ],
             0,
@@ -10572,10 +11586,14 @@ mod tests {
         words: std::collections::BTreeMap<u64, u64>,
         next: u64,
         room: u32,
+        reads: core::cell::Cell<u32>,
+        released: std::vec::Vec<u64>,
+        release: bool,
     }
 
     impl V3Tables for FakeVram {
         fn rd64(&self, pa: u64) -> u64 {
+            self.reads.set(self.reads.get() + 1);
             self.words.get(&pa).copied().unwrap_or(0)
         }
         fn wr64(&mut self, pa: u64, v: u64) {
@@ -10585,6 +11603,11 @@ mod tests {
             self.room = self.room.checked_sub(1)?;
             self.next += 0x1000;
             Some(self.next)
+        }
+        fn release_table(&mut self, pa: u64) -> bool {
+            self.released.push(pa);
+            self.room += u32::from(self.release);
+            self.release
         }
     }
 
@@ -10599,6 +11622,9 @@ mod tests {
             words: Default::default(),
             next: 0x10_0000,
             room: 64,
+            reads: Default::default(),
+            released: Default::default(),
+            release: true,
         };
         for (a, v) in [(root, pd3), (pd3, pd2), (pd2, pd1), (pd1 + 8 * 8, gsp_pd0)] {
             f.wr64(a, pde(v));
@@ -10616,7 +11642,7 @@ mod tests {
         // Cacheable sysmem (`volatile == false`) must clear bit 3 (PCF uncached).
         assert_eq!(v3_range_pte(0x4000, true, 0, false, false), 0x4085);
         assert_eq!(v3_range_pte(0x4000, true, 0, false, true), 0x408d);
-        v3_set_4k(&mut f, root, va, n, true, |i, _| pte(i)).unwrap();
+        v3_set_4k(&mut f, root, va, n, true, |_, i, _| pte(i)).unwrap();
         let walk = |f: &FakeVram, va: u64| {
             walk_4k(&v3_dirs(va), root, va, |a| f.rd64(a), mmu_v3::pde_child)
         };
@@ -10632,7 +11658,7 @@ mod tests {
         let mid = 0x1_201f_e000u64;
         let far = 0x1_3fff_e000u64;
         for at in [mid, far] {
-            v3_set_4k(&mut f, root, at, 4, true, |i, _| pte(i)).unwrap();
+            v3_set_4k(&mut f, root, at, 4, true, |_, i, _| pte(i)).unwrap();
             for i in 0..4 {
                 assert_eq!(walk(&f, at + (i << 12)), (5, pte(i), 0), "{at:#x} page {i}");
             }
@@ -10641,23 +11667,19 @@ mod tests {
         assert_eq!(v3_dirs(every_field), [8, 3 * 8, 5 * 8, 7 * 8, 9 * 16 + 8]);
 
         // unmap: entries cleared, nothing made where nothing is mapped
-        v3_set_4k(&mut f, root, va, n, false, |_, _| 0).unwrap();
+        v3_set_4k(&mut f, root, va, n, false, |_, _, _| 0).unwrap();
         assert_eq!(walk(&f, va + 0x2_0000), (5, 0, 0));
         let used = f.next;
-        v3_set_4k(&mut f, root, 0x2_0000_0000, 4, false, |_, _| 0).unwrap();
+        v3_set_4k(&mut f, root, 0x2_0000_0000, 4, false, |_, _, _| 0).unwrap();
         assert_eq!(f.next, used);
 
         // sparse fill keeps mapped pages
-        v3_set_4k(&mut f, root, far, 2, false, |_, _| 0).unwrap();
-        v3_set_4k(&mut f, root, far, 1, true, |_, _| 0x1234_5001).unwrap();
-        v3_set_4k(
-            &mut f,
-            root,
-            far,
-            2,
-            true,
-            |_, old| if old == 0 { 8 } else { old },
-        )
+        v3_set_4k(&mut f, root, far, 2, false, |_, _, _| 0).unwrap();
+        v3_set_4k(&mut f, root, far, 1, true, |_, _, _| 0x1234_5001).unwrap();
+        v3_set_4k(&mut f, root, far, 2, true, |f, _, at| match f.rd64(at) {
+            0 => 8,
+            old => old,
+        })
         .unwrap();
         assert_eq!(walk(&f, far).1, 0x1234_5001);
         assert_eq!(walk(&f, far + 0x1000).1, 8);
@@ -10666,7 +11688,7 @@ mod tests {
         let leaf_va = 0x1_4000_0000u64;
         f.wr64(pd1 + 10 * 8, 0x8000_0001);
         assert_eq!(
-            v3_set_4k(&mut f, root, leaf_va - 0x2000, 4, true, |i, _| pte(i)),
+            v3_set_4k(&mut f, root, leaf_va - 0x2000, 4, true, |_, i, _| pte(i)),
             Err(2)
         );
         assert_eq!(f.rd64(pd1 + 10 * 8), 0x8000_0001);
@@ -10675,9 +11697,278 @@ mod tests {
         // out of tables: the pages set so far
         f.room = 0;
         assert_eq!(
-            v3_set_4k(&mut f, root, 0x1_6000_0000, 1, true, |i, _| pte(i)),
+            v3_set_4k(&mut f, root, 0x1_6000_0000, 1, true, |_, i, _| pte(i)),
             Err(0)
         );
+    }
+
+    #[test]
+    fn v3_set_4k_reads_only_the_directories() {
+        let mut f = FakeVram {
+            words: Default::default(),
+            next: 0x10_0000,
+            room: 64,
+            reads: Default::default(),
+            released: Default::default(),
+            release: true,
+        };
+        let va = 0x1_2000_0000u64;
+        // one walk of the five directories for each 2 MiB, however many pages are set or cleared; where there is no page
+        // table yet, also the half of the PD0 entry that a 2 MiB PTE would be in
+        for (n, create, reads) in [
+            (1, true, 6),
+            (512, true, 5),
+            (1024, true, 11),
+            (1024, false, 10),
+        ] {
+            f.reads.set(0);
+            v3_set_4k(&mut f, 0x1000, va, n, create, |_, i, _| (i << 12) | 1).unwrap();
+            assert_eq!(f.reads.get(), reads, "{n} pages, create {create}");
+        }
+    }
+
+    /// What the MMU finds for `va`: a 2 MiB PTE hides the small half beside it. 0: nothing, 8: sparse.
+    fn v3_translate(f: &FakeVram, root: u64, va: u64) -> u64 {
+        use crate::uvm::mmu_v3;
+        let mut t = root;
+        for (depth, off) in v3_dirs(va).into_iter().enumerate() {
+            let e = f.rd64(t + off);
+            if depth == 4 && f.rd64(t + off - 8) & 1 != 0 {
+                return mmu_v3::split_2m_pte(f.rd64(t + off - 8), ((va >> 12) & 0x1ff) as usize);
+            }
+            match mmu_v3::pde_child(e) {
+                Some(child) => t = child,
+                None if mmu_v3::is_sparse_single_pde(e) => return mmu_v3::make_sparse_pte(),
+                None => return 0,
+            }
+        }
+        f.rd64(t + ((va >> 12) & 0x1ff) * 8)
+    }
+
+    #[test]
+    fn v3_maps_2m_pages_and_every_writer_sees_them() {
+        use crate::uvm::mmu_v3;
+        const ROOT: u64 = 0x1000;
+        const M2: u64 = 0x20_0000;
+        let new = || FakeVram {
+            words: Default::default(),
+            next: 0x10_0000,
+            room: 64,
+            reads: Default::default(),
+            released: Default::default(),
+            release: true,
+        };
+        let pte = |pa| v3_range_pte(pa, false, 6, false, false);
+        let (va, pa) = (0x1_2000_0000u64, 0x4000_0000u64);
+
+        // aligned: one PTE for each 2 MiB, no page table
+        let mut f = new();
+        v3_map_contiguous(&mut f, ROOT, va, 1024, pte(pa)).unwrap();
+        assert_eq!((f.next - 0x10_0000) >> 12, 4, "PD3, PD2, PD1, PD0");
+        for page in [0, 1, 511, 512, 1023] {
+            assert_eq!(
+                v3_translate(&f, ROOT, va + (page << 12)),
+                pte(pa + (page << 12))
+            );
+        }
+        assert_eq!(v3_translate(&f, ROOT, va + 2 * M2), 0);
+        // cleared and mapped again without a table
+        v3_clear(&mut f, ROOT, va, 1024, false).unwrap();
+        assert_eq!(v3_translate(&f, ROOT, va), 0);
+        assert_eq!(v3_translate(&f, ROOT, va + M2), 0);
+        v3_map_contiguous(&mut f, ROOT, va, 512, pte(pa)).unwrap();
+        assert_eq!((f.next - 0x10_0000) >> 12, 4);
+
+        // memory or address not aligned to 2 MiB: 4 KiB pages
+        for (va, pa) in [(0x2_0000_0000, pa + 0x1000), (0x2_4000_1000, pa)] {
+            let mut f = new();
+            v3_map_contiguous(&mut f, ROOT, va, 600, pte(pa)).unwrap();
+            let used = (f.next - 0x10_0000) >> 12;
+            assert_eq!(used, 6, "two page tables");
+            for page in [0, 511, 599] {
+                assert_eq!(
+                    v3_translate(&f, ROOT, va + (page << 12)),
+                    pte(pa + (page << 12))
+                );
+            }
+            assert_eq!(v3_translate(&f, ROOT, va + (600 << 12)), 0);
+        }
+
+        // whoever touches part of a 2 MiB page changes that part only
+        type Write = fn(&mut FakeVram, u64) -> core::result::Result<(), u64>;
+        let partial: [(Write, u64); 4] = [
+            (|f, va| v3_clear(f, ROOT, va, 3, false), 0),
+            (|f, va| v3_clear(f, ROOT, va, 3, true), 8),
+            (|f, va| v3_unsparsify(f, ROOT, va, 3), 0),
+            (
+                |f, va| v3_set_4k(f, ROOT, va, 3, true, |_, _, _| 0x1234_5001),
+                0x1234_5001,
+            ),
+        ];
+        for (write, want) in partial {
+            let mut f = new();
+            v3_map_contiguous(&mut f, ROOT, va, 1024, pte(pa)).unwrap();
+            // the last page of the first 2 MiB and the first two of the second
+            write(&mut f, va + M2 - 0x1000).unwrap();
+            for page in 0..1024u64 {
+                let want = if (511..514).contains(&page) {
+                    want
+                } else {
+                    pte(pa + (page << 12))
+                };
+                assert_eq!(
+                    v3_translate(&f, ROOT, va + (page << 12)),
+                    want,
+                    "page {page}"
+                );
+            }
+            // no table for the split: nothing changes
+            let mut f = new();
+            v3_map_contiguous(&mut f, ROOT, va, 512, pte(pa)).unwrap();
+            f.room = 0;
+            assert!(write(&mut f, va + 0x5000).is_err());
+            assert_eq!(v3_translate(&f, ROOT, va + 0x5000), pte(pa + 0x5000));
+        }
+
+        // whole 2 MiB pages go without a table, and a sparse region gets its sparse entry back
+        let mut f = new();
+        v3_sparsify(&mut f, ROOT, va, 1024).unwrap();
+        v3_map_contiguous(&mut f, ROOT, va, 512, pte(pa)).unwrap();
+        assert_eq!(v3_translate(&f, ROOT, va), pte(pa));
+        assert_eq!(v3_translate(&f, ROOT, va + M2), mmu_v3::make_sparse_pte());
+        v3_sparsify(&mut f, ROOT, va, 1024).unwrap();
+        assert_eq!(v3_translate(&f, ROOT, va), pte(pa), "sparse fill keeps it");
+        f.room = 0;
+        v3_clear(&mut f, ROOT, va, 512, true).unwrap();
+        assert_eq!(v3_translate(&f, ROOT, va), mmu_v3::make_sparse_pte());
+        v3_map_contiguous(&mut f, ROOT, va, 512, pte(pa)).unwrap();
+        v3_unsparsify(&mut f, ROOT, va, 1024).unwrap();
+        assert_eq!(v3_translate(&f, ROOT, va), 0);
+        assert_eq!(v3_translate(&f, ROOT, va + M2), 0);
+
+        // mapped over: another 2 MiB page replaces it, and a page table too, unless it cannot be released
+        v3_map_contiguous(&mut f, ROOT, va, 512, pte(pa)).unwrap();
+        v3_map_contiguous(&mut f, ROOT, va, 512, pte(pa + M2)).unwrap();
+        assert_eq!(v3_translate(&f, ROOT, va + 0x7000), pte(pa + M2 + 0x7000));
+        for release in [true, false] {
+            f.release = release;
+            f.room = 1;
+            f.released.clear();
+            v3_clear(&mut f, ROOT, va, 1, false).unwrap();
+            let pt = f.next;
+            v3_map_contiguous(&mut f, ROOT, va, 512, pte(pa)).unwrap();
+            assert_eq!(v3_translate(&f, ROOT, va), pte(pa));
+            assert_eq!(v3_translate(&f, ROOT, va + 0x1f_f000), pte(pa + 0x1f_f000));
+            assert_eq!(f.released, [pt]);
+            let linked = f.words.values().any(|&e| mmu_v3::pde_child(e) == Some(pt));
+            assert_eq!(linked, !release, "a released table has no entry left");
+        }
+    }
+
+    /// Random maps, clears and sparse fills against a plain page-by-page model.
+    #[test]
+    fn v3_large_pages_match_a_page_by_page_model() {
+        use crate::uvm::mmu_v3;
+        const ROOT: u64 = 0x1000;
+        const PAGES: u64 = 4 * 512;
+        let base = 0x1_1fc0_0000u64; // the 512 MiB boundary is in the middle
+        let mut f = FakeVram {
+            words: Default::default(),
+            next: 0x10_0000,
+            room: 64,
+            reads: Default::default(),
+            released: Default::default(),
+            release: true,
+        };
+        let mut model = std::vec![0u64; PAGES as usize];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for step in 0..600 {
+            // half of the ranges start and end on 2 MiB
+            let unit = if rnd(2) == 0 { 512 } else { 1 };
+            let first = rnd(PAGES / unit) * unit;
+            let n = (1 + rnd(PAGES / unit)).min((PAGES - first) / unit) * unit;
+            let va = base + (first << 12);
+            let range = first as usize..(first + n) as usize;
+            match rnd(5) {
+                0 | 1 => {
+                    let pa = 0x4000_0000 + rnd(8) * 0x20_0000 + rnd(2) * 0x3000;
+                    let pte = v3_range_pte(pa, false, 6, false, false);
+                    v3_map_contiguous(&mut f, ROOT, va, n, pte).unwrap();
+                    for (i, page) in model[range].iter_mut().enumerate() {
+                        *page = pte + ((i as u64) << 12);
+                    }
+                }
+                2 => {
+                    // clearing to sparse marks only pages that have an entry, so make them all have one
+                    v3_sparsify(&mut f, ROOT, va, n).unwrap();
+                    v3_clear(&mut f, ROOT, va, n, true).unwrap();
+                    model[range].fill(mmu_v3::make_sparse_pte());
+                }
+                3 => {
+                    v3_sparsify(&mut f, ROOT, va, n).unwrap();
+                    for page in model[range].iter_mut().filter(|p| **p == 0) {
+                        *page = mmu_v3::make_sparse_pte();
+                    }
+                }
+                _ => {
+                    v3_unsparsify(&mut f, ROOT, va, n).unwrap();
+                    model[range].fill(0);
+                }
+            }
+            for (i, want) in model.iter().enumerate() {
+                let got = v3_translate(&f, ROOT, base + ((i as u64) << 12));
+                assert_eq!(got, *want, "step {step}, page {i:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn v3_clear_preserves_all_translations_on_split_oom_and_whole_unmap_allocs_nothing() {
+        const ROOT: u64 = 0x1000;
+        const M2: u64 = 1 << 21;
+        let va = 0x1_0000_0000u64;
+        let pa = 0x4000_0000u64;
+        let pte = |a| v3_range_pte(a, false, 6, false, false);
+        let mut f = FakeVram {
+            words: Default::default(),
+            next: 0x10_0000,
+            room: 16,
+            reads: Default::default(),
+            released: Default::default(),
+            release: true,
+        };
+        // Two contiguous 2 MiB leaves (1024 pages).
+        v3_map_contiguous(&mut f, ROOT, va, 1024, pte(pa)).unwrap();
+        // Exhaust table pool: partial unmap spanning leaf 0 (whole) + 1 page of leaf 1 fails with
+        // Err(0) before clearing leaf 0, preserving all 1024 translations.
+        f.room = 0;
+        assert_eq!(v3_clear(&mut f, ROOT, va, 513, false), Err(0));
+        for page in [0u64, 511, 512, 513, 1023] {
+            assert_eq!(
+                v3_translate(&f, ROOT, va + (page << 12)),
+                pte(pa + (page << 12))
+            );
+        }
+        // With room for only 1 split, unmapping across both partial leaves fails before clearing.
+        f.room = 1;
+        assert_eq!(v3_clear(&mut f, ROOT, va + 0x1000, 512, false), Err(0));
+        for page in [0u64, 1, 511, 512, 513, 1023] {
+            assert_eq!(
+                v3_translate(&f, ROOT, va + (page << 12)),
+                pte(pa + (page << 12))
+            );
+        }
+        // Whole-leaf unmap remains allocation-free with room == 0.
+        f.room = 0;
+        v3_clear(&mut f, ROOT, va + M2, 512, false).unwrap();
+        assert_eq!(v3_translate(&f, ROOT, va + M2), 0);
+        assert_eq!(v3_translate(&f, ROOT, va + 0x1000), pte(pa + 0x1000));
     }
 
     #[test]
@@ -10688,6 +11979,9 @@ mod tests {
             words: Default::default(),
             next: 0x10_0000,
             room: 16,
+            reads: Default::default(),
+            released: Default::default(),
+            release: true,
         };
         let sparse_pde = mmu_v3::make_sparse_single_pde(false);
         let sparse_pte = mmu_v3::make_sparse_pte();
@@ -10714,7 +12008,7 @@ mod tests {
         // Mapping 2 pages inside the first 512 MiB splits PD1 -> PD0 -> PT while keeping siblings sparse.
         let target = base + 0x40_3000;
         let mapped = v3_range_pte(0x8000_0000, false, 6, false, false);
-        v3_set_4k(&mut f, root, target, 2, true, |i, _| mapped + (i << 12)).unwrap();
+        v3_set_4k(&mut f, root, target, 2, true, |_, i, _| mapped + (i << 12)).unwrap();
         let walk = |f: &FakeVram, va: u64| {
             walk_4k(&v3_dirs(va), root, va, |a| f.rd64(a), mmu_v3::pde_child)
         };
@@ -10865,6 +12159,29 @@ mod tests {
         assert_eq!(
             rd_calls, 1,
             "readback failure after aligned writes must propagate"
+        );
+    }
+
+    #[test]
+    fn rm_to_nv2080_engine_type_inverts_nv2080_to_rm_on_canonical_range() {
+        for rm in 0u32..=0x3f {
+            let nv = rm_to_nv2080_engine_type(rm).unwrap();
+            assert_eq!(nv2080_to_rm_engine_type(nv), Some(rm as usize));
+            assert!(nv <= 0x3f, "RM {rm:#x} mapped to alias {nv:#x}");
+        }
+        assert_eq!(
+            (
+                rm_to_nv2080_engine_type(0x1d),
+                rm_to_nv2080_engine_type(0x13)
+            ),
+            (Some(0x13), Some(0x34))
+        );
+        assert_eq!(
+            (
+                rm_to_nv2080_engine_type(0x40),
+                rm_to_nv2080_engine_type(300)
+            ),
+            (None, None)
         );
     }
 }

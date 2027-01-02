@@ -132,7 +132,8 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
             ArchFamily::Blackwell2 | ArchFamily::Rubin => Some(0xc761),
         },
         0xc369 => match family {
-            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => None,
+            // Kepler: stock divergence SD-5555b.
+            ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => None,
             ArchFamily::Pascal => Some(0xb069),
             _ => Some(class),
         },
@@ -142,6 +143,8 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
         // Stock 580.178.04 on GM107 lists NVA0B0 (decoder) and NVC0B7 (encoder).
         0xc3b0 if arch[0] == 0x110 && arch[1] == 7 => Some(0xa0b0),
         0xc3b7 if arch[0] == 0x110 && arch[1] == 7 => Some(0xc0b7),
+        // Kepler has no access counter buffer (0xc365) class (stock divergence SD-5555b).
+        0xc365 if matches!(family, ArchFamily::Kepler) => None,
         // Classes of later chips that stock GM107 does not list: access counters, the UVM
         // software object, SEC2, P2P and the Volta display. NVKMS takes its display code from
         // this list. SD-117 names what else differs from stock.

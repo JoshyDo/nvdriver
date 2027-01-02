@@ -5,7 +5,7 @@ use super::{
     registers::RegisterIo,
     rom::{PromSelection, PROM_BASE},
     rom_descriptors::{self, Descriptor, Descriptors},
-    rom_validate::{self, SafetyError},
+    rom_validate::{self, npde_revision_supported, SafetyError},
 };
 use crate::le;
 use nv_rs_abi::NvStatus;
@@ -65,6 +65,44 @@ impl DescriptorAudit {
     }
 }
 
+/// The formatted PROM read of `_nv054392rm`, and of `s_romImgReadGeneric` (`_nv055437rm`) in the GSP VBIOS
+/// extraction: `width` bytes at `offset`, little-endian, from the one or two aligned 32-bit words that hold
+/// them. `read32` takes the aligned PROM offset. A width other than 1, 2 or 4, and a word that ends past
+/// `max_bytes`, are `bounds` before any read.
+pub(super) fn read_formatted<E>(
+    max_bytes: usize,
+    offset: u32,
+    width: u32,
+    bounds: E,
+    mut read32: impl FnMut(u32) -> Result<u32, E>,
+) -> Result<u32, E> {
+    if ![1, 2, 4].contains(&width) {
+        return Err(bounds);
+    }
+    let aligned = offset & !3;
+    let extent = (offset & 3) + width;
+    let size = if extent > 4 { 8 } else { 4 };
+    if (aligned as usize)
+        .checked_add(size)
+        .is_none_or(|n| n > max_bytes)
+    {
+        return Err(bounds);
+    }
+    let low = read32(aligned)? as u64;
+    let high = if extent > 4 {
+        read32(aligned + 4)? as u64
+    } else {
+        0
+    };
+    let value = (low | (high << 32)) >> ((offset & 3) * 8);
+    Ok((value
+        & if width == 4 {
+            u32::MAX as u64
+        } else {
+            (1u64 << (width * 8)) - 1
+        }) as u32)
+}
+
 /// The actual selected GPIO+198 must exist; on every admitted chip it is
 /// callback057325, which is true.
 /// No reader is constructible without an admitted physical PROM selection.
@@ -78,31 +116,13 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
     }
     /// Exact little-endian formatted accessor, with one/two aligned32 reads.
     pub fn read(&mut self, offset: u32, width: u32) -> Result<u32, Error> {
-        if ![1, 2, 4].contains(&width) {
-            return Err(Error::Bounds);
-        }
-        let aligned = offset & !3;
-        let extent = (offset & 3) + width;
-        let size = if extent > 4 { 8 } else { 4 };
-        if (aligned as usize)
-            .checked_add(size)
-            .is_none_or(|n| n > self.selection.max_bytes())
-        {
-            return Err(Error::Bounds);
-        }
-        let low = self.io.read32(PROM_BASE + aligned).map_err(Error::Io)? as u64;
-        let high = if extent > 4 {
-            self.io.read32(PROM_BASE + aligned + 4).map_err(Error::Io)? as u64
-        } else {
-            0
-        };
-        let value = (low | (high << 32)) >> ((offset & 3) * 8);
-        Ok((value
-            & if width == 4 {
-                u32::MAX as u64
-            } else {
-                (1u64 << (width * 8)) - 1
-            }) as u32)
+        read_formatted(
+            self.selection.max_bytes(),
+            offset,
+            width,
+            Error::Bounds,
+            |aligned| self.io.read32(PROM_BASE + aligned).map_err(Error::Io),
+        )
     }
     /// `read` as the shared decoders' accessor.
     fn accessor(&mut self) -> impl FnMut(u32, u32) -> Result<u32, Error> + '_ {
@@ -122,7 +142,7 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
         let extension = add(add(header, pcir_len)?, 0xf)? & !0xf;
         let pcir_end = header.checked_add(pcir_len);
         if self.read(extension, 4)? != 0x4544504e
-            || ![0x100, 0x101].contains(&self.read(add(extension, 4)?, 2)?)
+            || !npde_revision_supported(self.read(add(extension, 4)?, 2)?)
         {
             return Ok(NpdeInfo {
                 next_blocks: blocks,
@@ -188,7 +208,28 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
     pub fn descriptors_into_with_audit<const N: usize>(
         &mut self,
         result: &mut Descriptors<N>,
+        audit: Option<&mut DescriptorAudit>,
+    ) -> Result<(), Error> {
+        self.descriptors_into_inner(result, audit, true)
+    }
+
+    /// Reads expansion-image headers and metadata without walking payloads for checksums. Stock
+    /// `_nv060125rm` checksums eligible images; Maxwell's InfoROM locator deliberately skips those
+    /// slow payload reads and examines the ISBN records directly (SD-4959).
+    /// `audit` gets the metadata extents only.
+    pub fn descriptors_into_headers<const N: usize>(
+        &mut self,
+        result: &mut Descriptors<N>,
+        audit: &mut DescriptorAudit,
+    ) -> Result<(), Error> {
+        self.descriptors_into_inner(result, Some(audit), false)
+    }
+
+    fn descriptors_into_inner<const N: usize>(
+        &mut self,
+        result: &mut Descriptors<N>,
         mut audit: Option<&mut DescriptorAudit>,
+        verify_checksums: bool,
     ) -> Result<(), Error> {
         result.count = 0;
         if let Some(a) = audit.as_deref_mut() {
@@ -230,7 +271,11 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
             let mut npde_bytes = [0u8; 12];
             let mut ext_default_rec = [0u8; 12];
             let mut ext_fallback_rec = [0u8; 12];
-            if code_type != 3 && npde.flags & 4 == 0 && checksummed_end <= offset {
+            if verify_checksums
+                && code_type != 3
+                && npde.flags & 4 == 0
+                && checksummed_end <= offset
+            {
                 let end = add(offset, blocks * 512)?;
                 let mut at = offset;
                 let mut sum = 0u8;
@@ -549,7 +594,7 @@ fn checksum_bytes_match_metadata(
     };
     let csum_has_npde = npde.extension.checked_add(6).is_some_and(|e| e <= end)
         && le::idx::u32(npde_bytes, 0) == 0x4544_504e
-        && [0x100, 0x101].contains(&u32::from(le::idx::u16(npde_bytes, 4)));
+        && npde_revision_supported(u32::from(le::idx::u16(npde_bytes, 4)));
     let npde_ok = if npde.present {
         let len_ok = npde.length >= 0xa
             && npde
@@ -739,7 +784,7 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_audit_rejects_transient_terminal_bit_and_bad_secondary_signature() {
+    fn descriptor_inforom_audit_rejects_transient_terminal_bit_and_bad_secondary_signature() {
         struct SliceIo {
             rom: Vec<u8>,
             glitch_off: Option<u32>,
@@ -846,9 +891,11 @@ mod tests {
             target: u32,
             hits: usize,
             glitch_hit: usize,
+            reads: usize,
         }
         impl RegisterIo for NthGlitchIo {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.reads += 1;
                 let rel = (offset - PROM_BASE) as usize;
                 if rel as u32 == self.target {
                     self.hits += 1;
@@ -896,6 +943,7 @@ mod tests {
             target: 0x58,
             hits: 0,
             glitch_hit: 2,
+            reads: 0,
         };
         let mut desc4 = rom_descriptors::Descriptors::<8>::EMPTY;
         let mut audit4 = DescriptorAudit::default();
@@ -912,6 +960,7 @@ mod tests {
             target: 0x58,
             hits: 0,
             glitch_hit: usize::MAX,
+            reads: 0,
         };
         let mut desc5 = rom_descriptors::Descriptors::<8>::EMPTY;
         let mut audit5 = DescriptorAudit::default();
@@ -934,6 +983,7 @@ mod tests {
             target: 0x58,
             hits: 0,
             glitch_hit: usize::MAX,
+            reads: 0,
         };
         let mut desc6 = rom_descriptors::Descriptors::<8>::EMPTY;
         let mut audit6 = DescriptorAudit::default();
@@ -943,5 +993,33 @@ mod tests {
         assert_eq!(desc6.entries[0].extension_offset, 0x80);
         assert!(audit6.entry_checksummed(0));
         assert_eq!(audit6.isbn_kind(0), Some(u16::from_le_bytes(*b"BV")));
+
+        // Maxwell's header walk accepts a valid descriptor chain without reading image payloads
+        // for checksums. Two 0x800-byte images save exactly 1,024 32-bit PROM reads.
+        let rom = make_two_img([0x55, 0xaa]);
+        let mut full = NthGlitchIo {
+            rom: rom.clone(),
+            target: u32::MAX,
+            hits: 0,
+            glitch_hit: usize::MAX,
+            reads: 0,
+        };
+        let mut headers = NthGlitchIo {
+            rom,
+            target: u32::MAX,
+            hits: 0,
+            glitch_hit: usize::MAX,
+            reads: 0,
+        };
+        let mut full_desc = rom_descriptors::Descriptors::<8>::EMPTY;
+        let mut header_desc = rom_descriptors::Descriptors::<8>::EMPTY;
+        Reader::new(gm107(), &mut full)
+            .descriptors_into(&mut full_desc)
+            .unwrap();
+        Reader::new(gm107(), &mut headers)
+            .descriptors_into_headers(&mut header_desc, &mut DescriptorAudit::default())
+            .unwrap();
+        assert_eq!(full_desc, header_desc);
+        assert_eq!(full.reads - headers.reads, 1024);
     }
 }

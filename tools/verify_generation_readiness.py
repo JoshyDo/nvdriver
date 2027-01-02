@@ -182,10 +182,14 @@ fn main() {
     for p in PROFILES {
         for a in 0..64u32 {
             for i in 0..16u32 {
-                let old = if a == 0x19 {
-                    p.class_db.iter().find(|r| r.chip_id == 0x190 | i).map(|r| r.classes)
+                // Keep the baseline independent of LOCAL_CLASS_CHIPS. Only the
+                // five reviewed Turing chips join the Ada and Blackwell routes.
+                let chip = (a << 4) | i;
+                let turing = matches!(chip, 0x162 | 0x164 | 0x166 | 0x167 | 0x168);
+                let expected = if turing || matches!(a, 0x19 | 0x1b) {
+                    p.class_db.iter().find(|r| r.chip_id == chip).map(|r| r.classes)
                 } else { None };
-                assert_eq!(local_class_db(p, a << 4, i), old);
+                assert_eq!(local_class_db(p, a << 4, i), expected, "profile {}, chip {chip:#x}", p.version);
                 baseline_cases += 1;
             }
         }

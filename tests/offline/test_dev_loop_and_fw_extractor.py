@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextlib
+import errno
 import fcntl
 import hashlib
 import importlib.util
+import itertools
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -19,7 +23,17 @@ import unittest
 from unittest import mock
 import zlib
 
+if __package__:
+    from . import processes, stop_signals
+else:
+    import processes
+    import stop_signals
+
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tools"))
+
+import gpu_binding  # noqa: E402
+
 HANG_TIMEOUT = 60  # seconds; only ends a hung script: validate_all.sh runs these tests next to compilers
 BIND_HOST_PATHS = re.compile(r"/run/\.containerenv|/\.dockerenv|/(?:dev|sys|proc)/")
 RELOAD_HOST_PATHS = re.compile(r"/(?:dev|sys|proc|run)/")
@@ -29,6 +43,13 @@ CAPTURE_HOST_PATHS = re.compile(r"/(?:dev|sys|proc)/")
 def sandboxed_paths(source: str, root: Path, paths: re.Pattern[str]) -> str:
     """Prefix only original host paths, even when TMPDIR itself contains /dev/ or /run/."""
     return paths.sub(lambda m: f"{root}{m.group(0)}", source)
+
+
+def install_reload(root: Path) -> Path:
+    """tools/dev_reload.sh and the scripts of its own that it needs, with the host paths moved under the fixture root."""
+    for name in ("dev_reload.sh", "dev_reload_device.sh", "dev_reload_locked.sh"):
+        (root / "tools" / name).write_text(sandboxed_paths((REPO / "tools" / name).read_text(), root, RELOAD_HOST_PATHS))
+    return root / "tools/dev_reload.sh"
 
 
 def sandboxed_bind_script(root: Path) -> str:
@@ -170,7 +191,7 @@ class TestDevLoopScripts(unittest.TestCase):
                                  f"{common} /run/lock")
 
     def test_shell_syntax_valid(self):
-        for rel in ("tools/dev_mode.sh", "tools/dev_health.sh", "tools/dev_reload.sh"):
+        for rel in ("tools/dev_mode.sh", "tools/dev_health.sh", "tools/dev_reload.sh", "tools/dev_reload_locked.sh", "tools/dev_reload_device.sh", "tools/to_end.sh"):
             proc = subprocess.run(["sh", "-n", str(REPO / rel)], check=False, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, f"{rel} syntax error: {proc.stderr}")
 
@@ -185,16 +206,22 @@ class TestDevLoopScripts(unittest.TestCase):
             self.assertEqual(proc.returncode, 2, f"expected exit 2 for {cmd}, got {proc.returncode}")
 
     def test_dev_reload_rejects_malformed_and_missing_bdf(self):
-        for bad_bdf in ("", "0000:01:00.0/../../x", "ZZZZ:01:00.0", "0000:ff:1f.7"):
-            env = os.environ.copy()
-            env["NV_RS_DEV_RELOAD_BDF"] = bad_bdf
-            proc = subprocess.run(
-                ["sh", str(REPO / "tools/dev_reload.sh")],
-                check=False, env=env,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(proc.returncode, 2, f"expected exit 2 for BDF={bad_bdf!r}")
+        # Whatever is in this host: no real device, no real sudo.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for path in ("sys/bus/pci/devices", "tools", "bin"):
+                (root / path).mkdir(parents=True)
+            (root / "tools/with_host_lock.py").symlink_to(REPO / "tools/with_host_lock.py")
+            script = install_reload(root)
+            (root / "bin/sudo").write_text(f"#!/bin/sh\necho \"$*\" >> '{root}/sudo-ran'\nexit 97\n")
+            (root / "bin/sudo").chmod(0o755)
+            for bad_bdf in ("", "0000:01:00.0/../../x", "ZZZZ:01:00.0", "0000:ff:1f.7"):
+                with self.subTest(bdf=bad_bdf):
+                    proc = subprocess.run(["sh", str(script)], check=False, capture_output=True, text=True, timeout=HANG_TIMEOUT,
+                                          env={**os.environ, "NV_RS_DEV_RELOAD_BDF": bad_bdf, "PATH": f"{root}/bin:{os.defpath}"})
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    self.assertIn("refusing: ", proc.stderr)
+                    self.assertFalse((root / "sudo-ran").exists())
 
     def exercise_reload(self, aliases="nvidia-uvm", snapshot_status=0, unbind_status=0,
                         display_failure=None, persisted=False, bind_status=0, health_status=0,
@@ -210,16 +237,33 @@ class TestDevLoopScripts(unittest.TestCase):
                         drm_rebuilt_srcversion=None, drm_params=None,
                         dkms_modules=None, mutate_on_rmmod=None,
                         mutate_between_stage=False, vermagic_map=None,
-                        elf_modules=None, hide_tools=(),
+                        elf_modules=None, hide_tools=(), lock_fault="",
                         hold_lock=False, lock_symlink=None,
-                        lock_readonly_dir=False, check_lock_mode=False, other_gpu=None,
-                        selected_bound=False, late_gpu=None):
-        """late_gpu is (command, address): another GPU is bound to nvidia_rs when sudo runs the command."""
+                        check_lock_mode=False, other_gpu=None, stuck=None, stop=None, late=0, lead=(), inherited=None, gone=False,
+                        selected_bound=False, late_gpu=None, helper="loaded",
+                        helper_srcversion="HELPER", old_helper=None, late_srcversion=None,
+                        failing_read="", direct=None):
+        """late_gpu is (command, address): another GPU is bound to nvidia_rs when sudo runs the command.
+        stuck is a command that does not end. stop is a signal to the whole process group while it runs. After SIGTERM and
+        SIGHUP the command goes on because it ignores them, after SIGKILL because sudo gave it a session of its own.
+        late are the seconds before the stuck command is there. lead are arguments before the module.
+        inherited: the script has an open lock file with the exclusive lock from its parent, a "file", a "link" to one, or a "directory".
+        gone: the device vanishes while the script waits for the lock.
+        direct: somebody starts dev_reload_locked.sh by hand, with this as the token of a run.
+
+        helper is the state of nvidia_rs_dma_retention: "loaded", "pinned" (it holds a retained PCI claim), "late" (it
+        gets one when the core goes), "stuck" (rmmod fails without a claim), "unknown" (its count cannot be read),
+        "unreadable" (the same, from the unload of the core on), "absent" (not loaded, as in a fresh load)
+        or "missing" (not built). helper_srcversion is what the kernel says about the loaded one, HELPER for the one
+        in the build tree and None for a kernel that says nothing. late_srcversion is what it says after the unload of
+        the core. old_helper is an installed copy. failing_read: the read of the identity of the loaded helper ("cat")
+        or of its copy ("modinfo") prints the right one, but ends with an error; cat only after the unload of the core."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
             tools.mkdir()
-            (tools / "check_module_pair.py").symlink_to(REPO / "tools/check_module_pair.py")
+            for tool in ("check_module_pair.py", "dma_retention.py", "with_host_lock.py", "with_child_lock.py", "to_end.sh"):
+                (tools / tool).symlink_to(REPO / "tools" / tool)
             bin_dir = root / "bin"
             bin_dir.mkdir()
             (root / "dev").mkdir()
@@ -294,9 +338,26 @@ class TestDevLoopScripts(unittest.TestCase):
             if "nvidia_rs" in vm:
                 core_body += f"vermagic={vm['nvidia_rs']}\n"
             (root / "driver.ko").write_bytes(build_minimal_ko(note=core_body))
+            helper_body = "payload=helper-new\nsrcversion=HELPER\n"
+            if helper_vm := vm.get("nvidia_rs_dma_retention", vm.get("nvidia_rs")):
+                helper_body += f"vermagic={helper_vm}\n"
+            if helper != "missing":
+                (root / "nvidia_rs_dma_retention.ko").write_bytes(build_minimal_ko(note=helper_body))
+            if helper in ("pinned", "late", "stuck", "unknown", "unreadable") or helper == "loaded" and not fresh:
+                helper_sys = root / "sys/module/nvidia_rs_dma_retention"
+                (helper_sys / "holders").mkdir(parents=True)
+                if not fresh:
+                    (helper_sys / "holders/nvidia_rs").touch()
+                (helper_sys / "refcnt").write_text(
+                    "?" if helper == "unknown" else f"{int(not fresh) + int(helper == 'pinned')}\n")
+                if helper_srcversion:
+                    (helper_sys / "srcversion").write_text(helper_srcversion + "\n")
             if elf_modules:
                 for rel_name, blob in elf_modules.items():
                     (root / rel_name).write_bytes(blob)
+            if old_helper:
+                (root / "dkms").mkdir()
+                (root / "dkms/nvidia_rs_dma_retention.ko").write_bytes(old_helper)
             (tools / "dev_health.sh").write_text(
                 'printf "health:%s\\n" "$1" >> "$TEST_ROOT/services.log"\n'
                 'if [ "$1" = pre ]; then\n'
@@ -309,8 +370,8 @@ class TestDevLoopScripts(unittest.TestCase):
                 '  touch "$TEST_ROOT/pre_seen"\n'
                 'fi\n'
                 '[ "$1" != post ] || exit "$TEST_HEALTH_STATUS"\n')
-            source = (REPO / "tools/dev_reload.sh").read_text()
-            source = sandboxed_paths(source, root, RELOAD_HOST_PATHS)
+            script = install_reload(root)
+            source = (tools / "dev_reload_locked.sh").read_text()
             if mutate_between_stage:
                 # Simulate a concurrent build overwriting driver.ko right after driver.ko is
                 # copied and before dependent modules are copied.
@@ -327,23 +388,51 @@ class TestDevLoopScripts(unittest.TestCase):
                 source = source.replace("SAVED_ALIASES=\n",
                     'rmmod_wait() { echo "fixture-rmmod:$1" >&2\n'
                     '  if [ "$1" = "$TEST_DISPLAY_FAIL_MOD" ]; then return "$TEST_DISPLAY_RC"; fi\n'
-                    '  sudo rmmod "$1" || return 1\n'
+                    '  change rmmod "$1" || return 1\n'
                     '  [ -e "' + str(root) + '/sys/module/$1" ] && return 1\n'
                     '  return 0; }\n'
                     'SAVED_ALIASES=\n', 1)
-            script = tools / "dev_reload.sh"
-            script.write_text(source)
+            (tools / "dev_reload_locked.sh").write_text(source)
+            processes.write_stand_in(root / "stand-in", root)
             commands = {
-                "sudo": 'printf "sudo:%s\\n" "$*" >&2\n'
+                # Like the real one it closes descriptors. What with_child_lock.py runs comes back here, under its lock.
+                "sudo": 'echo "$*" >> "$TEST_ROOT/sudo-ran"\n'
+                'case "$2" in */with_child_lock.py)\n'
+                '  for fd in 3 4 5 6 7 8 9; do eval "exec $fd>&-"; done\n'
+                '  tool=$2 lock=$3 run=$4; shift 4; exec python3 "$tool" "$lock" "$run" "$0" "$@" ;;\n'
+                'esac\n'
+                'printf "sudo:%s\\n" "$*" >&2\n'
+                'lock="$TEST_ROOT/run/nv-rs-dev-reload.lock"\n'
+                # Somebody has to have the lock $1. An error of flock is not that.
+                'locked() { rc=0; flock -n -E 99 "$1" true || rc=$?; [ "$rc" = 99 ] || echo "$rc: $1: $command" >> "$TEST_ROOT/unlocked"; }\n'
+                'command="$*"\n'
+                'case "$1" in tee|insmod|rmmod) locked "$lock.child" ;; esac\n'
+                'case "$2" in\n'
+                '*/take_host_lock.py) [ "$TEST_GONE" = 0 ] || rm -r "$TEST_ROOT/sys/bus/pci/devices/$NV_RS_DEV_RELOAD_BDF"\n'
+                '  [ -n "$TEST_LOCK_FAULT" ] || exec python3 "$2" "$lock"\n'
+                '  exec python3 "$TEST_ROOT/fault.py" "$2" "$lock" ;;\n'
+                '*) locked "$lock" ;;\n'
+                'esac\n'
+                'case "$*" in "$TEST_STUCK"*)\n'
+                '  /bin/sleep "$TEST_LATE"; exec "$TEST_ROOT/stand-in" ;;\n'
+                'esac\n'
                 'case "$*" in "$TEST_LATE_AT"*) mkdir -p "$TEST_ROOT/sys/bus/pci/drivers/nvidia_rs/$TEST_LATE_GPU" ;; esac\n'
                 'case "$1" in\n'
                 'tee) read -r gpu; printf "tee:%s:%s\\n" "${2##*/}" "$gpu" >&2; rmdir "${2%/*}/$gpu" ;;\n'
-                'sh) shift; exec /bin/sh "$@" ;;\n'
                 'rmmod) [ -d "$TEST_ROOT/sys/module/$2" ] || exit 1\n'
                 '[ "$2" != nvidia_rs ] || [ "$TEST_CORE_RMMOD_FAIL" = 0 ] || exit 1\n'
+                'h="$TEST_ROOT/sys/module/nvidia_rs_dma_retention"\n'
+                'if [ "$2" = nvidia_rs_dma_retention ]; then\n'
+                '  [ "$(cat "$h/refcnt")" = 0 ] && [ "$TEST_HELPER" != stuck ] || exit 1\n'
+                'fi\n'
                 'rm -r "$TEST_ROOT/sys/module/$2"\n'
+                'if [ "$2" = nvidia_rs ] && [ -d "$h" ]; then\n'
+                '  rm "$h/holders/nvidia_rs"; [ "$TEST_HELPER" = late ] || echo $(($(cat "$h/refcnt") - 1)) > "$h/refcnt"\n'
+                '  [ "$TEST_HELPER" != unreadable ] || rm "$h/refcnt"\n'
+                '  [ -z "${TEST_LATE_SRCVERSION+x}" ] || echo "$TEST_LATE_SRCVERSION" > "$h/srcversion"\n'
+                'fi\n'
                 'if [ -n "$TEST_MUTATE_ON_RMMOD" ] && [ "$2" = "$TEST_MUTATE_ON_RMMOD" ]; then\n'
-                '  for mf in "$TEST_ROOT/driver.ko" "$TEST_ROOT/nvidia_rs_modeset.ko" '
+                '  for mf in "$TEST_ROOT/driver.ko" "$TEST_ROOT/nvidia_rs_dma_retention.ko" "$TEST_ROOT/nvidia_rs_modeset.ko" '
                 '"$TEST_ROOT/nvidia_rs_drm.ko" "$TEST_ROOT/uvm_bridge/nvidia_rs_uvm_bridge.ko" '
                 '"$TEST_ROOT/modeset_bridge/nvidia_rs_modeset_bridge.ko" '
                 '"$TEST_ROOT/nvidia_rs_uvm_bridge.ko" "$TEST_ROOT/nvidia_rs_modeset_bridge.ko"; do\n'
@@ -368,6 +457,9 @@ class TestDevLoopScripts(unittest.TestCase):
                 '  nvidia_rs) [ "$TEST_INSMOD_STATUS" -eq 0 ] || exit "$TEST_INSMOD_STATUS" ;;\n'
                 'esac\n'
                 'mkdir -p "$TEST_ROOT/sys/module/$mod"\n'
+                'if [ "$mod" = nvidia_rs_dma_retention ]; then\n'
+                '  mkdir "$TEST_ROOT/sys/module/$mod/holders"; echo 0 > "$TEST_ROOT/sys/module/$mod/refcnt"\n'
+                'fi\n'
                 'if [ "$mod" = nvidia_rs ]; then\n'
                 '  printf "live\\n" > "$TEST_ROOT/sys/module/nvidia_rs/initstate"\n'
                 '  touch "$TEST_ROOT/inserted"\n'
@@ -397,6 +489,9 @@ class TestDevLoopScripts(unittest.TestCase):
                 'if [ "$TEST_START_TIMEOUT" = 1 ]; then exit 124; fi\n'
                 'exec "$@"\n',
                 "ls": "exit 0\n",
+                # The time limit for a stuck command is over at once, but not before that command is there.
+                "sleep": 'case "$TEST_STUCK:$TEST_STOP" in never:*|*:[1-9]*) exec /bin/sleep "$@" ;; esac\n'
+                'i=0; while [ ! -e "$TEST_ROOT/stuck.ready" ] && [ "$i" -lt 600 ]; do /bin/sleep 0.05; i=$((i + 1)); done\n',
                 # Read srcversion/vermagic embedded in fake .ko files (survives staging copies)
                 # and serve installed/DKMS candidates for modinfo -n.
                 "modinfo": 'if [ "$1" = -n ]; then\n'
@@ -408,12 +503,16 @@ class TestDevLoopScripts(unittest.TestCase):
                 '[ "$1" = -F ] || exit 1\n'
                 'case "$2" in\n'
                 'srcversion|vermagic)\n'
+                '  case "$TEST_FAILING_READ:$3" in modinfo:*/old/*) grep -a -m1 "^$2=" "$3" | sed "s/^$2=//"; exit 1 ;; esac\n'
                 '  val=$(grep -a -m1 "^$2=" "$3" 2>/dev/null | sed "s/^$2=//")\n'
                 '  if [ -n "$val" ]; then printf "%s\\n" "$val"; exit 0; fi\n'
                 '  cat "$3.$2" 2>/dev/null || exit 1 ;;\n'
                 '*) exit 1 ;;\n'
                 'esac\n',
             }
+            if failing_read == "cat":
+                commands["cat"] = ('/bin/cat "$@" || exit\n'
+                                   'case "$*" in */nvidia_rs_dma_retention/srcversion) [ -d "$TEST_ROOT/sys/module/nvidia_rs" ] ;; esac\n')
             for name, body in commands.items():
                 command = bin_dir / name
                 command.write_text("#!/bin/sh\n" + body)
@@ -425,23 +524,12 @@ class TestDevLoopScripts(unittest.TestCase):
                 if lock_symlink == "EXISTING_FILE":
                     self.assertTrue(target.exists(), "existing-file symlink target must exist")
                 lock_path.symlink_to(target)
-            elif lock_readonly_dir:
-                lock_path.touch()
-                lock_path.chmod(0o644)
-                if hold_lock:
-                    lock_fd = os.open(lock_path, os.O_RDONLY)
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                (root / "run").chmod(0o555)
-            elif hold_lock:
-                lock_path.touch()
-                lock_fd = os.open(lock_path, os.O_RDONLY)
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if hide_tools:
                 sysbin = root / "sysbin"
                 sysbin.mkdir()
                 hidden = set(hide_tools)
                 for util in (
-                    "sh", "basename", "dirname", "date", "flock", "mktemp", "mkfifo",
+                    "sh", "basename", "dirname", "date", "flock", "mktemp",
                     "cp", "rm", "mkdir", "cmp", "head", "od", "tr", "cat", "grep", "sed",
                     "sleep", "touch", "tail", "tee", "python3", "readelf",
                 ):
@@ -453,7 +541,12 @@ class TestDevLoopScripts(unittest.TestCase):
                 test_path = f"{bin_dir}:{sysbin}"
             else:
                 test_path = f"{bin_dir}:{os.defpath}"
-            env = dict(os.environ, PATH=test_path, TEST_ROOT=td,
+            (root / "fault.py").write_text(  # like a primary lock file of somebody else, or one that stays open to all
+                "import errno, os, runpy, sys\nsys.argv.pop(0)\nsys.path.insert(0, os.path.dirname(os.path.realpath(sys.argv[0])))\n"
+                "def fails(*_):\n    raise PermissionError(errno.EPERM, 'Operation not permitted')\n"
+                "if os.environ['TEST_LOCK_FAULT'] == 'owner':\n    os.geteuid = lambda user=os.geteuid(): user + 1\n"
+                "else:\n    os.fchmod = fails\nrunpy.run_path(sys.argv[0], run_name='__main__')\n")
+            env = dict(os.environ, PATH=test_path, TEST_ROOT=td, TEST_LOCK_FAULT=lock_fault,
                        TMPDIR=str(tmp_dir),
                        NV_RS_DEV_RELOAD_BDF=bdf, TEST_PERSISTED=str(int(persisted)),
                        TEST_BIND_STATUS=str(bind_status), TEST_HEALTH_STATUS=str(health_status),
@@ -470,20 +563,73 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_STOP_STATUS=str(stop_status),
                        TEST_START_TIMEOUT=str(int(start_timeout)), TEST_SETTLE_STATUS=str(settle_status),
                        TEST_BRIDGE_FAIL=bridge_insmod_fail,
-                       TEST_CORE_RMMOD_FAIL=str(int(core_rmmod_fail)),
+                       TEST_CORE_RMMOD_FAIL=str(int(core_rmmod_fail)), TEST_HELPER=helper,
+                       TEST_FAILING_READ=failing_read,
                        TEST_MUTATE_ON_RMMOD=mutate_on_rmmod or "",
+                       TEST_STUCK=stuck or "never", TEST_STOP=str(int(stop or 0)), TEST_LATE=str(late),
+                       TEST_APART=str(int(stop == signal.SIGKILL)), TEST_GONE=str(int(gone)),
                        TEST_LATE_AT=late_gpu[0] if late_gpu else "never",
                        TEST_LATE_GPU=late_gpu[1] if late_gpu else "")
+            if late_srcversion is not None:
+                env["TEST_LATE_SRCVERSION"] = late_srcversion
+            if direct is not None:
+                script, lead, env["NV_RS_LOCK_RUN"] = tools / "dev_reload_locked.sh", ("--lock-held",), direct
+            inherited_fd = None
             try:
-                proc = subprocess.run(
-                    ["sh", str(script), "driver.ko", *extra_args],
-                    check=False, env=env, capture_output=True, text=True, timeout=HANG_TIMEOUT,
-                )
+                if inherited:
+                    if inherited == "link":
+                        lock_path.symlink_to(root / "driver.ko")
+                    elif inherited == "directory":
+                        lock_path.mkdir()
+                    else:
+                        lock_path.touch()
+                    inherited_fd = os.open(lock_path, os.O_RDONLY)
+                    fcntl.flock(inherited_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if hold_lock:  # "child": the lock of a command that outlived its run. The others are what else is there
+                    lock_path.touch()
+                    lock_path.chmod(0o644)
+                    child = lock_path.with_name(lock_path.name + ".child")
+                    if hold_lock == "link":
+                        child.symlink_to(root / "driver.ko")
+                    elif hold_lock == "dangling":
+                        child.symlink_to("nonexistent-target")
+                    elif hold_lock == "fifo":
+                        os.mkfifo(child)
+                    else:
+                        child.touch()  # alone it says nothing
+                        if hold_lock != "free":
+                            lock_fd = os.open(child if hold_lock == "child" else lock_path, os.O_RDONLY)
+                            fcntl.flock(lock_fd, (fcntl.LOCK_EX if hold_lock is True else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+                # Into files, because a stuck command keeps the output open.
+                with open(root / "stdout", "w+") as out, open(root / "stderr", "w+") as err:
+                    run = processes.start_group([sys.executable, stop_signals.__file__, "sh", str(script), *lead, "driver.ko", *extra_args],
+                                                env=env, stdout=out, stderr=err, pass_fds=[] if inherited_fd is None else [inherited_fd],
+                                                cwd=None if direct is None else root)  # dev_reload.sh finds it by itself
+                    was_over = False
+                    try:
+                        if stop:
+                            processes.wait_until((root / "stuck.ready").exists, HANG_TIMEOUT)
+                            processes.signal_group(run, stop)
+                        processes.wait_unreaped(run, HANG_TIMEOUT)
+                        if stuck:
+                            self.assert_locked_until_over(lock_path, root / "stuck", root)
+                            was_over = True
+                    finally:
+                        try:
+                            # also a command that is not there yet; the first error counts
+                            processes.end_group(run, strict=sys.exc_info()[0] is None)
+                        finally:
+                            if stuck and not was_over:  # it can have a session of its own, but only after root/stuck
+                                with contextlib.suppress(AssertionError):
+                                    processes.wait_until((root / "stuck").exists, 2)
+                                processes.end_by_pid_file(root / "stuck", root)
+                proc = subprocess.CompletedProcess(run.args, run.returncode, (root / "stdout").read_text(), (root / "stderr").read_text())
+                proc.sudo_ran = (root / "sudo-ran").exists()
             finally:
-                if lock_readonly_dir:
-                    (root / "run").chmod(0o755)
-                if lock_fd is not None:
-                    os.close(lock_fd)
+                for fd in (lock_fd, inherited_fd):
+                    if fd is not None:
+                        os.close(fd)
+            self.assertFalse((root / "unlocked").exists(), "sudo ran a command without the lock")
             if check_lock_mode:
                 self.assertEqual(stat.S_IMODE(lock_path.stat().st_mode), 0o600,
                                  f"reload lock must be mode 0600, got {oct(lock_path.stat().st_mode)}")
@@ -493,18 +639,35 @@ class TestDevLoopScripts(unittest.TestCase):
                     fcntl.flock(check_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 finally:
                     os.close(check_fd)
-            # Per-run staging and lock-helper temp directories must always be cleaned up on exit.
-            self.assertEqual(list(tmp_dir.iterdir()), [],
-                             f"temp dir leaked: {list(tmp_dir.iterdir())}")
+            # The per-run staging directory must always be cleaned up on exit.
+            if stop != signal.SIGKILL:
+                self.assertEqual(list(tmp_dir.iterdir()), [],
+                                 f"temp dir leaked: {list(tmp_dir.iterdir())}")
             log = root / "services.log"
             return proc, log.read_text() if log.exists() else ""
+
+    def assert_locked_until_over(self, lock_path, pid_file, root):
+        with mock.patch.object(gpu_binding, "HOST_LOCK", lock_path):
+            self.assertFalse(processes.lock_is_free(gpu_binding))
+            self.assertTrue(processes.end_by_pid_file(pid_file, root))
+            processes.wait_until(lambda: processes.lock_is_free(gpu_binding))
+
+    def core_insmod_args(self, proc):
+        """The arguments of the insmod of the core; the helper module goes in before it."""
+        return next(line.split() for line in proc.stdout.splitlines() if line.startswith("insmod ") and "/driver.ko " in line)
+
+    @staticmethod
+    def module_commands(proc):
+        """Each insmod and rmmod that ran, as "rmmod NAME" or "insmod FILE"."""
+        lines = [line.removeprefix("sudo:").split() for line in proc.stderr.splitlines()
+                 if line.startswith(("sudo:rmmod", "sudo:insmod"))]
+        return [f"{command[0]} {Path(command[1]).name}" for command in lines]
 
     def test_dev_reload_keeps_builtin_uvm_discovery(self):
         proc, calls = self.exercise_reload()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertNotIn("start nvidia-persistenced", calls)
-        insmod = next(line for line in proc.stdout.splitlines() if line.startswith("insmod "))
-        self.assertEqual([arg for arg in insmod.split() if arg.startswith("uvm_sysfs_compat=")],
+        self.assertEqual([arg for arg in self.core_insmod_args(proc) if arg.startswith("uvm_sysfs_compat=")],
                          ["uvm_sysfs_compat=0"])
         self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
         self.assertIn("health:post", calls)
@@ -516,15 +679,116 @@ class TestDevLoopScripts(unittest.TestCase):
         sudo = [line for line in proc.stderr.splitlines() if line.startswith("sudo:")]
         rmmod = [line.split()[1] for line in sudo if line.startswith("sudo:rmmod")]
         # Both bridges go before the core they hold a reference on.
-        self.assertEqual(rmmod, [*bridges, "nvidia_rs"])
+        self.assertEqual(rmmod, [*bridges, "nvidia_rs", "nvidia_rs_dma_retention"])
         insmod = [Path(line.split()[1]).name for line in sudo if line.startswith("sudo:insmod")]
-        self.assertEqual(insmod, ["driver.ko", "nvidia_rs_uvm_bridge.ko",
+        self.assertEqual(insmod, ["nvidia_rs_dma_retention.ko", "driver.ko", "nvidia_rs_uvm_bridge.ko",
                                   "nvidia_rs_modeset_bridge.ko"])
         self.assertIn("insmod-payload:nvidia_rs_uvm_bridge:payload=bridge-new:uvm_bridge/nvidia_rs_uvm_bridge.ko",
                       proc.stderr)
         self.assertIn("insmod-payload:nvidia_rs_modeset_bridge:payload=bridge-new:modeset_bridge/nvidia_rs_modeset_bridge.ko",
                       proc.stderr)
         self.assertIn("health:post", calls)
+
+    def test_dev_reload_replaces_the_helper_unless_it_is_pinned(self):
+        new = ["nvidia_rs_dma_retention.ko", "driver.ko"]
+        for helper, fresh, rmmod, insmod in (
+                ("loaded", False, ["nvidia_rs", "nvidia_rs_dma_retention"], new),
+                ("absent", False, ["nvidia_rs"], new),
+                ("absent", True, [], new),
+                # It holds a retained PCI claim: the new core takes over the loaded one.
+                ("pinned", False, ["nvidia_rs"], new[1:]),
+                ("late", False, ["nvidia_rs"], new[1:]),
+                ("pinned", True, [], new[1:])):
+            with self.subTest(helper=helper, fresh=fresh):
+                proc, calls = self.exercise_reload(helper=helper, fresh=fresh)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(self.module_commands(proc), [f"rmmod {name}" for name in rmmod] + [f"insmod {ko}" for ko in insmod])
+                self.assertEqual("keeping the loaded nvidia_rs_dma_retention" in proc.stderr, helper in ("pinned", "late"))
+                self.assertIn("health:post", calls)
+
+    @staticmethod
+    def helper_ko(crc, srcversion="HELPER"):
+        return build_minimal_ko(exports=("nvdriver_pci_drain_dma",), crcs={"nvdriver_pci_drain_dma": crc},
+                                note=f"srcversion={srcversion}\n")
+
+    def test_dev_reload_refuses_a_missing_or_unfitting_helper_before_teardown(self):
+        core = build_minimal_ko(undef=("nvdriver_pci_drain_dma",), versions={"nvdriver_pci_drain_dma": 0x11})
+        fitting = {"driver.ko": core, "nvidia_rs_dma_retention.ko": self.helper_ko(0x11)}
+        rebuilt = {"elf_modules": fitting, "helper_srcversion": "OLD"}
+        unknown = "cannot tell whether nvidia_rs_dma_retention holds a retained PCI claim; no reload attempted"
+        pinned = "holds a retained PCI claim, so it has to stay until a reboot, and no module file"
+        no_match = "no module file matches the loaded nvidia_rs_dma_retention"
+        for helper in ("loaded", "pinned"):
+            with self.subTest(fits="staged and loaded", helper=helper):
+                proc, _ = self.exercise_reload(helper=helper, elf_modules=fitting)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc, _ = self.exercise_reload(helper="pinned", old_helper=self.helper_ko(0x11, "OLD"), **rebuilt)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for options, status, said in (
+                ({"helper": "missing"}, 2, "missing ./nvidia_rs_dma_retention.ko"),
+                ({"elf_modules": {"driver.ko": core}}, 1, "nvdriver_pci_drain_dma: imported, but not exported"),
+                ({"elf_modules": {**fitting, "nvidia_rs_dma_retention.ko": self.helper_ko(0x22)}}, 1, "imported with CRC"),
+                # The staged pair fits, the loaded helper does not. Not pinned yet, the unbind can still pin it.
+                ({"helper": "pinned", "old_helper": self.helper_ko(0x22, "OLD"), **rebuilt}, 1, "imported with CRC"),
+                ({"helper": "loaded", "old_helper": self.helper_ko(0x22, "OLD"), **rebuilt}, 1, "imported with CRC"),
+                ({"helper": "pinned", "fresh": True, "old_helper": self.helper_ko(0x22, "OLD"), **rebuilt}, 1, "imported with CRC"),
+                # Nothing shows which one it is.
+                ({"helper": "loaded", **rebuilt}, 1, f"{no_match}, so nothing shows that the new core fits it if it has to "
+                                                     "stay; unload nvidia_rs and then the helper by hand first"),
+                # A pinned one cannot be unloaded by hand.
+                ({"helper": "pinned", **rebuilt}, 1, pinned), ({"helper": "pinned", "helper_srcversion": None}, 1, pinned),
+                ({"helper": "pinned", "helper_srcversion": None, "fresh": True}, 1, pinned),
+                ({"helper": "pinned", "failing_read": "modinfo"}, 1, pinned),
+                # Nothing says whether it holds a claim.
+                ({"helper": "unknown"}, 1, unknown), ({"helper": "unknown", "fresh": True}, 1, unknown)):
+            with self.subTest(said=said, **{k: v for k, v in options.items() if k in ("helper", "fresh")}):
+                proc, calls = self.exercise_reload(persisted=True, **options)
+                self.assertEqual(proc.returncode, status, proc.stderr)
+                self.assertIn(said, proc.stdout + proc.stderr)
+                for action in ("--unbind", "sudo:rmmod", "sudo:insmod", "service:stop"):
+                    self.assertNotIn(action, proc.stdout + proc.stderr + calls)
+
+    def test_dev_reload_stops_when_the_helper_cannot_be_replaced_or_trusted(self):
+        for options, status, last in (
+                # A kernel that does not name the loaded helper: fine while no claim is held.
+                ({"helper": "loaded", "helper_srcversion": None}, 0, "insmod driver.ko"),
+                ({"helper": "late", "helper_srcversion": None}, 1, "rmmod nvidia_rs"),
+                # The helper was checked, but it is another one now, or the kernel stopped naming it.
+                ({"helper": "late", "late_srcversion": "OTHER"}, 1, "rmmod nvidia_rs"),
+                ({"helper": "late", "late_srcversion": ""}, 1, "rmmod nvidia_rs"),
+                # The right name, but from a command that failed.
+                ({"helper": "late", "failing_read": "cat"}, 1, "rmmod nvidia_rs"),
+                # The count cannot be read any more.
+                ({"helper": "unreadable"}, 1, "rmmod nvidia_rs"),
+                # rmmod fails, but not because of a claim.
+                ({"helper": "stuck"}, 1, "rmmod nvidia_rs_dma_retention")):
+            with self.subTest(options=options):
+                proc, _ = self.exercise_reload(**options)
+                self.assertEqual(proc.returncode, status, proc.stderr)
+                self.assertEqual(self.module_commands(proc)[-1], last)
+
+    def test_reload_that_ends_without_a_core_says_what_it_took_away(self):
+        for options in ({"helper": "late", "helper_srcversion": None}, {"insmod_status": 1}):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload(persisted=True, aliases="nvidia-uvm nvidiactl", display_status=0,
+                                                   drm_loaded=True, **options)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                for said in ("no nvidia_rs is loaded now", "left stopped: nvidia-persistenced",
+                             "left unbound in /dev: nvidia-uvm nvidiactl", "left unloaded: nvidia_rs_modeset nvidia_rs_drm"):
+                    self.assertIn(said, proc.stderr.splitlines())
+                self.assertNotIn("start nvidia-persistenced", calls)
+        for options in ({}, {"display_status": 1}):  # a new core is in
+            with self.subTest(options=options):
+                self.assertNotIn("no nvidia_rs is loaded now", self.exercise_reload(**options)[0].stderr)
+
+    def test_failed_core_load_takes_only_the_new_helper_out_again(self):
+        for helper, fresh, unloads in (("absent", True, 1), ("loaded", False, 2), ("pinned", True, 0)):
+            with self.subTest(helper=helper, fresh=fresh):
+                proc, _ = self.exercise_reload(helper=helper, fresh=fresh, insmod_status=1)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                commands = self.module_commands(proc)
+                self.assertEqual(commands.count("rmmod nvidia_rs_dma_retention"), unloads)
+                self.assertEqual(commands[-1] == "rmmod nvidia_rs_dma_retention", helper != "pinned")
 
     def test_dev_reload_finds_bridges_in_flat_install_directory(self):
         # install.sh copies the bridges next to the core, not into per-bridge subdirectories.
@@ -533,7 +797,8 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         sudo = [line for line in proc.stderr.splitlines() if line.startswith("sudo:insmod")]
         self.assertEqual([Path(line.split()[1]).name for line in sudo],
-                         ["driver.ko", "nvidia_rs_uvm_bridge.ko", "nvidia_rs_modeset_bridge.ko"])
+                         ["nvidia_rs_dma_retention.ko", "driver.ko", "nvidia_rs_uvm_bridge.ko",
+                          "nvidia_rs_modeset_bridge.ko"])
         self.assertIn("insmod-payload:nvidia_rs_uvm_bridge:payload=bridge-new:flat/nvidia_rs_uvm_bridge.ko",
                       proc.stderr)
         self.assertIn("insmod-payload:nvidia_rs_modeset_bridge:payload=bridge-new:flat/nvidia_rs_modeset_bridge.ko",
@@ -577,7 +842,8 @@ class TestDevLoopScripts(unittest.TestCase):
                                            bridge_insmod_fail="nvidia_rs_uvm_bridge")
         self.assertEqual(proc.returncode, 1, proc.stderr)
         insmod = [Path(line.split()[1]).name for line in proc.stderr.splitlines() if line.startswith("sudo:insmod")]
-        self.assertEqual(insmod, ["driver.ko", "nvidia_rs_uvm_bridge.ko", "nvidia_rs_modeset.ko"])
+        self.assertEqual(insmod, ["nvidia_rs_dma_retention.ko", "driver.ko", "nvidia_rs_uvm_bridge.ko",
+                                  "nvidia_rs_modeset.ko"])
         self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
         self.assertIn("reloaded without: nvidia_rs_uvm_bridge", proc.stderr)
         self.assertNotIn("health:post", calls)
@@ -681,6 +947,7 @@ class TestDevLoopScripts(unittest.TestCase):
             mutate_on_rmmod="nvidia_rs_drm",
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("insmod-payload:nvidia_rs_dma_retention:payload=helper-new", proc.stderr)
         self.assertIn("insmod-payload:nvidia_rs:payload=core-new", proc.stderr)
         self.assertIn("insmod-payload:nvidia_rs_modeset:payload=modeset-new", proc.stderr)
         self.assertIn("insmod-payload:nvidia_rs_drm:payload=drm-new", proc.stderr)
@@ -752,6 +1019,9 @@ class TestDevLoopScripts(unittest.TestCase):
             {
                 "nvidia_rs_modeset": "6.8.0-100-generic SMP preempt mod_unload modversions",
             },
+            {
+                "nvidia_rs_dma_retention": "6.8.0-100-generic SMP preempt mod_unload modversions",
+            },
         ):
             with self.subTest(vermagic=vm_map):
                 proc, calls = self.exercise_reload(
@@ -765,12 +1035,11 @@ class TestDevLoopScripts(unittest.TestCase):
                     self.assertNotIn(action, proc.stdout + proc.stderr + calls)
 
         # Missing ABI/ELF validator prerequisites must fail closed before teardown (readelf on
-        # both single- and multi-module reloads; python3 on multi-module reloads). A missing flock
-        # must refuse too, because the reload could not be serialized.
+        # and python3 with and without display modules).
         for missing, opts in (
-            ("flock", {}),
             ("readelf", {}),
             ("readelf", {"display_status": 0}),
+            ("python3", {}),
             ("python3", {"display_status": 0}),
         ):
             with self.subTest(missing_tool=missing, multi=bool(opts)):
@@ -891,41 +1160,90 @@ class TestDevLoopScripts(unittest.TestCase):
     def test_dev_reload_refuses_concurrent_run_via_flock_and_symlink_lock(self):
         # Fresh reload creates a mode-0600 lock file and releases it on exit.
         proc, _ = self.exercise_reload(check_lock_mode=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((proc.returncode, proc.sudo_ran), (0, True), proc.stderr)
 
-        # Non-writable lock directory (modeling /run for a non-root sudoer) uses the sudo
-        # helper, tightens permissions to 0600, releases on exit, and still refuses contention.
-        proc, _ = self.exercise_reload(lock_readonly_dir=True, check_lock_mode=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        proc, calls = self.exercise_reload(lock_readonly_dir=True, hold_lock=True, persisted=True)
-        self.assertEqual(proc.returncode, 2, proc.stderr)
-        self.assertIn("another dev_reload.sh is already running", proc.stderr)
-        for action in ("--unbind", "sudo:rmmod", "sudo:insmod"):
-            self.assertNotIn(action, proc.stdout + proc.stderr)
-        self.assertEqual(calls, "")
+        # An old file gets mode 0600. A lock of somebody else is a refusal, also a shared one.
+        for held, status, said in (("free", 0, ""), *((other, 1, "or a command of such a run") for other in (True, "shared", "child")),
+                                   *((other, 1, "cannot take") for other in ("link", "dangling", "fifo"))):
+            with self.subTest(held=held):
+                proc, calls = self.exercise_reload(hold_lock=held, persisted=status != 0, check_lock_mode=status == 0)
+                self.assertEqual(proc.returncode, status, proc.stderr)
+                self.assertIn(said, proc.stderr)
+                if status == 0:
+                    continue
+                for action in ("--unbind", "sudo:rmmod", "sudo:insmod"):
+                    self.assertNotIn(action, proc.stdout + proc.stderr)
+                self.assertEqual(calls, "")
 
-        proc, calls = self.exercise_reload(hold_lock=True, persisted=True)
-        self.assertEqual(proc.returncode, 2, proc.stderr)
-        self.assertIn("another dev_reload.sh is already running", proc.stderr)
-        for action in ("--unbind", "sudo:rmmod", "sudo:insmod"):
-            self.assertNotIn(action, proc.stdout + proc.stderr)
-        self.assertEqual(calls, "")
+        for fault in ("owner", "mode"):
+            with self.subTest(fault=fault):
+                proc, calls = self.exercise_reload(lock_fault=fault, persisted=True)
+                self.assertEqual((proc.returncode, calls), (1, ""), proc.stderr)
+                self.assertIn("cannot take", proc.stderr)
+                for action in ("--unbind", "sudo:rmmod", "sudo:insmod"):
+                    self.assertNotIn(action, proc.stdout + proc.stderr)
 
         for target in ("nonexistent-target", "EXISTING_FILE"):
             with self.subTest(symlink_target=target):
                 proc, calls = self.exercise_reload(lock_symlink=target)
                 self.assertEqual(proc.returncode, 1, proc.stderr)
-                self.assertIn("is a symlink", proc.stderr)
+                self.assertIn("cannot take", proc.stderr)
                 self.assertEqual(calls, "")
+
+    def test_dev_reload_leaves_the_lock_to_a_command_that_does_not_return(self):
+        for stuck, said, late in (("tee /", "unbind of 0000:01:00.0 has not returned", 0), ("rmmod nvidia_rs", "rmmod nvidia_rs has not returned", 0),
+                                  ("rmmod nvidia_rs", "rmmod nvidia_rs has not returned", 1)):
+            with self.subTest(stuck=stuck, late=late):
+                proc, _ = self.exercise_reload(selected_bound=stuck == "tee /", stuck=stuck, late=late)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(said, proc.stdout)
+                self.assertNotIn("sudo:insmod", proc.stderr)
+        for stuck, stop in itertools.product(("tee /", "rmmod nvidia_rs", "insmod"), (signal.SIGTERM, signal.SIGHUP, signal.SIGKILL)):
+            # The foreground insmod holds a stop back until it is over, so only SIGKILL ends the script before.
+            if stuck == "insmod" and stop != signal.SIGKILL:
+                continue
+            with self.subTest(stuck=stuck, stop=stop.name):
+                proc, _ = self.exercise_reload(selected_bound=stuck == "tee /", stuck=stuck, stop=stop)
+                self.assertEqual(proc.returncode, -stop if stop == signal.SIGKILL else 128 + stop, proc.stderr)
+
+    def test_dev_reload_locked_is_not_started_by_hand(self):
+        for args in ([], ["driver.ko"], ["--lock-held", "driver.ko"]):
+            proc = subprocess.run(["/bin/sh", str(REPO / "tools/dev_reload_locked.sh"), *args], check=False, capture_output=True, text=True,
+                                  cwd="/", env={"PATH": "/nonexistent"}, timeout=HANG_TIMEOUT)
+            self.assertEqual((proc.returncode, proc.stdout), (2, ""), proc.stderr)
+            self.assertIn("refusing: start tools/dev_reload.sh", proc.stderr)
+
+    def test_dev_reload_locked_wants_the_token_of_the_run(self):
+        for held in (True, False):  # by another run, or by nobody
+            for token in ("00112233-4455-6677-8899-aabbccddeeff", "x"):
+                with self.subTest(held=held, token=token):
+                    proc, calls = self.exercise_reload(direct=token, hold_lock=held, selected_bound=True, persisted=True)
+                    self.assertEqual((proc.returncode, proc.stdout, calls), (2, "", ""), proc.stderr)
+                    self.assertIn("nothing was changed", proc.stderr)
+                    self.assertNotIn("sudo:", proc.stderr)  # not even "true" ran
+
+    def test_dev_reload_takes_no_word_for_the_lock(self):
+        for options in ({}, *({"hold_lock": held} for held in (True, "shared", "child")), {"inherited": "file"}, {"inherited": "file", "hold_lock": "child"},
+                        {"inherited": "link"}, {"inherited": "directory"}):
+            with self.subTest(options=options):
+                proc, calls = self.exercise_reload(**options, lead=("--lock-held",), selected_bound=True, persisted=True)
+                self.assertEqual((proc.returncode, proc.stdout, calls), (2, "", ""), proc.stderr)
+                self.assertIn("refusing: --lock-held", proc.stderr)
+                self.assertFalse(proc.sudo_ran)
+
+    def test_dev_reload_stops_when_the_device_vanished_while_it_waited_for_the_lock(self):
+        for fresh in (False, True):
+            with self.subTest(fresh=fresh):
+                proc, calls = self.exercise_reload(gone=True, fresh=fresh, persisted=True, check_lock_mode=True)
+                self.assertEqual((proc.returncode, proc.stdout, calls, proc.sudo_ran), (2, "", "", True), proc.stderr)
+                self.assertEqual(proc.stderr, "refusing: PCI device 0000:01:00.0 does not exist\n")
 
     def test_dev_reload_looks_for_other_gpus_under_the_lock(self):
         # Whoever has the lock can still leave another GPU bound, so before the lock the answer says nothing.
-        for options, said in (({"hold_lock": True}, "another dev_reload.sh is already running"),
-                              ({}, "nvidia_rs is also bound to 0000:02:00.0"),
-                              ({"lock_readonly_dir": True}, "nvidia_rs is also bound to 0000:02:00.0")):
+        for options, status, said in (({"hold_lock": True}, 1, "or a command of such a run"), ({}, 2, "nvidia_rs is also bound to 0000:02:00.0")):
             with self.subTest(options=options):
                 proc, calls = self.exercise_reload(other_gpu="0000:02:00.0", persisted=True, **options)
-                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertEqual(proc.returncode, status, proc.stderr)
                 self.assertIn(said, proc.stdout + proc.stderr)
                 for action in ("unbind", "sudo:rmmod", "sudo:insmod"):
                     self.assertNotIn(action, proc.stdout + proc.stderr)
@@ -984,8 +1302,7 @@ class TestDevLoopScripts(unittest.TestCase):
             with self.subTest(live=live, extra=extra):
                 proc, _ = self.exercise_reload(live_uvm=live, extra_args=extra)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
-                insmod = next(line for line in proc.stdout.splitlines() if line.startswith("insmod "))
-                self.assertEqual([arg for arg in insmod.split() if arg.startswith("uvm_sysfs_compat=")],
+                self.assertEqual([arg for arg in self.core_insmod_args(proc) if arg.startswith("uvm_sysfs_compat=")],
                                  expected)
 
     def test_persistence_must_be_stoppable_before_teardown(self):
@@ -1299,6 +1616,41 @@ class TestDevLoopScripts(unittest.TestCase):
                 if aliases:
                     expected.append(["bash", "tools/bind_dev_nodes.sh", "--bind", "--only"] + aliases.split())
                 self.assertEqual([line.split() for line in calls], expected)
+
+
+class TestReloadFixtureCleanup(unittest.TestCase):
+    # Keep these process-wide mocks out of the concurrent TestDevLoopScripts suite.
+    def test_other_disposition_of_sigchld_starts_nothing(self):
+        with (mock.patch.object(signal, "getsignal", return_value=signal.SIG_IGN), mock.patch.object(subprocess, "Popen") as start,
+              mock.patch.object(os, "killpg") as kill, self.assertRaisesRegex(RuntimeError, "SIGCHLD")):
+            TestDevLoopScripts().exercise_reload()
+        start.assert_not_called()
+        kill.assert_not_called()
+
+    def test_failed_group_cleanup_does_not_keep_the_detached_command(self):
+        failure, pids, real = OSError("no such group"), [], processes.end_group
+
+        def fails(run, **options):
+            pids.append(int((Path(run.args[3]).parents[1] / "stuck").read_text()))
+            real(run, **options)
+            raise failure
+        with (mock.patch.object(processes, "end_group", fails), mock.patch.object(processes, "wait_unreaped", side_effect=AssertionError("stopped early")),
+              self.assertRaises(OSError) as raised):
+            TestDevLoopScripts().exercise_reload(stuck="rmmod nvidia_rs", stop=signal.SIGKILL)
+        self.assertIs(raised.exception, failure)
+        self.assertFalse(processes.is_pid_running(pids[0]))
+
+    def test_failed_flock_closes_the_fixture_descriptor(self):
+        failure = OSError("fixture lock failed")
+        with mock.patch.object(fcntl, "flock", side_effect=failure) as acquire:
+            with self.assertRaises(OSError) as raised:
+                TestDevLoopScripts().exercise_reload(hold_lock=True)
+            self.assertIs(raised.exception, failure)
+            fd, flags = acquire.call_args.args
+            self.assertEqual(flags, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(OSError) as closed:
+                os.fstat(fd)
+            self.assertEqual(closed.exception.errno, errno.EBADF)
 
 
 class TestBindDevNodesArguments(unittest.TestCase):
@@ -1899,7 +2251,10 @@ class TestExtractGv100Firmware(unittest.TestCase):
                    0x1143200: ((0x23, 0x1157000), (0x18, 0x1157018)),
                    0x1143290: ((0x23, 0x1157048), (0x18, 0x1157060)),
                    0x1143150: ((0x23, 0x1157078), (0x18, 0x1157090)),
-                   0x1143740: ((0x12, 0x114f6b0), (0x23, 0x114f6c8))}
+                   0x1143740: ((0x12, 0x114f6b0), (0x23, 0x114f6c8)),
+                   0x1146f18: ((0x23, 0x114b318), (0x18, 0x114b330),
+                               (0x31, 0x114b348), (0x32, 0x114b360),
+                               (0x0d, 0x114b378), (0x0e, 0x114b390))}
         bundles = {*mod.BUNDLES, *mod.LATER_BUNDLES, *mod.MINION_BUNDLES,
                    *(bundle for family in mod.LEGACY_FAMILY_BUNDLES.values() for bundle in family)}
         for number, bundle in enumerate(sorted(bundles)):
@@ -1909,8 +2264,8 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 struct.pack_into("<I", data, bundle - base + 8 + 16 * index, tag)
                 pointers[bundle + 16 + 16 * index] = descriptor(address)
         for address in (*mod.DIRECT, *mod.LATER_DIRECT, *mod.UNLOAD_DIRECT, *mod.MSENC_DIRECT,
-                        *mod.GP104_WPR_DESCRIPTORS, *mod.GP100_WPR_DESCRIPTORS,
-                        *mod.GM107_GR_DESCRIPTORS):
+                        *mod.GP104_WPR_DESCRIPTORS, *mod.GP104_NVENC_DESCRIPTORS,
+                        *mod.GP100_WPR_DESCRIPTORS, *mod.GM107_GR_DESCRIPTORS):
             descriptor(address)
 
         def table(path):
@@ -1919,7 +2274,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
             rows = [struct.unpack_from("<8I", blob, 48 + 64 * index) for index in range(count)]
             for address, _, _, _, stored, _, offset, _ in rows:
                 self.assertEqual(blob[offset:offset + stored], address.to_bytes(4, "little"))
-            return [(address, bundle) for address, bundle, *_ in rows]
+            return [(address, bundle, tag) for address, bundle, tag, *_ in rows]
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1949,16 +2304,28 @@ class TestExtractGv100Firmware(unittest.TestCase):
                     mod.main([*arguments, "--family", "gp100", "--check"])
 
         # The PMU image and layout stay the tagged records of their bundle, once.
-        tagged = [address for address, bundle in gp100 if bundle]
-        direct = [address for address, bundle in gp100 if not bundle]
+        tagged = [address for address, bundle, _ in gp100 if bundle]
+        direct = [address for address, bundle, _ in gp100 if not bundle]
         self.assertEqual(tagged[-2:], [0x114f6b0, 0x114f6c8])
         self.assertEqual(direct, [address for address in mod.GP100_WPR_DESCRIPTORS
                                   if address not in (0x114f6b0, 0x114f6c8)])
         self.assertEqual(len(mod.GP100_WPR_DESCRIPTORS), 16)
-        self.assertEqual(len({address for address, _ in gp100}), len(gp100))
-        self.assertEqual([address for address, bundle in gp104 if not bundle],
-                         list(mod.GP104_WPR_DESCRIPTORS))
-        self.assertTrue(all(bundle for _, bundle in gp10x))
+        self.assertEqual(len({address for address, _, _ in gp100}), len(gp100))
+        self.assertEqual([address for address, bundle, _ in gp104 if not bundle],
+                         list(mod.GP104_WPR_DESCRIPTORS + mod.GP104_NVENC_DESCRIPTORS))
+        self.assertEqual(mod.GP104_NVENC_DESCRIPTORS, (0x114aca0, 0x114add8))
+        self.assertEqual(mod.GP104_NVDEC_HS_BUNDLE, 0x1146f18)
+        self.assertEqual(
+            [(tag, address) for address, bundle, tag in gp104
+             if bundle == mod.GP104_NVDEC_HS_BUNDLE],
+            [(0x23, 0x114b318), (0x18, 0x114b330), (0x31, 0x114b348),
+             (0x32, 0x114b360), (0x0d, 0x114b378), (0x0e, 0x114b390)],
+        )
+        self.assertTrue(
+            all((mod.GP104_NVDEC_HS_BUNDLE, tag) in mod.FAMILY_REQUIRED_TAGS["gp104-runtime"]
+                for tag in (0x23, 0x18, 0x31, 0x32, 0x0d, 0x0e))
+        )
+        self.assertTrue(all(bundle for _, bundle, _ in gp10x))
 
     def test_legacy_family_check_mode_does_not_write_and_detects_staleness(self):
         if not STOCK_OBJ.is_file():
@@ -2019,24 +2386,47 @@ class TestExtractGv100Firmware(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
 
+        def raw_deflate(data: bytes, level: int = zlib.Z_DEFAULT_COMPRESSION) -> bytes:
+            comp = zlib.compressobj(level=level, wbits=-15)
+            return comp.compress(data) + comp.flush()
+
+        expected_gp104_nvdec_hs = (
+            (0x23, 0x114b318, 3584, 0xb),
+            (0x18, 0x114b330, 36, 0xb),
+            (0x31, 0x114b348, 4, 0xa),
+            (0x32, 0x114b360, 4, 0xa),
+            (0x0d, 0x114b378, 16, 0xa),
+            (0x0e, 0x114b390, 16, 0xa),
+        )
+        self.assertEqual(mod.GP104_NVDEC_HS_ENTRIES, expected_gp104_nvdec_hs)
+        gp104_nvdec_specs = {
+            tag: (desc, size, flags) for tag, desc, size, flags in expected_gp104_nvdec_hs
+        }
+
         def make_recs(bundles, directs, required_tags=()):
             recs = []
             next_desc = 0x1000
             tags_by_bundle = {}
             for b, t in required_tags:
                 tags_by_bundle.setdefault(b, []).append(t)
-            for b in bundles:
+            for b in sorted(bundles):
                 for tag in tags_by_bundle.get(b, (1,)):
+                    if b == mod.GP104_NVDEC_HS_BUNDLE and tag in gp104_nvdec_specs:
+                        desc, decoded_size, flags = gp104_nvdec_specs[tag]
+                        raw = b"\x00" * decoded_size
+                        stored = raw_deflate(raw) if (flags & 1) else raw
+                    else:
+                        desc, decoded_size, flags, stored = next_desc, 4, 0, b"abcd"
+                        next_desc += 1
                     recs.append({
-                        "descriptor": next_desc,
+                        "descriptor": desc,
                         "bundle": b,
                         "tag": tag,
-                        "decoded_size": 4,
-                        "stored_bytes": 4,
-                        "flags": 0,
-                        "stored": b"abcd",
+                        "decoded_size": decoded_size,
+                        "stored_bytes": len(stored),
+                        "flags": flags,
+                        "stored": stored,
                     })
-                    next_desc += 1
             for d in directs:
                 recs.append({
                     "descriptor": d,
@@ -2077,10 +2467,6 @@ class TestExtractGv100Firmware(unittest.TestCase):
             proc = run_verify(pack, "gp104-runtime")
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("does not authenticate", proc.stderr)
-
-            def raw_deflate(data: bytes, level: int = zlib.Z_DEFAULT_COMPRESSION) -> bytes:
-                comp = zlib.compressobj(level=level, wbits=-15)
-                return comp.compress(data) + comp.flush()
 
             # Compressed record (flags & 1 != 0, including stock metadata bits like 0xb)
             # must inflate to exactly decoded_size bytes; trailing bytes are ignored.
@@ -2136,6 +2522,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
             # Missing a required runtime tag (ACR load/unload or SEC2 loader) fails.
             for missing_bundle, missing_tag in (
                 (0x1143150, 0x3a), (0x11401d8, 0x12), (0x11413c0, 0x23), (0x11410e8, 0x3b),
+                (mod.GP104_NVDEC_HS_BUNDLE, 0x23), (mod.GP104_NVDEC_HS_BUNDLE, 0x0e),
             ):
                 missing_tag_recs = [
                     r for r in valid_recs
@@ -2145,6 +2532,39 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 proc = run_verify(pack, "gp104-runtime")
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn(hex(missing_tag), proc.stderr)
+
+            # Wrong descriptor ID, decoded size, or flags on GP104 NVDEC HS records fails.
+            for label, target_tag, patch in (
+                ("bad_descriptor", 0x23, {"descriptor": 0x2000013}),
+                ("bad_size", 0x31, {"decoded_size": 8, "stored": b"\x00" * 8, "stored_bytes": 8}),
+                ("bad_flags", 0x31, {"flags": 0x0}),
+            ):
+                with self.subTest(gp104_nvdec_hs_meta=label):
+                    bad_recs = [
+                        (dict(r, **patch)
+                         if r["bundle"] == mod.GP104_NVDEC_HS_BUNDLE and r["tag"] == target_tag
+                         else dict(r))
+                        for r in valid_recs
+                    ]
+                    pack.write_bytes(mod.pack_container(bad_recs))
+                    with self.assertRaisesRegex(SystemExit, "GP104 NVDEC HS tag .* metadata mismatch"):
+                        mod.verify_pack(pack, "gp104-runtime")
+
+            # Duplicate (bundle, tag) with a distinct descriptor ID must be rejected so a second
+            # record cannot silently bypass the GP104 NVDEC HS metadata check.
+            dup_tag_recs = [dict(r) for r in valid_recs]
+            dup_tag_recs.append({
+                "descriptor": 0x2000099,
+                "bundle": mod.GP104_NVDEC_HS_BUNDLE,
+                "tag": 0x31,
+                "decoded_size": 8,
+                "stored_bytes": 8,
+                "flags": 0x0,
+                "stored": b"\x00" * 8,
+            })
+            pack.write_bytes(mod.pack_container(dup_tag_recs))
+            with self.assertRaisesRegex(SystemExit, r"duplicate bundle/tag \(0x1146f18, 0x31\)"):
+                mod.verify_pack(pack, "gp104-runtime")
 
             # Record count above runtime MAX_RECORDS (4096) is rejected.
             too_many_recs = [dict(r) for r in valid_recs]
@@ -2252,8 +2672,12 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 fam_recs = make_recs(fam_bundles, fam_directs, fam_tags)
                 if fam == "gp100":
                     for r in fam_recs:
-                        if r["descriptor"] in (0x114f6b0, 0x114f6c8):
+                        if r["descriptor"] == 0x114f6b0:
                             r["bundle"] = 0x1143740
+                            r["tag"] = 0x12
+                        elif r["descriptor"] == 0x114f6c8:
+                            r["bundle"] = 0x1143740
+                            r["tag"] = 0x23
                 fam_pack.write_bytes(mod.pack_container(fam_recs))
                 mod.verify_pack(fam_pack, fam)
                 for missing_tag in (0x23, 0x18):

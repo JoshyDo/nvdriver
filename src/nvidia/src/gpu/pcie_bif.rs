@@ -137,6 +137,17 @@ pub const fn resolve_upstream_max_speed(upstream_raw: u32, fallback: PcieSpeed) 
     }
 }
 
+/// Effective PCIe link-speed action for a BDF combining `force_pcie_gen` and `force_pcie_gen_map`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegacyPcieGenAction {
+    /// Global default `force_pcie_gen=0` with no per-BDF override: run automatic BIF training.
+    AutoLegacyBif,
+    /// Effective target generation (`>= 2`): run the opt-in `force_pcie_gen` override path.
+    OptInOverride(u32),
+    /// Explicit `1` or explicit per-BDF `=0`/`=1` opt-out: leave the device untouched.
+    Untouched,
+}
+
 #[inline]
 fn bdf_pcie_gen_override(map_spec: &[u8], domain: u16, bus: u8, dev: u8, func: u8) -> Option<u32> {
     if map_spec.is_empty() {
@@ -158,6 +169,34 @@ pub fn effective_pcie_gen_for_bdf(
     func: u8,
 ) -> u32 {
     bdf_pcie_gen_override(map_spec, domain, bus, dev, func).unwrap_or(global_gen)
+}
+
+/// Resolves the legacy PCIe link-speed action for `(domain, bus, dev, func)`, distinguishing
+/// an explicit per-BDF `=0`/`=1` opt-out (`Untouched`) from the unset global `force_pcie_gen=0`
+/// default (`AutoLegacyBif`).
+#[inline]
+pub fn resolve_pcie_gen_action_for_bdf(
+    global_gen: u32,
+    map_spec: &[u8],
+    domain: u16,
+    bus: u8,
+    dev: u8,
+    func: u8,
+) -> LegacyPcieGenAction {
+    if let Some(val) = bdf_pcie_gen_override(map_spec, domain, bus, dev, func) {
+        return if val >= 2 {
+            LegacyPcieGenAction::OptInOverride(val)
+        } else {
+            LegacyPcieGenAction::Untouched
+        };
+    }
+    if global_gen == 0 {
+        LegacyPcieGenAction::AutoLegacyBif
+    } else if global_gen >= 2 {
+        LegacyPcieGenAction::OptInOverride(global_gen)
+    } else {
+        LegacyPcieGenAction::Untouched
+    }
 }
 
 /// Saved upstream bridge Link Control 2 Target Link Speed (`TLS[3:0]`), shared by both the
@@ -412,14 +451,9 @@ fn apply_pcie_gen_override_with_upstream_inner<R: RegisterIo>(
 }
 
 #[inline]
-const fn is_valid_bar0_reg(val: u32) -> bool {
-    val != u32::MAX && (val >> 20) != 0xbad
-}
-
-#[inline]
 fn read_valid_bar0<R: RegisterIo>(io: &mut R, offset: u32) -> Result<u32, NvStatus> {
     let val = io.read32(offset)?;
-    if !is_valid_bar0_reg(val) {
+    if super::bar0_poll::is_pri_fault_word(val) {
         return Err(NvStatus(0x56));
     }
     Ok(val)
@@ -1218,7 +1252,7 @@ fn poll_xp_link_config_idle<R: RegisterIo>(
 ) -> Result<u32, NvStatus> {
     for _ in 0..200 {
         let val = io.read32(NV_XP_PL_LINK_CONFIG_0)?;
-        if is_valid_bar0_reg(val) && (val & 0x1f) == 0 {
+        if !super::bar0_poll::is_pri_fault_word(val) && (val & 0x1f) == 0 {
             return Ok(val);
         }
         delay_us(250);
@@ -1464,14 +1498,40 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
     io: &mut R,
     delay_us: impl FnMut(u32),
 ) -> Result<Option<(PcieSpeed, PcieSpeed, PcieSpeed)>, LegacyBifError> {
-    apply_legacy_bif_link_speed_inner(
+    apply_legacy_bif_link_speed_with_upstream_and_pending(
         chip,
-        None,
         upstream_raw,
         None,
         get_upstream_tls,
         set_upstream_tls,
         None,
+        io,
+        delay_us,
+    )
+}
+
+/// Like [`apply_legacy_bif_link_speed_with_upstream`], but also flushes any previously
+/// unrecovered temporary PCIe control baselines before proceeding and records any newly
+/// unrecovered baselines in `pending_restore` so subsequent opens cannot bypass cleanup.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_legacy_bif_link_speed_with_upstream_and_pending<R: RegisterIo>(
+    chip: LegacyBifChip,
+    upstream_raw: u32,
+    upstream_port: Option<UpstreamPortId>,
+    get_upstream_tls: impl FnOnce() -> i32,
+    set_upstream_tls: impl FnMut(u32) -> i32,
+    pending_restore: Option<&mut PendingLegacyPcieRestore>,
+    io: &mut R,
+    delay_us: impl FnMut(u32),
+) -> Result<Option<(PcieSpeed, PcieSpeed, PcieSpeed)>, LegacyBifError> {
+    apply_legacy_bif_link_speed_inner(
+        chip,
+        None,
+        upstream_raw,
+        upstream_port,
+        get_upstream_tls,
+        set_upstream_tls,
+        pending_restore,
         io,
         delay_us,
     )
@@ -1575,6 +1635,7 @@ pub fn apply_legacy_bif_pcie_gen_override_with_upstream_and_pending<R: RegisterI
     )
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn apply_legacy_bif_link_speed_inner<R: RegisterIo>(
     chip: LegacyBifChip,
@@ -2445,11 +2506,46 @@ mod tests {
         assert_eq!(regs.lcs2 & 0xf, 2);
 
         // Per-BDF force_pcie_gen_map overrides global setting, including explicit '=0' opt-out.
-        let map = b"0000:01:00.0=2, 02:00.0=0, 0001:81:00.0=3";
+        let map = b"0000:01:00.0=2, 02:00.0=0, 0001:81:00.0=3, 04:00.0=1";
         assert_eq!(effective_pcie_gen_for_bdf(3, map, 0, 0x01, 0, 0), 2);
         assert_eq!(effective_pcie_gen_for_bdf(3, map, 0, 0x02, 0, 0), 0);
         assert_eq!(effective_pcie_gen_for_bdf(0, map, 1, 0x81, 0, 0), 3);
         assert_eq!(effective_pcie_gen_for_bdf(2, map, 0, 0x03, 0, 0), 2);
+
+        // Legacy action resolution separates unset global default (`0` -> AutoLegacyBif) from
+        // explicit global `1` or explicit per-BDF `=0`/`=1` opt-outs (`Untouched`).
+        assert_eq!(
+            resolve_pcie_gen_action_for_bdf(0, b"", 0, 0x03, 0, 0),
+            LegacyPcieGenAction::AutoLegacyBif
+        );
+        assert_eq!(
+            resolve_pcie_gen_action_for_bdf(1, b"", 0, 0x03, 0, 0),
+            LegacyPcieGenAction::Untouched
+        );
+        assert_eq!(
+            resolve_pcie_gen_action_for_bdf(2, b"", 0, 0x03, 0, 0),
+            LegacyPcieGenAction::OptInOverride(2)
+        );
+        assert_eq!(
+            resolve_pcie_gen_action_for_bdf(0, map, 0, 0x01, 0, 0),
+            LegacyPcieGenAction::OptInOverride(2)
+        );
+        assert_eq!(
+            resolve_pcie_gen_action_for_bdf(0, map, 0, 0x02, 0, 0),
+            LegacyPcieGenAction::Untouched
+        );
+        assert_eq!(
+            resolve_pcie_gen_action_for_bdf(0, map, 0, 0x04, 0, 0),
+            LegacyPcieGenAction::Untouched
+        );
+        assert_eq!(
+            resolve_pcie_gen_action_for_bdf(0, map, 0, 0x03, 0, 0),
+            LegacyPcieGenAction::AutoLegacyBif
+        );
+        assert_eq!(
+            resolve_pcie_gen_action_for_bdf(1, map, 1, 0x81, 0, 0),
+            LegacyPcieGenAction::OptInOverride(3)
+        );
     }
 
     #[test]
@@ -6465,6 +6561,52 @@ mod tests {
         );
         assert_eq!(mock.dl_mgr0, orig_dl_mgr0);
         assert!(pending.is_empty());
+
+        // Same pending-restore contract holds for automatic default-on BIF training.
+        let mut auto_mock = FailDlMgrRestoreMock {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            cfg0: 0,
+            dl_mgr0: orig_dl_mgr0,
+            priv_xv0: 0,
+            fail_dl_mgr0_restore: true,
+        };
+        let mut auto_pending = PendingLegacyPcieRestore::default();
+        let auto_err = apply_legacy_bif_link_speed_with_upstream_and_pending(
+            LegacyBifChip::Gp102ToGp104,
+            3,
+            None,
+            || 3,
+            |_| 0,
+            Some(&mut auto_pending),
+            &mut auto_mock,
+            |_| {},
+        );
+        assert_eq!(
+            auto_err,
+            Err(LegacyBifError {
+                status: NvStatus(0x56),
+                cleanup_status: Some(NvStatus(0x56)),
+            })
+        );
+        assert_eq!(auto_pending.xp_dl_mgr_0, Some(orig_dl_mgr0));
+        auto_mock.fail_dl_mgr0_restore = false;
+        let auto_ok = apply_legacy_bif_link_speed_with_upstream_and_pending(
+            LegacyBifChip::Gp102ToGp104,
+            3,
+            None,
+            || 3,
+            |_| 0,
+            Some(&mut auto_pending),
+            &mut auto_mock,
+            |_| {},
+        );
+        assert_eq!(
+            auto_ok,
+            Ok(Some((PcieSpeed::Gen3, PcieSpeed::Gen3, PcieSpeed::Gen3)))
+        );
+        assert_eq!(auto_mock.dl_mgr0, orig_dl_mgr0);
+        assert!(auto_pending.is_empty());
     }
 
     #[test]

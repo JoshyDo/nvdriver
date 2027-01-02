@@ -88,6 +88,7 @@ typedef unsigned int gfp_t;
 #define SZ_2M (2ULL << 20)
 #define U16_MAX ((u16)0xffffu)
 #define U32_MAX ((u32)0xffffffffu)
+#define U64_MAX ((u64)0xffffffffffffffffULL)
 #define BIT_ULL(nr) (1ULL << (nr))
 #define DMA_BIT_MASK(n) (((n) == 64) ? ~0ULL : ((1ULL << (n)) - 1ULL))
 #define min_t(type, x, y) ({ type __x = (x); type __y = (y); __x < __y ? __x : __y; })
@@ -223,11 +224,19 @@ static inline void mutex_lock(struct mutex *m) {
     m->locked = 1;
     mock_active_mutex_locks++;
 }
+static inline bool mutex_trylock(struct mutex *m) {
+    if (m->locked) return false;
+    mutex_lock(m);
+    return true;
+}
 static inline void mutex_unlock(struct mutex *m) {
     assert(m->locked == 1);
     assert(mock_active_mutex_locks > 0);
     m->locked = 0;
     mock_active_mutex_locks--;
+}
+static inline void lockdep_assert_held(const struct mutex *m) {
+    assert(m->locked == 1);
 }
 #endif
 """
@@ -238,6 +247,7 @@ MOCK_SPINLOCK_H = """\
 typedef struct { int locked; } spinlock_t;
 typedef struct { int locked; } raw_spinlock_t;
 #define DEFINE_SPINLOCK(n) spinlock_t n = { 0 }
+static inline void spin_lock_init(spinlock_t *l) { l->locked = 0; }
 static inline void raw_spin_lock_init(raw_spinlock_t *l) { l->locked = 0; }
 #define spin_lock_irqsave(l, flags) do { (flags) = 0; (l)->locked++; } while (0)
 #define spin_unlock_irqrestore(l, flags) do { (void)(flags); (l)->locked--; } while (0)
@@ -280,11 +290,19 @@ static inline void kfree(const void *p) { free((void *)p); }
 #endif
 """
 
+MOCK_JIFFIES_H = """#ifndef _MOCK_LINUX_JIFFIES_H
+#define _MOCK_LINUX_JIFFIES_H
+#define jiffies 0UL
+#define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
+#endif
+"""
+
 MOCK_DELAY_H = """\
 #ifndef _MOCK_LINUX_DELAY_H
 #define _MOCK_LINUX_DELAY_H
 static inline void udelay(unsigned long us) { (void)us; }
 static inline void msleep(unsigned int ms) { (void)ms; }
+static inline void usleep_range(unsigned long lo, unsigned long hi) { (void)lo; (void)hi; }
 #endif
 """
 
@@ -292,6 +310,8 @@ MOCK_IO_H = """\
 #ifndef _MOCK_LINUX_IO_H
 #define _MOCK_LINUX_IO_H
 #include <linux/types.h>
+u8 readb(const volatile void __iomem *addr);
+void writeb(u8 val, volatile void __iomem *addr);
 u32 readl(const volatile void __iomem *addr);
 void writel(u32 val, volatile void __iomem *addr);
 void writel_relaxed(u32 val, volatile void __iomem *addr);
@@ -299,9 +319,8 @@ u64 readq(const volatile void __iomem *addr);
 void writeq(u64 val, volatile void __iomem *addr);
 void writeq_relaxed(u64 val, volatile void __iomem *addr);
 void memcpy_fromio(void *dst, const volatile void __iomem *src, size_t count);
-static inline void memset_io(volatile void __iomem *dst, int c, size_t count) {
-    memset((void *)dst, c, count);
-}
+void memcpy_toio(volatile void __iomem *dst, const void *src, size_t count);
+void memset_io(volatile void __iomem *dst, int c, size_t count);
 void __iomem *ioremap_wc(resource_size_t phys_addr, unsigned long size);
 void iounmap(volatile void __iomem *addr);
 #endif
@@ -389,6 +408,7 @@ struct pci_dev *vga_default_device(void);
 MOCK_PCI_H = """\
 #ifndef _MOCK_LINUX_PCI_H
 #define _MOCK_LINUX_PCI_H
+#include <linux/atomic.h>
 #include <linux/types.h>
 #include <linux/list.h>
 
@@ -401,6 +421,13 @@ MOCK_PCI_H = """\
 #define PCI_EXP_DEVCTL_RELAX_EN 0x0010
 #define PCI_EXP_DEVSTA 0x0a
 #define PCI_EXP_DEVSTA_TRPND 0x0020
+#define PCI_EXP_DEVCAP2 0x24
+#define PCI_EXP_DEVCAP2_ATOMIC_ROUTE 0x00000040u
+#define PCI_EXP_DEVCAP2_ATOMIC_COMP32 0x00000080u
+#define PCI_EXP_DEVCAP2_ATOMIC_COMP64 0x00000100u
+#define PCI_EXP_DEVCTL2 0x28
+#define PCI_EXP_DEVCTL2_ATOMIC_REQ 0x0040u
+#define PCI_EXP_DEVCTL2_ATOMIC_EGRESS_BLOCK 0x0080u
 #define PCI_PM_CTRL 0x04
 #define PCI_PM_CTRL_STATE_MASK 0x0003
 #define PCI_PM_CTRL_NO_SOFT_RESET 0x0008
@@ -426,12 +453,17 @@ static inline resource_size_t resource_size(const struct resource *res) {
     return res->end >= res->start ? (res->end - res->start + 1) : 0;
 }
 
+struct bus_dma_region;
+struct dma_map_ops;
+struct iommu_domain;
 struct device {
     const char *init_name;
     int lock_held;
     u64 dma_mask;
     u64 coherent_dma_mask;
     unsigned int max_seg_size;
+    const struct bus_dma_region *dma_range_map;
+    struct { atomic_t usage_count; } power;
 };
 struct pci_driver { const char *name; };
 struct pci_host_bridge { bool preserve_config; };
@@ -465,6 +497,7 @@ struct pci_dev {
 };
 
 static inline const char *pci_name(const struct pci_dev *p) { return p->dev.init_name; }
+#define to_pci_dev(n) container_of(n, struct pci_dev, dev)
 static inline unsigned long pci_resource_flags(const struct pci_dev *p, int bar) { return p->resource[bar].flags; }
 static inline resource_size_t pci_resource_start(const struct pci_dev *p, int bar) { return p->resource[bar].start; }
 static inline resource_size_t pci_resource_len(const struct pci_dev *p, int bar) {
@@ -486,6 +519,9 @@ struct pci_dev *pci_dev_get(struct pci_dev *p);
 void pci_dev_put(struct pci_dev *p);
 int pci_enable_device_mem(struct pci_dev *p);
 void pci_disable_device(struct pci_dev *p);
+int pci_enable_atomic_ops_to_root(struct pci_dev *p, u32 comp_caps);
+struct pci_dev *pci_upstream_bridge(struct pci_dev *p);
+struct pci_dev *pcie_find_root_port(struct pci_dev *p);
 int pci_request_region(struct pci_dev *p, int bar, const char *res_name);
 void pci_release_region(struct pci_dev *p, int bar);
 void __iomem *pci_iomap(struct pci_dev *p, int bar, unsigned long maxlen);
@@ -497,6 +533,7 @@ int pci_read_config_word(const struct pci_dev *p, int where, u16 *val);
 int pci_write_config_word(struct pci_dev *p, int where, u16 val);
 int pci_read_config_dword(const struct pci_dev *p, int where, u32 *val);
 int pcie_capability_read_word(struct pci_dev *p, int pos, u16 *val);
+int pcie_capability_read_dword(struct pci_dev *p, int pos, u32 *val);
 int pcie_capability_set_word(struct pci_dev *p, int pos, u16 set);
 int pcie_capability_clear_word(struct pci_dev *p, int pos, u16 clear);
 int pci_save_state(struct pci_dev *p);
@@ -522,6 +559,11 @@ MOCK_EMPTY_H = """\
 #endif
 """
 
+MOCK_BUS_H = "#define BUS_NOTIFY_DEL_DEVICE 2\n#define BUS_NOTIFY_UNBOUND_DRIVER 6\n#define NOTIFY_DONE 0\nstruct bus_type { int unused; };\nstruct notifier_block { int (*notifier_call)(struct notifier_block *, unsigned long, void *); };\nextern struct bus_type pci_bus_type;\nint bus_register_notifier(struct bus_type *, struct notifier_block *);\nint bus_unregister_notifier(struct bus_type *, struct notifier_block *);\n"
+MOCK_IOMMU_H = "struct device; struct iommu_domain;\nstatic inline struct iommu_domain *iommu_get_domain_for_dev(struct device *d) { (void)d; return NULL; }\nstatic inline bool device_iommu_mapped(struct device *d) { (void)d; return false; }\n"
+MOCK_DMA_MAP_OPS_H = "struct device; struct dma_map_ops;\nstatic inline const struct dma_map_ops *get_dma_ops(struct device *d) { (void)d; return NULL; }\n"
+MOCK_KTIME_H = "#include <linux/types.h>\nu64 ktime_get_ns(void);\n"
+
 HARNESS_C = r"""
 #include <assert.h>
 #include <errno.h>
@@ -532,8 +574,12 @@ HARNESS_C = r"""
 #include <string.h>
 
 #include <linux/atomic.h>
+#include <linux/device/bus.h>
 #include <linux/dma-mapping.h>
+#include <linux/dma-map-ops.h>
 #include <linux/io.h>
+#include <linux/iommu.h>
+#include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -544,6 +590,7 @@ HARNESS_C = r"""
 #include <linux/workqueue.h>
 
 #include "pci_adapter.h"
+#include "pci_dma_retention.h"
 #include "sriov_reveal.h"
 
 extern void *mock_param_enable_resizable_bar(void);
@@ -570,6 +617,18 @@ static struct {
     int dma_mask_ret;
     int dma_widen_ret;
     int ro_clear_fail_count;
+    int atomic_ops_ret;
+    int atomic_ops_calls;
+    int atomic_clear_calls;
+    int atomic_clear_fail_count;
+    u32 atomic_devcap2;
+    u16 atomic_ep_devctl2;
+    struct pci_dev *mock_upstream_bridge;
+    struct pci_dev *mock_root_port;
+    u32 bridge_devcap2;
+    u16 bridge_devctl2;
+    u32 rp_devcap2;
+    u16 rp_devctl2;
     int pm_rt_enabled;
     int pm_rt_resume_get_ret;
     int pm_rt_resume_get_calls;
@@ -588,6 +647,8 @@ static struct {
     int flr_exec_calls;
     bool flr_saw_witness_bit;
     bool flr_clears_scratch30;
+    int readb_calls;
+    int writeb_calls;
     int readl_calls;
     int writel_calls;
     int writel_relaxed_calls;
@@ -595,6 +656,7 @@ static struct {
     int writeq_calls;
     int writeq_relaxed_calls;
     int memcpy_fromio_calls;
+    int memcpy_toio_calls;
     int gsp_after_reset_ret;
     int gsp_after_reset_calls;
     int wait_pending_tx_ok;
@@ -604,7 +666,63 @@ static struct {
     u32 config_dword_val;
     int config_dword_ret;
     int dev_trylock_ok;
+    struct device *retired_hwmon_dev;
+    u64 now_ns;
+    int recover_claim_ret;
+    int reap_claim_calls;
+    int bus_notifiers_registered;
+    bool retry_dma_leases_ok;
+    struct nv_rs_pci *retire_race_pci;
+    struct nv_rs_pci *bar1_zero_aer;
+    volatile void __iomem *drop_writel_addr;
 } M;
+
+static void assert_bar1_zero_holds_access(void)
+{
+    if (M.bar1_zero_aer)
+        assert(!nv_rs_pci_aer_quiesce_until(M.bar1_zero_aer, false, 0));
+}
+
+struct bus_type pci_bus_type;
+u64 ktime_get_ns(void) { return M.now_ns; }
+int bus_register_notifier(struct bus_type *b, struct notifier_block *n) { (void)b; (void)n; M.bus_notifiers_registered++; return 0; }
+int bus_unregister_notifier(struct bus_type *b, struct notifier_block *n) { (void)b; (void)n; M.bus_notifiers_registered--; return 0; }
+u32 nv_rs_pci_gpu_id(struct nv_rs_pci *p) { (void)p; return 0x100u; }
+bool nv_rs_gpu_pm_retry_dma_leases(u32 id) {
+    (void)id;
+    if (M.retire_race_pci) {
+        struct nv_rs_pci *rp = M.retire_race_pci;
+        M.retire_race_pci = NULL; M.retry_dma_leases_ok = true;
+        nv_rs_pci_retire_gsp_dma(rp);
+        return false;
+    }
+    return M.retry_dma_leases_ok;
+}
+int nvdriver_pci_drain_dma(struct pci_dev *pdev) {
+    u16 cmd, status;
+    if (!pci_is_pcie(pdev)) return -ENODEV;
+    pci_clear_master(pdev);
+    if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) || cmd == U16_MAX || (cmd & PCI_COMMAND_MASTER)) return -EIO;
+    if (!pci_wait_for_pending_transaction(pdev)) return -ETIMEDOUT;
+    if (pcie_capability_read_word(pdev, PCI_EXP_DEVSTA, &status) || status == U16_MAX || (status & PCI_EXP_DEVSTA_TRPND)) return -EIO;
+    return 0;
+}
+void nvdriver_pci_reap_claim_dma(struct nv_rs_pci_claim *c) { M.reap_claim_calls++; c->dma = NULL; }
+void nvdriver_pci_release_claim(struct nv_rs_pci_claim *c) {
+    struct pci_dev *p = c->pdev;
+    if (c->bar2) pci_iounmap(p, c->bar2);
+    if (c->bar1_wc) iounmap(c->bar1_wc);
+    if (c->bar2_wc) iounmap(c->bar2_wc);
+    if (c->bar1) pci_iounmap(p, c->bar1);
+    pci_iounmap(p, c->bar0); pci_disable_device(p); pci_release_region(p, 0); pci_dev_put(p); free(c);
+}
+int nvdriver_pci_recover_claim(struct pci_dev *p) { (void)p; return M.recover_claim_ret; }
+
+void nv_rs_hwmon_worker_stop(struct device *dev)
+{
+    assert(mock_active_mutex_locks == 1);
+    M.retired_hwmon_dev = dev;
+}
 
 static void reset_mock(void)
 {
@@ -691,6 +809,24 @@ int pci_enable_device_mem(struct pci_dev *p) {
     return 0;
 }
 void pci_disable_device(struct pci_dev *p) { p->enabled = false; }
+unsigned int nv_rs_force_p2p = 0x11;
+int pci_enable_atomic_ops_to_root(struct pci_dev *p, u32 comp_caps) {
+    (void)p;
+    assert(comp_caps == (PCI_EXP_DEVCAP2_ATOMIC_COMP32 | PCI_EXP_DEVCAP2_ATOMIC_COMP64));
+    M.atomic_ops_calls++;
+    return M.atomic_ops_ret;
+}
+struct pci_dev *pci_upstream_bridge(struct pci_dev *p) {
+    if (p == M.mock_root_port)
+        return NULL;
+    if (p == M.mock_upstream_bridge)
+        return M.mock_root_port;
+    return M.mock_upstream_bridge ? M.mock_upstream_bridge : M.mock_root_port;
+}
+struct pci_dev *pcie_find_root_port(struct pci_dev *p) {
+    (void)p;
+    return M.mock_root_port;
+}
 int pci_request_region(struct pci_dev *p, int bar, const char *res_name) {
     (void)p; (void)bar; (void)res_name;
     return M.request_region_ret;
@@ -714,6 +850,7 @@ void __iomem *pci_iomap_range(struct pci_dev *p, int bar, unsigned long offset, 
 void pci_iounmap(struct pci_dev *p, void __iomem *addr) { (void)p; (void)addr; }
 void __iomem *ioremap_wc(resource_size_t phys_addr, unsigned long size) {
     (void)size;
+    assert_bar1_zero_holds_access();
     if (M.fail_iomap) return NULL;
     if (phys_addr >= 0x90000000ULL && phys_addr < 0x90000000ULL + sizeof(g_bar1_mem))
         return g_bar1_mem + (phys_addr - 0x90000000ULL);
@@ -721,7 +858,21 @@ void __iomem *ioremap_wc(resource_size_t phys_addr, unsigned long size) {
 }
 void iounmap(volatile void __iomem *addr) { (void)addr; }
 
-void pci_set_master(struct pci_dev *p) { p->pci_command |= PCI_COMMAND_MASTER; }
+void memset_io(volatile void __iomem *dst, int c, size_t count)
+{
+    if (M.bar1_zero_aer)
+        nv_rs_pci_set_aer_mmio_blocked(M.bar1_zero_aer, true);
+    assert_bar1_zero_holds_access();
+    memset((void *)dst, c, count);
+}
+
+static struct nv_rs_pci *aer_during_set_master;
+void pci_set_master(struct pci_dev *p)
+{
+    if (aer_during_set_master)
+        nv_rs_pci_set_aer_recovering(aer_during_set_master, true);
+    p->pci_command |= PCI_COMMAND_MASTER;
+}
 void pci_clear_master(struct pci_dev *p) { p->pci_command &= (u16)~PCI_COMMAND_MASTER; }
 int pci_read_config_word(const struct pci_dev *p, int where, u16 *val) {
     if (where == PCI_COMMAND) { *val = p->pci_command; return PCIBIOS_SUCCESSFUL; }
@@ -742,6 +893,21 @@ int pci_read_config_dword(const struct pci_dev *p, int where, u32 *val) {
 int pcie_capability_read_word(struct pci_dev *p, int pos, u16 *val) {
     if (pos == PCI_EXP_DEVCTL) { *val = p->pcie_devctl; return 0; }
     if (pos == PCI_EXP_DEVSTA) { *val = p->pcie_devsta; return 0; }
+    if (pos == PCI_EXP_DEVCTL2) {
+        if (p == M.mock_upstream_bridge) { *val = M.bridge_devctl2; return PCIBIOS_SUCCESSFUL; }
+        if (p == M.mock_root_port) { *val = M.rp_devctl2; return PCIBIOS_SUCCESSFUL; }
+        *val = M.atomic_ep_devctl2;
+        return PCIBIOS_SUCCESSFUL;
+    }
+    return -EINVAL;
+}
+int pcie_capability_read_dword(struct pci_dev *p, int pos, u32 *val) {
+    if (pos == PCI_EXP_DEVCAP2) {
+        if (p == M.mock_upstream_bridge) { *val = M.bridge_devcap2; return PCIBIOS_SUCCESSFUL; }
+        if (p == M.mock_root_port) { *val = M.rp_devcap2; return PCIBIOS_SUCCESSFUL; }
+        *val = M.atomic_devcap2;
+        return PCIBIOS_SUCCESSFUL;
+    }
     return -EINVAL;
 }
 int pcie_capability_set_word(struct pci_dev *p, int pos, u16 set) {
@@ -749,6 +915,15 @@ int pcie_capability_set_word(struct pci_dev *p, int pos, u16 set) {
     return -EINVAL;
 }
 int pcie_capability_clear_word(struct pci_dev *p, int pos, u16 clear) {
+    if (pos == PCI_EXP_DEVCTL2) {
+        M.atomic_clear_calls++;
+        if (M.atomic_clear_fail_count > 0) {
+            M.atomic_clear_fail_count--;
+            return -EIO;
+        }
+        M.atomic_ep_devctl2 &= (u16)~clear;
+        return 0;
+    }
     if (pos == PCI_EXP_DEVCTL) {
         if (M.ro_clear_fail_count > 0) {
             M.ro_clear_fail_count--;
@@ -769,8 +944,24 @@ int pci_save_state(struct pci_dev *p) {
 void pci_restore_state(struct pci_dev *p) { (void)p; }
 int pci_set_power_state(struct pci_dev *p, int state) { p->current_state = state; return 0; }
 int pci_wait_for_pending_transaction(struct pci_dev *p) { (void)p; return M.wait_pending_tx_ok; }
-u32 readl(const volatile void __iomem *addr) { M.readl_calls++; return *(const volatile u32 *)addr; }
-void writel(u32 val, volatile void __iomem *addr) { M.writel_calls++; *(volatile u32 *)addr = val; }
+u8 readb(const volatile void __iomem *addr)
+{
+    M.readb_calls++;
+    return *(const volatile u8 *)addr;
+}
+void writeb(u8 val, volatile void __iomem *addr) { M.writeb_calls++; *(volatile u8 *)addr = val; }
+u32 readl(const volatile void __iomem *addr)
+{
+    assert_bar1_zero_holds_access();
+    M.readl_calls++;
+    return *(const volatile u32 *)addr;
+}
+void writel(u32 val, volatile void __iomem *addr) {
+    M.writel_calls++;
+    if (M.drop_writel_addr && addr == M.drop_writel_addr)
+        return;
+    *(volatile u32 *)addr = val;
+}
 void writel_relaxed(u32 val, volatile void __iomem *addr) { M.writel_relaxed_calls++; *(volatile u32 *)addr = val; }
 u64 readq(const volatile void __iomem *addr) { M.readq_calls++; return *(const volatile u64 *)addr; }
 void writeq(u64 val, volatile void __iomem *addr) { M.writeq_calls++; *(volatile u64 *)addr = val; }
@@ -778,6 +969,10 @@ void writeq_relaxed(u64 val, volatile void __iomem *addr) { M.writeq_relaxed_cal
 void memcpy_fromio(void *dst, const volatile void __iomem *src, size_t count) {
     M.memcpy_fromio_calls++;
     memcpy(dst, (const void *)src, count);
+}
+void memcpy_toio(volatile void __iomem *dst, const void *src, size_t count) {
+    M.memcpy_toio_calls++;
+    memcpy((void *)dst, src, count);
 }
 
 int pcie_reset_flr(struct pci_dev *p, bool probe) {
@@ -914,6 +1109,125 @@ static void test_bar_index_open_and_ro(void)
     assert(nv_rs_pci_open(&pdev, &p) == -ENOMEM && pdev.refcount == 1);
     M.fail_iomap = false;
 
+    /* Default force_p2p=0x11 never touches the AtomicOp requester (no enable, no clear). */
+    nv_rs_force_p2p = 0x11;
+    M.atomic_ops_calls = 0;
+    M.atomic_clear_calls = 0;
+    M.atomic_devcap2 = PCI_EXP_DEVCAP2_ATOMIC_COMP32 | PCI_EXP_DEVCAP2_ATOMIC_COMP64;
+    M.atomic_ep_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_REQ;
+    M.atomic_ops_ret = 0;
+    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
+    assert(M.atomic_ops_calls == 0 && M.atomic_clear_calls == 0);
+    assert(!nv_rs_pci_atomic_ops_enabled(p));
+    nv_rs_pci_put(p);
+    assert(pdev.refcount == 1);
+    nv_rs_force_p2p = 0x211;
+
+    /* A refused AtomicOp requester enable is not fatal and keeps nv_rs_pci_atomic_ops_enabled
+     * false even when firmware left ATOMIC_REQ set and endpoint DEVCAP2 advertises 32/64-bit.
+     * The refusal clears DevCtl2.ATOMIC_REQ and leaves unrelated bits (0x0400) untouched. */
+    M.atomic_ops_ret = -EOPNOTSUPP;
+    M.atomic_ep_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_REQ | 0x0400u;
+    M.atomic_clear_calls = 0;
+    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
+    assert(M.atomic_ops_calls == 1);
+    assert(M.atomic_clear_calls == 1);
+    assert(M.atomic_ep_devctl2 == 0x0400u);
+    assert(!nv_rs_pci_atomic_ops_enabled(p));
+    nv_rs_pci_put(p);
+    assert(pdev.refcount == 1);
+    /* A transient clear failure is retried; the read-back then confirms ATOMIC_REQ is clear. */
+    M.atomic_ep_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_REQ | 0x0400u;
+    M.atomic_clear_calls = 0;
+    M.atomic_clear_fail_count = 1;
+    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
+    assert(M.atomic_clear_calls == 2);
+    assert(M.atomic_clear_fail_count == 0);
+    assert(M.atomic_ep_devctl2 == 0x0400u);
+    assert(!nv_rs_pci_atomic_ops_enabled(p));
+    nv_rs_pci_put(p);
+    assert(pdev.refcount == 1);
+    /* If every bounded clear attempt fails, the open still succeeds, ATOMIC_REQ stays set
+     * (reported by dev_warn), and nv_rs_pci_atomic_ops_enabled stays false. */
+    M.atomic_ep_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_REQ | 0x0400u;
+    M.atomic_clear_calls = 0;
+    M.atomic_clear_fail_count = 100;
+    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
+    assert(M.atomic_clear_calls == 3);
+    assert(M.atomic_ep_devctl2 == (PCI_EXP_DEVCTL2_ATOMIC_REQ | 0x0400u));
+    assert(!nv_rs_pci_atomic_ops_enabled(p));
+    nv_rs_pci_put(p);
+    assert(pdev.refcount == 1);
+    M.atomic_clear_fail_count = 0;
+    /* rc=0 without ATOMIC_REQ set in read-back DEVCTL2 keeps atomic_ops_enabled false. */
+    M.atomic_ops_ret = 0;
+    M.atomic_ep_devctl2 = 0;
+    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
+    assert(!nv_rs_pci_atomic_ops_enabled(p));
+    nv_rs_pci_put(p);
+    assert(pdev.refcount == 1);
+    /* Endpoint missing 64-bit completer support keeps atomic_ops_enabled false even on rc=0,
+     * and its ATOMIC_REQ is cleared. */
+    M.atomic_ep_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_REQ;
+    M.atomic_devcap2 = PCI_EXP_DEVCAP2_ATOMIC_COMP32;
+    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
+    assert(!nv_rs_pci_atomic_ops_enabled(p));
+    assert((M.atomic_ep_devctl2 & PCI_EXP_DEVCTL2_ATOMIC_REQ) == 0);
+    nv_rs_pci_put(p);
+    assert(pdev.refcount == 1);
+    /* Both rc=0 and endpoint 32/64-bit completer bits enable nv_rs_pci_atomic_ops_enabled.
+     * Verify root-port ATOMIC_ROUTE and bridge/root-port ATOMIC_EGRESS_BLOCK gating. Each case
+     * starts with ATOMIC_REQ set on the endpoint, since a refused case clears it. */
+    struct pci_dev sw_port, rp_dev;
+    struct pci_bus sw_bus, rp_bus;
+    init_pdev(&sw_port, &sw_bus, true);
+    init_pdev(&rp_dev, &rp_bus, true);
+    M.mock_upstream_bridge = &sw_port;
+    M.mock_root_port = &rp_dev;
+    M.atomic_devcap2 = PCI_EXP_DEVCAP2_ATOMIC_COMP32 | PCI_EXP_DEVCAP2_ATOMIC_COMP64;
+    /* Bridge blocking egress disables both enabled and root_route. */
+    M.atomic_ep_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_REQ;
+    M.bridge_devcap2 = PCI_EXP_DEVCAP2_ATOMIC_ROUTE;
+    M.bridge_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_EGRESS_BLOCK;
+    M.rp_devcap2 = PCI_EXP_DEVCAP2_ATOMIC_ROUTE;
+    M.rp_devctl2 = 0;
+    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
+    assert(!nv_rs_pci_atomic_ops_enabled(p) && !nv_rs_pci_atomic_ops_root_route(p));
+    assert((M.atomic_ep_devctl2 & PCI_EXP_DEVCTL2_ATOMIC_REQ) == 0);
+    nv_rs_pci_put(p);
+    /* Root port blocking egress also disables both enabled and root_route. */
+    M.atomic_ep_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_REQ;
+    M.bridge_devctl2 = 0;
+    M.rp_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_EGRESS_BLOCK;
+    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
+    assert(!nv_rs_pci_atomic_ops_enabled(p) && !nv_rs_pci_atomic_ops_root_route(p));
+    assert((M.atomic_ep_devctl2 & PCI_EXP_DEVCTL2_ATOMIC_REQ) == 0);
+    nv_rs_pci_put(p);
+    /* Root port without ATOMIC_ROUTE keeps enabled=true (same-switch) but root_route=false. */
+    M.atomic_ep_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_REQ;
+    M.rp_devctl2 = 0;
+    M.rp_devcap2 = 0;
+    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
+    assert(nv_rs_pci_atomic_ops_enabled(p) && !nv_rs_pci_atomic_ops_root_route(p));
+    assert((M.atomic_ep_devctl2 & PCI_EXP_DEVCTL2_ATOMIC_REQ) != 0);
+    nv_rs_pci_put(p);
+    /* Root port with ATOMIC_ROUTE and no egress block sets both enabled=true and root_route=true. */
+    M.atomic_ep_devctl2 = PCI_EXP_DEVCTL2_ATOMIC_REQ;
+    M.rp_devcap2 = PCI_EXP_DEVCAP2_ATOMIC_ROUTE;
+    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL);
+    assert(nv_rs_pci_atomic_ops_enabled(p) && nv_rs_pci_atomic_ops_root_route(p));
+    nv_rs_pci_put(p);
+    assert(pdev.refcount == 1);
+    M.mock_upstream_bridge = NULL;
+    M.mock_root_port = NULL;
+    M.bridge_devcap2 = 0;
+    M.bridge_devctl2 = 0;
+    M.rp_devcap2 = 0;
+    M.rp_devctl2 = 0;
+    M.atomic_ep_devctl2 = 0;
+    M.atomic_devcap2 = 0;
+    M.atomic_clear_fail_count = 0;
+
     /* Relaxed Ordering param callback & deferred restore via nv_rs_pci_ro_exit() */
     struct kernel_param kp = {
         .ops = mock_cb_ops_enable_pcie_relaxed_ordering(),
@@ -1025,6 +1339,7 @@ static void test_dma_bus_master_suspend_gen_and_flr(void)
     assert(nv_rs_pci_bus_master_disable_for_gen(p, gen0) == 0);
 
     nv_rs_pci_revoke_bus_master_for_suspend(p);
+    assert(M.retired_hwmon_dev == &pdev.dev);
     assert(nv_rs_pci_is_suspend_dma_revoked(p));
     assert(nv_rs_pci_bus_master(p, true) == -EACCES);
     assert(nv_rs_pci_write32_unless_suspend_revoked(p, 0, 0x1234u) == -EIO);
@@ -1074,6 +1389,8 @@ static void test_dma_bus_master_suspend_gen_and_flr(void)
 
 static void reset_mmio_counts(void)
 {
+    M.readb_calls = 0;
+    M.writeb_calls = 0;
     M.readl_calls = 0;
     M.writel_calls = 0;
     M.writel_relaxed_calls = 0;
@@ -1081,6 +1398,7 @@ static void reset_mmio_counts(void)
     M.writeq_calls = 0;
     M.writeq_relaxed_calls = 0;
     M.memcpy_fromio_calls = 0;
+    M.memcpy_toio_calls = 0;
 }
 
 static void assert_pte64_writes(int expected_count)
@@ -1146,7 +1464,7 @@ static void test_bar_mmio_and_config_access(void)
     assert(nv_rs_pci_bar1_zero(p, 0x1000, 0x1000) == 0);
     assert(*(u32 *)(g_bar1_mem + 0x1000) == 0u);
 
-    assert(nv_rs_pci_bar1_wc_map(p, 0, 0x2000) == 0);
+    assert(nv_rs_pci_bar1_wc_map(p, 0, 0, 0x2000) == 0);
     u64 wvals[2] = { 0x0102030405060708ULL, 0xfedcba9876543210ULL };
     u64 rvals[2] = { 0, 0 };
     reset_mmio_counts();
@@ -1165,7 +1483,34 @@ static void test_bar_mmio_and_config_access(void)
     reset_mmio_counts();
     assert(nv_rs_pci_bar1_wc_read64(p, 0x48, &v64) == 0 && v64 == 0ULL);
     assert_wc_read64(1);
+
+    /* 4-byte-aligned WC byte copy: offset and length checks, then one memcpy_toio */
+    u8 src8[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    reset_mmio_counts();
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x80, src8, sizeof(src8)) == 0);
+    assert(M.memcpy_toio_calls == 1);
+    assert(g_bar1_mem[0x80] == 1 && g_bar1_mem[0x87] == 8 && g_bar1_mem[0x88] == 0);
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x82, src8, 4) == -EINVAL);
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x80, src8, 6) == -EINVAL);
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x80, NULL, 4) == -EINVAL);
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x1ffc, src8, 8) == -ERANGE);
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x2000, src8, 4) == -ERANGE);
+    reset_mmio_counts();
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x80, src8, 0) == 0 && M.memcpy_toio_calls == 0);
+    assert(nv_rs_pci_bar1_wc_write_bytes(p, 0x2000, src8, 0) == 0 && M.memcpy_toio_calls == 0);
     nv_rs_pci_bar1_wc_unmap(p);
+
+    /* Byte BAR0 accessors: width 1 allows any offset, bounds are checked against the BAR length */
+    reset_mmio_counts();
+    assert(nv_rs_pci_write8(p, 0x101, 0x1234u) == 0 && M.writeb_calls == 1);
+    assert(g_bar0_mem[0x101] == 0x34 && g_bar0_mem[0x100] == 0 && g_bar0_mem[0x102] == 0);
+    assert(nv_rs_pci_read8(p, 0x101, &v32) == 0 && v32 == 0x34u && M.readb_calls == 1);
+    assert(nv_rs_pci_read8(p, 0x102, &v32) == 0 && v32 == 0u);
+    assert(nv_rs_pci_read8(p, 0x3fff, &v32) == 0);
+    assert(nv_rs_pci_read8(p, 0x4000, &v32) == -ERANGE);
+    assert(nv_rs_pci_write8(p, 0x4000, 1u) == -ERANGE);
+    assert(nv_rs_pci_read32(p, 0x102, &v32) == -EINVAL);
+    assert(M.readb_calls == 3 && M.writeb_calls == 1 && M.readl_calls == 0 && M.writel_calls == 0);
 
     /* function_present & read_config32 validation */
     bool present = false;
@@ -1179,6 +1524,185 @@ static void test_bar_mmio_and_config_access(void)
     nv_rs_pci_put(p);
 }
 
+static void test_pramin_lock_and_zero(void)
+{
+    struct pci_dev pdev;
+    struct pci_bus bus;
+    struct nv_rs_pci *p = NULL;
+    u32 sel = 0x1700u, off = 0x2000u;
+
+    reset_mock();
+    init_pdev(&pdev, &bus, false);
+    assert(nv_rs_pci_open(&pdev, &p) == 0);
+    nv_rs_pci_pramin_lock(NULL);
+    nv_rs_pci_pramin_unlock(NULL);
+    assert(mock_active_mutex_locks == 0 && nv_rs_pci_pramin_zero(NULL, sel, 1, off, 1) == -EINVAL);
+
+    nv_rs_pci_pramin_lock(p);
+    assert(mock_active_mutex_locks == 1);
+    assert(nv_rs_pci_pramin_zero(p, sel + 1, 1, off, 1) == -EINVAL);
+    assert(nv_rs_pci_pramin_zero(p, sel, 1, off + 2, 1) == -EINVAL);
+    assert(nv_rs_pci_pramin_zero(p, sizeof(g_bar0_mem), 1, off, 1) == -ERANGE);
+    assert(nv_rs_pci_pramin_zero(p, sel, 1, off, (sizeof(g_bar0_mem) - off) / 4 + 1) == -ERANGE);
+
+    /* Destination overlapping [selector, selector + 4) is rejected before any MMIO. */
+    *(u32 *)(g_bar0_mem + sel - 4) = 0x66666666u;
+    *(u32 *)(g_bar0_mem + sel) = 0x55555555u;
+    *(u32 *)(g_bar0_mem + sel + 4) = 0x77777777u;
+    reset_mmio_counts();
+    assert(nv_rs_pci_pramin_zero(p, sel, 0x42u, sel, 2) == -EINVAL);
+    assert(nv_rs_pci_pramin_zero(p, sel, 0x42u, sel - 4, 2) == -EINVAL);
+    assert(M.readl_calls == 0 && M.writel_calls == 0);
+    assert(*(u32 *)(g_bar0_mem + sel - 4) == 0x66666666u &&
+           *(u32 *)(g_bar0_mem + sel) == 0x55555555u &&
+           *(u32 *)(g_bar0_mem + sel + 4) == 0x77777777u);
+
+    *(u32 *)(g_bar0_mem + off - 4) = 0x11111111u;
+    *(u32 *)(g_bar0_mem + off) = 0xdeadbeefu;
+    *(u32 *)(g_bar0_mem + off + 4) = 0xcafebabeu;
+    *(u32 *)(g_bar0_mem + off + 8) = 0x22222222u;
+    reset_mmio_counts();
+    assert(nv_rs_pci_pramin_zero(p, sel, 0x42u, off, 2) == 0 && M.writel_calls == 3 && M.readl_calls == 3);
+    assert(*(u32 *)(g_bar0_mem + sel) == 0x42u && *(u32 *)(g_bar0_mem + off - 4) == 0x11111111u);
+    assert(*(u32 *)(g_bar0_mem + off) == 0u && *(u32 *)(g_bar0_mem + off + 4) == 0u && *(u32 *)(g_bar0_mem + off + 8) == 0x22222222u);
+
+    /* Matching selector skips selector write; non-sticking selector returns -EIO without zeroing. */
+    *(u32 *)(g_bar0_mem + off) = 0x33333333u;
+    reset_mmio_counts();
+    assert(nv_rs_pci_pramin_zero(p, sel, 0x42u, off, 1) == 0 && *(u32 *)(g_bar0_mem + off) == 0u &&
+           M.writel_calls == 1 && M.readl_calls == 2);
+    *(u32 *)(g_bar0_mem + off) = 0x44444444u;
+    M.drop_writel_addr = g_bar0_mem + sel;
+    assert(nv_rs_pci_pramin_zero(p, sel, 0x99u, off, 1) == -EIO && *(u32 *)(g_bar0_mem + off) == 0x44444444u);
+    M.drop_writel_addr = NULL;
+
+    nv_rs_pci_set_aer_mmio_blocked(p, true);
+    assert(nv_rs_pci_pramin_zero(p, sel, 0x42u, off, 1) == -ENODEV);
+    nv_rs_pci_set_aer_mmio_blocked(p, false);
+    pdev.disconnected = true;
+    assert(nv_rs_pci_pramin_zero(p, sel, 0x42u, off, 1) == -ENODEV);
+    pdev.disconnected = false;
+    nv_rs_pci_pramin_unlock(p);
+
+    nv_rs_pci_revoke_bus_master_for_suspend(p);
+    nv_rs_pci_pramin_lock(p);
+    assert(nv_rs_pci_pramin_zero(p, sel, 0x42u, off, 1) == -EIO);
+    nv_rs_pci_pramin_unlock(p);
+    nv_rs_pci_clear_suspend_dma_revoked(p);
+    assert(mock_active_mutex_locks == 0);
+    nv_rs_pci_put(p);
+}
+
+static void test_aer_drains_bar1_zero(void)
+{
+    struct pci_dev pdev;
+    struct pci_bus bus;
+    struct nv_rs_pci *p = NULL;
+
+    reset_mock();
+    init_pdev(&pdev, &bus, true);
+    assert(nv_rs_pci_open(&pdev, &p) == 0);
+
+    /* Range and mapping errors release access. */
+    assert(nv_rs_pci_bar1_zero(p, sizeof(g_bar1_mem), 0x1000) == -ENXIO);
+    assert(mock_active_mutex_locks == 0);
+    M.fail_iomap = true;
+    assert(nv_rs_pci_bar1_zero(p, 0, 0x1000) == -ENOMEM);
+    assert(mock_active_mutex_locks == 0);
+    M.fail_iomap = false;
+
+    memset(g_bar1_mem, 0xaa, sizeof(g_bar1_mem));
+    reset_mmio_counts();
+    M.bar1_zero_aer = p;
+    /* The mock freezes the link during memset_io and attempts an immediate
+     * AER drain during mapping, zeroing, and the posted-write readback. */
+    assert(nv_rs_pci_bar1_zero(p, 0, 0x1000) == 0);
+    assert(nv_rs_pci_is_aer_mmio_blocked(p));
+    assert(nv_rs_pci_aer_quiesce_until(p, false, 0));
+    assert(nv_rs_pci_bar1_zero(p, 0x1000, 0x1000) == -ENODEV);
+    M.bar1_zero_aer = NULL;
+    assert(M.readl_calls == 1 && g_bar1_mem[0xfff] == 0 && g_bar1_mem[0x1000] == 0xaa);
+    nv_rs_pci_put(p);
+}
+
+static void test_retention_and_aer_recovery_hooks(void)
+{
+    reset_mock();
+    struct pci_bus bus; struct pci_dev pdev; struct nv_rs_pci *p = NULL;
+    init_pdev(&pdev, &bus, false);
+    assert(nv_rs_pci_retained_dma_register() == 0 && M.bus_notifiers_registered == 1);
+    assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL && !nv_rs_pci_is_aer_recovering(p));
+    assert(nv_rs_pci_aer_enable_mmu_flush(p) == -EACCES && !(pdev.pci_command & PCI_COMMAND_MASTER));
+    u32 qword = 1;
+    /* The gate can be published while a pre-AER enable owns access. */
+    aer_during_set_master = p;
+    assert(nv_rs_pci_bus_master(p, true) == -EIO);
+    aer_during_set_master = NULL;
+    assert(nv_rs_pci_is_aer_recovering(p) && !(pdev.pci_command & PCI_COMMAND_MASTER));
+    assert(nv_rs_pci_bus_master(p, true) == -EACCES && nv_rs_pci_aer_restore_bus_master(p) == 0 && (pdev.pci_command & PCI_COMMAND_MASTER));
+    assert(nv_rs_pci_write32_boot(p, 0x10, 0x1234, NULL, NULL, U64_MAX) == -EAGAIN && nv_rs_pci_write32_pair_boot(p, 0x10, 1, 0x14, 2) == -EAGAIN);
+    assert(nv_rs_pci_call_while_operational(p, NULL, NULL) == -EIO && nv_rs_pci_store_queue_word(p, &qword, 2, true) == -EIO && qword == 1);
+    assert(nv_rs_pci_store_queue_word(p, &qword, 3, false) == 0 && qword == 3);
+
+    /* A runtime poll must see an error, even when the bus would return all ones. */
+    u32 value = 0;
+    *(u32 *)(g_bar0_mem + 0x10) = U32_MAX;
+    assert(nv_rs_pci_read32(p, 0x10, &value) == 0 && value == U32_MAX);
+    nv_rs_pci_set_aer_mmio_blocked(p, true);
+    assert(!nv_rs_pci_is_removed(p));
+    assert(nv_rs_pci_read32(p, 0x10, &value) == -ENODEV);
+    assert(nv_rs_pci_read32_irq(p, 0x10, &value) == -ENODEV);
+    assert(nv_rs_pci_bar1_read32(p, 0x10, &value) == -ENODEV);
+    assert(nv_rs_pci_bar2_read32(p, 0x10, &value) == -ENODEV);
+    assert(nv_rs_pci_write32_pair_boot(p, 0x10, 1, 0x14, 2) == -ENODEV);
+    assert(nv_rs_pci_store_queue_word(p, &qword, 2, false) == -ENODEV && qword == 3);
+    assert(nv_rs_pci_aer_restore_bus_master(p) == -ENODEV);
+    assert(nv_rs_pci_aer_quiesce_until(p, true, 0));
+    assert(nv_rs_pci_is_suspend_dma_revoked(p) && !(pdev.pci_command & PCI_COMMAND_MASTER));
+    assert(nv_rs_pci_aer_enable_mmu_flush(p) == -EACCES);
+    assert(*(u32 *)(g_bar0_mem + 0x10) == U32_MAX);
+    nv_rs_pci_set_aer_mmio_blocked(p, false);
+    assert(nv_rs_pci_read32(p, 0x10, &value) == 0 && value == U32_MAX);
+    assert(nv_rs_pci_aer_enable_mmu_flush(p) == 0 && (pdev.pci_command & PCI_COMMAND_MASTER));
+    assert(nv_rs_pci_is_aer_recovering(p) && nv_rs_pci_is_suspend_dma_revoked(p));
+    assert(nv_rs_pci_bus_master(p, true) == -EACCES);
+    assert(nv_rs_pci_aer_enable_mmu_flush(p) == -EACCES);
+    assert(nv_rs_pci_bus_master(p, false) == 0 && !(pdev.pci_command & PCI_COMMAND_MASTER));
+    assert(nv_rs_pci_clear_suspend_dma_revoked(p));
+    assert(nv_rs_pci_bus_master(p, true) == -EACCES);
+
+    nv_rs_pci_set_aer_recovering(p, false);
+    M.now_ns = 100;
+    assert(!nv_rs_pci_is_aer_recovering(p) && nv_rs_pci_write32_boot(p, 0x10, 0xdeadbeef, NULL, NULL, 99) == -ETIMEDOUT);
+    assert(nv_rs_pci_write32_boot(p, 0x10, 0x11223344, NULL, NULL, 100) == 0 && nv_rs_pci_write32_pair_boot(p, 0x10, 0xaa, 0x14, 0xbb) == 0);
+    assert(*(u32 *)(g_bar0_mem + 0x10) == 0xaa && *(u32 *)(g_bar0_mem + 0x14) == 0xbb);
+    assert(nv_rs_pci_call_while_operational(p, NULL, NULL) == 0 && nv_rs_pci_store_queue_word(p, &qword, 4, true) == 0 && qword == 4);
+    struct nv_rs_dma_context *fake_ctx = (struct nv_rs_dma_context *)(uintptr_t)0x1000, *next_ctx = (struct nv_rs_dma_context *)(uintptr_t)0x2000;
+    assert(nv_rs_pci_dma_acquire(p, 32) == 0);
+    nv_rs_pci_abandon_dma_context(p, fake_ctx, &next_ctx);
+    assert(next_ctx == NULL);
+    nv_rs_pci_close_access(p);
+    nv_rs_pci_set_aer_mmio_blocked(p, false);
+    assert(nv_rs_pci_is_removed(p) && nv_rs_pci_read32(p, 0x10, &value) == -ENODEV);
+    nv_rs_pci_finish_remove(p);
+    assert(M.reap_claim_calls == 0);
+    nv_rs_pci_mark_removed(p);
+    nv_rs_pci_finish_remove(p);
+    assert(M.reap_claim_calls == 0);
+    pdev.disconnected = true;
+    nv_rs_pci_finish_remove(p);
+    assert(M.reap_claim_calls == 1);
+    pdev.disconnected = false;
+    M.retry_dma_leases_ok = false;
+    nv_rs_pci_retire_gsp_dma(p);
+    M.retire_race_pci = p;
+    nv_rs_pci_retire_gsp_dma(p);
+    nv_rs_pci_put(p);
+    assert(!pdev.enabled);
+    nv_rs_pci_retained_dma_unregister();
+    assert(M.bus_notifiers_registered == 0);
+}
+
 int main(void)
 {
     test_bar_index_open_and_ro();
@@ -1188,6 +1712,12 @@ int main(void)
     test_dma_bus_master_suspend_gen_and_flr();
     assert(mock_active_mutex_locks == 0);
     test_bar_mmio_and_config_access();
+    assert(mock_active_mutex_locks == 0);
+    test_pramin_lock_and_zero();
+    assert(mock_active_mutex_locks == 0);
+    test_aer_drains_bar1_zero();
+    assert(mock_active_mutex_locks == 0);
+    test_retention_and_aer_recovery_hooks();
     assert(mock_active_mutex_locks == 0);
     printf("pci_adapter_kernel: PASS\n");
     return 0;
@@ -1217,6 +1747,7 @@ class PciAdapterKernelHostTests(unittest.TestCase):
                 "workqueue.h": MOCK_WORKQUEUE_H,
                 "slab.h": MOCK_SLAB_H,
                 "delay.h": MOCK_DELAY_H,
+                "jiffies.h": MOCK_JIFFIES_H,
                 "io.h": MOCK_IO_H,
                 "io-64-nonatomic-lo-hi.h": MOCK_EMPTY_H,
                 "string.h": MOCK_EMPTY_H,
@@ -1226,9 +1757,14 @@ class PciAdapterKernelHostTests(unittest.TestCase):
                 "pm_runtime.h": MOCK_PM_RUNTIME_H,
                 "vgaarb.h": MOCK_VGAARB_H,
                 "pci.h": MOCK_PCI_H,
+                "iommu.h": MOCK_IOMMU_H,
+                "dma-map-ops.h": MOCK_DMA_MAP_OPS_H,
+                "ktime.h": MOCK_KTIME_H,
             }
             for name, content in linux_headers.items():
                 (linux_dir / name).write_text(content, encoding="utf-8")
+            (linux_dir / "device").mkdir(parents=True)
+            (linux_dir / "device" / "bus.h").write_text(MOCK_BUS_H, encoding="utf-8")
             (gen_dir / "utsrelease.h").write_text(MOCK_UTSRELEASE_H, encoding="utf-8")
 
             harness = root / "harness.c"

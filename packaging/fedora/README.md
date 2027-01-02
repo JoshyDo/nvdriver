@@ -9,13 +9,16 @@ Nobara, and RHEL-family systems (`x86_64` and `aarch64`).
 - RPM packaging tools: `sudo dnf install rpm-build systemd-rpm-macros`
 - Kernel headers matching your target kernel:
   `sudo dnf install kernel-devel-$(uname -r) kernel-headers`
+  The target kernel must have `CONFIG_DRM` enabled: the DKMS package expects
+  `nvidia_rs_drm`, which Kbuild omits when DRM is disabled.
 - The pinned Rust toolchain declared in `rust-toolchain.toml` (with the
   `x86_64-unknown-none` or `aarch64-unknown-none` target installed, plus
   `rust-src` on `aarch64`) **available in `root`'s DKMS build environment**
   (system-wide `PATH` or `/root/.cargo` / `/root/.rustup`), because DKMS runs
   as `root` during `dnf install` and kernel-upgrade autoinstall.
-- GPU firmware provisioned separately (`nvdriver-dkms` ships kernel modules
-  only): GSP blobs under `/lib/firmware/nvidia/` (e.g. `gsp_*.bin`) or
+- GPU firmware provisioned separately (`nvdriver-dkms` ships module sources
+  for DKMS to build, not prebuilt modules): GSP blobs under
+  `/lib/firmware/nvidia/` (e.g. `gsp_*.bin`) or
   extracted pre-GSP packs under `/lib/firmware/nvidia-rs/` (see
   [docs/INSTALL.md](../../docs/INSTALL.md)).
 - Matching NVIDIA userspace libraries (`libcuda.so`, `nvidia-smi`, etc.).
@@ -32,19 +35,21 @@ DKMS uses one `/usr/src/nvdriver-<version>` directory per version. Restoring
 the previous kernel modules after a failed build cannot recover overwritten
 sources for the next kernel.
 
-From the repository root, stage sources in an isolated temporary directory so
-your checkout is never modified:
+From the repository root, stage the committed sources in an isolated temporary
+directory. Commit any changes you want to package first; the archive uses
+`HEAD` and excludes untracked build products.
 
 ```sh
-VER="$(sed -n 's/^PACKAGE_VERSION="\([^"]*\)"/\1/p' dkms.conf)" &&
+SOURCE_REV="$(git rev-parse --verify HEAD)" &&
+  VER="$(git show "$SOURCE_REV:dkms.conf" | sed -n 's/^PACKAGE_VERSION="\([^"]*\)"/\1/p')" &&
   : "${VER:?failed to read PACKAGE_VERSION from dkms.conf}" &&
   BUILD_DIR="$(mktemp -d)" && : "${BUILD_DIR:?mktemp -d failed}" &&
   mkdir -p "$BUILD_DIR/rpmbuild/SOURCES" "$BUILD_DIR/rpmbuild/SPECS" &&
-  mkdir -p "$BUILD_DIR/nvdriver-$VER" &&
-  cp -a LICENSE Makefile utils.mk version.mk Cargo.toml Cargo.lock rust-toolchain.toml dkms.conf install.sh src kernel-open tools "$BUILD_DIR/nvdriver-$VER/" &&
-  tar -C "$BUILD_DIR" -czf "$BUILD_DIR/rpmbuild/SOURCES/nvdriver-$VER.tar.gz" "nvdriver-$VER" &&
-  cp packaging/fedora/nvdriver.conf "$BUILD_DIR/rpmbuild/SOURCES/" &&
-  cp packaging/fedora/nvdriver-dkms.spec "$BUILD_DIR/rpmbuild/SPECS/" &&
+  git archive --format=tar.gz --prefix="nvdriver-$VER/" \
+    --output="$BUILD_DIR/rpmbuild/SOURCES/nvdriver-$VER.tar.gz" "$SOURCE_REV" \
+    LICENSE Makefile utils.mk version.mk Cargo.toml Cargo.lock rust-toolchain.toml dkms.conf install.sh src kernel-open tools &&
+  git show "$SOURCE_REV:packaging/fedora/nvdriver.conf" > "$BUILD_DIR/rpmbuild/SOURCES/nvdriver.conf" &&
+  git show "$SOURCE_REV:packaging/fedora/nvdriver-dkms.spec" > "$BUILD_DIR/rpmbuild/SPECS/nvdriver-dkms.spec" &&
   rpmbuild --define "_topdir $BUILD_DIR/rpmbuild" -ba "$BUILD_DIR/rpmbuild/SPECS/nvdriver-dkms.spec"
 ```
 

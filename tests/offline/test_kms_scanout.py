@@ -226,6 +226,11 @@ static int g_blob_creates = 0;
 static int g_blob_destroys = 0;
 static int g_atomic_commits = 0;
 static int g_map_dumb_calls = 0;
+/* kms-scanout waits for each flip before submitting the next one. */
+static int g_flip_fd = -1;
+static void *g_flip_data;
+static int g_flip_requests;
+static int g_flip_events;
 
 extern int __real_open(const char *path, int flags, ...);
 int __wrap_open(const char *path, int flags, ...) {
@@ -296,13 +301,20 @@ int __wrap_munmap(void *addr, size_t len) {
 
 extern int __real_poll(struct pollfd *fds, nfds_t nfds, int timeout);
 int __wrap_poll(struct pollfd *fds, nfds_t nfds, int timeout) {
-    (void)fds; (void)nfds;
     if (env_int("BLOCK_POLL")) {
         fprintf(stderr, "POLL_BLOCKING\n");
         fflush(stderr);
         return __real_poll(NULL, 0, timeout);
     }
-    return 1;
+    int ready = 0;
+    for (nfds_t i = 0; i < nfds; i++) {
+        fds[i].revents = 0;
+        if (g_flip_fd >= 0 && fds[i].fd == g_flip_fd && (fds[i].events & POLLIN)) {
+            fds[i].revents = POLLIN;
+            ready++;
+        }
+    }
+    return ready;
 }
 
 int drmSetClientCap(int fd, uint64_t cap, uint64_t val) {
@@ -315,8 +327,14 @@ int drmSetClientCap(int fd, uint64_t cap, uint64_t val) {
 }
 
 int drmHandleEvent(int fd, drmEventContext *evctx) {
+    if (g_flip_fd < 0 || fd != g_flip_fd) {
+        errno = EAGAIN;
+        return -1;
+    }
+    g_flip_fd = -1;
+    g_flip_events++;
     if (evctx && evctx->page_flip_handler) {
-        evctx->page_flip_handler(fd, 1, 0, 0, NULL);
+        evctx->page_flip_handler(fd, g_flip_events, 0, 0, g_flip_data);
     }
     return 0;
 }
@@ -444,11 +462,11 @@ drmModeObjectProperties *drmModeObjectGetProperties(int fd, uint32_t obj_id, uin
         p->props[0] = 1;  p->prop_values[0] = 0; /* CRTC_ID */
         p->props[1] = 14; p->prop_values[1] = (obj_id == 20) ? 77 : 0; /* EDID blob_id */
     } else if (obj_type == DRM_MODE_OBJECT_CRTC) {
-        p->count_props = 2;
+        p->count_props = env_int("FAIL_ATOMIC_CAP") ? 0 : 2;
         p->props = calloc(2, sizeof(uint32_t));
         p->prop_values = calloc(2, sizeof(uint64_t));
-        p->props[0] = 2; p->prop_values[0] = 0; /* MODE_ID */
-        p->props[1] = 3; p->prop_values[1] = 0; /* ACTIVE */
+        p->props[0] = 2; p->prop_values[0] = 42; /* MODE_ID */
+        p->props[1] = 3; p->prop_values[1] = env_int("CRTC_ACTIVE"); /* ACTIVE */
     } else {
         p->count_props = 11;
         p->props = calloc(11, sizeof(uint32_t));
@@ -530,11 +548,18 @@ int drmModeAtomicAddProperty(drmModeAtomicReq *req, uint32_t o, uint32_t p, uint
     return req->count;
 }
 int drmModeAtomicCommit(int fd, drmModeAtomicReq *req, uint32_t flags, void *data) {
-    (void)fd; (void)req; (void)data;
+    (void)req;
     g_atomic_commits++;
     if (env_int("FAIL_TEARDOWN_COMMIT") && (flags & DRM_MODE_ATOMIC_ALLOW_MODESET) && g_atomic_commits > 1) {
         errno = EIO;
         return -EIO;
+    }
+    if (flags & DRM_MODE_PAGE_FLIP_EVENT) {
+        g_flip_requests++;
+        if (g_flip_requests != env_int("DROP_FLIP_EVENT_AT")) {
+            g_flip_fd = fd;
+            g_flip_data = data;
+        }
     }
     return 0;
 }
@@ -542,10 +567,11 @@ int drmModeAtomicCommit(int fd, drmModeAtomicReq *req, uint32_t flags, void *dat
 __attribute__((destructor))
 static void dump_counters(void) {
     fprintf(stderr,
-            "MOCK_DRM blob0=%d dumb_c=%d dumb_d=%d fb_add=%d fb_rm=%d mmap=%d munmap=%d blob_c=%d blob_d=%d commits=%d\n",
+            "MOCK_DRM blob0=%d dumb_c=%d dumb_d=%d fb_add=%d fb_rm=%d mmap=%d munmap=%d blob_c=%d blob_d=%d commits=%d"
+            " flip_requests=%d flip_events=%d\n",
             g_blob0_lookups, g_dumb_creates, g_dumb_destroys,
             g_fb_adds, g_fb_rms, g_mmaps, g_munmaps,
-            g_blob_creates, g_blob_destroys, g_atomic_commits);
+            g_blob_creates, g_blob_destroys, g_atomic_commits, g_flip_requests, g_flip_events);
 }
 """
 
@@ -621,6 +647,16 @@ class KmsScanoutTests(unittest.TestCase):
         c = self._counters(res.stderr)
         self.assertEqual(c["blob0"], 0)
 
+    def test_status_checks_active_even_when_mode_and_framebuffer_are_retained(self) -> None:
+        for active, legacy, expected in ((0, 0, 0), (1, 0, 1), (0, 1, 1)):
+            with self.subTest(active=active, legacy=legacy):
+                res = self._run("--status", extra_env={
+                    "CRTC_ACTIVE": str(active), "FAIL_ATOMIC_CAP": str(legacy),
+                })
+                self.assertEqual(res.returncode, 0 if expected else 4, res.stderr)
+                self.assertIn(f"CRTC 10 active={expected} fb=500 mode=64x64@60", res.stdout)
+                self.assertIn(f"RESULT status active_crtcs={expected}", res.stdout)
+
     def test_modeset_fails_fast_when_atomic_cap_rejected(self) -> None:
         res = self._run("--card", "/dev/dri/card0", "--frames", "2", "--hold-ms", "0",
                         extra_env={"FAIL_ATOMIC_CAP": "1"})
@@ -633,6 +669,8 @@ class KmsScanoutTests(unittest.TestCase):
         self.assertIn("RESULT pass flips=3/3", res.stdout)
         self.assertIn("TEARDOWN accepted connector=DP-1", res.stdout)
         c = self._counters(res.stderr)
+        self.assertEqual(c["flip_requests"], 3)
+        self.assertEqual(c["flip_events"], 3)
         self.assertEqual(c["dumb_c"], 2)
         self.assertEqual(c["dumb_d"], 2)
         self.assertEqual(c["fb_add"], 2)
@@ -641,6 +679,24 @@ class KmsScanoutTests(unittest.TestCase):
         self.assertEqual(c["munmap"], 2)
         self.assertEqual(c["blob_c"], 1)
         self.assertEqual(c["blob_d"], 1)
+
+    def test_missing_flip_event_times_out_and_tears_down(self) -> None:
+        # Neither the initial modeset nor a previously consumed flip can satisfy the wait.
+        for frame in (1, 2):
+            with self.subTest(frame=frame):
+                res = self._run("--card", "/dev/dri/card0", "--frames", "3", "--hold-ms", "0",
+                                extra_env={"DROP_FLIP_EVENT_AT": str(frame)})
+                self.assertEqual(res.returncode, 4, res.stderr)
+                self.assertIn(f"RESULT fail reason=flip-timeout-frame={frame}", res.stdout)
+                self.assertIn("TEARDOWN accepted connector=DP-1", res.stdout)
+                c = self._counters(res.stderr)
+                self.assertEqual(c["flip_requests"], frame)
+                self.assertEqual(c["flip_events"], frame - 1)
+                self.assertEqual(c["commits"], frame + 2)  # modeset, flips and teardown
+                self.assertEqual(c["dumb_d"], 2)
+                self.assertEqual(c["fb_rm"], 2)
+                self.assertEqual(c["munmap"], 2)
+                self.assertEqual(c["blob_d"], 1)
 
     def test_partial_create_dumb_failure_cleans_up_both_buffers(self) -> None:
         res = self._run("--card", "/dev/dri/card0", "--frames", "2", "--hold-ms", "0",

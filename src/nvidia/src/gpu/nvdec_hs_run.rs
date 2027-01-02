@@ -43,12 +43,22 @@
 //! than one GPU in the broadcast loop (GPU+cac other than 0x20), and the
 //! Falcon reset branch for an engine without a configuration record
 //! (Falcon+544 clear) or without OBJMC.
+//!
+//! Deliberate hardening (stock divergence `SD-5326` in
+//! `docs/STOCK_DIVERGENCES.md`): non-diagnostic control reads of `VPR_INDEX`,
+//! `REG_1180FC`, `REG_1180F4`, `PMC_ENABLE`, `BASE2_24`, `REG_21644`, and
+//! `REG_10AC08` go through `bar0_poll::read32_checked` and fail closed with
+//! `INVALID_STATE` on PRI-fault or bus-loss words. The `PMC_ENABLE` check in
+//! `reset_phase_with` also applies to its SEC2 callers in `acr_load.rs` and
+//! `falcon_ls_start.rs`.
+#[cfg(test)]
+use super::registers::RegisterIo;
 use super::{
-    clock_gating, falcon_imem,
+    bar0_poll::read32_checked,
+    clock_gating, falcon_dmem, falcon_imem,
     firmware_pack::{Pack, Record},
     firmware_signature,
     firmware_unpack::{self, Limits, Role, Workspace},
-    registers::RegisterIo,
 };
 use nv_rs_abi::NvStatus;
 
@@ -77,8 +87,6 @@ pub const TIMEOUT: NvStatus = NvStatus(0x65);
 pub const NO_ENGINE: NvStatus = NvStatus(0x40);
 /// Status _nv046026rm returns when the VPR is still enabled after the run.
 pub const VPR_STILL_ENABLED: NvStatus = NvStatus(0x40);
-/// Status of the DMEM writer for an empty or unaligned transfer.
-pub const DMEM_ARGUMENT: NvStatus = NvStatus(0x1f);
 /// Bit of the Load flags that makes _nv046026rm skip the VPR check.
 pub const LOAD_FLAG_SKIP_VPR_CHECK: u32 = 0x20;
 /// Length of the OBJMC engine list.
@@ -107,8 +115,6 @@ pub const BOOTVEC: u32 = 0x104;
 pub const DMACTL: u32 = 0x10c;
 pub const HWCFG1: u32 = 0x12c;
 pub const CPUCTL_ALIAS: u32 = 0x130;
-pub const DMEMC: u32 = 0x1c0;
-pub const DMEMD: u32 = 0x1c4;
 /// Register relative to `Falcon::base2` that _nv028445rm ors 0x80 into.
 pub const BASE2_24: u32 = 0x24;
 
@@ -270,6 +276,8 @@ pub struct Inputs {
     pub nvdec: Option<Nvdec>,
     pub gpu: GpuFlags,
     pub clock: clock_gating::Inputs,
+    /// Chip HAL clock-gating table set selected for `NvdecEngine::slot_68`.
+    pub clock_table: clock_gating::ChipTable,
     /// Third argument of MemorySystem Load.
     pub load_flags: u32,
     /// Largest number of 32-bit words one IMEM transfer may write.
@@ -307,7 +315,7 @@ fn vpr_index<S: Io>(io: &mut S, gpu: GpuFlags, index: u32, bound: u32) -> Result
     }
     for _ in 0..bound {
         io.write32(VPR_INDEX, index)?;
-        let value = io.read32(VPR_INDEX)?;
+        let value = read32_checked(io, VPR_INDEX)?;
         if value & 3 == index {
             return Ok(if index.wrapping_sub(2) >= 2 {
                 value >> 4
@@ -362,9 +370,9 @@ pub struct Predicate {
 
 /// _nv045506rm, the MemorySystem function at +ca8, with +cb0 (_nv045392rm).
 fn range_8be0<S: Io>(io: &mut S, inputs: PredicateInputs) -> Result<Range8be0, Error> {
-    let listed = io.read32(REG_1180FC)? >> 20 & 0x1f > 6;
+    let listed = read32_checked(io, REG_1180FC)? >> 20 & 0x1f > 6;
     let size = if listed {
-        (u64::from(io.read32(REG_1180F4)?) << 20) & 0xf_fff0_0000
+        (u64::from(read32_checked(io, REG_1180F4)?) << 20) & 0xf_fff0_0000
     } else {
         if !inputs.gpu_91f {
             return Ok(Range8be0::default());
@@ -377,7 +385,7 @@ fn range_8be0<S: Io>(io: &mut S, inputs: PredicateInputs) -> Result<Range8be0, E
     if size == 0 {
         return Ok(Range8be0::default());
     }
-    let start = u64::from(io.read32(REG_1180FC)? & 0xf_ffff) << 20;
+    let start = u64::from(read32_checked(io, REG_1180FC)? & 0xf_ffff) << 20;
     Ok(Range8be0 {
         valid: true,
         start,
@@ -475,7 +483,7 @@ fn mc_reset<S: Io>(io: &mut S, listed: Option<u32>, enable: bool) -> Result<(), 
     };
     let mask = mc_mask(io, index)?;
     if mask != 0 {
-        let value = io.read32(PMC_ENABLE)?;
+        let value = read32_checked(io, PMC_ENABLE)?;
         io.write32(
             PMC_ENABLE,
             if enable { value | mask } else { value & !mask },
@@ -509,8 +517,8 @@ impl<S: Io> Engine<S> for NvdecEngine {
         Ok(())
     }
     fn slot_68(&mut self, io: &mut S, inputs: &Inputs) -> Result<(), Error> {
-        clock_gating::load_blcg(io, inputs.clock, NVDEC_TABLE)?;
-        clock_gating::load_slcg(io, inputs.clock, NVDEC_TABLE)?;
+        clock_gating::load_blcg_for(io, inputs.clock_table, inputs.clock, NVDEC_TABLE)?;
+        clock_gating::load_slcg_for(io, inputs.clock_table, inputs.clock, NVDEC_TABLE)?;
         Ok(())
     }
 }
@@ -563,7 +571,7 @@ pub(super) fn reset_phase_with<S: Io, E: Engine<S>>(
         Some(index) => mc_mask(io, index)?,
         None => 0,
     };
-    let enable = io.read32(PMC_ENABLE)?;
+    let enable = read32_checked(io, PMC_ENABLE)?;
     if !hold {
         if enable & mask != 0 {
             if !falcon.byte_3b4 && falcon.engine >> 8 != ENGINE_11CE10 {
@@ -621,20 +629,6 @@ pub fn falcon_slot_220<S: Io>(
     Ok(NvStatus::OK)
 }
 
-struct Relative<'a, S> {
-    io: &'a mut S,
-    base: u32,
-}
-
-impl<S: Io> RegisterIo for Relative<'_, S> {
-    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        self.io.read32(self.base.wrapping_add(offset))
-    }
-    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        self.io.write32(self.base.wrapping_add(offset), value)
-    }
-}
-
 /// _nv028523rm. An empty or unaligned transfer only logs in the original.
 pub(super) fn imem<S: Io>(
     io: &mut S,
@@ -643,7 +637,7 @@ pub(super) fn imem<S: Io>(
     transfer: falcon_imem::Transfer,
     max_words: u32,
 ) -> Result<(), Error> {
-    let mut relative = Relative {
+    let mut relative = falcon_imem::Relative {
         io,
         base: falcon.base,
     };
@@ -662,22 +656,14 @@ fn dmem<S: Io>(
     source: &[u8],
     bytes: u32,
 ) -> Result<NvStatus, Error> {
-    if bytes == 0 || destination & 3 != 0 {
-        return Ok(DMEM_ARGUMENT);
-    }
     let source = source.get(..bytes as usize).ok_or(Error::Layout)?;
-    wr(io, falcon, DMEMC, destination & 0xfffc | 0x0100_0000)?;
-    let (words, rest) = source.as_chunks::<4>();
-    for word in words {
-        wr(io, falcon, DMEMD, crate::le::idx::u32(word, 0))?;
-    }
-    if !rest.is_empty() {
-        let mut last = [0u8; 4];
-        crate::le::idx::put_u32(&mut last, 0, rd(io, falcon, DMEMD)?);
-        crate::le::idx::copy(&mut last[..rest.len()], rest);
-        wr(io, falcon, DMEMD, crate::le::idx::u32(&last, 0))?;
-    }
-    Ok(NvStatus::OK)
+    falcon_dmem::write(
+        io,
+        falcon_dmem::Port::plain(falcon.base),
+        destination,
+        source,
+    )
+    .map_err(Error::Provider)
 }
 
 /// The tag 0x18, 0x19 or 0x1a record: nine dwords.
@@ -713,7 +699,7 @@ pub fn direct_load<S: Io>(
     interrupt_clear(io, falcon)?;
     // _nv028445rm.
     let address = falcon.base2.wrapping_add(BASE2_24);
-    let value = io.read32(address)?;
+    let value = read32_checked(io, address)?;
     io.write32(address, value | 0x80)?;
     wr(io, falcon, DMACTL, 0)?;
     imem(
@@ -745,11 +731,7 @@ pub fn direct_load<S: Io>(
     let status = dmem(io, falcon, 0, data_source, data_bytes)?;
     wr(io, falcon, BOOTVEC, 0)?;
     // Falcon+1c8, _nv028764rm.
-    if rd(io, falcon, CPUCTL)? & CPUCTL_ALIAS_EN != 0 {
-        wr(io, falcon, CPUCTL_ALIAS, CPUCTL_STARTCPU)?;
-    } else {
-        wr(io, falcon, CPUCTL, CPUCTL_STARTCPU)?;
-    }
+    super::falcon_cpu::start(io, falcon.base)?;
     falcon_slot_220(io, falcon, inputs, true)?;
     Ok(status)
 }
@@ -1015,7 +997,7 @@ pub fn run<S: Io>(
         return Ok(NO_ENGINE);
     };
     // MemorySystem+dc8, _nv044493rm.
-    if io.read32(REG_1180FC)? >> 20 & 0x1f <= 6 {
+    if read32_checked(io, REG_1180FC)? >> 20 & 0x1f <= 6 {
         memory.byte_8cc5 = true;
     }
     // _nv018167rm.
@@ -1027,13 +1009,13 @@ pub fn run<S: Io>(
     } else {
         BUNDLE_260
     };
-    let slot_3d8 = io.read32(REG_21644)? & 1 == 0;
+    let slot_3d8 = read32_checked(io, REG_21644)? & 1 == 0;
     let prepared = match prepare(pack, bundle, slot_3d8, workspace, image)? {
         Ok(prepared) => prepared,
         Err(status) => return Ok(status),
     };
     // _nv016965rm.
-    let debug_fuse = io.read32(REG_10AC08)? >> 20 & 1 != 0;
+    let debug_fuse = read_debug_fuse(io)?;
     firmware_signature::apply(
         prepared.image,
         &prepared.production_signature[..prepared.signature_bytes as usize],
@@ -1069,6 +1051,11 @@ pub fn run<S: Io>(
     }
     io.timeout_reset()?;
     Ok(status)
+}
+
+/// The debug fuse at bit 20 of REG_10AC08, read fail-closed (_nv016965rm).
+fn read_debug_fuse<S: Io>(io: &mut S) -> Result<bool, Error> {
+    Ok(read32_checked(io, REG_10AC08)? >> 20 & 1 != 0)
 }
 
 /// The allocation at MemorySystem+4070 as _nv044383rm reads it.

@@ -236,8 +236,15 @@ CUresult cuMemcpyHtoD_v2(CUdeviceptr dst, const void *src, size_t bytes) {
     memcpy((void *)(uintptr_t)dst, src, bytes);
     return 0;
 }
+static int g_fft_forward_done = 0;
 CUresult cuMemcpyDtoH_v2(void *dst, CUdeviceptr src, size_t bytes) {
     memcpy(dst, (const void *)(uintptr_t)src, bytes);
+    if (g_fft_forward_done) {
+        /* Damage only the host copy. The inverse still sees the correct spectrum. */
+        float *bins = dst;
+        if (env_int("INJECT_FFT_FORWARD_NAN")) bins[bytes / sizeof(float) - 1] = NAN;
+        if (env_int("INJECT_FFT_FORWARD_INF")) bins[0] = INFINITY;
+    }
     return 0;
 }
 CUresult cuMemcpyDtoD_v2(CUdeviceptr dst, CUdeviceptr src, size_t bytes) {
@@ -365,58 +372,83 @@ int cublasGemmEx(cublasHandle_t h, int ta, int tb, int m, int n, int k,
                  const void *alpha, const void *A, int Atype, int lda,
                  const void *B, int Btype, int ldb, const void *beta,
                  void *C, int Ctype, int ldc, int computeType, int algo) {
-    (void)h; (void)ta; (void)tb; (void)n; (void)alpha; (void)Atype;
+    (void)h; (void)ta; (void)tb; (void)alpha; (void)Atype;
     (void)Btype; (void)beta; (void)Ctype; (void)computeType; (void)algo;
     const uint16_t *a = (const uint16_t *)A;
     const uint16_t *b = (const uint16_t *)B;
     float *c = (float *)C;
-    const int coords[8][2] = {
-        {0, 0}, {0, 2047}, {2047, 0}, {2047, 2047},
-        {513, 1029}, {1024, 512}, {1777, 333}, {999, 1999}
-    };
-    for (int idx = 0; idx < 8; idx++) {
-        int r = coords[idx][0], col = coords[idx][1];
-        double acc = 0.0;
-        for (int kk = 0; kk < k; kk++) {
-            float va = f16_to_f32_simple(a[(size_t)kk * (size_t)lda + (size_t)r]);
-            float vb = f16_to_f32_simple(b[(size_t)col * (size_t)ldb + (size_t)kk]);
-            acc += (double)va * (double)vb;
+    if (m != 2048 || n != 2048 || k != 2048 || lda != m || ldb != k || ldc != m) return 1;
+    /* Compute two full columns from the supplied matrices. Reuse a result
+     * only after checking that the corresponding column of B repeats. */
+    for (int col = 0; col < n; col++) {
+        if (col >= 2) {
+            if (memcmp(b + col * ldb, b + (col % 2) * ldb, k * sizeof(*b))) return 1;
+            memcpy(c + col * ldc, c + (col % 2) * ldc, m * sizeof(*c));
+            continue;
         }
-        c[(size_t)col * (size_t)ldc + (size_t)r] = (float)acc;
+        for (int r = 0; r < m; r++) {
+            double acc = 0.0;
+            for (int kk = 0; kk < k; kk++) {
+                float va = f16_to_f32_simple(a[kk * lda + r]);
+                float vb = f16_to_f32_simple(b[col * ldb + kk]);
+                acc += (double)va * (double)vb;
+            }
+            c[col * ldc + r] = (float)acc;
+        }
     }
-    (void)m;
+    if (env_int("INJECT_GEMM_ZERO")) c[1] = 0;
+    if (env_int("INJECT_GEMM_NAN")) c[1024 * ldc + 513] = NAN;
+    if (env_int("INJECT_GEMM_INF")) c[(n - 1) * ldc + m - 2] = INFINITY;
     return 0;
 }
 
-static size_t g_fft_n3 = 0;
-static int g_fft_forward_done = 0;
+enum { SIDE = 64, N3 = SIDE * SIDE * SIDE };
 int cufftPlan3d(cufftHandle *plan, int nx, int ny, int nz, int type) {
     (void)type;
-    g_fft_n3 = (size_t)nx * (size_t)ny * (size_t)nz;
+    if (nx != SIDE || ny != SIDE || nz != SIDE) return 1;
     g_fft_forward_done = 0;
     *plan = 42;
     return 0;
 }
+/* Independent direct DFT, one axis at a time, for the probe's in-place plan. */
 int cufftExecC2C(cufftHandle plan, void *in, void *out, int dir) {
-    (void)plan;
-    float *src = (float *)in;
-    float *dst = (float *)out;
-    if (dir == -1 /* CUFFT_FORWARD */) {
-        g_fft_forward_done = 1;
-        return 0;
-    }
-    if (dir == 1 /* CUFFT_INVERSE */) {
-        if (!g_fft_forward_done) return 6;
-        float scale = (float)g_fft_n3;
-        for (size_t i = 0; i < g_fft_n3 * 2; i++) {
-            dst[i] = src[i] * scale;
-        }
-        if (env_int("INJECT_FFT_NAN")) {
-            dst[0] = NAN;
+    if (plan != 42 || in != out || dir != (g_fft_forward_done ? 1 : -1)) return 1;
+    g_fft_forward_done = dir == -1;
+    float *data = out;
+    if (env_int("INJECT_FFT_NOOP")) {
+        /* The original mock could pass with just a scaled copy on the inverse. */
+        if (dir == 1) {
+            for (int i = 0; i < 2 * N3; i++) data[i] *= N3;
         }
         return 0;
     }
-    return 2;
+    if (env_int("INJECT_FFT_REVERSE")) dir = -dir;
+    double re[SIDE], im[SIDE];
+    for (int i = 0; i < SIDE; i++) {
+        double phase = dir * 2 * acos(-1) * i / SIDE;
+        re[i] = cos(phase);
+        im[i] = sin(phase);
+    }
+    for (int stride = 1; stride < N3; stride *= SIDE) {
+        for (int base = 0; base < N3; base++) {
+            if ((base / stride) % SIDE) continue;
+            float line[SIDE][2];
+            for (int i = 0; i < SIDE; i++)
+                memcpy(line[i], data + 2 * (base + i * stride), sizeof(line[i]));
+            for (int k = 0; k < SIDE; k++) {
+                double r = 0, s = 0;
+                for (int i = 0; i < SIDE; i++) {
+                    int j = (i * k) % SIDE;
+                    r += line[i][0] * re[j] - line[i][1] * im[j];
+                    s += line[i][0] * im[j] + line[i][1] * re[j];
+                }
+                data[2 * (base + k * stride)] = (float)r;
+                data[2 * (base + k * stride) + 1] = (float)s;
+            }
+        }
+    }
+    if (!g_fft_forward_done && env_int("INJECT_FFT_NAN")) data[0] = NAN;
+    return 0;
 }
 int cufftDestroy(cufftHandle plan) {
     (void)plan;
@@ -527,10 +559,28 @@ class CudaLargeVramParityTests(unittest.TestCase):
         self.assertTrue(report["passed"])
         self.assertTrue(report["vram_4g_skipped"])
         self.assertTrue(report["gemm2048_ok"])
+        # Valid digest recorded in docs/FIELD-REPORT-tesla-p100-stock-baseline.md.
+        self.assertEqual(report["gemm2048_digest"], "0x0a1c9dc5")
         self.assertTrue(report["cufft3d_ok"])
         self.assertTrue(report["graph512_ok"])
         self.assertEqual(report["rc_teardown"], 0)
         self._assert_all_freed(res.stderr)
+
+    def test_gemm_rejects_errors_outside_the_old_sample(self) -> None:
+        for key, coord in (
+            ("INJECT_GEMM_ZERO", "(1,0)"),
+            ("INJECT_GEMM_NAN", "(513,1024)"),
+            ("INJECT_GEMM_INF", "(2046,2047)"),
+        ):
+            with self.subTest(key=key):
+                res, report = self._run_probe({key: "1"})
+                self.assertEqual(res.returncode, 1, res.stderr)
+                self.assertFalse(report["gemm2048_ok"])
+                self.assertFalse(report["passed"])
+                self.assertNotEqual(report["gemm2048_digest"], "0x0a1c9dc5")
+                self.assertIn(f"GEMM mismatch at {coord}", res.stderr)
+                self.assertEqual(report["rc_teardown"], 0)
+                self._assert_all_freed(res.stderr)
 
     def test_cufft_nan_fails_cufft3d_ok_and_passed(self) -> None:
         res, report = self._run_probe({"INJECT_FFT_NAN": "1"})
@@ -539,6 +589,18 @@ class CudaLargeVramParityTests(unittest.TestCase):
         self.assertFalse(report["cufft3d_ok"])
         self.assertEqual(report["rc_teardown"], 0)
         self._assert_all_freed(res.stderr)
+
+    def test_forward_spectrum_matters_even_with_a_good_round_trip(self) -> None:
+        for key in ("INJECT_FFT_REVERSE", "INJECT_FFT_NOOP", "INJECT_FFT_FORWARD_NAN", "INJECT_FFT_FORWARD_INF"):
+            with self.subTest(key=key):
+                res, report = self._run_probe({key: "1"})
+                self.assertEqual(res.returncode, 1, res.stderr)
+                self.assertFalse(report["passed"])
+                self.assertFalse(report["cufft3d_ok"])
+                self.assertIn("cuFFT forward mismatch", res.stderr)
+                self.assertNotIn("round-trip mismatch", res.stderr)
+                self.assertEqual(report["rc_teardown"], 0)
+                self._assert_all_freed(res.stderr)
 
     def test_teardown_failures_emit_json_gate_passed_and_finish_cleanup(self) -> None:
         for env_key in (

@@ -11,18 +11,18 @@ The GMCAPI procedure is written once (`gpu/gsp_gmc.rs`, `gpu/msgq_gmc.rs`, `gpu/
 `gpu/fb_heap_gmc.rs`, `rmapi/abi.rs` with `Abi::Gmc`, the kernel's GA10x path). What one release differs in while
 that procedure stays the same is a **driver profile** (`src/nvidia/src/profile.rs`, `DriverProfile`).
 
-580.178.04 stays the default. The kernel's GA10x path (`ga10x_gsp=1`) boots the GMCAPI generation on AD10x when
+580.178.04 stays the default. The kernel's GA10x path (`ga10x_gsp=1`) boots the GMCAPI generation on AD10x (and TU10x/TU11x, see below) when
 `ga10x_gsp_rm` selects a profile ([Selecting a profile](#selecting-a-profile)).
 
 
 | Part | Source in the release |
 |---|---|
 | version, build identity, changelists | `version.mk`, `nvBldVer.h` (open-kernel build: `changelistNumber` 0) |
-| firmware names | `nvidia/<release>/gsp_ga10x.bin`, `ucodes_ga10x.bin`; GB20x FMC and bootloader names from `analysis/driver-profiles/<release>/gb20x-firmware.json` when the release has one ([Adding a release](#adding-a-release)) |
+| firmware names | `nvidia/<release>/gsp_{tu10x,ga10x}.bin`, `ucodes_{tu10x,ga10x}.bin` (container of the GPU); GB20x FMC and bootloader names from `analysis/driver-profiles/<release>/gb20x-firmware.json` when the release has one ([Adding a release](#adding-a-release)) |
 | layouts: queue parameters, `GSP_ARGUMENTS_CACHED`, GMCAPI limits and errors, `GspLoadExecHsBinaryParams`, RM blocks the kernel side fills (`NV_CHANNEL_ALLOC_PARAMS`, KGR info, device info table, `GR_GET_INFO_V2`) | headers compiled with the tree's own Makefile flags (`tools/gmc_facts.py`) |
 | NVKV keys, engine map, GMCAPI command table | `interface/gmcapi/*.h`, `gpu_engine_type.c`, `gmcapi_table.h` (`tools/gmc_keys.py`) |
 | RM API tables (methods, NVOC ancestry, resources) | the open-kernel `nv-kernel.o_binary` (`tools/decode_rmapi_tables.py`) |
-| CPU-RM class database per AD10x chip | `generated/g_gpu_class_list.c` (`tools/gmc_class_db.py`) |
+| CPU-RM class database per AD10x / TU10x/TU11x chip (and GB20x when extracted) | `generated/g_gpu_class_list.c` (`tools/gmc_class_db.py`) |
 | UVM routes that differ from 580, removed ioctls | `uvm_ioctl.h`, `uvm.c` |
 | RUSD sizes, commands, poll intervals; registry defaults | `cl00de.h`, `ctrl2080*.h`, `nvrm_registry.h`, `nv-reg.h` |
 | oracle vectors | NVIDIA's own functions compiled from the tree (`tools/oracle_gmc_*.py`) |
@@ -44,25 +44,105 @@ Module parameter `ga10x_gsp_rm` (string; it needs `ga10x_gsp=1`, without which t
 - `580` (default): the 580.178.04 path, no profile.
 - `<release>`, e.g. `615.71.09`: that profile.
 - `<major>`, e.g. `615`: the newest compiled-in profile of that major.
-- `auto`: the newest compiled-in profile whose `nvidia/<release>/gsp_ga10x.bin` and `ucodes_ga10x.bin` are
-  installed (looked up where `request_firmware()` reads directly: `firmware_class.path` when set,
-  `/lib/firmware/updates[/<kernel release>]`, `/lib/firmware[/<kernel release>]`, as the loader opens them: absolute
-  paths from the root of userspace's init; from Linux 7.3 a relative `firmware_class.path` from init's working
-  directory; the files are not loaded).
+- `auto`: the newest compiled-in profile whose `nvidia/<release>/gsp_ga10x.bin` and `ucodes_ga10x.bin` are both
+  installed; without one, the 580 path. The files are looked up, not loaded, where `request_firmware()` reads them
+  directly: `firmware_class.path` when set, `/lib/firmware/updates[/<kernel release>]`,
+  `/lib/firmware[/<kernel release>]`, as the loader opens them: absolute paths from the root of userspace's init;
+  from Linux 7.3 a relative `firmware_class.path` from init's working directory. `auto` does not know the GPU: it is
+  chosen at module load, before any GPU is probed, and every GPU then boots the chosen release from its own
+  container. An installed TU10x pair (`gsp_tu10x.bin`, `ucodes_tu10x.bin`) never makes `auto` select a release, so it
+  cannot move an AD10x that boots on the 580 path to a release it has no firmware for. A Turing GPU boots the
+  release selected by any form (`<release>`, `<major>`, or `auto` by an installed GA10x pair) from that release's
+  TU10x container, and fails its first open if that pair is not installed; under `auto` with no GA10x pair installed
+  nothing is selected and it stays on 580.
 
 A release without a profile keeps the 580 path and logs the pipeline command. The selected profile is logged at
-load (`nvidia_rs: ga10x_gsp_rm=...: driver profile <release>`), with a warning when its report still has open items
-and, for an explicit `<release>` / `<major>`, when its firmware is not installed (the profile is selected anyway: the
-firmware is loaded at the first open). The GPU is not known at load, so a profile that names GB20x FMC and bootloader
+load (`nvidia_rs: ga10x_gsp_rm=...: driver profile <release> (firmware installed: GA10x pair yes|no, TU10x pair
+yes|no)`), with a warning when its report still has open items and, for an explicit `<release>` / `<major>`, when
+neither pair is installed (the profile is selected anyway: the firmware is loaded at the first open). The GPU is not known at load, so a profile that names GB20x FMC and bootloader
 files is selected without them too, with a warning that a GB20x GPU's first open fails until they are installed
-(under the names the profile gives, e.g. `nvidia/gb202/gsp/fmc-620.73.04.bin` and `bootloader-620.73.04.bin`). Under
+(under the names the profile gives, e.g. `nvidia/gb202/gsp/fmc-620.73.04.bin` and `bootloader-620.73.04.bin`). No driver
+package installs them: extract them from that release's open kernel module with `sudo python3
+tools/extract_gsp_boot_ucode.py --rm-object /usr/src/nvidia-<release>/nvidia/nv-kernel.o_binary --chip gb202 --suffix
+<release>`. Under
 a profile that names none, GB20x boots with the 580 files, `fmc-580.bin` and `bootloader-580.bin`.
 
+For RPC comparisons, use the exact release: `615.71.09`, `620.73.04`, `620.85.02`, and `621.73.03` each use
+their own `analysis/driver-profiles/<release>/rpc.json` via the compiled profile. The module parameter
+`ga10x_gsp_rm=620` currently selects `620.85.02`; use `ga10x_gsp_rm=620.73.04` to select the older profile.
+Without an active profile, the RPC interface comes from `analysis/gsp-rpc/580.178.04.json`.
+
 The profile sets the RM API interface of the whole module, as a stock driver serves one release: every GPU it runs
-is then booted with that release's GSP-RM, which nvdriver's GMCAPI path does on AD10x and GB20x only. A machine with other GPUs
-keeps `ga10x_gsp_rm=580`.
-With a profile, `rmapi::abi::current()` is `Gmc`, and `/proc/driver/nvidia/version`, the `auto` driver version,
-the firmware names and the RM API all follow it.
+is then booted with that release's GSP-RM, which nvdriver's GMCAPI path does on AD10x and GB20x, and
+on TU10x/TU11x when the profile's OGKM Turing Booters match a bundled set (`Firmware::tu_booters`: 615.71.09 →
+`V580_178_04` in `ucode/`; 620.73.04 / 620.85.02 / 621.73.03 → `V580_196_07` in `ucode/580.196.07/`, by
+content match — no per-release Booter copy). Turing GSP-RM also asks for `EXEC_GENERIC_BOOTLOADER`. 615 Turing has
+run on one RTX 2080, and so has 620.73.04, with builds that preceded this code's final form, which is checked offline
+only: build `62652723c` (this code on a local base) booted it and ran `nvidia-smi` and CUDA; the display manager's
+greeter ran with `0567550e7`, which additionally carries RPC layout changes that are not part of this code.
+Turing under 620.85.02 / 621.73.03 is offline-only (see `docs/PARITY_AND_UNLOCKS.md`). A machine with other GPUs keeps `ga10x_gsp_rm=580`. With a profile,
+`rmapi::abi::current()` is `Gmc`, and `/proc/driver/nvidia/version`, the `auto` driver version, the firmware names
+and the RM API all follow it.
+
+### Driver status in sysfs
+
+The following read-only files under `/sys/bus/pci/drivers/nvidia_rs/` report saved driver state before the first GPU
+open. Each read returns one newline-terminated value and does not access the GPU or firmware.
+
+| File | Value |
+|---|---|
+| `selected_profile` | The selected profile release, for example `615.71.09`, or `r580` for the built-in path. Selection can succeed before firmware is installed or booted. |
+| `configured_major_supported` | `1` if the configured userspace major passes the version check used by RM opens, otherwise `0`. Check the installed libraries separately. |
+| `standard_nodes_registered` | `1` if nvdriver registered both the control and GPU ranges on major 195 through either registration path, otherwise `0`. Check device files and permissions separately. |
+| `owns_nvidia_procfs` | `1` if nvdriver created `/proc/driver/nvidia`, otherwise `0`. For example, stock may own this directory on a mixed-driver host. |
+
+### PCI binding status in sysfs
+
+The read-only files under `/sys/bus/pci/devices/<BDF>/nvdriver/` report saved state on a bound GPU, including
+before its first open. Each file returns one newline-terminated value. Rediscover the binding after removal or
+rebind. Reads of separate files can straddle a transition.
+
+| File | Value |
+|---|---|
+| `chip_id` | Hexadecimal chip identifier from the probe's saved architecture and implementation, such as `0x140` for GV100. |
+| `diagnostic_only` | `1` for bindings limited to diagnostics, otherwise `0`. |
+| `rtd3_armed` | `1` if the driver armed runtime autosuspend at probe, otherwise `0`. Use Linux `power/runtime_status` for current runtime power state. |
+| `system_resume_failed` | `1` while the PM state records an unresolved failure to restore D0 during system resume, otherwise `0`. |
+| `resume_count` | Decimal count of system and runtime resume transitions committed by `PmState` since bind. It excludes GA10x saved-session sleep restores that bypass `PmState`. The counter wraps at 32 bits. |
+| `aer_recovering` | `1` while the driver holds its PCI error recovery gate closed, otherwise `0`. |
+| `worker_state` | `stopped` before startup or after retirement, `starting` while startup is in progress, `started` after the worker reports readiness, or `stopping` while retirement is pending. An unknown saved state returns `ENODATA`. |
+| `bar1_static_bytes` | Verified contiguous static BAR1 mapping of VRAM from offset zero for the current runtime. Decimal bytes, including zero for GV100's sparse dynamic BAR1. |
+
+Reading `worker_state` uses a saved software snapshot. It can report `started` while the worker is parked.
+Use `system_resume_failed` and `aer_recovering` for their respective recovery flags. Firmware health and
+telemetry freshness need separate evidence.
+
+Reading `bar1_static_bytes` uses saved state and can be done without waking the GPU. A full-aperture GV100
+publishes its verified initial mapping or the verified extended length when available. The read returns
+`ENODATA` before first open, while suspended, during PCI error recovery or retirement, after invalidation,
+and on runtimes without a verified publisher, including GSP. The PCI group goes away on unbind.
+Callbacks without a bound owner return `ENODEV`. DMA-BUF access continues to use its independently enforced BAR1 ceiling.
+
+### Client VRAM in sysfs
+
+The same PCI binding directory exposes five additional read-only files for the Quadro GV100
+(`10de:1dba`) and Tesla V100 PCIe 16 GiB (`10de:1db4`). Each read returns one unsigned decimal value
+and a newline. A missing publication or a runtime that is starting, retiring, suspended or recovering
+returns `ENODATA`. These files use saved allocator state and are independent of `/proc/driver/nvidia` ownership.
+
+| File | Value |
+|---|---|
+| `vram_total_bytes` | Effective VRAM capacity after ECC and configured limits, in bytes. |
+| `vram_heap_total_bytes` | Capacity of the allocatable client heap, in bytes. |
+| `vram_heap_free_bytes` | Unallocated bytes in that heap. |
+| `vram_largest_free_bytes` | Largest contiguous free extent in that heap, in bytes. |
+| `vram_snapshot_seq` | Nonzero even revision of a committed publication, unique while the module remains loaded. |
+
+Pin the binding's `nvdriver` directory and open the files relative to that directory. Read the revision,
+the four byte counts and the revision again. Accept equal revisions from the same binding and require
+`largest_free <= heap_free <= heap_total <= total`. Retry once on a revision change or `ENODATA`, then report
+the data as unavailable. After rebind, open the directory again. Client usage is `heap_total - heap_free`.
+Reserved capacity is `total - heap_total`. Zero is valid for a byte count.
 
 ## Adding a release
 
@@ -88,16 +168,19 @@ they are those of a completed `add` (the digests its `facts.json` generation rec
 interrupted one the inputs are needed again.
 `add` extracts every fact, runs the oracle tools into the profile's `vectors/`, renders the Rust (where the
 checkout has `src/nvidia/src/profile.rs`; otherwise it says that this step was left out), and writes the report
-`reports/driver-profiles/<release>.md` against the previous profile. A re-`add` whose publication fails part way
+`reports/driver-profiles/<release>.md` and `reports/driver-profiles/<release>.json` when there is a comparison base.
+Both `add` and `report` use the release selected by `--base`, or the previous profile when `--base` is omitted.
+Both write to the same release-named paths regardless of the base. A re-`add` whose publication fails part way
 puts the release's previous files back; concurrent `add` runs publish one at a time (a lock on
 `analysis/driver-profiles`), so a rollback never undoes another run's files. It stops with `MISSING ...` when the
 release changed a structure or a function a profile value is read from: that is code to port first.
 
 `add` does not look for GB20x boot files. For a release whose GSP-RM boots GB20x through the FMC, write
-`analysis/driver-profiles/<release>/gb20x-firmware.json` before `generate`, with the two paths below `/lib/firmware`
-the boot requests: `{"fmc": "nvidia/gb202/gsp/fmc-<release>.bin", "bootloader":
+`analysis/driver-profiles/<release>/gb20x-firmware.json` before `generate`. Both paths are relative to the
+firmware search directories: `{"fmc": "nvidia/gb202/gsp/fmc-<release>.bin", "bootloader":
 "nvidia/gb202/gsp/bootloader-<release>.bin"}` (620.73.04's is the example). Without it the profile names no GB20x
-files and GB20x boots with the 580 ones.
+files and requests the family-specific 580 paths instead. If the profile names a file and the firmware loader
+cannot find it, the driver does not retry the 580 path.
 
 The tree passed to `--ogkm` is trusted input: `add` compiles and runs probes and NVIDIA's reference functions
 from it as they are, so use a clean clone of NVIDIA's tag for the release (`git status` empty), not a working
@@ -123,7 +206,7 @@ The report lists, per section, what changed:
 2. **Invariants**: constants the GMCAPI code is written against (MCTP/NVDM framing, RPC function and event numbers,
    GMCAPI command IDs, the shared 620 constants) changed: code needed.
 3. **Oracle vectors**: NVIDIA's reference code behaves differently on the scripted inputs (msgq, element framing,
-   NVKV, static info, system info, GMCAPI dispatch, HS binary handler): compare, REA, port.
+   NVKV, static info, system info, GMCAPI dispatch, HS binary and generic bootloader handlers): compare, REA, port.
 4. **GMCAPI keys and commands**: keys nvdriver uses that were dropped or changed, new system-info keys (does stock
    send them?), changed GMCAPI commands.
 5. **RM controls nvdriver answers itself** whose table entry changed.
@@ -208,10 +291,17 @@ profile release until `generate` runs again. `make modeset-bridge` and
 them and not for the desktop scripts (rustc does not compile it). The registry says what a build of the checkout
 has; the module that is installed or loaded may come from another build. `generate` therefore also writes
 `kernel-open/nvidia/nv-rs-profiles.h`, which `nvidia_rs.ko` states as `modinfo -F nv_rs_profiles` (the compiled-in
-releases, oldest first), and install and reload refuse a staged `nvidia_rs.ko` that does not list the release before
-they change anything. Build the bridge for the release first
-(`make modeset-bridge NV_RS_MODESET_RELEASE=<release>`); the release's GSP-RM firmware
-(`/lib/firmware/nvidia/<release>/gsp_ga10x.bin` and `ucodes_ga10x.bin`) must be installed by its own driver.
+releases, oldest first), `modinfo -F nv_rs_profile_chips` (the chip families each of them accepts; an accepted
+family need not have booted on hardware yet: `docs/PARITY_AND_UNLOCKS.md` has the runs) and
+`modinfo -F nv_rs_profile_gb20x_fw` (the GB20x bootloader and FMC each of them requests; none: 580's). Install and
+reload refuse a staged `nvidia_rs.ko` that does not list the release, or not this GPU's family for it, or whose GB20x
+files are not installed, before they change anything. Set `NV_RS_PCI_TARGET` to the GPU's PCI address first: the
+default is `0000:01:00.0`, and when no device can be read there, the checks of the family and of the boot files are
+skipped. With `NV_RS_ALLOW_MISSING_FW=1` missing boot files only give a warning, and the GPU may then fail to start.
+Build the bridge for the release first
+(`make modeset-bridge NV_RS_MODESET_RELEASE=<release>`); the release's GSP-RM firmware in
+`/lib/firmware/nvidia/<release>/` must be installed by its own driver: `gsp_tu10x.bin` and `ucodes_tu10x.bin` for
+Turing and GA100, `gsp_ga10x.bin` and `ucodes_ga10x.bin` for later GPUs.
 
 ## Checklist: a new release, through to evidence
 
@@ -220,7 +310,9 @@ when a step fails, the list stops there.
 
 1. **Extract.** `python3 tools/driver_profile.py add` from a clean clone of NVIDIA's tag for the release
    ([Adding a release](#adding-a-release)). Done when `add` ends without `MISSING` and has written
-   `reports/driver-profiles/<release>.md`. A `MISSING` is code to port first (AGENTS.md section 1), then `add` again.
+   `reports/driver-profiles/<release>.md` when there is a comparison base. For the first profile without a base,
+   `add` prints `first profile: no report`; use `python3 tools/driver_profile.py report <release>` to list its
+   review items on stdout. A `MISSING` is code to port first (AGENTS.md section 1), then `add` again.
 2. **GB20x boot files**, only when the release's GSP-RM boots GB20x through the FMC:
    `analysis/driver-profiles/<release>/gb20x-firmware.json`, before `generate`.
 3. **Close the report.** Every item of sections 2 to 8, the inherited ones included, is ported REA-first or found not
@@ -268,9 +360,13 @@ when a step fails, the list stops there.
 ```sh
 python3 tools/driver_profile.py generate            # re-render every profile from analysis/driver-profiles/*
 python3 tools/driver_profile.py generate --check    # fail when a rendered file is stale (also run by make check)
-python3 tools/driver_profile.py report <release> [--base <release>]
-python3 tools/driver_profile.py r580-heap --ogkm <ogkm-580.178.04> [--check]
+python3 tools/driver_profile.py report 620.85.02 --base 615.71.09
+python3 tools/driver_profile.py r580-heap --ogkm "/path/to/ogkm-580.178.04"
 ```
+
+For `report`, omit `--base` to use the previous profile. Replace the example
+checkout path with your local 580.178.04 source tree. Add `--check` to the
+`r580-heap` command to compare against the existing JSON without rewriting it.
 
 `r580-heap` writes `analysis/r580_fw_heap.json`, the 580.178.04 `gsp_fw_heap.h` inputs of the no-profile heap
 (`R580_FW_HEAP`), compiled from that header alone: 580 has no GMCAPI headers for a full `add`.

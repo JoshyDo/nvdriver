@@ -38,12 +38,14 @@ pub mod ctrl_ext8;
 pub mod ctrl_ext9;
 pub mod escape;
 pub mod event;
+pub mod gm107_clocks;
 pub mod gpu;
 mod gv100_clock_steps;
 mod hdmi_frl;
 pub mod kepler470_abi;
 mod kepler470_tables;
 pub mod l2_layout;
+mod maxwell_limits;
 pub mod maxwell_therm;
 pub mod mem_mapper;
 pub mod memory;
@@ -52,8 +54,11 @@ pub mod nvml_ctrl;
 pub mod page_set;
 pub mod pid_info;
 pub mod power_log;
+pub mod prom_copy;
 pub mod providers;
+pub mod r470_compat;
 pub mod r620_translate;
+pub(crate) mod resource_lookup;
 pub mod rusd;
 pub mod server;
 pub mod slab;
@@ -89,6 +94,8 @@ mod bios_info_v2_vectors;
 mod channel_oracle_tests;
 #[cfg(test)]
 mod channel_tests;
+#[cfg(test)]
+mod client_vram_tests;
 #[cfg(test)]
 mod fuzz_tests;
 #[cfg(test)]

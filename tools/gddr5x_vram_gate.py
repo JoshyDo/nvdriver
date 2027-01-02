@@ -19,8 +19,6 @@ HWMON_INT_SENSORS = (
     "temp1_input",
     "temp1_max",
     "temp1_crit",
-    "power1_average",
-    "power1_cap",
     "in0_input",
     "gpc_clock_mhz",
     "mem_clock_mhz",
@@ -28,7 +26,8 @@ HWMON_INT_SENSORS = (
     "mem_util_pct",
 )
 HWMON_STR_SENSORS = ("pstate",)
-HWMON_SENSORS = HWMON_INT_SENSORS + HWMON_STR_SENSORS
+HWMON_POWER_SENSORS = ("power1_input", "power1_average", "power1_cap")
+HWMON_SENSORS = HWMON_INT_SENSORS + HWMON_STR_SENSORS + HWMON_POWER_SENSORS
 HWMON_DIR = "auto"
 
 _MASK64 = 0xFFFFFFFFFFFFFFFF
@@ -319,7 +318,7 @@ def _read_hwmon_snapshot(
 
     if matching_by_path:
         selected = matching_by_path
-    elif len(matching_by_name) == 1:
+    elif not pci_norm and len(matching_by_name) == 1:
         selected = matching_by_name
     else:
         selected = []
@@ -327,12 +326,34 @@ def _read_hwmon_snapshot(
     for directory in selected:
         for sensor in HWMON_SENSORS:
             sensor_path = directory / sensor
-            if sensor in snapshot or not sensor_path.exists():
+            if sensor in snapshot:
                 continue
-            if sensor in HWMON_STR_SENSORS:
+            if sensor in HWMON_POWER_SENSORS:
+                # Only ENOENT means the channel is absent. A failed read still
+                # identifies the preferred channel, with a gap in its values.
+                try:
+                    text = sensor_path.read_text(encoding="ascii").strip()
+                    snapshot[sensor] = int(text) if text.isdecimal() else None
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError):
+                    snapshot[sensor] = None
+            elif not sensor_path.exists():
+                continue
+            elif sensor in HWMON_STR_SENSORS:
                 snapshot[sensor] = _read_str_file(sensor_path)
             else:
                 snapshot[sensor] = _read_int_file(sensor_path)
+    # These are diagnostics. Keep the raw filenames, and identify the channel to
+    # use for board power even when its value is unavailable.
+    if "power1_input" in snapshot:
+        snapshot["power_source"] = "instantaneous"
+    elif "power1_average" in snapshot:
+        snapshot["power_source"] = "legacy_unqualified"
+    if "power1_average" in snapshot:
+        snapshot["power1_average_kind"] = "unqualified"
+    if "power1_cap" in snapshot:
+        snapshot["power1_cap_kind"] = "reported"
     return snapshot
 
 
@@ -380,13 +401,13 @@ def _check_multi_context(cu, device: int) -> None:
     size = 4 * 1024 * 1024
     tx = bytearray(size)
     rx = bytearray(size)
-    fill_pattern(tx, "addr_xor", 0, 0)
-    poison_byte = int(tx[0]) ^ 0xFF
     tx_view = (ctypes.c_ubyte * size).from_buffer(tx)
     rx_view = (ctypes.c_ubyte * size).from_buffer(rx)
     tx_addr = ctypes.addressof(tx_view)
     rx_addr = ctypes.addressof(rx_view)
     for attempt in range(2):
+        fill_pattern(tx, "addr_xor", 0, attempt)
+        poison_byte = int(tx[0]) ^ 0xFF
         ctx = ctypes.c_void_p()
         _check_rc(cu.cuCtxCreate_v2(ctypes.byref(ctx), 0, device), "cuCtxCreate_v2")
         body_ok = False

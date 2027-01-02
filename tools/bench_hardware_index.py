@@ -25,7 +25,13 @@ def parse_samples(output, label):
 
 
 def main():
- p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=15);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();old=[subprocess.check_output(['git','show',f'{base}:{s}'],cwd=ROOT,timeout=GIT_TIMEOUT) for s in SOURCES];new=[(ROOT/s).read_bytes() for s in SOURCES];cpu=min(os.sched_getaffinity(0));os.sched_setaffinity(0,{cpu});cases=[]
+ p=argparse.ArgumentParser(description=__doc__)
+ p.add_argument('base')
+ p.add_argument('--pairs',type=int,default=15)
+ a=p.parse_args()
+ if a.pairs < 1:
+  p.error('--pairs must be at least 1')
+ base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();old=[subprocess.check_output(['git','show',f'{base}:{s}'],cwd=ROOT,timeout=GIT_TIMEOUT) for s in SOURCES];new=[(ROOT/s).read_bytes() for s in SOURCES];cpu=min(os.sched_getaffinity(0));os.sched_setaffinity(0,{cpu});cases=[]
  with tempfile.TemporaryDirectory() as tmp:
   bins={}
   for name,src in [('baseline',old),('candidate',new)]:
@@ -43,5 +49,5 @@ def main():
     for name in bins:
      x=sorted(v for p in pairs for v in p[name]);summary[name]={'median_ns':statistics.median(x),'p99_batch_mean_ns':x[(99*len(x)+99)//100-1]}
     cases.append({'mode':mode,'case':n,'pairs':pairs,'summary':summary})
- print(json.dumps({'base':base,'candidate_head':subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip(),'baseline_sha256':[sha(s) for s in old],'candidate_sha256':[sha(s) for s in new],'script_sha256':sha(Path(__file__).read_bytes()),'flags':FLAGS,'cpu':cpu,'host':platform.platform(),'rustc':subprocess.check_output(['rustc','--version','--verbose'],text=True,timeout=TOOL_TIMEOUT),'cases':cases},indent=2))
+ print(json.dumps({'base':base,'candidate_head':subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip(),'baseline_sha256':[sha(s) for s in old],'candidate_sha256':[sha(s) for s in new],'script_sha256':sha(Path(__file__).read_bytes()),'flags':FLAGS,'cpu':cpu,'host':platform.platform(),'rustc':subprocess.check_output(['rustc','--version','--verbose'],text=True,timeout=TOOL_TIMEOUT),'cases':cases},indent=2,allow_nan=False))
 if __name__=='__main__':main()

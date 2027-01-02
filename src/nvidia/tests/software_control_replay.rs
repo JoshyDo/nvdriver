@@ -24,7 +24,10 @@ fn normalize(b: &mut [u8], offset: usize, map: &[(u32, u32)]) {
 #[test]
 fn original_software_control_trace() {
     let cases: &[Case] = &include!("fixtures/software_controls.rs");
-    assert!(!cases.is_empty(), "software control replay fixture has no cases");
+    assert!(
+        !cases.is_empty(),
+        "software control replay fixture has no cases"
+    );
     let mut rm = PerFileRm::<64>::new();
     let mut map = Vec::new();
     let mut compared = 0;

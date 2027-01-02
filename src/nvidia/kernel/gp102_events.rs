@@ -24,6 +24,7 @@ use crate::ga10x_gsp;
 use crate::irq::{IrqCallbacks, HANDLED, MSI, NONE, WAKE_THREAD};
 use crate::rmapi_node::RmapiNodeLockGuard;
 use nv_rs_core::gpu::gp102_nonstall::{self as ns, flags, mode, note, Bar0, PtopError, Routing};
+use nv_rs_core::gpu::intr_routing::{errno_note, sat};
 
 unsafe extern "C" {
     fn nv_rs_irq_prepare(
@@ -353,14 +354,6 @@ struct Table([UnsafeCell<Entry>; MAX_GP102]);
 unsafe impl Sync for Table {}
 
 static GP102: Table = Table([const { UnsafeCell::new(Entry::empty()) }; MAX_GP102]);
-
-fn sat(v: u64) -> u32 {
-    u32::try_from(v).unwrap_or(u32::MAX)
-}
-
-fn errno_note(rc: i32) -> u32 {
-    0x8000_0000 | rc.unsigned_abs()
-}
 
 /// Closes an owned `nv_rs_irq` handle outside `EventsLock`.
 ///
@@ -826,7 +819,16 @@ pub(crate) fn start(pci: *mut c_void, with_node_lock: &mut dyn FnMut(&mut dyn Fn
     }
 
     let mut io = Io::new(pci);
-    let routing = match Routing::from_ptop(&mut io, ns::GP102_CE_PRESENT) {
+    let routing = match Routing::from_ptop(
+        |i| {
+            if io.failed() {
+                return None;
+            }
+            let value = io.rd(ns::PTOP_DEVICE_INFO + i * 4);
+            if io.failed() { None } else { Some(value) }
+        },
+        ns::GP102_CE_PRESENT,
+    ) {
         Ok(r) => r,
         Err(PtopError::Bar0Failed) => {
             // SAFETY: `pci` is a live PCI adapter handle.
@@ -1120,6 +1122,51 @@ pub(crate) fn awaits_release(pci: *mut c_void) -> bool {
     unsafe { entry_mut(&lock, idx) }.closed
 }
 
+/// Whether the PMC interrupt enables of this GPU belong to this module: from `start` until
+/// `release_stopped`. A recovery then leaves them alone.
+pub(crate) fn owns_enables(pci: *mut c_void) -> bool {
+    !pci.is_null() && find_idx_locked(&EventsLock::acquire(), pci).is_some()
+}
+
+/// Claims or frees the slot of `pci` for a test of the recovery, without an interrupt.
+#[cfg(test)]
+pub(crate) fn own_enables_for_test(pci: *mut c_void, own: bool) {
+    let lock = EventsLock::acquire();
+    if own {
+        assert!(matches!(claim_idx_locked(&lock, pci), ClaimResult::Claimed(_)));
+    } else if let Some(idx) = find_idx_locked(&lock, pci) {
+        // SAFETY: `lock` is held and `idx < MAX_GP102`.
+        unsafe { entry_mut(&lock, idx) }.release_locked();
+    }
+}
+
+#[cfg(test)]
+unsafe extern "C" {
+    fn fixture_gsp_regs(on: bool);
+    fn fixture_gsp_regs_of_mark(mark: *mut c_void);
+}
+
+/// Runs the interrupt thread for a graphics interrupt of `pci`, whose slot [`own_enables_for_test`] claimed.
+#[cfg(test)]
+pub(crate) fn run_stall_thread_for_test(pci: *mut c_void, gpu: u32) {
+    let idx = {
+        let lock = EventsLock::acquire();
+        let idx = find_idx_locked(&lock, pci).unwrap();
+        // SAFETY: `lock` is held and `idx < MAX_GP102`.
+        let e = unsafe { entry_mut(&lock, idx) };
+        (e.gpu, e.on, e.stall_pending, e.owned_stall) = (gpu, true, true, 1 << 12);
+        idx
+    };
+    // SAFETY: the fixture calls only switch the register window of the test; the slot is claimed and static.
+    unsafe {
+        fixture_gsp_regs(true);
+        fixture_gsp_regs_of_mark(pci);
+        gp102_thread(GP102.0[idx].get().cast(), 0);
+        fixture_gsp_regs_of_mark(core::ptr::null_mut());
+        fixture_gsp_regs(false);
+    }
+}
+
 /// Rate-limited recheck of a parked GR stall source, called from the runtime kthread wake loop
 /// (`adapter_start.rs`). In stall-only mode no unrelated interrupt wakes `gp102_thread`, so a
 /// source parked after exhausted deferred retries would otherwise stay masked after clearing.
@@ -1232,7 +1279,6 @@ mod tests {
     unsafe extern "C" {
         fn fixture_pci_create() -> *mut c_void;
         fn fixture_pci_close(pci: *mut c_void) -> i32;
-        fn fixture_gsp_regs(on: bool);
         fn fixture_gsp_regs_of(pci: *mut c_void);
         fn fixture_gsp_read_fails_once(offset: u64, rc: i32);
         fn fixture_clock_advance(ns: u64);

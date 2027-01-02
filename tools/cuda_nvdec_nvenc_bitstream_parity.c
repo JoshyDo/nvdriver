@@ -301,17 +301,18 @@ static unsigned int sample_error(uint8_t sample, uint8_t expected) {
     return (unsigned int)(diff * diff);
 }
 
-/* Find the nearest input pattern independently for Y, U and V. Otherwise
- * correct luma can hide stale color. Each lossy chroma component must also
- * match its input better than neutral chroma (128). Skip row padding. */
+/* Match Y, U and V independently, skipping row padding. A faint pattern
+ * can still identify the right frame in a nearly black or badly tinted
+ * image. Require it to fit better than the best constant for that plane. */
 static int matches_synthetic_frame(const uint8_t *image, unsigned int pitch, int slot) {
     uint64_t errors[3][NUM_FRAMES] = {0};
-    uint64_t neutral[3] = {UINT64_MAX, 0, 0};
+    uint64_t sums[3] = {0}, squares[3] = {0};
     for (unsigned int y = 0; y < FRAME_H * 3 / 2; ++y) {
         for (unsigned int x = 0; x < FRAME_W; ++x) {
             unsigned int component = y < FRAME_H ? 0 : 1 + (x & 1u);
             uint8_t sample = image[(size_t)y * pitch + x];
-            if (component) neutral[component] += sample_error(sample, 128);
+            sums[component] += sample;
+            squares[component] += sample * sample;
             for (unsigned int frame = 0; frame < NUM_FRAMES; ++frame) {
                 uint8_t ref = synthetic_nv12_sample(x, y, FRAME_W, FRAME_H, frame);
                 errors[component][frame] += sample_error(sample, ref);
@@ -319,10 +320,14 @@ static int matches_synthetic_frame(const uint8_t *image, unsigned int pitch, int
         }
     }
     for (unsigned int component = 0; component < 3; ++component) {
-        uint64_t best_error = neutral[component];
+        /* The best constant is the decoded mean. Scale all squared errors
+         * by the sample count to compare exactly, including ties. Each term
+         * is bounded by (256 * 256 * 255)^2, and NV12 subsamples U and V 2x2. */
+        uint64_t count = component ? FRAME_W * FRAME_H / 4 : FRAME_W * FRAME_H;
+        uint64_t best_error = count * squares[component] - sums[component] * sums[component];
         int best_frame = -1;
         for (unsigned int frame = 0; frame < NUM_FRAMES; ++frame) {
-            uint64_t error = errors[component][frame];
+            uint64_t error = count * errors[component][frame];
             if (error < best_error) {
                 best_error = error;
                 best_frame = (int)frame;

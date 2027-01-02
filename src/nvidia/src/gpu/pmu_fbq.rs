@@ -54,6 +54,7 @@ use super::{
     pmu_reply::{self, firmware_status},
     pmu_volt,
 };
+use crate::le::idx;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 
@@ -340,6 +341,14 @@ pub const fn classify_pmu_fan_load_reply(
     }
 }
 
+/// Read a 32-bit register via `io`, failing closed with `INVALID_STATE` on
+/// PCIe bus loss (`0xffff_ffff`) or NVIDIA PRI error words
+/// (`0xbad0_0000..=0xbadf_ffff`).
+#[inline]
+fn read32_checked<S: Io>(io: &mut S, offset: u32) -> Result<u32, NvStatus> {
+    super::bar0_poll::checked_read(|| io.read32(offset))
+}
+
 pub trait Io {
     type Timeout;
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus>;
@@ -363,11 +372,9 @@ pub trait Io {
     ) -> Result<(), NvStatus> {
         let mut element = [0u8; COMMAND_ELEMENT as usize];
         let end = header.len() + request.len();
-        element[..header.len()].copy_from_slice(header);
-        element
-            .get_mut(header.len()..end)
-            .ok_or(INVALID_STATE)?
-            .copy_from_slice(request);
+        idx::copy(&mut element[..header.len()], header);
+        let dst = element.get_mut(header.len()..end).ok_or(INVALID_STATE)?;
+        idx::copy(dst, request);
         self.surface_write(offset, &element)
     }
     /// KernelBus+4a8 with argument 3 after a command element was written.
@@ -429,9 +436,9 @@ impl InitMessage {
             return None;
         }
         Some(Self {
-            memory_offset: u16::from_le_bytes([bytes[0x20], bytes[0x21]]),
-            memory_bytes: u16::from_le_bytes([bytes[0x22], bytes[0x23]]),
-            falcon_value: u16::from_le_bytes([bytes[0x24], bytes[0x25]]),
+            memory_offset: idx::u16(bytes, 0x20),
+            memory_bytes: idx::u16(bytes, 0x22),
+            falcon_value: idx::u16(bytes, 0x24),
             status: bytes[0x26],
         })
     }
@@ -454,21 +461,20 @@ pub struct MessageElement {
 
 impl MessageElement {
     pub fn parse(element: &[u8; MESSAGE_ELEMENT as usize]) -> Self {
-        let length = u16::from_le_bytes([element[0xa], element[0xb]]);
+        let length = idx::u16(element, 0xa);
         let covered = ((usize::from(length) + 7) & !3).min(element.len());
-        let sum = element[..covered]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .fold(0u16, |sum, word| {
-                sum.wrapping_add(u16::from_le_bytes(*word))
-            });
-        let class = u32::from_le_bytes([element[4], element[5], element[6], element[7]]);
+        let mut sum = 0u16;
+        let mut off = 0usize;
+        while off + 2 <= covered {
+            sum = sum.wrapping_add(idx::u16(element, off));
+            off += 2;
+        }
+        let class = idx::u32(element, 4);
         Self {
             unit: element[0],
             bytes: element[1],
             length,
-            number: u16::from_le_bytes([element[0xc], element[0xd]]),
+            number: idx::u16(element, 0xc),
             checksum_ok: sum == 0,
             is_reply: class & 0x00ff_ff00 == 0x0004_0f00,
             sequence: element[0x14],
@@ -502,9 +508,9 @@ pub fn command_header_with_scratch(
         return None;
     }
     let mut element = [0u8; REQUEST_OFFSET as usize];
-    element[..4].copy_from_slice(&index.to_le_bytes());
-    element[4..6].copy_from_slice(&(heap_bytes as u16).to_le_bytes());
-    element[6..8].copy_from_slice(&heap_offset.to_le_bytes());
+    idx::put_u32(&mut element, 0, index);
+    idx::put_u16(&mut element, 4, heap_bytes as u16);
+    idx::put_u16(&mut element, 6, heap_offset);
     // The 12-byte command: unit, size, control flags, sequence; flags byte of
     // the request; the request's address in command memory.
     element[8] = request[1];
@@ -512,7 +518,7 @@ pub fn command_header_with_scratch(
     element[0xa] = 1;
     element[0xb] = sequence;
     element[0xd] = request[0];
-    element[0x10..0x14].copy_from_slice(&(u32::from(heap_offset) + REQUEST_OFFSET).to_le_bytes());
+    idx::put_u32(&mut element, 0x10, u32::from(heap_offset) + REQUEST_OFFSET);
     Some((element, heap_bytes as u16))
 }
 
@@ -526,9 +532,11 @@ pub fn command_element(
 ) -> Option<([u8; COMMAND_ELEMENT as usize], u16)> {
     let (header, heap_bytes) = command_header(index, heap_offset, sequence, request)?;
     let mut element = [0u8; COMMAND_ELEMENT as usize];
-    element[..REQUEST_OFFSET as usize].copy_from_slice(&header);
-    element[REQUEST_OFFSET as usize..REQUEST_OFFSET as usize + request.len()]
-        .copy_from_slice(request);
+    idx::copy(&mut element[..REQUEST_OFFSET as usize], &header);
+    idx::copy(
+        &mut element[REQUEST_OFFSET as usize..REQUEST_OFFSET as usize + request.len()],
+        request,
+    );
     Some((element, heap_bytes))
 }
 
@@ -537,8 +545,8 @@ pub fn region_request(region: u32, offset: u32) -> [u8; ACR_REQUEST_BYTES] {
     let mut request = [0u8; ACR_REQUEST_BYTES];
     request[1] = UNIT_ACR;
     request[2] = ACR_FUNCTION_REGION;
-    request[0x10..0x14].copy_from_slice(&region.to_le_bytes());
-    request[0x14..0x18].copy_from_slice(&offset.to_le_bytes());
+    idx::put_u32(&mut request, 0x10, region);
+    idx::put_u32(&mut request, 0x14, offset);
     request
 }
 
@@ -547,7 +555,7 @@ pub fn bootstrap_request(falcon: u32, reset: bool) -> [u8; ACR_REQUEST_BYTES] {
     let mut request = [0u8; ACR_REQUEST_BYTES];
     request[1] = UNIT_ACR;
     request[2] = ACR_FUNCTION_BOOTSTRAP;
-    request[0x10..0x14].copy_from_slice(&falcon.to_le_bytes());
+    idx::put_u32(&mut request, 0x10, falcon);
     request[0x14] = u8::from(reset);
     request
 }
@@ -1109,13 +1117,14 @@ impl Transport {
         if self.ready || self.failed {
             return Err(INVALID_STATE);
         }
-        let tail = io.read32(MSGQ_TAIL)?;
+        // stock divergence SD-5392: fail closed with Err(INVALID_STATE) on PRI fault / bus-loss MSGQ_TAIL.
+        let tail = read32_checked(io, MSGQ_TAIL)?;
         if tail != 0 {
             return Ok(INVALID_STATE);
         }
         let mut bytes = [0u8; INIT_MESSAGE_BYTES];
         io.surface_read(MSGQ_OFFSET, &mut bytes)?;
-        self.message[..INIT_MESSAGE_BYTES].copy_from_slice(&bytes);
+        idx::copy(&mut self.message[..INIT_MESSAGE_BYTES], &bytes);
         let Some(message) = InitMessage::parse(&bytes) else {
             return Ok(INVALID_STATE);
         };
@@ -1196,8 +1205,10 @@ impl Transport {
     ) -> Result<(), NvStatus> {
         let mut taken_messages = 0u32;
         loop {
-            let head = io.read32(MSGQ_HEAD)?;
-            let tail = io.read32(MSGQ_TAIL)?;
+            // stock divergence SD-5392: fail closed immediately on PRI fault / bus-loss MSGQ_HEAD (skipping MSGQ_TAIL read).
+            let head = read32_checked(io, MSGQ_HEAD)?;
+            // stock divergence SD-5392: fail closed immediately on PRI fault / bus-loss MSGQ_TAIL.
+            let tail = read32_checked(io, MSGQ_TAIL)?;
             if head >= ELEMENTS || tail >= ELEMENTS {
                 return Err(INVALID_STATE);
             }
@@ -1208,7 +1219,7 @@ impl Transport {
                 return Err(INVALID_STATE);
             }
             taken_messages += 1;
-            let position = io.read32(MSGQ_TAIL)?;
+            let position = read32_checked(io, MSGQ_TAIL)?;
             if position >= ELEMENTS || position != tail {
                 return Err(INVALID_STATE);
             }
@@ -1252,11 +1263,7 @@ impl Transport {
                 Self::check_msgq_head_nonempty(io, position)
                     .map_err(|status| self.keep_queued(before, status))?;
             }
-            // Byte by byte through opaque values: the kernel module cannot
-            // call the compiler's copy routine.
-            for (kept, byte) in self.message[..taken].iter_mut().zip(&element[..taken]) {
-                *kept = core::hint::black_box(*byte);
-            }
+            idx::copy(&mut self.message[..taken], &element[..taken]);
             let declared = usize::from(message.length) + 4;
             if declared > taken {
                 self.store_msgq_tail(io, position, before)?;
@@ -1399,7 +1406,7 @@ impl Transport {
     }
 
     fn check_msgq_head_nonempty<S: Io>(io: &mut S, position: u32) -> Result<(), NvStatus> {
-        let head = io.read32(MSGQ_HEAD)?;
+        let head = read32_checked(io, MSGQ_HEAD)?;
         if head >= ELEMENTS || head == position {
             return Err(INVALID_STATE);
         }
@@ -1438,7 +1445,7 @@ impl Transport {
             None => Ok(()),
         };
         self.elements[slot.queue as usize].in_use &= !Elements::bit(slot.index);
-        let head = io.read32(self.command_head(slot.queue))?;
+        let head = read32_checked(io, self.command_head(slot.queue))?;
         self.elements[slot.queue as usize].advance(head);
         released
     }
@@ -1871,9 +1878,9 @@ impl Transport {
     ) -> Result<Option<Slot>, NvStatus> {
         let head_reg = self.command_head(queue);
         let heap_offset = u16::try_from(reserved).map_err(|_| INVALID_STATE)?;
-        let index = io.read32(head_reg)?;
-        let second = io.read32(head_reg)?;
-        let third = io.read32(head_reg)?;
+        let index = read32_checked(io, head_reg)?;
+        let second = read32_checked(io, head_reg)?;
+        let third = read32_checked(io, head_reg)?;
         if index >= ELEMENTS || second != index || third != index {
             return Err(INVALID_STATE);
         }

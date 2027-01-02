@@ -3,6 +3,11 @@
 How to run the display stack on `nvidia_rs.ko`, and how to go back to the stock driver. Moved from the README.
 Install the driver first: [INSTALL.md](INSTALL.md).
 
+Seamless GPU reset and driver replacement while a desktop session keeps
+running are tracked in [#2273](https://github.com/nvdriver/nvdriver/issues/2273).
+The opt-in CUDA suspend and hibernation results in #2647 and #2663 do not
+validate either operation.
+
 ## Stage 1 and Stage 2
 
 - **Stage 1:** `nvidia_rs.ko` + modeset bridge + the stock `nvidia-modeset.ko`/`nvidia-drm.ko`.
@@ -12,9 +17,12 @@ Stage 2 is for DRM/KMS clients, such as Wayland compositors and Xorg's `modesett
 Xorg driver (`nvidia_drv.so`), which sets modes and flips through `/dev/nvidia-modeset`: `nvidia_rs_modeset.ko`
 refuses those commits with `ENODEV`, and Xorg stops with `No valid modes`. Use Stage 1 for `nvidia_drv.so`.
 
-Both stages run on the 580 driver and on a [driver profile](DRIVER_PROFILES.md) such as `615.71.09`: `nvidia_rs.ko`
-then boots that release's GSP-RM and presents its interfaces, and the Stage 2 modules (one build for every release)
-follow it. Stage 2 on a driver profile is checked offline only; no card has run it yet.
+Both stages can use the 580 driver or a [driver profile](DRIVER_PROFILES.md). With a profile, `nvidia_rs.ko`
+boots that release's GSP-RM and presents its interfaces. One build of the Stage 2 modules covers all releases.
+Stage 2 has only been checked offline on `615.71.09`, `620.73.04` and `621.73.03`.
+
+On a [bare-metal RTX 4090 running Cinnamon Wayland](FIELD-REPORT-rtx-4090-ad102-620-mint-wayland.md)
+with `620.85.02`, Stage 1 drove a 4K monitor at 160 Hz. Stage 2 failed DisplayPort link training at 4K 60 Hz.
 
 `tools/install_desktop_boot.sh` adds GRUB entries for both stages. On Ubuntu and Debian it keeps the distribution's
 entry with the stock driver as the default (`GRUB_DEFAULT=saved`, the nvidia_rs entries are one-shot through
@@ -43,6 +51,14 @@ Each build is checked against the stock symbol versions (`tools/check_modeset_sy
 `tools/check_uvm_symbol_conformance.py`). Without a target ABI the exact stock symbol/CRC check is skipped when the
 installed `nvidia.ko` is not the reference release (`580.178.04`); set `TARGET_STOCK_ABI=580|620|<release>` to make
 it mandatory ([docs/KERNEL_COMPAT.md](KERNEL_COMPAT.md)).
+
+## Missing render node with `modeset=0`
+
+Check PCI presence and driver binding separately from DRM registration. A
+missing render node or an `ENODEV` error does not by itself establish that the
+GPU disappeared. [#1744](https://github.com/nvdriver/nvdriver/issues/1744)
+describes that ambiguity in an earlier revision of #1023, not a hardware
+reproduction on `master`. The open PR records a fix for that case.
 
 ## SteamVR direct-mode troubleshooting
 

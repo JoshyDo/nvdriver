@@ -118,6 +118,10 @@ struct Mock {
     tables: usize,
     /// When true, `table` has no memory.
     no_table_memory: bool,
+    /// Optional per-channel token whose `stop_channel` returns `ChannelStop::Unconfirmed`.
+    unconfirmed_stop_channel: Option<u64>,
+    /// `(gpu_va_space, channel)` pairs handed to `keep_channel_on_va_space`.
+    kept_channels: Vec<(u64, u64)>,
     /// The `(GPU VA space, channel)` registrations `add_user_channel` entered in the fault
     /// handler's instance table (not logged), as the kernel's table keeps them: one entry per
     /// channel token, a second insert replacing the first, and a removal taking only the entry
@@ -422,6 +426,10 @@ impl Backend for Mock {
         }
         Ok(())
     }
+    fn keep_channel_on_va_space(&mut self, token: u64, channel: u64) -> Result<(), Unavailable> {
+        self.kept_channels.push((token, channel));
+        Ok(())
+    }
     fn unmap_external(
         &mut self,
         token: u64,
@@ -613,6 +621,9 @@ impl Backend for Mock {
         self.log.push(format!("stop_channel {channel:x}{suffix}"));
         if self.unavailable == Some("stop_channel") {
             return Err(Unavailable("stop_channel"));
+        }
+        if self.unconfirmed_stop_channel == Some(channel) {
+            return Ok(ChannelStop::Unconfirmed);
         }
         let Some(replies) = self.stop_replies else {
             return Ok(ChannelStop::Stopped);
@@ -908,6 +919,34 @@ fn map_offset<const R: usize, const C: usize>(
     put32(&mut block, 0x2420, 8);
     put32(&mut block, 0x2424, 0xc1d0_0001);
     put32(&mut block, 0x2428, 0x5c00_0052);
+    assert_eq!(
+        file.ioctl(&ENV, mock, route.command, &mut block, MmTarget::NotUvm),
+        Ok(0)
+    );
+    ioctl::get32(&block, route.status)
+}
+
+/// UVM_MAP_EXTERNAL_ALLOCATION on an R470 file: the `0x4b0` B block with 32 GPU slots, the
+/// GPU count at `+0x498` and the RM handles at `+0x4a0..+0x4ac`. Offset 0.
+fn map_r470<const R: usize, const C: usize>(
+    file: &mut File<R, C>,
+    mock: &mut Mock,
+    base: u64,
+    length: u64,
+    entries: &[Vec<u8>],
+    count: u64,
+) -> u32 {
+    let route = ioctl::route_for_file_ext(false, true, ioctl::UVM_MAP_EXTERNAL_ALLOCATION).unwrap();
+    let mut block = vec![0u8; route.size];
+    put64(&mut block, 0, base);
+    put64(&mut block, 8, length);
+    for (index, entry) in entries.iter().enumerate() {
+        block[0x18 + 0x24 * index..0x18 + 0x24 * (index + 1)].copy_from_slice(entry);
+    }
+    put64(&mut block, 0x498, count);
+    put32(&mut block, 0x4a0, 8);
+    put32(&mut block, 0x4a4, 0xc1d0_0001);
+    put32(&mut block, 0x4a8, 0x5c00_0052);
     assert_eq!(
         file.ioctl(&ENV, mock, route.command, &mut block, MmTarget::NotUvm),
         Ok(0)
@@ -5568,6 +5607,26 @@ fn gv11b_dma_bits_and_volta_properties() {
     assert!(props.replayable_faults_supported);
 }
 
+#[test]
+fn mmu_v1_kepler_and_maxwell_dma_bits_capped_at_40() {
+    for arch in [0x0e0, 0x0f0, 0x100, 0x110, 0x120] {
+        assert_eq!(GpuProperties::dma_bits_for_arch(arch), 40);
+    }
+    assert_eq!(GpuProperties::dma_bits_for_arch(0x130), 47);
+    for boot0 in [
+        0x0e43_40a2u32, // GK104 (Quadro K4200)
+        0x0f00_00a1u32, // GK110
+        0x1080_00a1u32, // GK208
+        0x1170_00a2u32, // GM107
+        0x1240_00a1u32, // GM204
+    ] {
+        let arch = (boot0 >> 20) & 0x1f0;
+        assert_eq!(GpuProperties::dma_bits_for_arch(arch), 40);
+    }
+    let pascal_arch = (0x1340_00a1u32 >> 20) & 0x1f0;
+    assert_eq!(GpuProperties::dma_bits_for_arch(pascal_arch), 47);
+}
+
 /// GB202 (`NV2080_CTRL_MC_ARCH_INFO` architecture `0x1b0`, implementation 2)
 /// reports `mmu_v3::NUM_VA_BITS` and the Blackwell channel limit
 /// `1 << NUM_VA_BITS`. Ampere stays on the Volta window.
@@ -5588,6 +5647,59 @@ fn blackwell2_uvm_va_matches_the_57_bit_mmu() {
     assert_eq!(ampere.va_bits, 49);
     assert_eq!(ampere.max_channel_va, 1 << 40);
     assert_eq!(ampere.page_sizes, 0x1000 | 0x1_0000 | 0x20_0000);
+}
+
+#[test]
+fn maxwell_uvm_properties_match_40_bit_mmu_v1() {
+    assert_eq!(GpuProperties::dma_bits_for_arch(0x110), 40);
+    assert_eq!(GpuProperties::dma_bits_for_arch(0x120), 40);
+
+    let gm10x = GpuProperties::for_arch(0, UUID_A, 0x110);
+    assert_eq!(gm10x.va_bits, 40);
+    assert_eq!(gm10x.max_channel_va, 1 << 40);
+    assert_eq!(gm10x.page_sizes, 0x1000 | 0x2_0000);
+    assert!(!gm10x.scoped_atomics_supported);
+    assert!(!gm10x.replayable_faults_supported);
+
+    let gm20x = GpuProperties::for_arch(0, UUID_A, 0x120);
+    assert_eq!(gm20x.va_bits, 40);
+    assert_eq!(gm20x.max_channel_va, 1 << 40);
+    assert_eq!(gm20x.page_sizes, 0x1000 | 0x1_0000);
+    assert!(!gm20x.scoped_atomics_supported);
+    assert!(!gm20x.replayable_faults_supported);
+
+    let (mut file, mut mock) = (
+        TestFile::open(),
+        Mock {
+            arch: 0x120,
+            ..Mock::default()
+        },
+    );
+    assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
+    let default = [attributes(&UUID_A, [0; 5])];
+    for (base, expected) in [
+        ((1u64 << 40) - 0x1000, 0u32),
+        (1u64 << 40, status::OUT_OF_RANGE.0),
+    ] {
+        assert_eq!(
+            range(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_CREATE_EXTERNAL_RANGE,
+                base,
+                0x1000
+            ),
+            0,
+            "{base:x} create"
+        );
+        assert_eq!(
+            map(&mut file, &mut mock, base, 0x1000, &default, 1),
+            expected,
+            "{base:x} map"
+        );
+    }
 }
 
 /// 57-bit `can_address` on arch `0x1b0`: the lower half ends at `1 << 56`, and
@@ -5897,6 +6009,42 @@ fn external_object_finds_the_rm_memory_of_a_mapped_range() {
     assert_eq!(file.external_object(0x1000, 0x1000), None);
     assert_eq!(file.external_object(0x2_0000_0000, 0), None);
     assert_eq!(file.external_object(u64::MAX - 0xfff, 0x2000), None);
+}
+
+/// An R470 file maps with the 32-GPU `0x4b0` B layout: the count, the RM handles and the status
+/// are read from the R470 offsets, and 33 GPUs is over the R470 limit.
+#[test]
+fn r470_external_mapping_parses_the_32_gpu_layout() {
+    let (mut file, mut mock): (TestFile, Mock) = (TestFile::open(), Mock::default());
+    file.set_r470_uvm(true);
+    assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
+    mock.taken();
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x2_0000_0000,
+            0x40_0000
+        ),
+        0
+    );
+    let default = attributes(&UUID_A, [1, 0, 0, 0, 0]);
+    let one = core::slice::from_ref(&default);
+    assert_eq!(
+        map_r470(&mut file, &mut mock, 0x2_0000_0000, 0x40_0000, one, 33),
+        ARGUMENT
+    );
+    assert_eq!(
+        map_r470(&mut file, &mut mock, 0x2_0000_0000, 0x40_0000, one, 1),
+        0
+    );
+    assert_eq!(
+        file.external_object(0x2_0000_0000, 0x40_0000),
+        Some((0xc1d0_0001, 0x5c00_0052, 0))
+    );
 }
 
 /// A partial UVM_UNMAP_EXTERNAL splits a mapping (`uvm_ext_gpu_map_split`): each piece keeps the RM memory, and the
@@ -8992,6 +9140,249 @@ mod policy_tests {
         );
         assert!(spy.changes.is_empty());
         assert!(spy.prefetches.is_empty());
+    }
+
+    #[test]
+    fn managed_policy_forget_gpu_clears_departed_gpu_and_preserves_others() {
+        let mut policy = ManagedPolicy {
+            read_duplication: ReadDuplicationPolicy::Enabled,
+            preferred_location: Some(ProcessorId::Gpu(1)),
+            // Never stored for a GPU by the ioctl path; non-default here so the reset to -1 is visible.
+            preferred_nid: 3,
+            accessed_by_cpu: true,
+            accessed_by_gpus: 0,
+            range_group_id: 42,
+            last_prefetch: Some(ProcessorId::Gpu(1)),
+        };
+        policy.set_accessed_by(ProcessorId::Gpu(0), true);
+        policy.set_accessed_by(ProcessorId::Gpu(1), true);
+        policy.set_accessed_by(ProcessorId::Gpu(31), true);
+
+        // Departed GPU 1: clears preferred_location (+ resets preferred_nid), accessed_by bit,
+        // and last_prefetch while preserving other GPUs, CPU, and range-wide policies.
+        policy.forget_gpu(1);
+        assert_eq!(policy.preferred_location, None);
+        assert_eq!(policy.preferred_nid, -1);
+        assert!(!policy.is_accessed_by(ProcessorId::Gpu(1)));
+        assert!(policy.is_accessed_by(ProcessorId::Gpu(0)));
+        assert!(policy.is_accessed_by(ProcessorId::Gpu(31)));
+        assert!(policy.is_accessed_by(ProcessorId::Cpu));
+        assert_eq!(policy.last_prefetch, None);
+        assert_eq!(policy.read_duplication, ReadDuplicationPolicy::Enabled);
+        assert_eq!(policy.range_group_id, 42);
+
+        // Departed GPU 0 while CPU is preferred (with NUMA nid) and GPU 31 was last prefetched:
+        // only GPU 0's accessed_by bit clears; CPU preference, nid, last_prefetch, and
+        // read_duplication stay intact.
+        policy.read_duplication = ReadDuplicationPolicy::Disabled;
+        policy.preferred_location = Some(ProcessorId::Cpu);
+        policy.preferred_nid = 2;
+        policy.last_prefetch = Some(ProcessorId::Gpu(31));
+        policy.forget_gpu(0);
+        assert_eq!(policy.preferred_location, Some(ProcessorId::Cpu));
+        assert_eq!(policy.preferred_nid, 2);
+        assert!(!policy.is_accessed_by(ProcessorId::Gpu(0)));
+        assert!(policy.is_accessed_by(ProcessorId::Gpu(31)));
+        assert!(policy.is_accessed_by(ProcessorId::Cpu));
+        assert_eq!(policy.last_prefetch, Some(ProcessorId::Gpu(31)));
+        assert_eq!(policy.read_duplication, ReadDuplicationPolicy::Disabled);
+
+        // Departed GPU 2 while GPU 31 is preferred and CPU was last prefetched: neither is cleared.
+        policy.set_accessed_by(ProcessorId::Gpu(0), true);
+        policy.set_accessed_by(ProcessorId::Gpu(2), true);
+        policy.preferred_location = Some(ProcessorId::Gpu(31));
+        policy.preferred_nid = 0;
+        policy.last_prefetch = Some(ProcessorId::Cpu);
+        policy.forget_gpu(2);
+        assert_eq!(policy.preferred_location, Some(ProcessorId::Gpu(31)));
+        assert_eq!(policy.preferred_nid, 0);
+        assert!(!policy.is_accessed_by(ProcessorId::Gpu(2)));
+        assert!(policy.is_accessed_by(ProcessorId::Gpu(0)));
+        assert!(policy.is_accessed_by(ProcessorId::Gpu(31)));
+        assert!(policy.is_accessed_by(ProcessorId::Cpu));
+        assert_eq!(policy.last_prefetch, Some(ProcessorId::Cpu));
+
+        // Out-of-range GPU ids must neither panic nor wrap-clear valid GPU bits (e.g. 32 -> bit 0).
+        policy.forget_gpu(MAX_GPUS as u8);
+        policy.forget_gpu(u8::MAX);
+        assert!(policy.is_accessed_by(ProcessorId::Gpu(0)));
+        assert!(policy.is_accessed_by(ProcessorId::Gpu(31)));
+        assert!(policy.is_accessed_by(ProcessorId::Cpu));
+        assert_eq!(policy.preferred_location, Some(ProcessorId::Gpu(31)));
+        assert_eq!(policy.preferred_nid, 0);
+
+        // Highest valid GPU slot (31) clears cleanly without touching GPU 0 or CPU.
+        policy.forget_gpu((MAX_GPUS - 1) as u8);
+        assert_eq!(policy.preferred_location, None);
+        assert_eq!(policy.preferred_nid, -1);
+        assert!(!policy.is_accessed_by(ProcessorId::Gpu(31)));
+        assert!(policy.is_accessed_by(ProcessorId::Gpu(0)));
+        assert!(policy.is_accessed_by(ProcessorId::Cpu));
+    }
+
+    #[test]
+    fn unregister_gpu_forgets_departed_gpu_policy_and_preserves_other_gpu_and_cpu() {
+        let (mut file, mut mock) = ready();
+        assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+        assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+
+        let base = 0x4000_0000u64;
+        let part = 0x1_0000u64;
+        let vma = Vma {
+            start: base,
+            end: base + 3 * part,
+            offset: base,
+            shared_rw: true,
+            same_mm: true,
+        };
+        assert_eq!(file.mmap(&ENV, &mut mock, &vma).unwrap(), 0);
+        let _ = mock.taken();
+
+        let run_range_ioctl = |file: &mut TestFile,
+                               mock: &mut Mock,
+                               cmd: u32,
+                               len: usize,
+                               start: u64,
+                               uuid: Option<&[u8; 16]>,
+                               neg1_off: Option<usize>| {
+            let mut block = vec![0u8; len];
+            put64(&mut block, 0, start);
+            put64(&mut block, 8, part);
+            if let Some(u) = uuid {
+                block[16..32].copy_from_slice(u);
+            }
+            if let Some(off) = neg1_off {
+                put32(&mut block, off, (-1i32) as u32);
+            }
+            assert_eq!(run_uvm_ioctl(file, mock, cmd, &mut block), 0);
+        };
+        let set_pref = |file: &mut TestFile, mock: &mut Mock, start: u64, uuid: &[u8; 16]| {
+            run_range_ioctl(
+                file,
+                mock,
+                ioctl::UVM_SET_PREFERRED_LOCATION,
+                0x28,
+                start,
+                Some(uuid),
+                Some(32),
+            );
+        };
+        let set_acc = |file: &mut TestFile, mock: &mut Mock, start: u64, uuid: &[u8; 16]| {
+            run_range_ioctl(
+                file,
+                mock,
+                ioctl::UVM_SET_ACCESSED_BY,
+                0x28,
+                start,
+                Some(uuid),
+                None,
+            );
+        };
+        let migrate = |file: &mut TestFile, mock: &mut Mock, start: u64, uuid: &[u8; 16]| {
+            run_range_ioctl(
+                file,
+                mock,
+                ioctl::UVM_MIGRATE,
+                0x50,
+                start,
+                Some(uuid),
+                Some(52),
+            );
+        };
+        let set_rdup = |file: &mut TestFile, mock: &mut Mock, start: u64, cmd: u32| {
+            run_range_ioctl(file, mock, cmd, 0x18, start, None, None);
+        };
+
+        // Part 0: preferred=GPU A, accessed_by={GPU A, GPU B, CPU}, read_dup=Enabled, last_prefetch=GPU A.
+        set_pref(&mut file, &mut mock, base, &UUID_A);
+        set_acc(&mut file, &mut mock, base, &UUID_A);
+        set_acc(&mut file, &mut mock, base, &UUID_B);
+        set_acc(&mut file, &mut mock, base, &CPU_UUID);
+        set_rdup(
+            &mut file,
+            &mut mock,
+            base,
+            ioctl::UVM_ENABLE_READ_DUPLICATION,
+        );
+        migrate(&mut file, &mut mock, base, &UUID_A);
+
+        // Part 1: preferred=GPU B, accessed_by={GPU A, GPU B, CPU}, read_dup=Disabled, last_prefetch=GPU B.
+        set_pref(&mut file, &mut mock, base + part, &UUID_B);
+        set_acc(&mut file, &mut mock, base + part, &UUID_A);
+        set_acc(&mut file, &mut mock, base + part, &UUID_B);
+        set_acc(&mut file, &mut mock, base + part, &CPU_UUID);
+        set_rdup(
+            &mut file,
+            &mut mock,
+            base + part,
+            ioctl::UVM_DISABLE_READ_DUPLICATION,
+        );
+        migrate(&mut file, &mut mock, base + part, &UUID_B);
+
+        // Part 2: preferred=CPU, accessed_by={GPU A, CPU}, read_dup=Unset, last_prefetch=CPU.
+        set_pref(&mut file, &mut mock, base + 2 * part, &CPU_UUID);
+        set_acc(&mut file, &mut mock, base + 2 * part, &UUID_A);
+        set_acc(&mut file, &mut mock, base + 2 * part, &CPU_UUID);
+        migrate(&mut file, &mut mock, base + 2 * part, &CPU_UUID);
+
+        // Unregister GPU A (id 0).
+        let mut unreg_a = vec![0u8; 0x14];
+        unreg_a[..16].copy_from_slice(&UUID_A);
+        assert_eq!(
+            run_uvm_ioctl(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_UNREGISTER_GPU,
+                &mut unreg_a
+            ),
+            0
+        );
+
+        let managed: Vec<(u64, ManagedPolicy)> = file
+            .va_space()
+            .unwrap()
+            .ranges()
+            .filter_map(|r| match r.kind {
+                RangeKind::Managed { policy, .. } => Some((r.start, policy)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(managed.len(), 3);
+
+        // Part 0: GPU A references cleared; GPU B, CPU, and read_duplication preserved.
+        assert_eq!(managed[0].0, base);
+        assert_eq!(managed[0].1.preferred_location, None);
+        assert_eq!(managed[0].1.preferred_nid, -1);
+        assert!(!managed[0].1.is_accessed_by(ProcessorId::Gpu(0)));
+        assert!(managed[0].1.is_accessed_by(ProcessorId::Gpu(1)));
+        assert!(managed[0].1.is_accessed_by(ProcessorId::Cpu));
+        assert_eq!(managed[0].1.last_prefetch, None);
+        assert_eq!(
+            managed[0].1.read_duplication,
+            ReadDuplicationPolicy::Enabled
+        );
+
+        // Part 1: GPU A cleared from accessed_by; GPU B preference/prefetch/accessed_by, CPU,
+        // and read_duplication preserved.
+        assert_eq!(managed[1].0, base + part);
+        assert_eq!(managed[1].1.preferred_location, Some(ProcessorId::Gpu(1)));
+        assert!(!managed[1].1.is_accessed_by(ProcessorId::Gpu(0)));
+        assert!(managed[1].1.is_accessed_by(ProcessorId::Gpu(1)));
+        assert!(managed[1].1.is_accessed_by(ProcessorId::Cpu));
+        assert_eq!(managed[1].1.last_prefetch, Some(ProcessorId::Gpu(1)));
+        assert_eq!(
+            managed[1].1.read_duplication,
+            ReadDuplicationPolicy::Disabled
+        );
+
+        // Part 2: GPU A cleared from accessed_by; CPU preference/prefetch/accessed_by preserved.
+        assert_eq!(managed[2].0, base + 2 * part);
+        assert_eq!(managed[2].1.preferred_location, Some(ProcessorId::Cpu));
+        assert!(!managed[2].1.is_accessed_by(ProcessorId::Gpu(0)));
+        assert!(!managed[2].1.is_accessed_by(ProcessorId::Gpu(1)));
+        assert!(managed[2].1.is_accessed_by(ProcessorId::Cpu));
+        assert_eq!(managed[2].1.last_prefetch, Some(ProcessorId::Cpu));
+        assert_eq!(managed[2].1.read_duplication, ReadDuplicationPolicy::Unset);
     }
 }
 
@@ -12323,6 +12714,50 @@ fn environment_is_limited_to_the_implemented_hmm_steps() {
         );
         assert_eq!((result, block[0]), (0, expected));
     }
+}
+
+#[test]
+fn remove_gpu_va_space_keep_path_releases_confirmed_channel_and_retains_unconfirmed_token() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x60, 0, 0),
+        0
+    );
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x61, 0, 0),
+        0
+    );
+    mock.taken();
+    // Channel 0x60 stops cleanly; channel 0x61's stop is unconfirmed.
+    mock.unconfirmed_stop_channel = Some(0x9061);
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_A)],
+        )
+        .0,
+        0
+    );
+    let log = mock.taken();
+    assert!(
+        log.contains(&"keep_gpu_va_space 101".into()),
+        "VA space with an unconfirmed channel must be kept: {log:?}"
+    );
+    assert!(
+        log.contains(&"release_channel 9060".into()),
+        "confirmed-stopped sibling must release its RM token on the keep path: {log:?}"
+    );
+    assert!(
+        !log.contains(&"release_channel 9061".into()),
+        "unconfirmed-stop channel must not be unpinned on the keep path: {log:?}"
+    );
+    assert_eq!(
+        mock.kept_channels,
+        [(0x101, 0x9061)],
+        "unconfirmed-stop channel token must transfer to the kept VA space"
+    );
 }
 
 #[test]

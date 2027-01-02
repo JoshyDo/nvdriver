@@ -51,6 +51,42 @@ status record length) are checked offline only; a second 615 boot after suspend/
 The form on master (the driver-profile framework, #692 and later, with the CodeRabbit review changes made while
 upstreaming it) has not run on hardware: every trial above used a build of the `nv615` / `nv615-renew` branches.
 
+**GSP-RM 615.71.09 on Turing (TU10x/TU11x, `ga10x_gsp_rm=615`).** The `turing-615` branch admits Turing to the
+GMCAPI path when the profile's Turing Booters match a bundled set by content (615.71.09 → the 580.178.04 images in
+`ucode/`; 620.73.04 / 620.85.02 / 621.73.03 → the 580.196.07 set, next paragraph), and adds `EXEC_GENERIC_BOOTLOADER` (`kgspLoadAndExecuteGenericBootloader_TU102`,
+register trace equal to the compiled 615 reference in 16 cases), the TU10x/TU11x CPU-RM class databases and the
+LibOS2 log set. Replacement-driver hardware run on one RTX 2080 (TU104, workstation, kernel 7.4.0-rc7, built from
+`a1aef522`, 2026-12-15), against the stock 615.71.09 userspace: GSP-RM 615 boot (GSP_INIT answered 510 ms after
+Booter Load, one EXEC_GENERIC_BOOTLOADER round trip during it), `nvidia-smi` / `-L` / `-q`, `cuda_basic` round trip,
+and all 8 steps of `tools/vm/ga10x_cuda_smoke.py` (PTX JIT kernel, atomics, pinned async copies, managed memory,
+graphs, VMM, two processes). No stock 615 reference was recorded on this card, so nothing is digest-compared. The
+first attempt failed with ENOMEM on a 2 MiB GFP_DMA32 allocation (GR global buffers, fragmented DMA32 zone) and
+unloaded cleanly (Booter Unload, WPR2 down); it booted after memory compaction and a module reload. Not checked
+against 615: the class list against a stock capture, the kernel-side channel doorbell (615 moved
+`kfifoUpdateUsermodeDoorbell` from the `_TU102` HAL to a common `_IMPL`), the reserved heap (`fb_heap_gmc`) against
+a stock total, unload/reload cycles, and the CUDA parity suite.
+
+**GSP-RM 620.73.04 on Turing (TU10x/TU11x, `ga10x_gsp_rm=620.73.04`) — live on one RTX 2080 with earlier builds;
+this form offline only.** The `turing-620` branch
+admits TU10x/TU11x when the profile's OGKM Turing Booters match a bundled set by content (`Firmware::tu_booters`:
+620.73.04 / 620.85.02 / 621.73.03 → `V580_196_07`; image, signature and fuse-descriptor fields differ from
+580.178.04/615). GMCAPI Booter lookup uses that mapped set; GSP-RM still comes from the profile's tu10x container.
+Host falcon/booter HAL bodies (`kernel_gsp_falcon_tu102.c`, `kernel_gsp_booter_tu102.c`) are unchanged vs 615.
+FWSEC/FRTS: 620.73.04 moved prepare/execute from KernelGsp (`s_prepareForFwsec_TU102` /
+`kgspExecuteFwsec_TU102`) to KernelVbios (`kvbiosPrepareFwsecCmd_TU102` / `kvbiosExecuteFwsec{Frts,Sb}Cmd_TU102`)
+with identical bodies apart from taking `pFwsecUcode` from KernelGsp instead of an argument; FRTS is prepared
+right before execution (host-memory patching only) — closed by review, no host-path port needed for the move.
+`gsp_init_args.h` gains `ctxswDumpArgs` (profile `layout.rm_args.bytes` already 200).
+Replacement-driver hardware runs on one RTX 2080 (TU104, workstation, kernel 7.4.0-rc7), against the stock 620.73.04
+userspace, with builds that preceded the form on this branch: from `62652723c` (2026-12-16; this code on a local base,
+with the OOMRPT LibOS region now passed to every R620+ GSP-RM), GSP-RM 620.73.04 boot, `nvidia-smi` / `-q`, and a
+CUDA kernel loop (400 launches, no error); from `0567550e7` (2026-12-17; the same plus RPC layout changes that are not
+part of this code), the display manager's greeter at 3840×2160. The first boot without the OOMRPT region failed
+("status queue not linked within 4 s"). The stock 620.73.04 driver was run on the same card once (2026-12-16) for a boot-input dump
+(`gsp_boot_dump`, docs/GSP_BOOT_DUMP.md), which is how the missing OOMRPT region was found; no stock workload
+transcripts or output digests were recorded, so nothing else is compared with stock. Not run on hardware: the form on this branch (later capability gates, heap formula and refactors),
+unload/reload cycles, and the CUDA parity suite. 620.85.02 / 621.73.03 Turing is offline-only / untested.
+
 ---
 
 ## Verified Workloads & Subsystem Parity (GV100 Tesla V100)
@@ -172,7 +208,9 @@ VRAM allocation fails. It defaults to off. `NVreg_GTTsize` limits these pages
 across GPUs and clients in MiB (0 adds no limit beyond the system-memory budget).
 Aliases and live mappings retain the charge until the backing is destroyed.
 This requires 4 KiB host pages. Fixed, display, explicitly contiguous and
-compression-required requests keep their original failure status.
+compression-required requests keep their original failure status. A grant
+that spilled is refused as a display channel's image (`docs/STOCK_DIVERGENCES.md`
+SD-4791).
 
 The host regression `gtt_spills_only_relocatable_local_memory_after_exhaustion`
 exercises RM allocation, CPU and GPU mapping dispatch and release with mock backends.
@@ -189,7 +227,7 @@ RM tries one unmapped, unaliased victim across clients and retries the grant
 once after a completed copy to coherent host memory. Before the first RM map
 (`NVOS46`), each tracked displaced grant can return to its original extent if still
 free. While CUDA maps a grant, which goes through UVM, it returns only with
-`gtt_evict_mapped=1`, and not on GV100 or on Ampere and later. Once CUDA has
+`gtt_evict_mapped=1`, and not on GV100, GA100, Ada and later. Once CUDA has
 unmapped it, the next RM map can return it again, with `gtt_evict=1` alone too.
 CPU mappings, exports and aliases cancel only that grant's opportunity. Active mappings
 are not migrated. A grant that is in system memory, spilled or displaced, cannot become the USERD of a new channel: the
@@ -199,8 +237,9 @@ with identical bytes ([#618](https://github.com/nvdriver/nvdriver/issues/618), b
 `gtt_evict_mapped=1` on top of both (GPUs with GSP firmware) also moves CUDA
 memory that programs other than the requesting one have mapped: their channels
 are stopped, the memory is copied, the page table entries are written again and
-the channels continue. On Ampere and later nothing moves yet: whether a program is
-idle cannot be read there. Moved memory, also what `gtt_evict=1` moved before it was
+the channels continue. On GA100, Ada and later nothing moves yet: which status bit shows
+that a program works is not measured there. On GA10x it is, and moves ran on one
+RTX 3080 Ti Laptop (GA103, 580.178.04 firmware). Moved memory, also what `gtt_evict=1` moved before it was
 mapped, returns once its program works again and its old place in video memory is
 free; after a failed try it stays in system
 memory. Both ran on one RTX 2080 with 580.178.04
@@ -246,7 +285,7 @@ Static reverse engineering of NVIDIA's closed-source **580.178.04** kernel binar
 
 | Artificial Restriction in Stock NVIDIA 580.178.04 | Exact Closed-Driver Mechanism (REA of `nv-kernel.o_binary`) | `nvidia_rs.ko` Behavior (Unlocked) |
 |---|---|---|
-| **PCIe P2P & BAR1 P2P Gating (Chipset Allowlist + Pre-Hopper / Ampere+ GeForce & Titan & Blackwell+ Fuse Block + VFIO Passthrough Block)** | `_nv058012rm` (`0x20800ab8`) scans a 50-entry table at `0x05d59820..0x05d59b3f`. **Entries 0–2** unconditionally zero P2P Read+Write (`caps = 0x00`) on **Ampere+ GeForce** (`0x10` — RTX 3090, 4090, 5090), **Ampere+ Titan** (`0x08`), and **Blackwell+ fuse-gated GPUs** (`0x40`) **before Entry 3 (`bBehindBridge`)**, blocking P2P even behind allowlisted PCIe switches (`_nv019448rm`). Entry 48 (`0x20`) allows Quadro on any chipset; Entry 49 (`0xff`) denies all non-allowlisted chipsets. `_nv058012rm` also blocks VFIO passthrough (`pGpu + 0x4de6`) when `!bIsQuadro \|\| bIsTesla`. `_nv049874rm` / `_nv057749rm` set the BAR1-P2P-disabled bit (`0x800`) on Ampere+ GeForce/Titan and Turing Titan. | **Unlocked:** `p2p_get_caps_v2` ([client.rs](../src/nvidia/src/rmapi/client.rs)) reports full PCIe & BAR1 P2P (`READ\|WRITE\|PCI\|BAR1 = 0x47`, plus configurable `force_p2p=0x211` PCIe P2P Atomics opt-in) across all GPUs, chipsets, PCIe switches, and VFIO passthrough VMs with no brand or chipset denylist. Hardware check: two RTX PRO 6000 Blackwell Server Edition cards (GB202) behind separate root ports in one VFIO guest. `torch.cuda.can_device_access_peer` is false both ways on stock 580.178.04 and true both ways on nvidia_rs. Card-to-card copies are equal on both drivers and run at the same speed (stock 42.8 and 43.5 GB/s, nvidia_rs 43.5 and 43.6 GB/s), so in this guest the difference is the reported capability, not copy speed ([#1104](https://github.com/nvdriver/nvdriver/pull/1104)). |
+| **PCIe P2P & BAR1 P2P Gating (Chipset Allowlist + Pre-Hopper / Ampere+ GeForce & Titan & Blackwell+ Fuse Block + VFIO Passthrough Block)** | `_nv058012rm` (`0x20800ab8`) scans a 50-entry table at `0x05d59820..0x05d59b3f`. **Entries 0–2** unconditionally zero P2P Read+Write (`caps = 0x00`) on **Ampere+ GeForce** (`0x10` — RTX 3090, 4090, 5090), **Ampere+ Titan** (`0x08`), and **Blackwell+ fuse-gated GPUs** (`0x40`) **before Entry 3 (`bBehindBridge`)**, blocking P2P even behind allowlisted PCIe switches (`_nv019448rm`). Entry 48 (`0x20`) allows Quadro on any chipset; Entry 49 (`0xff`) denies all non-allowlisted chipsets. `_nv058012rm` also blocks VFIO passthrough (`pGpu + 0x4de6`) when `!bIsQuadro \|\| bIsTesla`. `_nv049874rm` / `_nv057749rm` set the BAR1-P2P-disabled bit (`0x800`) on Ampere+ GeForce/Titan and Turing Titan. | **Unlocked:** `p2p_get_caps_v2` ([client.rs](../src/nvidia/src/rmapi/client.rs)) reports full PCIe & BAR1 P2P (`READ\|WRITE\|PCI\|BAR1 = 0x47`, plus configurable `force_p2p=0x211` PCIe P2P Atomics opt-in) for eligible pairs across GPU brands, PCIe switches, and VFIO passthrough VMs. The Intel root-port erratum guard (SD-5181) blocks PCIe paths through a root port on the stock device list unless both GPUs share the same known root port. Hardware check: two RTX PRO 6000 Blackwell Server Edition cards (GB202) behind separate root ports in one VFIO guest. `torch.cuda.can_device_access_peer` is false both ways on stock 580.178.04 and true both ways on nvidia_rs. Card-to-card copies are equal on both drivers and run at the same speed (stock 42.8 and 43.5 GB/s, nvidia_rs 43.5 and 43.6 GB/s), so in this guest the difference is the reported capability, not copy speed ([#1104](https://github.com/nvdriver/nvdriver/pull/1104)). |
 | **Resizable BAR1 Disabled by Default** | Stock `kernel-open/nvidia/nv-pci.c` gates `pci_resize_resource()` behind `NVreg_EnableResizableBar` (off by default on consumer cards), leaving BAR1 stuck at 256 MiB and starving P2P / CPU-direct VRAM mapping. | **Unlocked:** `nv_rs_pci_open` ([pci_adapter.c](../kernel-open/nvidia/pci_adapter.c)) automatically expands BAR1 to the largest supported PCIe ReBAR aperture via `pci_resize_resource()` by default (`enable_resizable_bar=1`), with automatic `-ENOSPC` fallback. |
 | **GPUDirect RDMA (`0x503c` `NV50_THIRD_PARTY_P2P`) Gating** | `_nv059452rm` (`0x62b9e80`) and `rm_p2p_get_pages` -> `_nv015917rm` gate `0x503c` and DMA page export on Confidential Computing/APM (`_nv030868rm` -> `0x56`), `flags == 0` rejection, vGPU SR-IOV heavy capability bits, and OS-layer flags `*(pOsGpuInfo + 0x2f7/0x2f8)` -> `0x56`. | **Unlocked:** `third_party_p2p` ([gpu.rs](../src/nvidia/src/rmapi/gpu.rs)) allocates `NV50_THIRD_PARTY_P2P` with no brand, CC/APM, or OS-flag rejection. |
 | **GSP-RM & Open-Kernel-Modules Architecture Cutoffs** | `_nv031458rm` (`0x61a8330`) hardcodes `arch <= 0x15` rejection on bare metal (excluding Maxwell `0x11/0x12`, Pascal `0x13`, Volta `0x14`), `arch <= 0x17` on vGPU hosts (also excluding Turing `0x16` & Ampere `0x17`), and a `GB20B` (`arch == 0x1b && impl == 0xb`) carve-out. `rm_is_supported_device` (`_nv031467rm`) rejects `arch > 0x17` on vGPU hosts in proprietary `nvidia.ko` with `0x56`. | **Unlocked:** Native clean-room Rust RM supports Maxwell, Pascal, and Volta directly alongside Turing–Blackwell–Rubin GSP-RM without artificial generation cutoffs. |

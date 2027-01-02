@@ -617,7 +617,8 @@ impl InstanceTable {
 /// ([`Lock::ManagedRead`], stock's `va_space` lock taken for reading in `service_fault_batch`,
 /// uvm_gpu_replayable_faults.c:2336-2345), the block's hashed mutex ([`Lock::Block`], `va_block->lock`,
 /// uvm_gpu_replayable_faults.c:1606) and the page-tree leaf lock ([`Lock::Pt`]), in that order; never `managed_sem` for
-/// writing ([`Lock::ManagedWrite`], whose holders may wait for a runtime-worker invalidate). The whole order is
+/// writing ([`Lock::ManagedWrite`], whose holders may wait for a runtime-worker invalidate). A pageable fault is
+/// answered under HMM's deferred-pages leaf mutex alone ([`Lock::HmmDeferred`], #2071 step 2c). The whole order is
 /// `super::lock_order`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lock {
@@ -631,17 +632,23 @@ pub enum Lock {
     Block,
     Pt,
     VramPool,
+    HmmDeferred,
 }
 
 /// Whether a [`ServiceIo`] that takes `takes` may serve the poller: the producer, and for servicing `managed_sem` for
-/// reading, a block mutex, the page-tree lock, and the strict leaf VRAM pool spinlock; nothing that may wait for an
-/// RPC or for the poller itself.
+/// reading, a block mutex, the page-tree lock, the strict leaf VRAM pool spinlock, and HMM's leaf deferred-pages mutex;
+/// nothing that may wait for an RPC or for the poller itself.
 pub const fn poller_safe(takes: &[Lock]) -> bool {
     let mut i = 0;
     while i < takes.len() {
         if !matches!(
             takes[i],
-            Lock::Producer | Lock::ManagedRead | Lock::Block | Lock::Pt | Lock::VramPool
+            Lock::Producer
+                | Lock::ManagedRead
+                | Lock::Block
+                | Lock::Pt
+                | Lock::VramPool
+                | Lock::HmmDeferred
         ) {
             return false;
         }
@@ -765,6 +772,12 @@ pub enum Serviced {
     /// The block was written but its invalidate did not complete (the errno): the UVM kernel channel failed, so the
     /// pass ends and servicing stops ([`ServiceError::Push`]).
     Failed(i32),
+    /// A write or atomic fault on a pageable (HMM) page the driver failed to resolve for a write (a read-only mapping,
+    /// say): handled as [`Self::NotManaged`], but its precise cancel names only write and atomic accesses
+    /// (`UVM_FAULT_CANCEL_VA_MODE_WRITE_AND_ATOMIC`), so a read of the page on the same engine, which the driver
+    /// resolves on its own, is not cancelled with it; stock picks that mode for a write fault whose reads on the page
+    /// are serviced or absent (uvm_gpu_replayable_faults.c:1748-1758 [OGKM 615]).
+    WritesDenied,
     /// A pageable (HMM) address the driver resolves outside this pass (nvidia_rs deviation, HMM H3): stock services it
     /// in the pass (`service_fault_batch_dispatch` -> `uvm_hmm_va_block_find_create` and the block service, under the
     /// mm's `mmap_lock` taken before the VA-space lock, uvm_gpu_replayable_faults.c:2028-2135), but this pass runs
@@ -993,6 +1006,9 @@ pub const SERVICED: u8 = 4;
 /// Mode 3: the driver resolves the fault outside the pass ([`Serviced::Deferred`]); set together with [`SERVICED`],
 /// which keeps it from being cancelled and lets a duplicate go with it.
 pub const DEFERRED: u8 = 8;
+/// Mode 3: the driver denied the fault's write ([`Serviced::WritesDenied`]): its precise cancel names only write and
+/// atomic accesses.
+pub const CANCEL_WRITES: u8 = 16;
 
 impl Default for Work {
     fn default() -> Self {
@@ -1114,7 +1130,20 @@ pub struct Pass {
     /// Mode 3: a batch deferred faults to the driver ([`Serviced::Deferred`]); the pass ended after that batch's replay
     /// so that the driver resolves them before the GPU's next faults on them are fetched.
     pub deferred: bool,
+    /// The pass stopped at [`MAX_BATCHES_PER_SERVICE`] or [`MAX_FETCHES_PER_PASS`]: faults it did not look at may be
+    /// left in the ring for the next pass.
+    pub limited: bool,
     pub result: Result<(), ServiceError>,
+}
+
+impl Pass {
+    /// The pass ended without an error and not at its work limit. HMM's failed answers whose cancel completed go only
+    /// after such a pass ([`super::hmm_faults::DeferredPages::pass_ended`]): another one may have left a fault they are
+    /// for. A pass that ended after a batch with deferred faults counts, since a read deferred behind a failed write
+    /// waits for that write's answer to go.
+    pub fn complete(&self) -> bool {
+        self.result.is_ok() && !self.limited
+    }
 }
 
 /// The instance pointer of `f` for a global cancel; `None` for an aperture no method can name.
@@ -1183,8 +1212,8 @@ fn cancel_global(
 }
 
 /// `cancel_fault_precise_va` (uvm_gpu_replayable_faults.c:426-472) of cached fault `idx` in its VA space with
-/// `UVM_FAULT_CANCEL_VA_MODE_ALL`: one `cancel_faults_va` per 4 KiB of `PAGE_SIZE` (one on x86-64), ended and waited
-/// for.
+/// `UVM_FAULT_CANCEL_VA_MODE_ALL`, or `UVM_FAULT_CANCEL_VA_MODE_WRITE_AND_ATOMIC` for a write the driver denied
+/// ([`CANCEL_WRITES`]): one `cancel_faults_va` per 4 KiB of `PAGE_SIZE` (one on x86-64), ended and waited for.
 fn cancel_va(
     io: &mut impl ServiceIo,
     st: &mut ServiceState,
@@ -1193,13 +1222,18 @@ fn cancel_va(
 ) -> Result<(), ServiceError> {
     let f = &w.batch.faults[idx];
     let pdb = va_space_pdb(w.pdb[idx]);
+    let mode = if w.flags[idx] & CANCEL_WRITES != 0 {
+        CancelVaMode::WriteAndAtomic
+    } else {
+        CancelVaMode::All
+    };
     let mut offset = 0;
     while offset < super::r620_faults::PAGE_SIZE {
         io.cancel_va(
             pdb,
             f.fault_address + offset,
             u32::from(f.mmu_engine_id),
-            CancelVaMode::All,
+            mode,
         )
         .map_err(ServiceError::Push)?;
         offset += 0x1000;
@@ -1307,7 +1341,7 @@ fn preprocess(
                 f.client_type as u8,
             )
         };
-        insertion_sort(&mut w.order[..n], |a, b| {
+        sort_fault_indices(&mut w.order[..n], |a, b| {
             key(&w.batch.faults[a as usize]) < key(&w.batch.faults[b as usize])
         });
     }
@@ -1335,7 +1369,7 @@ fn preprocess(
     }
     let faults = &w.batch.faults;
     let pdb = &w.pdb;
-    insertion_sort(&mut w.order[..n], |a, b| {
+    sort_fault_indices(&mut w.order[..n], |a, b| {
         let (fa, fb) = (&faults[a as usize], &faults[b as usize]);
         (
             pdb[a as usize],
@@ -1350,15 +1384,48 @@ fn preprocess(
     Ok(Pre::Ready)
 }
 
-/// A stable insertion sort (at most [`MAX_BATCH`] entries; stock's `sort()` is not stable, so equal keys may come in
-/// another order there: only the order among faults with the same VA space, address and access differs).
-fn insertion_sort(v: &mut [u16], less: impl Fn(u16, u16) -> bool) {
-    for i in 1..v.len() {
-        let mut j = i;
-        while j > 0 && less(v[j], v[j - 1]) {
-            v.swap(j, j - 1);
-            j -= 1;
+/// Stable at both steps of [`preprocess`], including the instance order among equal VA space, address and access
+/// keys (stock's `sort()` can order ties differently). Limit insertion sort to short runs so a disordered batch
+/// takes O(n log n) comparisons. Already ordered runs need only the boundary comparison.
+fn sort_fault_indices(order: &mut [u16], mut less: impl FnMut(u16, u16) -> bool) {
+    const RUN: usize = 16;
+    for run in order.chunks_mut(RUN) {
+        for i in 1..run.len() {
+            let mut j = i;
+            while j > 0 && less(run[j], run[j - 1]) {
+                run.swap(j, j - 1);
+                j -= 1;
+            }
         }
+    }
+
+    // Every index is below MAX_BATCH, and a left run is at most half a batch. Keep just that run on the stack.
+    const _: () = assert!(MAX_BATCH.is_power_of_two() && MAX_BATCH <= 256);
+    let mut left = [0u8; MAX_BATCH / 2];
+    let mut width = RUN;
+    while width < order.len() {
+        for pair in order.chunks_mut(2 * width) {
+            if pair.len() <= width || !less(pair[width], pair[width - 1]) {
+                continue;
+            }
+            for i in 0..width {
+                left[i] = pair[i] as u8;
+            }
+            // Until the left run is spent, out < right. The remaining right suffix is already in place.
+            let mut right = width;
+            let mut out = 0;
+            for &idx in &left[..width] {
+                let idx = u16::from(idx);
+                while right < pair.len() && less(pair[right], idx) {
+                    pair[out] = pair[right];
+                    out += 1;
+                    right += 1;
+                }
+                pair[out] = idx;
+                out += 1;
+            }
+        }
+        width *= 2;
     }
 }
 
@@ -1466,6 +1533,11 @@ fn try_service(
     let idx = w.at(k);
     let dup = w.is_duplicate(k);
     if dup && w.flags[w.at(k - 1)] & SERVICED != 0 {
+        // a prefetch is not serviced in mode 3 (`uvm_node::r620_hmm_fault`): a duplicate one is counted invalid, as
+        // one offered alone, for the prefetch-disable decision (`enable_disable_prefetch_faults`)
+        if w.batch.faults[idx].access == Access::Prefetch {
+            w.mark_invalid_prefetch(idx);
+        }
         let prev = w.flags[w.at(k - 1)] & (SERVICED | DEFERRED);
         w.flags[idx] |= prev;
         w.count_duplicates(k, true);
@@ -1477,7 +1549,8 @@ fn try_service(
         return Ok(true);
     }
     let f = w.batch.faults[idx];
-    match io.service_fault(w.pdb[idx], &f) {
+    let served = io.service_fault(w.pdb[idx], &f);
+    match served {
         Serviced::Mapped => {
             w.flags[idx] |= SERVICED;
             w.count_duplicates(k, dup);
@@ -1494,7 +1567,10 @@ fn try_service(
             Ok(true)
         }
         // a VA space being destroyed: cancelled as before (its channels are stopped by the thread destroying it)
-        Serviced::NotManaged | Serviced::Gone => {
+        Serviced::NotManaged | Serviced::Gone | Serviced::WritesDenied => {
+            if served == Serviced::WritesDenied {
+                w.flags[idx] |= CANCEL_WRITES;
+            }
             st.stats.not_managed = st.stats.not_managed.saturating_add(1);
             Ok(false)
         }
@@ -1682,6 +1758,7 @@ pub fn service_pass(
         fetched: 0,
         replays: 0,
         deferred: false,
+        limited: false,
         result: Ok(()),
     };
     // `Pass::replays` counts every START pushed from here on; `num_replays` below is stock's own count, which decides
@@ -1708,6 +1785,7 @@ pub fn service_pass(
     let mut fetches = 0u32;
     let result = loop {
         if pass.batches >= MAX_BATCHES_PER_SERVICE || fetches >= MAX_FETCHES_PER_PASS {
+            pass.limited = true;
             break Ok(());
         }
         fetches += 1;
@@ -1804,6 +1882,31 @@ pub fn service_pass(
     st.stats.batches = st.stats.batches.saturating_add(u64::from(pass.batches));
     pass.replays = w.starts;
     pass
+}
+
+#[test]
+fn fault_indices_keep_ties_and_bound_comparisons() {
+    // A filtered batch can still contain index 255. Start in a different order from the index order, as the
+    // second sort in preprocess does, and compare every tail length against a stable host sort.
+    for n in 0..=MAX_BATCH {
+        let mut order: [u16; MAX_BATCH] =
+            core::array::from_fn(|i| ((197 * i + 255) % MAX_BATCH) as u16);
+        let mut expected = order;
+        expected[..n].sort_by_key(|i| i % 7);
+        sort_fault_indices(&mut order[..n], |a, b| a % 7 < b % 7);
+        assert_eq!(order, expected, "n={n}");
+    }
+
+    let mut order: [u16; MAX_BATCH] = core::array::from_fn(|i| (MAX_BATCH - 1 - i) as u16);
+    for limit in [12 * MAX_BATCH, MAX_BATCH - 1] {
+        let mut comparisons = 0;
+        sort_fault_indices(&mut order, |a, b| {
+            comparisons += 1;
+            a < b
+        });
+        assert_eq!(order, core::array::from_fn(|i| i as u16));
+        assert!(comparisons <= limit, "{comparisons} > {limit}");
+    }
 }
 
 #[cfg(test)]

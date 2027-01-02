@@ -1,4 +1,4 @@
-//! `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` as the 615.71.09 CPU-RM answers it on an AD10x GPU run by GSP-RM
+//! `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` as the 615.71.09 CPU-RM answers it on a TU10x/TU11x or AD10x GPU run by GSP-RM
 //! (`deviceCtrlCmdGpuGetClasslistV2_IMPL` -> `gpuGetClassList(pGpu, .., ENG_INVALID)`, device_ctrl.c,
 //! gpu_resource_desc.c), from the chip's class database ([`super::class_db_615`]).
 //!
@@ -52,6 +52,20 @@ pub enum Eng {
     /// Explicitly classified future firmware-owned engine instance. An extractor
     /// must establish the report source before emitting this descriptor.
     Reported(ReportedEngine),
+}
+
+impl Eng {
+    /// Indexed engines with a live topology check for R580 GET_ENGINE_CLASSLIST.
+    /// GR0 and SW have unconditional rows. Other engine queries keep their fallback.
+    pub fn r580_class_query_instance(self) -> Option<u32> {
+        match self {
+            Self::Ce(t) | Self::Nvdec(t) | Self::Nvenc(t) | Self::Nvjpeg(t) | Self::Ofa(t) => {
+                Some(t)
+            }
+            Self::Sec2 => Some(SEC2),
+            _ => None,
+        }
+    }
 }
 
 /// Known GSP report sources for class-list filtering, not activation evidence.
@@ -262,7 +276,13 @@ pub fn chip_db(
 /// Exact chips whose existing local class-list route is retained. This
 /// records dispatch policy, not a physical qualification certificate. New
 /// entries require review of class/report semantics and normal validation.
-pub const LOCAL_CLASS_CHIPS: &[u32] = &[0x192, 0x193, 0x194, 0x196, 0x197];
+pub const LOCAL_CLASS_CHIPS: &[u32] = &[
+    // AD102, AD103, AD104, AD106, AD107; GB202, GB203, GB205, GB206, GB207
+    0x192, 0x193, 0x194, 0x196, 0x197, 0x1b2, 0x1b3, 0x1b5, 0x1b6, 0x1b7,
+    // TU102, TU104, TU106, TU117, TU116: same removal rules (`gpuCheckEngineWithOrderList_KERNEL` and
+    // `kfifoCheckEngine` bind the same implementations on TU10x/TU11x as on AD10x in 615.71.09)
+    0x162, 0x164, 0x166, 0x167, 0x168,
+];
 
 /// Metadata and dispatch permission are intentionally separate. The caller
 /// supplies the reviewed allowlist; no chip is admitted by metadata alone.

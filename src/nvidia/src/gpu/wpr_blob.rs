@@ -144,7 +144,7 @@ impl Composed {
 /// `_nv043197rm`: with the GPU not a guest device, a Falcon is managed only
 /// if the 32 signature bytes of the current mode are not all zero
 /// (production keys at +0, debug keys at +32).
-fn signed(signature: &Signature<'_>, debug_mode: bool) -> bool {
+pub(super) fn signed(signature: &Signature<'_>, debug_mode: bool) -> bool {
     let start = if debug_mode { 32 } else { 0 };
     signature.bytes()[start..start + 32]
         .iter()
@@ -500,6 +500,29 @@ const GP104_ALTERNATE: Records = Records {
     }),
     ..GP104_RECORDS
 };
+
+/// Graphics-engine WPR descriptors (netlist, FECS, GPCCS) for 4-client GP104 WPR1.
+pub const GP104_GR_RECORDS: [u32; 7] = [
+    GP104_RECORDS.netlist,
+    GP104_RECORDS.fecs.image,
+    GP104_RECORDS.fecs.layout,
+    GP104_RECORDS.fecs.signature,
+    GP104_RECORDS.gpccs.image,
+    GP104_RECORDS.gpccs.layout,
+    GP104_RECORDS.gpccs.signature,
+];
+
+pub fn has_any_gp104_gr_record(pack: &Pack<'_>) -> bool {
+    GP104_GR_RECORDS
+        .iter()
+        .any(|&d| pack.descriptor(d).is_some())
+}
+
+pub fn has_all_gp104_gr_records(pack: &Pack<'_>) -> bool {
+    GP104_GR_RECORDS
+        .iter()
+        .all(|&d| pack.descriptor(d).is_some())
+}
 
 /// The netlist of a GP100, with the register lists that PGRAPH and the golden context need.
 pub const GP100_NETLIST: u32 = 0x114_7e20;

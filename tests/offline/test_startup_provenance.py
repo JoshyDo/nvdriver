@@ -146,5 +146,14 @@ class ProvenanceTests(unittest.TestCase):
         row, = parse("\n".join(records))
         self.assertFalse(row["capture_complete"])
 
+    def test_digest_error_cannot_be_zero(self):
+        for marker in (" staged ", " auxiliary "):
+            with self.subTest(record=marker.strip()):
+                records = lines_v2()
+                index = next(i for i, record in enumerate(records) if marker in record)
+                records[index] = records[index].replace("sha256=" + D, "digest_error=-0")
+                with self.assertRaisesRegex(ValueError, "unrecognized provenance record"):
+                    parse("\n".join(records))
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/vm"))
-from cc_helper import cc_cmd, run_probe  # noqa: E402
+from cc_helper import cc_cmd, run_probe
 
 PRELUDE = r"""
 #include <assert.h>
@@ -60,13 +60,19 @@ static struct nv_rs_gpu_owner gpu;
 static int nv_rs_gpu_owner_create(struct nv_rs_pci *lease, struct nv_rs_probe_info *info, struct nv_rs_gpu_owner **owner) {
     (void)lease; (void)info; *owner = &gpu; return create_error;
 }
+static int nv_rs_dmabuf_register_block_pdev(struct pci_dev *pdev) { (void)pdev; return 0; }
+static void nv_rs_dmabuf_unregister_block_pdev(struct pci_dev *pdev) { (void)pdev; }
 static int nv_rs_acpi_power_register(struct pci_dev *pdev) { (void)pdev; return 0; }
 static void nv_rs_acpi_power_unregister(struct pci_dev *pdev) { (void)pdev; }
 static int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner) { (void)owner; return 0; }
 static void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner) { (void)owner; }
-static void pci_set_drvdata(struct pci_dev *pdev, void *data) { (void)pdev; (void)data; }
+static struct nv_rs_gpu_owner *bound_owner;
+static void pci_set_drvdata(struct pci_dev *pdev, void *data) { (void)pdev; bound_owner = data; }
 static int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *pdev, u32 boot0, struct nv_rs_gpu_owner *owner) {
     (void)pdev; (void)boot0; (void)owner; return 0;
+}
+static void nv_rs_gpu_owner_set_rm_minor(struct nv_rs_gpu_owner *owner, int minor) {
+    assert(owner == &gpu && minor == 0);
 }
 static void nv_rs_pci_rmapi_read32(void) {}
 static void nv_rs_pci_rmapi_release(void) {}
@@ -74,8 +80,15 @@ static int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev, void (*read)(void),
     (void)pdev; (void)read; (void)release; (void)lease; return 0;
 }
 static void nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner) { (void)pdev; (void)owner; }
+static bool nv_rs_hwmon_uses_worker_gv100(unsigned short vendor, unsigned short device) {
+    (void)vendor; (void)device; return false;
+}
 static int nv_rs_hwmon_register(struct pci_dev *pdev) { (void)pdev; return 0; }
+static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev) { (void)pdev; return 0x100; }
+static void nv_rs_gsp_log_register(struct pci_dev *pdev, u32 gpu_id) { (void)pdev; (void)gpu_id; }
+static void nv_rs_rmapi_hwmon_registered(u32 gpu_id) { (void)gpu_id; }
 static bool nv_rs_runtime_engines(void) { return true; }
+static uint64_t nv_rs_gpu_owner_session_id(const struct nv_rs_gpu_owner *o) { (void)o; return 1; } static void nv_rs_modeset_dma_note_gpu_probe(struct pci_dev *p, u32 g, uint64_t s) { (void)p; (void)g; (void)s; }
 """
 
 MAIN = r"""
@@ -89,10 +102,12 @@ int main(void) {
     logged[0] = 0;
     create_error = -ENOMEM;
     assert(nv_rs_probe(&pdev, NULL) == -ENOMEM && released == 2);
+    assert(!bound_owner);
     assert(strstr(logged, "error -12"));
     logged[0] = 0;
     create_error = 0;
     assert(nv_rs_probe(&pdev, NULL) == 0 && released == 2);
+    assert(bound_owner == &gpu);
     assert(!strstr(logged, "not bound"));
     return 0;
 }

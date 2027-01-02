@@ -164,6 +164,372 @@ fn gv100_chain_leaves_every_client_enabled() {
 }
 
 #[test]
+fn gp104_chip_features_and_constants_match_hal_0x1f() {
+    assert_eq!(
+        GP104_CHIP,
+        Chip {
+            architecture_d00: 0x130,
+            implementation_d04: 4,
+            selector_9e8: 0x1f,
+        }
+    );
+    for feature_id in [0x2b, 0x3c, 0x3f, 0x4a, 0x4b] {
+        assert_eq!(chip_is(GP104_CHIP, feature_id), Some(false));
+        assert_eq!(chip_at_least(GP104_CHIP, feature_id), Some(false));
+    }
+    assert_eq!(chip_is(GP104_CHIP, 0x1f), None);
+    assert_eq!(chip_at_least(GP104_CHIP, 0x1f), None);
+    const {
+        assert!(GP104_JTAG_108);
+        assert!(!GP104_PMU_435);
+        assert!(GP104_PMU_D8C == 0);
+        assert!(!GP104_SEC2_513);
+        assert!(GP104_BSP_248_ELIGIBLE);
+        assert!(GP104_NVDEC_SIGNATURE == 0x114_75e0);
+        assert!(GP104_PMU_SIGNATURE == 0x114_b120);
+        assert!(GP104_ACR_108_REGISTER == 0x10_e5f8);
+        assert!(GP104_ACR_108_MASK == 0x00f0_0000);
+        assert!(GP104_DISPLAY_FUSE_REGISTER == 0x2_1c04);
+        assert!(GP104_DPU_BAR0_REGISTER == 0x62_7100);
+    }
+    assert_eq!(GP104_ACR, Acr::default());
+}
+
+#[test]
+fn gp104_chain_leaves_every_client_enabled() {
+    let mut model = physical();
+    model.registers.insert(GP104_ACR_108_REGISTER, 0x0010_0000);
+    // Headless board (Tesla P4): the display fuse is off.
+    model.registers.insert(GP104_DISPLAY_FUSE_REGISTER, 1);
+    let fuse = FuseInputs {
+        gpu_4de4: false,
+        jtag_108: GP104_JTAG_108,
+    };
+    let mut lsfm = Lsfm::default();
+    assert_eq!(
+        construct(&mut model, GP104_CHIP, &mut lsfm),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!((lsfm.mask, lsfm.versions), (0, [1; 4]));
+    let mut acr = acr_construct_flags(
+        &mut model,
+        AcrConstruct {
+            acr: GP104_ACR,
+            chip: GP104_CHIP,
+            fuse,
+            gpu_4de5: false,
+            gpu_914: false,
+            gpu_92b: false,
+            pmu_d8c: Some(GP104_PMU_D8C),
+        },
+    )
+    .unwrap();
+    assert_eq!(acr, GP104_ACR);
+    let pmu_start = pmu_constructor_start(&mut model, GP104_PMU_435).unwrap();
+    assert_eq!(pmu_start.failed, None);
+    assert!(pmu_start.byte_43c);
+    model.reads.clear();
+    assert_eq!(
+        pre_init_locked(&mut model, &mut lsfm, Some(&acr), fuse),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(model.reads, [JTAG_REGISTER, FUSE_BLOCK + FUSE_WORD]);
+    assert_eq!(lsfm.mask, 0);
+    let pmu = Pmu {
+        word_d8c: GP104_PMU_D8C,
+        byte_43c: pmu_start.byte_43c,
+        instance_first: 2,
+    };
+    model.reads.clear();
+    assert_eq!(
+        acr_pre_init_locked_gp104(&mut model, &mut acr, Some(&pmu)),
+        Ok((true, true))
+    );
+    // Stock order: +0x108, then the +0x118 display-fuse gate (Jtag read, fuse
+    // read; fused off, so no DPU BAR0 read), then +0x100.
+    assert_eq!(
+        model.reads,
+        [
+            GP104_ACR_108_REGISTER,
+            JTAG_REGISTER,
+            GP104_DISPLAY_FUSE_REGISTER
+        ]
+    );
+    let mut falcons = gv100_falcons();
+    let mut clients = Clients::default();
+    assert_eq!(
+        init_locked(
+            &mut model,
+            &mut lsfm,
+            InitInputs {
+                acr: Some(acr),
+                sec2_513: Some(GP104_SEC2_513),
+                gpu_4de4: false,
+            },
+            &mut falcons,
+            &[0, 1, 2, 3, 4],
+            PMU,
+            &mut clients,
+        ),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!((lsfm.mask, lsfm.clients, model.diagnostics), (0, 5, 0));
+    assert_eq!(clients.falcons[..clients.count], [4, 3, 0, 1, 2]);
+    assert_eq!(clients.ids[..clients.count], [7, 0, 2, 3, 4]);
+    for falcon in &falcons {
+        assert!(falcon.byte_3a7 && !falcon_disabled(&lsfm, falcon.word_608));
+    }
+}
+
+#[test]
+fn gp104_acr_slot_108_masks_bits_23_20_and_orders_errors() {
+    let mut model = Model::default();
+    let mut acr = GP104_ACR;
+    // Register read error in +0x108 aborts before the +0x118 display-fuse
+    // gate, before +0x100 mutates acr.byte_37b, and before its +0x391 check.
+    assert_eq!(
+        gp104_acr_slot_108(&mut model),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        acr_pre_init_locked_gp104(&mut model, &mut acr, None),
+        Err(Error::Provider(NvStatus::INVALID_ARGUMENT))
+    );
+    assert!(!acr.byte_37b);
+    let mut riscv_err = Acr {
+        byte_391: true,
+        ..GP104_ACR
+    };
+    assert_eq!(
+        acr_pre_init_locked_gp104(&mut model, &mut riscv_err, None),
+        Err(Error::Provider(NvStatus::INVALID_ARGUMENT))
+    );
+
+    // Bits outside 23:20 do not set OBJACR+0x383; missing PMU disables ACR.
+    // The headless display fuse lets the +0x118 gate pass without a DPU read.
+    model.registers.insert(GP104_ACR_108_REGISTER, 0xff0f_ffff);
+    model.registers.insert(JTAG_REGISTER, 0xa);
+    model.registers.insert(GP104_DISPLAY_FUSE_REGISTER, 1);
+    assert_eq!(gp104_acr_slot_108(&mut model), Ok(false));
+    assert_eq!(
+        acr_pre_init_locked_gp104(&mut model, &mut acr, None),
+        Ok((false, false))
+    );
+    assert!(acr.byte_37b);
+
+    // Each bit in 23:20 sets OBJACR+0x383.
+    for bit in 20..=23u32 {
+        model.registers.insert(GP104_ACR_108_REGISTER, 1u32 << bit);
+        assert_eq!(gp104_acr_slot_108(&mut model), Ok(true));
+    }
+
+    // Pre-disabled ACR with usable PMU still reads +0x108 and the display
+    // fuse, and stays disabled.
+    let pmu = Pmu {
+        word_d8c: GP104_PMU_D8C,
+        byte_43c: true,
+        instance_first: 2,
+    };
+    let mut disabled_acr = Acr {
+        byte_37b: true,
+        ..GP104_ACR
+    };
+    model.registers.insert(GP104_ACR_108_REGISTER, 0x0040_0000);
+    model.reads.clear();
+    assert_eq!(
+        acr_pre_init_locked_gp104(&mut model, &mut disabled_acr, Some(&pmu)),
+        Ok((false, true))
+    );
+    assert_eq!(
+        model.reads,
+        [
+            GP104_ACR_108_REGISTER,
+            JTAG_REGISTER,
+            GP104_DISPLAY_FUSE_REGISTER
+        ]
+    );
+
+    // acr.byte_391 triggers AcrRiscv after reading +0x108 and the gate.
+    let mut riscv_acr = Acr {
+        byte_391: true,
+        ..GP104_ACR
+    };
+    model.registers.insert(GP104_ACR_108_REGISTER, 0x0080_0000);
+    model.reads.clear();
+    assert_eq!(
+        acr_pre_init_locked_gp104(&mut model, &mut riscv_acr, None),
+        Err(Error::Unsupported(Unsupported::AcrRiscv))
+    );
+    assert_eq!(
+        model.reads,
+        [
+            GP104_ACR_108_REGISTER,
+            JTAG_REGISTER,
+            GP104_DISPLAY_FUSE_REGISTER
+        ]
+    );
+}
+
+#[test]
+fn gp104_acr_slot_118_display_fuse_gate_and_dpu_read() {
+    let mut model = Model::default();
+    // The Jtag register is read first: its failure is returned even though
+    // the fuse word (bit 0 set) would otherwise say headless.
+    model
+        .registers
+        .insert(GP104_DISPLAY_FUSE_REGISTER, 0x0000_0001);
+    assert_eq!(
+        gp104_acr_slot_118(&mut model),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(model.reads, [JTAG_REGISTER]);
+
+    // A fuse read failure is the non-OK status stock returns before +0x100.
+    model.reads.clear();
+    model.registers.remove(&GP104_DISPLAY_FUSE_REGISTER);
+    model.registers.insert(JTAG_REGISTER, 0x0000_000a);
+    assert_eq!(
+        gp104_acr_slot_118(&mut model),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(model.reads, [JTAG_REGISTER, GP104_DISPLAY_FUSE_REGISTER]);
+
+    // Bit 0 set: display fused off (headless board); no DPU BAR0 read.
+    model.reads.clear();
+    model
+        .registers
+        .insert(GP104_DISPLAY_FUSE_REGISTER, 0x0000_0001);
+    assert_eq!(gp104_acr_slot_118(&mut model), Ok(None));
+    assert_eq!(model.reads, [JTAG_REGISTER, GP104_DISPLAY_FUSE_REGISTER]);
+
+    // Only bit 0 gates: with it clear the display is present and the DPU
+    // BAR0 word is read; a read failure there propagates too.
+    model.reads.clear();
+    model
+        .registers
+        .insert(GP104_DISPLAY_FUSE_REGISTER, 0xffff_fffe);
+    assert_eq!(
+        gp104_acr_slot_118(&mut model),
+        Err(NvStatus::INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        model.reads,
+        [
+            JTAG_REGISTER,
+            GP104_DISPLAY_FUSE_REGISTER,
+            GP104_DPU_BAR0_REGISTER
+        ]
+    );
+    model.registers.insert(GP104_DPU_BAR0_REGISTER, 0x0000_0002);
+    assert_eq!(gp104_acr_slot_118(&mut model), Ok(Some(0x0000_0002)));
+    assert_eq!(
+        model.reads,
+        [
+            JTAG_REGISTER,
+            GP104_DISPLAY_FUSE_REGISTER,
+            GP104_DPU_BAR0_REGISTER,
+            JTAG_REGISTER,
+            GP104_DISPLAY_FUSE_REGISTER,
+            GP104_DPU_BAR0_REGISTER,
+        ]
+    );
+}
+
+#[test]
+fn gp104_acr_pre_init_locked_gp104_orders_display_fuse_gate() {
+    let mut model = Model::default();
+    model.registers.insert(GP104_ACR_108_REGISTER, 0x0010_0000);
+    model.registers.insert(JTAG_REGISTER, 0xa);
+    // Headless board: the gate reads the fuse (bit 0 set) and stops there,
+    // in stock's order +0x108, +0x118 (Jtag, fuse), +0x100.
+    model.registers.insert(GP104_DISPLAY_FUSE_REGISTER, 1);
+    let mut acr = GP104_ACR;
+    assert_eq!(
+        acr_pre_init_locked_gp104(&mut model, &mut acr, None),
+        Ok((false, true))
+    );
+    assert_eq!(
+        model.reads,
+        [
+            GP104_ACR_108_REGISTER,
+            JTAG_REGISTER,
+            GP104_DISPLAY_FUSE_REGISTER
+        ]
+    );
+
+    // A fuse read error is returned before +0x100: acr.byte_37b stays clear
+    // and the +0x391 RISC-V check does not run.
+    let mut no_fuse = Model::default();
+    no_fuse
+        .registers
+        .insert(GP104_ACR_108_REGISTER, 0x0010_0000);
+    no_fuse.registers.insert(JTAG_REGISTER, 0xa);
+    let mut riscv = Acr {
+        byte_391: true,
+        ..GP104_ACR
+    };
+    assert_eq!(
+        acr_pre_init_locked_gp104(&mut no_fuse, &mut riscv, None),
+        Err(Error::Provider(NvStatus::INVALID_ARGUMENT))
+    );
+    assert!(!riscv.byte_37b);
+    assert!(riscv.byte_391);
+
+    // Display present: the gate reads DPU BAR0 after the fuse, then +0x100.
+    let mut display = Model::default();
+    display
+        .registers
+        .insert(GP104_ACR_108_REGISTER, 0x0010_0000);
+    display.registers.insert(JTAG_REGISTER, 0xa);
+    display.registers.insert(GP104_DISPLAY_FUSE_REGISTER, 0);
+    display
+        .registers
+        .insert(GP104_DPU_BAR0_REGISTER, 0xdead_0000);
+    let mut display_acr = GP104_ACR;
+    assert_eq!(
+        acr_pre_init_locked_gp104(&mut display, &mut display_acr, None),
+        Ok((false, true))
+    );
+    assert_eq!(
+        display.reads,
+        [
+            GP104_ACR_108_REGISTER,
+            JTAG_REGISTER,
+            GP104_DISPLAY_FUSE_REGISTER,
+            GP104_DPU_BAR0_REGISTER,
+        ]
+    );
+}
+
+#[test]
+fn gp104_disable_mask_and_fuse_clear_gate_clients() {
+    let mut model = physical();
+    // Unlike feature 0x3f chips, GP104 does not clear bit 26 of RMLSFMDisableMask.
+    let raw_mask = 0x0400_0010;
+    model
+        .registry
+        .insert(String::from(KEY_DISABLE_MASK), raw_mask);
+    let mut lsfm = Lsfm::default();
+    assert_eq!(
+        construct(&mut model, GP104_CHIP, &mut lsfm),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(lsfm.mask, raw_mask);
+    assert!(falcon_disabled(&lsfm, 4));
+
+    model.registers.insert(FUSE_BLOCK + FUSE_WORD, 0);
+    let fuse = FuseInputs {
+        gpu_4de4: false,
+        jtag_108: GP104_JTAG_108,
+    };
+    assert_eq!(
+        pre_init_locked(&mut model, &mut lsfm, Some(&GP104_ACR), fuse),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(lsfm.mask, u32::MAX);
+}
+
+#[test]
 fn fuse_word_clear_disables_every_falcon() {
     let mut model = physical();
     model.registers.insert(FUSE_BLOCK + FUSE_WORD, 0);

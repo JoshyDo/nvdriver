@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import itertools
 import json
 import os
 import shlex
@@ -354,9 +355,10 @@ class VfioParityDiffTests(unittest.TestCase):
 
     @staticmethod
     def _stage_rust_ko(repo: Path) -> None:
-        ko = repo / vdiff._rvg().LIVE_RUST_MODULE
-        ko.parent.mkdir(parents=True, exist_ok=True)
-        ko.write_bytes(b"KO")
+        for rel in (vdiff._rvg().LIVE_RUST_MODULE, vdiff._rvg().LIVE_RUST_HELPER):
+            ko = repo / rel
+            ko.parent.mkdir(parents=True, exist_ok=True)
+            ko.write_bytes(b"KO")
 
     @classmethod
     def _fake_repo_with_rust_ko(cls, td: str) -> Path:
@@ -366,18 +368,21 @@ class VfioParityDiffTests(unittest.TestCase):
 
     def test_live_mode_refuses_missing_rust_ko_before_stock_arm(self) -> None:
         rvg = vdiff._rvg()
-        with tempfile.TemporaryDirectory() as td:
-            repo = Path(td) / "empty-repo"
-            repo.mkdir()
-            out = Path(td) / "o"
-            err = io.StringIO()
-            with mock.patch.object(vdiff, "ROOT", repo), mock.patch.object(rvg, "root_refusal", return_value=None), \
-                    mock.patch.object(vdiff, "run_vfio_arm", side_effect=AssertionError("stock arm must not run")), \
-                    contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
-                vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)])
-            self.assertEqual(stop.exception.code, 2)
-            self.assertIn("nvidia_rs.ko", err.getvalue())
-            self.assertFalse(out.exists())
+        for missing, linked in itertools.product(rvg.RUST_MODULE_DIGESTS, (False, True)):
+            with self.subTest(missing=missing, linked=linked), tempfile.TemporaryDirectory() as td:
+                repo = self._fake_repo_with_rust_ko(td)
+                ko = (repo / missing).rename(repo / "real.ko")
+                if linked:  # staging for the rust arm refuses a link, also one to a regular file
+                    (repo / missing).symlink_to(ko)
+                out = Path(td) / "o"
+                err = io.StringIO()
+                with mock.patch.object(vdiff, "ROOT", repo), mock.patch.object(rvg, "root_refusal", return_value=None), \
+                        mock.patch.object(vdiff, "run_vfio_arm", side_effect=AssertionError("stock arm must not run")), \
+                        contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+                    vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)])
+                self.assertEqual(stop.exception.code, 2)
+                self.assertIn(str(repo / missing), err.getvalue())
+                self.assertFalse(out.exists())
 
     def test_live_mode_runs_each_arm_in_its_own_directory_inside_the_parity_directory(self) -> None:
         rvg = vdiff._rvg()
@@ -649,6 +654,18 @@ class VfioParityDiffTests(unittest.TestCase):
         for mut in (("deadbeef01", "deadbeef02"), ("n 7", "n 8")):
             self.assertFalse(_compare({"state": "passed", "passed": True}, unit + tele, {"state": "passed", "passed": True}, unit.replace(*mut) + tele)["passed"], mut)
 
+    def test_multiproc_smoke_requires_both_workers_even_when_logs_match(self) -> None:
+        run = {"state": "passed", "passed": True}
+        for workers, passed in (
+            ("[(1, 'OK'), (2, 'OK')]", True),
+            ("[(1, 'OK'), (1, 'OK')]", False),
+            ("[(1, 'OK')]", False),
+            ("[(1, 'OK'), (2, 'BAD')]", False),
+        ):
+            with self.subTest(workers=workers):
+                log = f"MULTIPROC_2X: OK {workers}\nGA10X_CUDA_SMOKE_PASS\n" + _smi_block("1 MHz")
+                self.assertEqual(_compare(run, log, run, log)["passed"], passed)
+
     def test_device_identity_and_hwmon_gaps_decide_the_verdict(self) -> None:
         tele = _smi_block("1 MHz")
         dev = "DEVICE: NVIDIA GeForce RTX 4070 Laptop GPU sm_89 vram_mib=7621\nPASS a\n"
@@ -813,12 +830,57 @@ class VfioParityDiffTests(unittest.TestCase):
     def test_detail_units_are_part_of_the_signature(self) -> None:
         ok = {"state": "passed", "passed": True}
         tele = self._smi_tele()
-        for a, b in (("5 ms", "5 us"), ("12 W", "12 MHz"), ("1 C", "1 W")):
+        for a, b in (("5 ms", "5 us"), ("5 us", "5 ns"), ("5 ms", "5 s"), ("12 W", "12 MHz"), ("1 C", "1 W")):
             res = _compare(ok, f"PASS t took {a}\n" + tele, ok, f"PASS t took {b}\n" + tele)
             self.assertFalse(res["passed"], (a, b))
-        res = _compare(ok, "PASS t took 5 ms\n" + tele, ok, "PASS t took 9 ms\n" + tele)
-        self.assertTrue(res["passed"])
-        self.assertEqual([d["check"] for d in res["volatile_check_details"]], ["t"])
+        for a, b in (("5 ms", "9 ms"), ("450 ns", "620 ns"), ("1.2 s", "1.8 s")):
+            res = _compare(ok, f"PASS t took {a}\n" + tele, ok, f"PASS t took {b}\n" + tele)
+            self.assertTrue(res["passed"], (a, b))
+            self.assertEqual([d["check"] for d in res["volatile_check_details"]], ["t"])
+        # Non-unit words starting with 's' must stay strict.
+        res = _compare(ok, "PASS t 5 samples\n" + tele, ok, "PASS t 9 samples\n" + tele)
+        self.assertFalse(res["passed"])
+
+    def test_mixed_case_named_fail_line_is_counted_and_fails_parity(self) -> None:
+        ok = {"state": "passed", "passed": True}
+        tele = self._smi_tele()
+        wl = vdiff.parse_workload_summary("custom_check-1: FAIL bad checksum\n")
+        self.assertEqual(wl["counts"]["fail"], 1)
+        self.assertEqual(wl["checks"]["custom_check-1"], {"status": "FAIL", "detail": "bad checksum"})
+        res = _compare(ok, "PASS a\n" + tele, ok, "PASS a\ncustom_check-1: FAIL bad checksum\n" + tele)
+        self.assertFalse(res["passed"])
+        self.assertEqual(res["rust"]["metrics"]["workload_counts"]["fail"], 1)
+        both_fail = _compare(
+            ok, "PASS a\ncustom_check-1: FAIL bad checksum\n" + tele,
+            ok, "PASS a\ncustom_check-1: FAIL bad checksum\n" + tele,
+        )
+        self.assertFalse(both_fail["passed"])
+        self.assertEqual(both_fail["stock"]["metrics"]["workload_counts"]["fail"], 1)
+        self.assertEqual(both_fail["rust"]["metrics"]["workload_counts"]["fail"], 1)
+        meta = vdiff.parse_workload_summary(
+            "DEVICE: NVIDIA Tesla V100: FAIL-safe\n"
+            "GPU-UUID: 0000:b3:00.0: FAIL closed\n"
+            "read-mode: FAIL-safe enabled\n"
+        )
+        self.assertEqual(meta["counts"]["fail"], 0)
+        self.assertEqual(meta["checks"]["DEVICE"], {"status": "INFO", "detail": "NVIDIA Tesla V100: FAIL-safe"})
+        self.assertNotIn("GPU-UUID: 0000:b3:00.0", meta["checks"])
+        self.assertNotIn("read-mode", meta["checks"])
+        failsafe_parity = _compare(
+            ok, "PASS a\nread-mode: FAIL-safe enabled\n" + tele,
+            ok, "PASS a\nread-mode: FAIL-safe enabled\n" + tele,
+        )
+        self.assertTrue(failsafe_parity["passed"])
+        self.assertEqual(failsafe_parity["stock"]["metrics"]["workload_counts"]["fail"], 0)
+        self.assertEqual(failsafe_parity["rust"]["metrics"]["workload_counts"]["fail"], 0)
+        for line, expected_detail in (
+            ("read-mode: FAIL reason\n", "reason"),
+            ("read-mode: FAIL\n", ""),
+        ):
+            with self.subTest(line=line):
+                parsed = vdiff.parse_workload_summary(line)
+                self.assertEqual(parsed["counts"]["fail"], 1)
+                self.assertEqual(parsed["checks"]["read-mode"], {"status": "FAIL", "detail": expected_detail})
 
     def test_parse_num_unit_converts_to_the_fields_canonical_unit(self) -> None:
         self.assertEqual(vdiff._parse_num_unit("8188 MiB"), 8188.0)
@@ -866,13 +928,27 @@ class VfioParityDiffTests(unittest.TestCase):
             rep = {"bdfs": ["0000:01:00.0"], "config": cfg, **ok}
             return _ca({**rep, "stock": stock_rec}, log, rep, log)
         self.assertTrue(run({"uvm_loaded": True})["passed"])
-        suite = run({"uvm_loaded": False}, cmd=vdiff.build_guest_probe_command(vdiff.resolve_default_workload_cmd()))  # as recorded
+        default_cmd = vdiff.build_guest_probe_command(vdiff.resolve_default_workload_cmd())  # as recorded
+        suite = run({"uvm_loaded": False}, cmd=default_cmd)
         custom = run({"uvm_loaded": False})
         for res, word in ((suite, "default suite"), (custom, "WITHOUT UVM")):
             self.assertFalse(res["passed"])
             self.assertIs(res["stock_uvm_loaded"], False)
             self.assertTrue(any(d["field"] == "stock.uvm_loaded" and word in d["problem"] for d in res["strict_diffs"]), res["strict_diffs"])
-        for rec in (None, {}, {"uvm_loaded": None}, {"uvm_loaded": "yes"}, {"uvm_loaded": 1}):
+        for res, extra in (
+            (run({"uvm_staged": True, "uvm_loaded": False}), "custom command"),
+            (run({"uvm_staged": True, "uvm_loaded": False}, cmd=default_cmd), "default suite"),
+        ):
+            self.assertFalse(res["passed"])
+            self.assertIs(res["stock_uvm_loaded"], False)
+            self.assertTrue(any(
+                d["field"] == "stock.uvm_loaded"
+                and extra in d["problem"]
+                and "did not confirm loading" in d["problem"]
+                and "WITHOUT UVM" not in d["problem"]
+                for d in res["strict_diffs"]
+            ), res["strict_diffs"])
+        for rec in (None, {}, {"uvm_loaded": None}, {"uvm_staged": True, "uvm_loaded": None}, {"uvm_loaded": "yes"}, {"uvm_loaded": 1}):
             res = run(rec)
             self.assertFalse(res["passed"], rec)
             self.assertIsNone(res["stock_uvm_loaded"])
@@ -2311,13 +2387,28 @@ class LastRoundTests(unittest.TestCase):
                         else:
                             raise AssertionError("the runner stub did not exit")
                         raise ValueError("boom")
-            with mock.patch.object(vdiff, "RUN_VFIO", stub), mock.patch.object(vdiff, "_stop_runner", return_value=("", "")) as stop, \
+
+            popen = subprocess.Popen
+            pipes = []
+
+            def start(*args, **kwargs):
+                proc = popen(*args, **kwargs)
+                for pipe in (proc.stdout, proc.stderr):
+                    self.addCleanup(pipe.close)
+                    pipes.append(pipe)
+                return proc
+
+            with mock.patch.object(vdiff, "RUN_VFIO", stub), mock.patch.object(vdiff.subprocess, "Popen", start), \
+                    mock.patch.object(popen, "communicate") as drain, \
+                    mock.patch.object(vdiff, "_stop_runner", return_value=("", "")) as stop, \
                     self.assertRaises(vdiff._rvg().QemuStillRunning) as cm:
                 vdiff.run_vfio_arm("rust", ["0000:01:00.0"], "w", timeout=5, rombar_off=False, romfile=None,
                                    stock_kmods_dir=None, acpi_pr3=False, with_companions=False, modparams="",
                                    arm_dir=arm, flag=Boom())
-            self.assertEqual([k["pid"] for k in cm.exception.children], [4242])
+            self.assertEqual(cm.exception.children, [{"role": "qemu", "pid": 4242, "holds_lock": True}])
             stop.assert_not_called()  # the runner had exited: the already-exited branch ran, nothing was signalled
+            drain.assert_not_called()  # a surviving child may keep the pipe writers open
+            self.assertEqual([pipe.closed for pipe in pipes], [True, True])
 
     def test_rust_module_sha256_mismatch_with_ignored_inputs_is_rejected(self) -> None:
         cfg = {
@@ -2342,6 +2433,20 @@ class LastRoundTests(unittest.TestCase):
         rust_rep["rust_module"]["sha256"] = "b" * 64
         diffs_ok = vdiff.config_problems(stock_rep, rust_rep)
         self.assertFalse(any(d.get("field") == "rust_module.sha256" for d in diffs_ok), diffs_ok)
+
+        # The helper module: both digests or, in reports of an older runner, neither.
+        helper, sha, none = vdiff._rvg().LIVE_RUST_HELPER, "e" * 64, object()
+        for staged, live, ok in ((none, none, True), (sha, sha, True), (sha, "f" * 64, False), (sha, none, False),
+                                 (none, sha, False), (None, None, False), (None, none, False), (none, None, False),
+                                 ("absent", "absent", False), (sha.upper(), sha.upper(), False)):
+            with self.subTest(staged=staged, live=live):
+                inputs = {**cfg["ignored_inputs"], **({} if live is none else {helper: live})}
+                for rep in (stock_rep, rust_rep):
+                    rep["config"] = {**cfg, "ignored_inputs": inputs}
+                rust_rep["rust_module"] = {"sha256": "b" * 64, **({} if staged is none else {"helper_sha256": staged})}
+                fields = [d.get("field") for d in vdiff.config_problems(stock_rep, rust_rep)]
+                self.assertEqual("rust_module.helper_sha256" in fields, not ok, fields)
+                self.assertNotIn("rust_module.sha256", fields)
 
 
 if __name__ == "__main__":

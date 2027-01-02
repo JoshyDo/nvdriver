@@ -16,9 +16,14 @@ use super::chip_arch::BootId;
 /// The highest NDIV that is taken for a clock; a word with more was not read correctly.
 pub const MAX_NAFLL_NDIV: u16 = 300;
 
+/// The 1x clock in kHz of a GP10x NAFLL multiplier: 405 MHz / 32 per step.
+pub const fn gp10x_khz(ndiv: u16) -> u32 {
+    ndiv as u32 * 405_000 / 32
+}
+
 /// Decode a raw NAFLL request/status word (`+0x58`) into 1x clock kHz.
 pub fn decode_nafll_khz(boot0: u32, raw_reg: u32) -> Option<u32> {
-    if (raw_reg >> 20) == 0xbad || raw_reg == u32::MAX {
+    if super::bar0_poll::is_pri_fault_word(raw_reg) {
         return None;
     }
     let ndiv = (raw_reg >> 4) & 0x1ff;
@@ -29,7 +34,8 @@ pub fn decode_nafll_khz(boot0: u32, raw_reg: u32) -> Option<u32> {
     if boot_id.boot0_arch == 0x130 {
         // The VBIOS FLL table has a 405 MHz reference and MDIV 16 [D], so one step
         // of the 1x clock is 405 MHz / 32 [I].
-        Some(ndiv.saturating_mul(405_000) / 32)
+        // `ndiv` is at most MAX_NAFLL_NDIV here.
+        Some(gp10x_khz(ndiv as u16))
     } else if ndiv >= 40 {
         Some(ndiv.saturating_mul(7_500))
     } else {
@@ -43,6 +49,7 @@ mod tests {
 
     const GP100: u32 = 0x1300_00a1;
     const GP102: u32 = 0x1320_00a1;
+    const GP104: u32 = 0x1340_00a1;
     const GP106: u32 = 0x1360_00a1;
     const GP107: u32 = 0x1370_00a1;
     const GV100: u32 = 0x1400_00a1;
@@ -104,6 +111,21 @@ mod tests {
     }
 
     #[test]
+    fn p4_gp104_idle_and_p0_gpc_words_decode_and_classify() {
+        use crate::rmapi::gpu::GpuFacts;
+        // [O] Tesla P4 (GP104, 10de:1bb3): P8 idle 442 MHz (NDIV 35 -> 442,968 kHz),
+        // P0 base 885 MHz (NDIV 70), boost 1113 MHz (NDIV 88), max 1531 MHz (NDIV 121).
+        let p4_p8 = decode_nafll_khz(GP104, 35 << 4).unwrap();
+        let p4_boost = decode_nafll_khz(GP104, 88 << 4).unwrap();
+        let p4_max = decode_nafll_khz(GP104, 121 << 4).unwrap();
+        assert_eq!((p4_p8, p4_boost, p4_max), (442_968, 1_113_750, 1_531_406));
+        assert_eq!(GpuFacts::p8_ceiling_khz(GP104), 936_562);
+        assert_eq!(GpuFacts::pstate_index_for(false, p4_p8, GP104), 8);
+        assert_eq!(GpuFacts::pstate_index_for(false, p4_boost, GP104), 0);
+        assert_eq!(GpuFacts::pstate_index_for(false, p4_max, GP104), 0);
+    }
+
+    #[test]
     fn p8_p0_classification_uses_ndiv_74_ceiling_for_gp10x() {
         use crate::rmapi::gpu::GpuFacts;
 
@@ -137,9 +159,18 @@ mod tests {
         use crate::rmapi::gpu::GpuFacts;
         // [O] The P100 VBIOS has one performance level (P0) and nvidia-smi
         // showed P0 at 405 MHz idle and 1063 MHz load. GP100 has no P8 clock
-        // ceiling, so every decoded clock stays P0.
-        for khz in [405_000, 772_031, 835_312, 1_050_468, 1_063_125, 1_075_781] {
-            assert_eq!(GpuFacts::pstate_index_for(false, khz, GP100), 0, "{khz}");
+        // ceiling, so every decoded clock stays P0, even when the idle
+        // low-power flag is set.
+        for low_power in [false, true] {
+            for khz in [
+                0, 405_000, 772_031, 835_312, 1_050_468, 1_063_125, 1_075_781,
+            ] {
+                assert_eq!(
+                    GpuFacts::pstate_index_for(low_power, khz, GP100),
+                    0,
+                    "{low_power} {khz}"
+                );
+            }
         }
     }
 }

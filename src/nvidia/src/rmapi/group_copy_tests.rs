@@ -74,7 +74,7 @@ fn the_last_handle_ends_the_group() {
         let made = table.channel(client, CH0).unwrap();
         assert!(made.on_runlist && made.enabled);
         let kernel = world.engine.kernel_ids(GPU);
-        let used = table.group_ids_in_use(GPU, &kernel);
+        let used = table.group_ids_in_use(GPU, &kernel, &world.engine);
         assert_eq!(used, kernel.groups.count_ones() + 1);
         let at = made.instance.address;
         world.engine.sm_errors = [sm_error(at, 0, 6, 0xe)].into();
@@ -493,6 +493,52 @@ fn a_legacy_group_without_one_of_its_shares_is_not_copied() {
     }
 }
 
+/// A `GM107` group has one subcontext, so its legacy mode has the SYNC share alone. Stock copies such a group, and
+/// refuses the copy (0x57) only once the client freed that share.
+#[test]
+fn a_legacy_group_with_one_share_is_copied() {
+    let mut world = World::new();
+    world.engine.mmu_v1_chip = Some(crate::gpu::legacy_hal::chip::ChipId::Gm107);
+    world.engine.max_subcontexts = 1;
+    let empty = world.count();
+    world.group(SPACE);
+    assert_eq!(world.join_in(TSG, CH0, 0, 0), 0);
+    let shares = |world: &World, handle: u32| {
+        let table = &world.node.classes.channels;
+        table.group(world.client, handle).unwrap().legacy_shares
+    };
+    let ids = |world: &World| {
+        let table = &world.node.classes.channels;
+        table.group(world.client, TSG).unwrap().subcontexts
+    };
+    let [sync, asynchronous] = shares(&world, TSG).unwrap();
+    assert!(sync != 0 && asynchronous == 0);
+    assert_eq!(ids(&world), 1);
+
+    // The copy gets a SYNC share of its own with its first channel, and can be copied too.
+    assert_eq!(world.copy(TSG, COPY), 0);
+    assert_eq!(ids(&world), 1);
+    assert_eq!(world.join_in(COPY, CH1, 1, 0), 0);
+    assert_eq!(ids(&world), 1);
+    let [copied, asynchronous] = shares(&world, COPY).unwrap();
+    assert!(copied != 0 && copied != sync && asynchronous == 0);
+    assert_eq!(world.copy(COPY, COPY2), 0);
+    assert_eq!(world.count()[1..], [3, 2, 2]);
+    assert_eq!(world.free(COPY2), 0);
+
+    // Without its SYNC share a handle is not copied. The other handle still is.
+    assert_eq!((world.free(CH0), world.free(sync)), (0, 0));
+    let before = world.count();
+    assert_eq!(world.copy(TSG, COPY2), 0x57);
+    assert_eq!(world.count(), before);
+    assert_eq!(world.copy(COPY, COPY2), 0);
+    for handle in [TSG, COPY, COPY2] {
+        assert_eq!(world.ended(), 0);
+        assert_eq!(world.free(handle), 0);
+    }
+    assert_eq!((world.ended(), world.count()), (1, empty));
+}
+
 /// The shares of another client, and the ones it has not made yet, keep no id, also with the same handles.
 #[test]
 fn another_client_keeps_no_id_of_a_legacy_group() {
@@ -714,6 +760,141 @@ fn a_copy_in_front_does_not_hide_the_channels() {
     );
 }
 
+/// A copied group record ahead of the state-owning record in `groups` must not cause
+/// UVM unpin or deferred channel retirement to miss a live GR object on the owning group
+/// and prematurely release the shared RM GR context.
+#[test]
+fn a_copy_in_front_does_not_release_live_rm_gr_ctx() {
+    let mut world = World::new();
+    world.engine.default_pdb = Some(DIRECTORY.address);
+    let client = world.client;
+    let rm_space = 0x5c00_7300;
+    let obj_a = 0x5c00_7301;
+    assert_eq!(
+        world
+            .alloc(DEVICE, rm_space, vaspace::CLASS_VASPACE, &[0u8; 0x38])
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(DEVICE, TSG, channel::CLASS_GROUP, &group_params(0, 0, 1))
+            .0,
+        0
+    );
+    assert_eq!((world.copy(TSG, COPY), world.free(TSG)), (0, 0));
+    assert_eq!((world.copy(COPY, COPY2), world.copy(COPY, TSG)), (0, 0));
+    let first = world
+        .node
+        .classes
+        .channels
+        .groups
+        .iter()
+        .flatten()
+        .next()
+        .unwrap();
+    assert_eq!((first.handle, first.copy_of), (TSG, Some(COPY)));
+
+    assert_eq!(
+        world
+            .alloc(
+                COPY,
+                SHARE,
+                channel::CLASS_SHARE,
+                &share_params(rm_space, 1, 0)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                COPY,
+                SHARE1,
+                channel::CLASS_SHARE,
+                &share_params(SPACE, 1, 0)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(COPY, CH0, &ChannelParams::workload(0, rm_space, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(COPY, CH1, &ChannelParams::workload(1, SPACE, SHARE1))
+            .0,
+        0
+    );
+    assert_eq!(world.alloc(CH0, obj_a, channel::CLASS_3D_VOLTA, &[]).0, 0);
+    let gid = world.node.classes.channels.group(client, COPY).unwrap().id;
+    assert!(world.engine.rm_active_groups.contains(&gid));
+
+    // Path 1: UVM unpin of sibling CH1 while CH0 still holds a live GR object.
+    let tok = world
+        .node
+        .classes
+        .channels
+        .uvm_pin_native(client, CH1)
+        .unwrap();
+    world
+        .node
+        .classes
+        .channels
+        .uvm_unpin_with_engine(&mut world.engine, tok);
+    assert!(
+        world.engine.rm_active_groups.contains(&gid),
+        "UVM unpin released live RM GR context when a copied group stood before the owner"
+    );
+
+    // Path 2: Deferred retirement of sibling CH1 while CH0 still holds a live GR object.
+    for ch in [CH0, CH1] {
+        assert_eq!(
+            world
+                .control(ch, channel::CMD_CHANNEL_BIND, &1u32.to_le_bytes())
+                .0,
+            0
+        );
+    }
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH1, true));
+    assert_eq!(world.control(COPY, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world.engine.fail = Some(("preempt", status::TIMEOUT));
+    assert_eq!(world.free(CH1), 0);
+    world.engine.fail = None;
+    let has_retiring = |world: &World| {
+        world
+            .node
+            .classes
+            .channels
+            .channels
+            .iter()
+            .flatten()
+            .any(|ch| ch.retire_pending && ch.gpu == GPU && ch.group_id == gid)
+    };
+    assert!(has_retiring(&world));
+    world
+        .node
+        .classes
+        .channels
+        .recover_retired_channels(&mut world.engine, GPU);
+    assert!(!has_retiring(&world));
+    assert!(
+        world.engine.rm_active_groups.contains(&gid),
+        "deferred channel retirement released live RM GR context when a copied group stood before the owner"
+    );
+
+    // Once the live GR object is freed, the shared RM GR context is released normally.
+    assert_eq!(world.free(obj_a), 0);
+    assert!(!world.engine.rm_active_groups.contains(&gid));
+}
+
 /// PROMOTE_CTX and EVICT_CTX name the group in their parameters, and a copy stands for the group there too.
 #[test]
 fn the_context_controls_take_a_copy() {
@@ -915,5 +1096,112 @@ fn a_subcontext_has_the_native_directory_of_the_share_of_another_handle() {
         );
         assert_eq!(word(0x2b4), Some((NATIVE_PDB >> 32) as u32), "{own:x}");
         assert_ne!(word(0x200), word(0x2b0), "{own:x}");
+    }
+}
+
+/// A running compute group with a copy that was made before the group was scheduled.
+fn running_group_with_a_copy() -> (World, u32) {
+    let mut world = World::new();
+    world.node.gpus.props.v100_cilp = true;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(world.join_in(TSG, CH0, 0, SHARE), 0);
+    assert_eq!(world.copy(TSG, COPY), 0);
+    let client = world.client;
+    let table = &mut world.node.classes.channels;
+    table.set_context_bound(client, CH0, true);
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world.engine.take();
+    let id = world.node.classes.channels.group(client, TSG).unwrap().id;
+    (world, id)
+}
+
+fn set_cilp(world: &mut World, handle: u32) -> u32 {
+    let command = gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+    let params = preempt_params(1, handle, 0, 2);
+    world.control(SUBDEVICE, command, &params).0
+}
+
+#[test]
+fn a_preemption_mode_set_through_a_copy_stops_the_running_group() {
+    for handle in [TSG, COPY, CH0] {
+        let (mut world, id) = running_group_with_a_copy();
+        assert_eq!(set_cilp(&mut world, handle), 0);
+        let steps: Vec<_> = world.engine.take();
+        let steps: Vec<_> = steps
+            .iter()
+            .map(|line| line.split(' ').next().unwrap())
+            .filter(|step| ["disable", "preempt", "compute-preempt", "enable"].contains(step))
+            .collect();
+        assert_eq!(steps, ["disable", "preempt", "compute-preempt", "enable"]);
+        assert_eq!(world.engine.preempt_modes, [(id, 2)]);
+        let table = &world.node.classes.channels;
+        let owner = table.group(world.client, TSG).unwrap();
+        assert_eq!(owner.compute_preemption, ComputePreemptMode::Cilp);
+    }
+}
+
+#[test]
+fn a_preemption_mode_is_not_written_when_a_member_stays_enabled() {
+    let (mut world, _) = running_group_with_a_copy();
+    world.engine.fail = Some(("disable", NvStatus(0x40)));
+    assert_eq!(set_cilp(&mut world, TSG), 0x40);
+    assert!(world.engine.preempt_modes.is_empty());
+    let log = world.engine.take();
+    assert!(
+        log.iter().any(|line| line.starts_with("enable ")),
+        "{log:?}"
+    );
+}
+
+/// A freed channel whose stop is not confirmed can still load the image of the group.
+#[test]
+fn a_preemption_mode_waits_for_a_retiring_channel_of_the_group() {
+    let mut world = World::new();
+    world.node.gpus.props.v100_cilp = true;
+    world.compute_group(TSG, SHARE);
+    for (channel, slot) in [(CH0, 0), (CH1, 1)] {
+        assert_eq!(world.join_in(TSG, channel, slot, SHARE), 0);
+        let table = &mut world.node.classes.channels;
+        table.set_context_bound(world.client, channel, true);
+    }
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world.engine.fail = Some(("preempt", status::TIMEOUT));
+    assert_eq!(world.free(CH1), 0);
+    let mode = |world: &World| {
+        let table = &world.node.classes.channels;
+        table.group(world.client, TSG).unwrap().compute_preemption
+    };
+    let before = mode(&world);
+
+    assert_eq!(set_cilp(&mut world, TSG), status::BUSY_RETRY.0);
+    assert!(world.engine.preempt_modes.is_empty());
+    assert_eq!(mode(&world), before);
+
+    world.engine.fail = None;
+    assert_eq!(set_cilp(&mut world, TSG), 0);
+    assert_eq!(world.engine.preempt_modes.len(), 1);
+    assert_eq!(mode(&world), ComputePreemptMode::Cilp);
+}
+
+#[test]
+fn a_failed_write_of_the_preemption_mode_is_reported() {
+    for (failure, reply) in [
+        (status::TIMEOUT, status::TIMEOUT.0),
+        (status::INVALID_STATE, status::INVALID_STATE.0),
+    ] {
+        let (mut world, _) = running_group_with_a_copy();
+        world.engine.fail = Some(("compute-preempt", failure));
+        assert_eq!(set_cilp(&mut world, TSG), reply, "{failure:?}");
+        let log = world.engine.take();
+        assert!(
+            log.iter().any(|line| line.starts_with("enable ")),
+            "{log:?}"
+        );
+
+        let mut world = World::new();
+        world.node.gpus.props.v100_cilp = true;
+        world.compute_group(TSG, SHARE);
+        world.engine.fail = Some(("compute-preempt", failure));
+        assert_eq!(set_cilp(&mut world, TSG), reply, "{failure:?}");
     }
 }

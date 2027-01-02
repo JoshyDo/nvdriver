@@ -11,6 +11,7 @@ from collections import Counter
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
+from fractions import Fraction
 import json
 import math
 import os
@@ -50,6 +51,7 @@ STOP_CODES = {"timeout", "interrupted", "kernel_health", "blocked_driver_task",
               "health_check_failed", "cuda_drain_failed"}
 GPU_INFORMATION = Path("/proc/driver/nvidia/gpus")
 COLD_METRICS = {"init_us", "init_first_context_us", "smi_wall_us", "vulkan_wall_us"}
+HMM_SIZES = {f"hmm_{size}_mib": size for size in (1, 16, 64, 256)}
 
 # Each CUDA case has a worker, an argument and a list of result names. An
 # allocation tier prefixes the worker's results to retain its requested size.
@@ -74,6 +76,10 @@ CASES = {
         "mapped_host_get_pointer_us", "mapped_host_gpu_read_gbps", "mapped_host_gpu_write_gbps")),
     "bar1": (cuda.bar1, None, ("bar1_cpu_read_gbps", "bar1_cpu_write_gbps")),
     "managed": (cuda.managed, None, ("managed_gpu_first_touch_pages_per_s", "managed_cpu_readback_us")),
+    "managed_untouched": (cuda.managed_untouched, 64 * cuda.MIB,
+                          ("managed_untouched_alloc_us", "managed_untouched_free_us")),
+    **{case: (cuda.hmm, size * cuda.MIB, ("first_touch_us", "retouch_us", "after_cpu_write_us"))
+       for case, size in HMM_SIZES.items()},
     "event": (cuda.event_sync, None, ("empty_stream_event_sync_us",)),
     "launch": (cuda.empty_launch, None, ("empty_kernel_submit_us", "empty_kernel_launch_and_sync_us")),
 }
@@ -86,7 +92,8 @@ GROUPS = {
     "Contention": ("idle_alloc", "contended_alloc"),
     "Transfers": ("pinned", "pageable", "d2d", "register"),
     "Mapped/BAR1": ("mapped_host", "bar1"),
-    "Managed memory": ("managed",),
+    "Managed memory": ("managed", "managed_untouched"),
+    "Pageable memory (HMM)": tuple(HMM_SIZES),
     "Sync/launch": ("event", "launch"),
     "Tools": tuple(TOOLS),
     "LLM": ("llm_cuda", "llm_vulkan"),
@@ -110,6 +117,9 @@ TEST_HELP = {
     "mapped_host": "map host memory and measure how fast the GPU reads and writes it",
     "bar1": "CPU read and write bandwidth through a GPU memory mapping (BAR1)",
     "managed": "first GPU touch of managed memory pages and CPU readback latency",
+    "managed_untouched": "allocate and free 64 MiB of managed memory without touching it",
+    **{case: f"GPU first touch, repeat and access after CPU writes to {size} MiB of pageable memory "
+             f"(opt-in with --only {case})" for case, size in HMM_SIZES.items()},
     "event": "record and wait for an event on an empty stream",
     "launch": "submit an empty GPU kernel and measure completion latency",
     "smi": "run nvidia-smi -q and measure how long it takes, if installed",
@@ -143,6 +153,8 @@ def test_catalogue():
     groups = {"llm" if llm_case(case) else case: title
               for title, cases in GROUPS.items() for case in cases}
     questions = {
+        **{case: f"Time GPU access to {size} MiB of fresh pageable memory? This can be slow on HMM."
+           for case, size in HMM_SIZES.items()},
         "llm": "The LLM test downloads about 2 GB once and adds several minutes. Include it?",
         "module": (f"This unloads and reloads the GPU driver once, with all its GPUs unbound first. {MODULE_SCOPE} "
                    "Have you excluded those GPUs, saved the PCI bindings, module name, srcversion, build ID "
@@ -199,7 +211,7 @@ def metric_names(case):
         return tuple(f"{case}_{name}" for name in llm.METRICS
                      if case == "llm_cuda" or name != "cuda_model_mib")
     names = CASES[case][2]
-    if case.startswith("vram_"):
+    if case.startswith("vram_") or case in HMM_SIZES:
         return tuple(f"{case}_{name}" for name in names)
     return names
 
@@ -218,17 +230,21 @@ def metric_units(name):
     return "us", "lower"
 
 
+def order_statistics(ordered):
+    """Return both middle samples (identical for odd counts) and the nearest-rank p95."""
+    n = len(ordered)
+    rank = (95 * n + 99) // 100
+    return ordered[(n - 1) // 2], ordered[n // 2], ordered[rank - 1]
+
+
 def stats(values):
     if not values:
         return None
     ordered = sorted(number(value, "sample") for value in values)
-    rank = (95 * len(ordered) + 99) // 100
+    low, high, p95 = order_statistics(ordered)
     # Halving before adding also keeps the midpoint representable.
-    mid = len(ordered) // 2
-    center = ordered[mid]
-    if len(ordered) % 2 == 0:
-        center = ordered[mid - 1] + (ordered[mid] - ordered[mid - 1]) / 2
-    return {"median": center, "p95": ordered[rank - 1], "min": ordered[0], "max": ordered[-1]}
+    center = low + (high - low) / 2
+    return {"median": center, "p95": p95, "min": ordered[0], "max": ordered[-1]}
 
 
 def error(code, operation, source="probe"):
@@ -258,6 +274,21 @@ def driver_identity():
     return {"module": module, "nvrm_version": match[1] if match else None,
             "module_version": read_optional(MODULE_ROOT / module / "version") if module else None,
             "kernel": os.uname().release, "device_name": None, "cuda_driver_api": None}
+
+
+def hmm_migration(module):
+    # Record the configured policy, not a claim about where pages actually reside.
+    if module == "nvidia_rs":
+        parameter = "nvidia_rs/parameters/uvm_hmm_migration"
+    elif module == "nvidia":
+        parameter = "nvidia_uvm/parameters/uvm_disable_sam_migration"
+    else:
+        return "unknown"
+    value = read_optional(MODULE_ROOT / parameter)
+    if value not in ("Y", "N", "1", "0"):
+        return "unknown"
+    enabled = (value in ("Y", "1")) == (module == "nvidia_rs")
+    return "enabled" if enabled else "disabled"
 
 
 def bounded(command, timeout, *, stdout=None, stderr=None, env=None):
@@ -752,7 +783,10 @@ def run(args):
     probed = False
     backends = ("cuda", "vulkan") if getattr(args, "llm_backend", "cuda") == "both" else (
         getattr(args, "llm_backend", "cuda"),)
-    cases = [*CASES, *TOOLS, *(f"llm_{backend}" for backend in backends), "module"]
+    # HMM is opt-in. Keep unrequested sizes out of regular captures and tables.
+    selected = getattr(args, "only", ())
+    cuda_cases = [case for case in CASES if case not in HMM_SIZES or case in selected]
+    cases = [*cuda_cases, *TOOLS, *(f"llm_{backend}" for backend in backends), "module"]
 
     def execute(case, reps):
         nonlocal stop
@@ -856,6 +890,8 @@ def run(args):
                     if stop:
                         failure = stop
                     elif case in CASES:
+                        if case in HMM_SIZES and "hmm_migration" not in identity:
+                            identity["hmm_migration"] = hmm_migration(identity["module"])
                         failure = cuda_attempts(case, attempts)
                     elif case in TOOLS:
                         attempts, failure = tool_case(args, case, identity, before_identity=not probed)
@@ -1398,6 +1434,8 @@ def group_metrics(names):
 def run_label(driver):
     label = " ".join(str(driver.get(key)) for key in
                      ("module", "nvrm_version", "device_name") if driver.get(key))
+    if "hmm_migration" in driver:
+        label += f" · HMM migration {driver['hmm_migration']}"
     return escape_md(label or "Unknown driver")
 
 
@@ -1448,6 +1486,9 @@ def hardware_differs(a, b):
     # Reported VRAM can vary with driver reservations on the same card.
     for key in ("pci_device_id", "compute_capability"):
         left, right = first.get(key), second.get(key)
+        if key == "pci_device_id" and all(share.match(value, r"[0-9a-fA-F]{4}:[0-9a-fA-F]{4}")
+                                          for value in (left, right)):
+            left, right = left.lower(), right.lower()
         if left and right and left != right:
             return True
     return False
@@ -1462,6 +1503,14 @@ def llm_workload_differences(a, b):
 def comparison_context(a, b):
     return {"hardware_mismatch": hardware_differs(a, b),
             "llm_mismatches": sorted(llm_workload_differences(a, b) & {"cuda", "vulkan"})}
+
+
+def comparison_stats(entry):
+    # Compare decimal samples exactly at inclusive cutoffs. The saved float
+    # midpoint of an even sample can already be on the wrong side of a tie.
+    ordered = sorted(Fraction(str(row["value"])) for row in entry["trials"] if "value" in row)
+    low, high, p95 = order_statistics(ordered)
+    return (low + high) / 2, p95
 
 
 def metric_comparison(a, b, min_effect, context=None):
@@ -1484,17 +1533,21 @@ def metric_comparison(a, b, min_effect, context=None):
                        for row in entry["trials"] if "value" in row}
                       for entry in (left, right)]
         if (context["hardware_mismatch"] or name.startswith(differing_llm)
+                or (name.startswith("hmm_") and
+                    a["driver"].get("hmm_migration") != b["driver"].get("hmm_migration"))
                 or footprints[0] != footprints[1] or len(footprints[0]) != 1):
             rows[name] = (None, "different workloads")
             continue
         aa, bb = left["stats"], right["stats"]
-        delta = bb["median"] - aa["median"]
-        spread = max(aa["p95"] - aa["median"], bb["p95"] - bb["median"])
+        median_a, p95_a = comparison_stats(left)
+        median_b, p95_b = comparison_stats(right)
+        delta = median_b - median_a
+        spread = max(p95_a - median_a, p95_b - median_b)
         ratio = bb["median"] / aa["median"]
         if name in failed_metrics or left["status"] != "ok" or right["status"] != "ok":
             verdict = "partial"
-        elif ((0.5 <= ratio <= 2 and abs(delta) <= spread) or
-              aa["median"] * (1 - min_effect / 100) <= bb["median"] <= aa["median"] * (1 + min_effect / 100)):
+        elif (100 * abs(delta) <= median_a * Fraction(str(min_effect)) or
+              (median_a / 2 <= median_b <= 2 * median_a and abs(delta) <= spread)):
             verdict = "within noise"
         elif name.endswith("_model_mib"):
             verdict = "buffer size differs"
@@ -1702,6 +1755,7 @@ def write_sharing_report(args):
     names = {name for group in GROUPS.values() for case in group for name in metric_names(case)}
     operations = (cases | names | cuda.SIGNATURES.keys() | {*MODULE_TOOLS, *DECOMPRESSORS.values()} |
                   {"nvidia-smi", "vulkaninfo", "BAR1 DMA-BUF mmap", "module cycle", "system call",
+                   "HMM requires pageable memory access", "GPU uses host page tables", "HMM CPU readback",
                    "kernel taint check", "ps kernel task check", "kernel task check", "worker",
                    LLM_NOT_SELECTED})
     secrets = sorted({secret for run in original for secret in share.identifiers(run)}, key=len, reverse=True)
@@ -1720,6 +1774,9 @@ def write_sharing_report(args):
         outputs.append(output / "field-report-benchmark.md")
     if {path.resolve() for path in sources} & {path.resolve() for path in outputs}:
         raise ValueError("--out-dir would overwrite an input capture")
+    for path in outputs:
+        if not path.is_symlink() and path.is_dir():
+            raise ValueError(f"report output is a directory: {path}")
     output.mkdir(parents=True, exist_ok=True)
     save_text(outputs[0], f"# Driver benchmark report\n\n{header}{comparison}")
     save_report(outputs[1], bundle)
@@ -1854,8 +1911,12 @@ def parse_args(argv):
         if args.module_cycle and (args.llm or "llm" in args.only):
             capture.error("--module-cycle runs as root, so it cannot be combined with the LLM test. "
                           "Run them in separate invocations")
-        if args.cache_dir is None:
-            cache = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+        if args.cache_dir is None and selection_reason(args, "llm") is None:
+            try:
+                cache = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+            except RuntimeError:
+                capture.error("cannot determine home directory for the LLM cache. "
+                              "Set XDG_CACHE_HOME or use --cache-dir DIR")
             args.cache_dir = Path(cache) / "nvdriver-bench"
         for name in ("libcuda", "llama_bin", "llm_model", "cache_dir"):
             if (path := getattr(args, name)) is not None:

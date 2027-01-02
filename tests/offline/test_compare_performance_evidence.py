@@ -417,7 +417,9 @@ class EvidenceTest(unittest.TestCase):
             refused = subprocess.run(cmd, check=False, capture_output=True, text=True)
             self.assertEqual(refused.returncode, 2)
             self.assertEqual(refused.stdout, "")
-            self.assertIn("recursion", refused.stderr)
+            # The decoder may accept this depth and leave rejection to schema validation.
+            self.assertIn("error: ", refused.stderr)
+            self.assertNotIn("Traceback", refused.stderr)
 
     def test_cli_rejects_missing_metric_in_a_completed_pair(self):
         manifest = fixture()

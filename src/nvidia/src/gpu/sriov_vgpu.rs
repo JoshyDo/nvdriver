@@ -43,6 +43,7 @@ impl Gfid {
 }
 
 /// One entry per VF GFID, indexed only by [`Gfid`].
+#[repr(transparent)]
 #[derive(Clone, Copy)]
 pub struct PerGfid<T>([T; MAX_VF_VMMU_GFIDS]);
 
@@ -89,6 +90,23 @@ pub const fn encode_tsg_gfid(header: u32, gfid: u8) -> u32 {
     (header & !0x0ff0) | ((gfid as u32) << 4)
 }
 
+/// Rewrites a reserved-VRAM PDE/PTE `entry` whose masked SPA (`(entry & address_mask) << 4`) falls in
+/// `[vf_base, vf_base + vf_bytes)` to the VF-relative GPA while preserving all non-address bits.
+/// Returns `None` when the entry lies outside that VF window (including `vf_bytes == 0`).
+pub fn reserved_pde_to_gpa(
+    entry: u64,
+    address_mask: u64,
+    vf_base: u64,
+    vf_bytes: u64,
+) -> Option<u64> {
+    let spa = (entry & address_mask) << 4;
+    let gpa = spa.checked_sub(vf_base)?;
+    if gpa >= vf_bytes {
+        return None;
+    }
+    Some((entry & !address_mask) | ((gpa >> 4) & address_mask))
+}
+
 fn vmmu_uses_turing_regs(family: ArchFamily) -> bool {
     matches!(
         family,
@@ -96,13 +114,9 @@ fn vmmu_uses_turing_regs(family: ArchFamily) -> bool {
     )
 }
 
-fn vmmu_reg_accessible(word: u32) -> bool {
-    word != u32::MAX && word & 0xfff0_0000 != 0xbad0_0000
-}
-
 fn read_vmmu_word(io: &mut impl RegisterIo, offset: u32) -> Result<u32, NvStatus> {
     let value = io.read32(offset)?;
-    vmmu_reg_accessible(value)
+    (!super::bar0_poll::is_pri_fault_word(value))
         .then_some(value)
         .ok_or(status::INVALID_STATE)
 }
@@ -517,6 +531,29 @@ mod tests {
             table.iter().map(|(gfid, _)| gfid.get()).collect::<Vec<_>>(),
             (1..32).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn reserved_pde_gpa_rewrite_preserves_flags_and_excludes_the_next_vf() {
+        let base = 0x8000_0000;
+        let bytes = 0x1000_0000;
+        for (mask, flags) in [
+            (0x0fff_ffff << 8, 0x8000_0000_0000_000a),
+            (0x1fff_ffff << 4, 9),
+        ] {
+            for gpa in [0, 0x1000, bytes - 0x1000] {
+                let entry = ((base + gpa) >> 4) | flags;
+                let rewritten = (gpa >> 4) | flags;
+                assert_eq!(
+                    reserved_pde_to_gpa(entry, mask, base, bytes),
+                    Some(rewritten)
+                );
+                assert_eq!(reserved_pde_to_gpa(rewritten, mask, base, bytes), None);
+                assert_eq!(reserved_pde_to_gpa(entry, mask, base, 0), None);
+            }
+            let next_vf = ((base + bytes) >> 4) | flags;
+            assert_eq!(reserved_pde_to_gpa(next_vf, mask, base, bytes), None);
+        }
     }
 
     #[test]

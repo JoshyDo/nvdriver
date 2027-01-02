@@ -56,7 +56,9 @@
 //! descriptor is placed or mapped. `acr_load_bar2` implements them on BAR0
 //! and BAR2 for a GV100 as the physical trace shows them.
 use super::{
-    acr_wpr_region, clock_gating, falcon_imem,
+    acr_wpr_region,
+    bar0_poll::read32_checked,
+    clock_gating, falcon_dmem, falcon_imem,
     firmware_pack::Pack,
     firmware_signature,
     firmware_unpack::Workspace,
@@ -107,9 +109,6 @@ pub const STORE_GUARD: u64 = 0x200_0000;
 /// Statuses the original returns on the modelled paths.
 pub const NO_MEMORY: NvStatus = NvStatus(0x1a);
 pub const GENERIC: NvStatus = NvStatus(0xffff);
-/// _nv028457rm when the control word reports a fault after a data word.
-pub const DMEM_FAULT: NvStatus = NvStatus(0x3f);
-
 const IRQSCLR: u32 = 0x04;
 const IRQSTAT: u32 = 0x08;
 const MAILBOX1: u32 = 0x44;
@@ -119,7 +118,6 @@ const DEBUG1: u32 = 0x90;
 const REG_A4: u32 = 0xa4;
 const REG_DC: u32 = 0xdc;
 const HWCFG: u32 = 0x108;
-const DMEM_BOUNDARY: u32 = 0x268;
 const ENGINE_RESET: u32 = 0x3c0;
 const PMC_DEVICE: u32 = 0x80;
 const PMC_20C: u32 = 0x20c;
@@ -519,62 +517,68 @@ pub fn write_region_image<S: Services>(
     if !io.transfer_begin(region, TRANSFER_FLAGS)? {
         return Ok(NO_MEMORY);
     }
-    let mut count = 0u32;
-    for placed in composed.clients.iter().take(composed.count) {
-        let placed = placed.as_ref().ok_or(Error::Layout)?;
-        let header = count * wpr_blob::WPR_HEADER_BYTES as u32;
-        io.copy_to(
-            region,
-            u64::from(header),
-            part(header, wpr_blob::WPR_HEADER_BYTES as u32)?,
-        )?;
-        let lsb = placed.placement.lsb_offset;
-        io.copy_to(
-            region,
-            u64::from(lsb),
-            part(lsb, wpr_blob::LSB_HEADER_BYTES as u32)?,
-        )?;
-        let lookups =
-            lookups(placed.falcon_id, used.nvdec_select_word.is_some()).ok_or(Error::Layout)?;
-        for _ in 0..lookups {
-            let value = io.read32(flcn::REG_10AC08)?;
-            if (value ^ used.pmu_debug_word) >> 20 & 1 != 0 {
-                return Err(Error::Changed(flcn::REG_10AC08));
-            }
-        }
-        // The argument address of the boot descriptor needs the DMEM size.
-        let (register, expected) = match placed.falcon_id {
-            wpr_blob::FALCON_PMU => (PMU_BASE + HWCFG, Some(used.pmu_hwcfg)),
-            wpr_blob::FALCON_SEC2 => (SEC2_BASE + HWCFG, Some(used.sec2_hwcfg)),
-            _ => (0, None),
-        };
-        if let Some(expected) = expected {
-            if wpr_blob::dmem_bytes(io.read32(register)?) != wpr_blob::dmem_bytes(expected) {
-                return Err(Error::Changed(register));
-            }
-        }
-        if placed.boot_descriptor {
-            let offset = placed.placement.bootloader_data_offset;
+    let result = (|| -> Result<NvStatus, Error> {
+        let mut count = 0u32;
+        for placed in composed.clients.iter().take(composed.count) {
+            let placed = placed.as_ref().ok_or(Error::Layout)?;
+            let header = count * wpr_blob::WPR_HEADER_BYTES as u32;
             io.copy_to(
                 region,
-                u64::from(offset),
-                part(offset, wpr_blob::BOOT_DESCRIPTOR_BYTES as u32)?,
+                u64::from(header),
+                part(header, wpr_blob::WPR_HEADER_BYTES as u32)?,
             )?;
+            let lsb = placed.placement.lsb_offset;
+            io.copy_to(
+                region,
+                u64::from(lsb),
+                part(lsb, wpr_blob::LSB_HEADER_BYTES as u32)?,
+            )?;
+            let lookups =
+                lookups(placed.falcon_id, used.nvdec_select_word.is_some()).ok_or(Error::Layout)?;
+            for _ in 0..lookups {
+                let value = read32_checked(io, flcn::REG_10AC08)?;
+                if (value ^ used.pmu_debug_word) >> 20 & 1 != 0 {
+                    return Err(Error::Changed(flcn::REG_10AC08));
+                }
+            }
+            // The argument address of the boot descriptor needs the DMEM size.
+            let (register, expected) = match placed.falcon_id {
+                wpr_blob::FALCON_PMU => (PMU_BASE + HWCFG, Some(used.pmu_hwcfg)),
+                wpr_blob::FALCON_SEC2 => (SEC2_BASE + HWCFG, Some(used.sec2_hwcfg)),
+                _ => (0, None),
+            };
+            if let Some(expected) = expected {
+                if wpr_blob::dmem_bytes(read32_checked(io, register)?)
+                    != wpr_blob::dmem_bytes(expected)
+                {
+                    return Err(Error::Changed(register));
+                }
+            }
+            if placed.boot_descriptor {
+                let offset = placed.placement.bootloader_data_offset;
+                io.copy_to(
+                    region,
+                    u64::from(offset),
+                    part(offset, wpr_blob::BOOT_DESCRIPTOR_BYTES as u32)?,
+                )?;
+            }
+            io.gpu_section(true)?;
+            let offset = placed.placement.image_offset;
+            let written = part(offset, placed.image_bytes & !3)
+                .and_then(|bytes| Ok(io.store_words(region, u64::from(offset), bytes)?));
+            let section_ended = io.gpu_section(false);
+            written?;
+            section_ended?;
+            count += 1;
         }
-        io.gpu_section(true)?;
-        let offset = placed.placement.image_offset;
-        io.store_words(
-            region,
-            u64::from(offset),
-            part(offset, placed.image_bytes & !3)?,
-        )?;
-        io.gpu_section(false)?;
-        count += 1;
-    }
-    let terminator = count * wpr_blob::WPR_HEADER_BYTES as u32;
-    io.store_words(region, u64::from(terminator), part(terminator, 4)?)?;
-    io.transfer_end(region, TRANSFER_FLAGS)?;
-    Ok(NvStatus::OK)
+        let terminator = count * wpr_blob::WPR_HEADER_BYTES as u32;
+        io.store_words(region, u64::from(terminator), part(terminator, 4)?)?;
+        Ok(NvStatus::OK)
+    })();
+    let ended = io.transfer_end(region, TRANSFER_FLAGS);
+    let status = result?;
+    ended?;
+    Ok(status)
 }
 
 /// SEC2 state bytes of the Falcon object beyond `nvdec_hs_run::Falcon`.
@@ -648,7 +652,7 @@ fn prepare_image<'a, S: Services>(
     workspace: &mut Workspace,
     scratch: &'a mut [u8],
 ) -> Result<Result<HsImage<'a>, NvStatus>, Error> {
-    let debug = io.read32(flcn::REG_10AC08)? >> 20 & 1 != 0;
+    let debug = read32_checked(io, flcn::REG_10AC08)? >> 20 & 1 != 0;
     let bytes = flcn::image_tags(pack, BUNDLE_HS, debug)
         .and_then(|tags| flcn::tagged(pack, BUNDLE_HS, tags.0))
         .map(|record| record.header.decoded_size)
@@ -659,7 +663,7 @@ fn prepare_image<'a, S: Services>(
         Ok(prepared) => prepared,
         Err(status) => return Ok(Err(status)),
     };
-    let debug_fuse = io.read32(flcn::REG_10AC08)? >> 20 & 1 != 0;
+    let debug_fuse = read32_checked(io, flcn::REG_10AC08)? >> 20 & 1 != 0;
     firmware_signature::apply(
         prepared.image,
         &prepared.production_signature[..prepared.signature_bytes as usize],
@@ -859,30 +863,13 @@ pub(super) fn dmem<S: Services>(
     destination: u32,
     source: &[u8],
 ) -> Result<NvStatus, Error> {
-    let bytes = source.len() as u32;
-    if bytes == 0 || destination & 3 != 0 {
-        return Ok(flcn::DMEM_ARGUMENT);
-    }
-    let Some(end) = destination.checked_add(bytes) else {
-        return Ok(flcn::DMEM_ARGUMENT);
-    };
-    let boundary = flcn::rd(io, falcon, DMEM_BOUNDARY)? << 8;
-    if destination < boundary && boundary < end {
-        return Ok(flcn::DMEM_ARGUMENT);
-    }
-    let mut control = destination & 0xfffc | 0x0100_0000;
-    let checked = boundary <= destination;
-    if checked {
-        control |= 0x1000_0000;
-    }
-    flcn::wr(io, falcon, flcn::DMEMC, control)?;
-    for word in source.as_chunks::<4>().0 {
-        flcn::wr(io, falcon, flcn::DMEMD, crate::le::idx::u32(word, 0))?;
-        if checked && flcn::rd(io, falcon, flcn::DMEMC)? & 0xe000_0000 != 0 {
-            return Ok(DMEM_FAULT);
-        }
-    }
-    Ok(NvStatus::OK)
+    falcon_dmem::write(
+        io,
+        falcon_dmem::Port::extended(falcon.base),
+        destination,
+        source,
+    )
+    .map_err(Error::Provider)
 }
 
 pub(super) fn put_u64(target: &mut [u8], offset: usize, value: u64) {
@@ -893,9 +880,11 @@ pub(super) fn put_u64(target: &mut [u8], offset: usize, value: u64) {
 /// OBJMC+198, _nv043581rm. Compared by execution only for a 0x80 value whose
 /// bits 6:4 are not all set (0x8f on the traced V100); the other branch and
 /// GPU+997 follow the pseudocode.
+/// stock divergence SD-5331: a PRI or bus-loss word read from PMC_DEVICE or
+/// PMC_20C fails closed here instead of being used.
 pub(super) fn mc_gate<S: Services>(io: &mut S, gpu_997: bool) -> Result<(), Error> {
-    if (io.read32(PMC_DEVICE)? ^ 0x70) & 0x70 == 0 {
-        let value = io.read32(PMC_20C)?;
+    if (read32_checked(io, PMC_DEVICE)? ^ 0x70) & 0x70 == 0 {
+        let value = read32_checked(io, PMC_20C)?;
         io.write32(PMC_20C, value | 0x2000_000c)?;
         io.delay_us(2)?;
     } else if !gpu_997 {
@@ -948,7 +937,16 @@ fn launch<S: Services>(
     falcon.byte_3a7 = false;
     state.byte_3aa = false;
     falcon.byte_3a5 = true;
-    mc_gate(io, inputs.gpu_997)?;
+    if let Err(error) = mc_gate(io, inputs.gpu_997) {
+        // The Falcon has not been reset yet, so restore the saved flags,
+        // release the image here, and preserve the original read error;
+        // callers return without a second release.
+        falcon.byte_3a5 = saved.0;
+        falcon.byte_3a7 = saved.1;
+        state.byte_3aa = saved.2;
+        let _ = release(io, Some(image));
+        return Err(error);
+    }
     let reset = flcn::Inputs {
         nvdec: None,
         gpu: inputs.gpu,
@@ -956,6 +954,7 @@ fn launch<S: Services>(
             gpu_22c8: None,
             gpu_6d41: false,
         },
+        clock_table: clock_gating::ChipTable::Gv100,
         load_flags: 0,
         max_imem_words: inputs.max_imem_words,
         max_vpr_index_writes: 0,
@@ -1041,11 +1040,7 @@ fn launch<S: Services>(
     flcn::wr(io, falcon, flcn::MAILBOX0, 0xfe)?;
     flcn::wr(io, falcon, flcn::BOOTVEC, entry << 8)?;
     // Falcon+1c8, _nv028764rm.
-    if flcn::rd(io, falcon, flcn::CPUCTL)? & flcn::CPUCTL_ALIAS_EN != 0 {
-        flcn::wr(io, falcon, flcn::CPUCTL_ALIAS, flcn::CPUCTL_STARTCPU)?;
-    } else {
-        flcn::wr(io, falcon, flcn::CPUCTL, flcn::CPUCTL_STARTCPU)?;
-    }
+    super::falcon_cpu::start(io, falcon.base)?;
     state.byte_3b1 = true;
     // Falcon+268, _nv028781rm: only a halt in time removes the address space.
     let status = flcn::wait_halt_for(io, falcon, 0, 0)?;
@@ -1089,6 +1084,7 @@ pub fn stop_sec2<S: Services>(
             gpu_22c8: None,
             gpu_6d41: false,
         },
+        clock_table: clock_gating::ChipTable::Gv100,
         load_flags: 0,
         max_imem_words: inputs.max_imem_words,
         max_vpr_index_writes: 0,

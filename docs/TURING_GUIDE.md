@@ -16,11 +16,11 @@ per-card status, and this guide is limited to behaviour verified on real hardwar
 
 | Die family | Representative cards | Verified status |
 |---|---|---|
-| **TU117** | GeForce GTX 1650, GTX 1630 (also MX450/MX550 laptops) | GTX 1650 (`10de:1f82`, 4 GiB, 256 MiB BAR1) in a VFIO guest on GSP-RM `580.178.04` and `580.196.07`: cold boot, `nvidia-smi`, `hwmon`, 10/10 warm reloads, hard-stop/FLR recovery, 25/25 CUDA parity digests equal to stock on the same VM, H.264/HEVC NVENC/NVDEC bitstream parity, and a 30-minute mixed soak. See [the TU117 field report](FIELD-REPORT-gtx1650-tu117-vfio.md). |
+| **TU117** | GeForce GTX 1650, GTX 1630 (also MX450/MX550 laptops) | GTX 1650 (`10de:1f82`, 4 GiB, 256 MiB BAR1) in a VFIO guest on GSP-RM `580.178.04` and `580.196.07`: cold boot, `nvidia-smi`, `hwmon`, 10/10 warm reloads, hard-stop/FLR recovery, 25/25 CUDA parity digests equal to stock on the same VM, H.264/HEVC NVENC/NVDEC functional passes, and a 30-minute mixed soak. See [the TU117 field report](FIELD-REPORT-gtx1650-tu117-vfio.md). |
 | **TU116** | GeForce GTX 1660 / 1660 SUPER / 1660 Ti, GTX 1650 SUPER, Turing mining parts | GTX 1660 SUPER (`10de:21c4`) reported GSP-RM boot, native CUDA kernel checks and clean unload in a VFIO guest in [#845](https://github.com/nvdriver/nvdriver/pull/845). |
 | **TU106** | GeForce RTX 2060 / 2070, Quadro RTX 3000 | RTX 2060 reported GSP-RM boot and CUDA parity checks (25/25 equal digests) in [#436](https://github.com/nvdriver/nvdriver/issues/436). Separate RTX 2070 field reports cover compute, media and display on stacked integration branches, not bare `master`: [compute/display](FIELD-REPORT-rtx-2070-tu106-580-display-compute.md), [R13.2 follow-up](FIELD-REPORT-rtx-2070-tu106-580-r13-2.md). |
 | **TU102** | Quadro RTX 6000 / 8000, TITAN RTX, RTX 2080 Ti | Quadro RTX 6000 (`10de:1e30`, 24 GiB, 256 MiB BAR1) in a VFIO guest on bare `master` with GSP-RM `580.178.04`: first open through the Turing FWSEC-FRTS / SEC2 booter / GSP-RM sequence, full 24 GiB and 256 MiB BAR1 visible, `nvidia-smi`/`-q` enumeration, CUDA context and kernel execution, read/copy bandwidth equal to stock `580.178.04` on the same guest, clean unload and stock restore without a reboot. In the matched `580.178.04` userspace arm, `nvidia-smi -q` reported no `Invalid Argument` fields (the earlier 620-userspace arm had 14, alongside rejected optional-query controls). Evidence is in the [TU102 field report](FIELD-REPORT-quadro-rtx6000-tu102-vfio.md). |
-| **TU104** | GeForce RTX 2080, Tesla T4, Quadro RTX 4000 / 5000 | Bring-up only in this project's current reports (see the [GPU support matrix](GPU_SUPPORT_MATRIX.md), #3 and #544); no CUDA parity result is claimed in this guide. |
+| **TU104** | GeForce RTX 2080, Tesla T4, Quadro RTX 4000 / 5000 | Quadro RTX 4000 (`10de:1eb1`) in a VFIO guest with GSP-RM `580.178.04`: `nvidia-smi`, 37/37 CUDA parity with digests equal to stock, and a two-GPU `llama.cpp` soak, on `28e7f956` plus the change merged as [#1135](https://github.com/nvdriver/nvdriver/pull/1135) ([#1133](https://github.com/nvdriver/nvdriver/issues/1133), [#1152](https://github.com/nvdriver/nvdriver/issues/1152)). The mobile card has a [field report](FIELD-REPORT-quadro-rtx4000-tu104glm-nixos.md). Tesla T4 is bring-up only (#3). Bare-metal `620.73.04` results come from a development tree; see the [GPU support matrix](GPU_SUPPORT_MATRIX.md#hardware-results-from-open-pull-requests). |
 | **Turing mining** | CMP 50HX / 40HX / 30HX | Admitted in the unlocked product list with the Turing booters; the CMP 50HX has live runs, see its [field report](FIELD-REPORT-cmp-50hx-tu102.md); the others have offline coverage only. |
 
 Notes:
@@ -177,11 +177,45 @@ signing, firmware copy, `MODPROBE_ARGS` persistence and `AUTOLOAD` behaviour are
 
 ### Option B — manual load for development or a single test
 
-First build `kernel-open/nvidia_rs.ko` with the build-only steps in
+First build `kernel-open/nvidia_rs.ko` and `kernel-open/nvidia_rs_dma_retention.ko` with the build-only steps in
 [docs/INSTALL.md](INSTALL.md#option-b-build-only--safe-offline-verification-does-not-touch-your-running-gpu)
-(`cargo test --workspace --lib` and `make modules`); the manual load below needs that file. With Secure Boot
-on, sign the module with an enrolled key first ([docs/INSTALL.md](INSTALL.md) Step 3): the build-only steps do not,
-and the kernel refuses an unsigned module. Then stop the GPU users, pause udev so that it does not load the stock
+(`cargo test --workspace --lib` and `make modules`); the manual load below needs both files. With Secure Boot
+on, sign both modules with an enrolled key first:
+
+```sh
+sudo sh tools/sign_modules.sh kernel-open/nvidia_rs_dma_retention.ko kernel-open/nvidia_rs.ko
+```
+
+The script uses the default MOK paths; set `MOK_KEY` and `MOK_CERT` if your keys are elsewhere
+([docs/INSTALL.md](INSTALL.md) Step 3). The build-only steps do not sign, and the kernel refuses an unsigned module.
+On NixOS `/lib/modules/<kver>/build` is not populated, so the script cannot find `sign-file` and exits with an error.
+Point it at the kernel development tree that contains `scripts/sign-file`, for example
+`sudo KERNEL_OUTPUT=<path-to-kernel-dev> sh tools/sign_modules.sh ...`, or sign the modules by the signing steps in
+[docs/INSTALL.md](INSTALL.md) Step 3 instead.
+Then load the helper module. If this step prints an error, stop here: the stock driver is still in place.
+
+```sh
+# nvidia_rs.ko imports symbols from this helper module, and insmod resolves no dependencies.
+# A helper from an earlier build stays loaded. srcversion can match after a rebuild with other flags, so compare the
+# GNU build-id as well. If the two differ, or the build-id cannot be read, stop. `sudo rmmod nvidia_rs_dma_retention`
+# is safe only while nvidia_rs is not loaded. If the helper is in use, do not force it: it still holds DMA memory of
+# a GPU, until that GPU is unplugged or the host reboots.
+(
+  if [ -d /sys/module/nvidia_rs_dma_retention ]; then
+    note_dir=$(mktemp -d) || exit 1
+    note_ok=no
+    objcopy -O binary --only-section=.note.gnu.build-id kernel-open/nvidia_rs_dma_retention.ko "$note_dir/dma_retention.note" &&
+      sudo cmp -s "$note_dir/dma_retention.note" /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id && note_ok=yes
+    rm -rf "$note_dir"
+    [ "$note_ok" = yes ] ||
+      { echo "nvidia_rs_dma_retention build-id differs from the new build or cannot be read: see the comment above" >&2; exit 1; }
+  else
+    sudo insmod kernel-open/nvidia_rs_dma_retention.ko
+  fi
+)
+```
+
+Now stop the GPU users, pause udev so that it does not load the stock
 driver again, and swap the modules:
 
 ```sh
@@ -357,14 +391,10 @@ fields with no `Invalid Argument` entries. With matched `580.178.04` userspace, 
 (verify with `nvidia-smi -q -d POWER`),
 and NVML fan control (`nvmlDeviceSetFanSpeed_v2`) works.
 
-Native `hwmon` telemetry works without NVML:
-
-```sh
-for h in /sys/class/hwmon/hwmon*; do
-  [ "$(cat "$h/name" 2>/dev/null)" = "nvdriver" ] && \
-    echo "$h: $(( $(cat $h/temp1_input)/1000 ))C $(( $(cat $h/power1_average)/1000000 ))W gpc=$(cat $h/gpc_clock_mhz)MHz mem=$(cat $h/mem_clock_mhz)MHz util=$(cat $h/gpu_util_pct)% memutil=$(cat $h/mem_util_pct)%"
-done
-```
+Native `hwmon` telemetry works without NVML. The sensor directory also provides `temp1_input` in
+millidegrees Celsius, `gpc_clock_mhz` and `mem_clock_mhz` in MHz, and `gpu_util_pct` and `mem_util_pct`
+in percent. The board-power example handles both the newer and legacy filenames.
+[Read board power through hwmon](MODULE_PARAMETERS.md#live-sysclasshwmon-telemetry--runtime-clock-tuning)
 
 ### 6.3 CUDA smoke checks
 

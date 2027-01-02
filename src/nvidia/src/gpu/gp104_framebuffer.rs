@@ -1,5 +1,5 @@
 //! GP104 physical framebuffer topology from the MemorySystem and OBJBUS providers.
-use super::{gr_golden::is_pri_error, gr_level, registers::RegisterIo};
+use super::{bar0_poll::read32_checked, gr_level, registers::RegisterIo};
 use nv_rs_abi::NvStatus;
 
 fn active_partition_mask(count: u32, disabled: u32) -> u32 {
@@ -16,15 +16,12 @@ pub struct Gp104FramebufferGeometry {
     pub lts_count: u32,
 }
 
-struct CheckedRegisterIo<'a, R>(&'a mut R);
+/// Refuses each read that gives an error word.
+pub(crate) struct CheckedRegisterIo<'a, R>(pub(crate) &'a mut R);
 
 impl<R: RegisterIo> RegisterIo for CheckedRegisterIo<'_, R> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        let value = self.0.read32(offset)?;
-        if is_pri_error(value) {
-            return Err(crate::rmapi::status::INVALID_STATE);
-        }
-        Ok(value)
+        read32_checked(self.0, offset)
     }
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {

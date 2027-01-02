@@ -3,6 +3,7 @@
 
 #include <assert.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -41,6 +42,7 @@ static unsigned int mock_smp_rmb_skip __attribute__((unused));
 #endif
 #define IS_ENABLED(config) (config)
 
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define HZ 1000
 static unsigned long mock_jiffies __attribute__((unused)); /* unused without CONFIG_HWMON */
 /* Optional one-shot hook fired when jiffies is read during sample preparation. */
@@ -73,6 +75,7 @@ typedef struct { long long counter; } atomic64_t;
 #define atomic_andnot(i, v) ((v)->counter &= ~(i))
 #define atomic64_read(v) ((v)->counter)
 #define atomic64_set(v, i) ((v)->counter = (i))
+#define atomic64_inc_return(v) (++(v)->counter)
 
 struct mutex { int locked; };
 #define DEFINE_MUTEX(name) struct mutex name = { .locked = 0 }
@@ -159,6 +162,23 @@ struct device_attribute {
     static const struct attribute_group *const _name##_groups[] = { &_name##_group, NULL }
 
 #define sysfs_emit(buf, fmt, ...) snprintf(buf, 4096, fmt, __VA_ARGS__)
+#define PAGE_SIZE 4096UL
+/* Kernel scnprintf: returns the bytes stored, never more than size - 1. */
+static inline __attribute__((format(printf, 3, 4), unused))
+int scnprintf(char *buf, size_t size, const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+
+    if (!size)
+        return 0;
+    va_start(ap, fmt);
+    n = vsnprintf(buf, size, fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        return 0;
+    return (size_t)n >= size ? (int)(size - 1) : n;
+}
 
 enum hwmon_sensor_types {
     hwmon_temp, hwmon_in, hwmon_curr, hwmon_power, hwmon_energy,
@@ -168,8 +188,12 @@ enum hwmon_sensor_types {
 #define hwmon_temp_max 2
 #define hwmon_temp_crit 3
 #define hwmon_temp_label 4
+#define hwmon_temp_max_alarm 5
+#define hwmon_temp_crit_alarm 6
 #define hwmon_power_average 1
 #define hwmon_power_cap 2
+#define hwmon_power_input 3
+#define hwmon_power_label 4
 #define hwmon_in_input 1
 #define hwmon_in_label 2
 #define hwmon_curr_input 1
@@ -184,8 +208,11 @@ enum hwmon_sensor_types {
 /* Mirrors the kernel derivation: the label config bit is the label
  * attribute's bit position. */
 #define HWMON_T_LABEL BIT(hwmon_temp_label)
+#define HWMON_T_MAX_ALARM BIT(hwmon_temp_max_alarm)
 #define HWMON_P_AVERAGE BIT(0)
 #define HWMON_P_CAP BIT(1)
+#define HWMON_P_INPUT BIT(hwmon_power_input)
+#define HWMON_P_LABEL BIT(hwmon_power_label)
 #define HWMON_I_INPUT BIT(0)
 #define HWMON_I_LABEL BIT(hwmon_in_label)
 #define HWMON_C_INPUT BIT(0)
@@ -195,7 +222,7 @@ enum hwmon_sensor_types {
 #define HWMON_PWM_INPUT BIT(hwmon_pwm_input)
 struct hwmon_channel_info { enum hwmon_sensor_types type; const u32 *config; };
 #define HWMON_CHANNEL_INFO(stype, ...) \
-    &(struct hwmon_channel_info){ .type = hwmon_##stype, .config = (u32[]){ __VA_ARGS__ } }
+    &(struct hwmon_channel_info){ .type = hwmon_##stype, .config = (u32[]){ __VA_ARGS__, 0 } }
 struct hwmon_ops {
     umode_t (*is_visible)(const void *drvdata, enum hwmon_sensor_types type, u32 attr, int channel);
     int (*read)(struct device *dev, enum hwmon_sensor_types type, u32 attr, int channel, long *val);
@@ -221,8 +248,13 @@ struct pci_dev {
     unsigned short vendor;
     unsigned short device;
     struct device dev;
+    bool disconnected;
 };
 static inline int pci_domain_nr(struct pci_bus *bus) { (void)bus; return 0; }
+static inline bool pci_dev_is_disconnected(const struct pci_dev *pdev)
+{
+    return pdev->disconnected;
+}
 #define PCI_SLOT(devfn) (((devfn) >> 3) & 0x1f)
 
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))

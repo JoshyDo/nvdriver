@@ -714,9 +714,11 @@ pub unsafe extern "C" fn nv_rs_modeset_notify_resume(gpu_id: u32) {
     }
 }
 
-/// Registers a hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callback. A vblank registration succeeds
-/// also on a GPU that cannot raise the interrupt, so that a device open does not depend on it; `out_armed` (may be
-/// null) tells the caller whether the GPU raises it.
+/// Registers a hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callback with signature
+/// `extern "C" fn(user_data: usize, head_or_dpy: u32, unplug_mask: u32)` (`unplug_mask` carries
+/// the hotplug unplug displayId mask for `Hotplug` and `0` for `Vblank`/`RgLine`). A vblank
+/// registration succeeds also on a GPU that cannot raise the interrupt, so that a device open does
+/// not depend on it; `out_armed` (may be null) tells the caller whether the GPU raises it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
     kind: u32,
@@ -978,11 +980,18 @@ unsafe fn dispatch_irq_locked(
             }
             drop(guard);
         }
+        let unplug = if ev == DispIrqEventKind::Hotplug {
+            extra_unplug_mask
+        } else {
+            0
+        };
         let mut i = 0;
         while i < count {
             if batch[i].callback_fn != 0 {
-                let cb: extern "C" fn(usize, u32) = core::mem::transmute(batch[i].callback_fn);
-                cb(batch[i].user_data, head_or_dpy);
+                // SAFETY: `callback_fn` was registered via `nv_rs_modeset_register_irq_callback`
+                // with the 3-argument ABI `extern "C" fn(user_data, head_or_dpy, unplug_mask)`.
+                let cb: extern "C" fn(usize, u32, u32) = core::mem::transmute(batch[i].callback_fn);
+                cb(batch[i].user_data, head_or_dpy, unplug);
             }
             IRQ_SLOT_INFLIGHT[batch[i].slot as usize].fetch_sub(1, Ordering::Release);
             i += 1;
@@ -1103,7 +1112,13 @@ pub extern "C" fn nv_rs_modeset_interface() -> u32 {
 /// Handles `NV0073` (`DispCommon`) RM control commands directly when invoked via
 /// `nv_rs_modeset_op` (`RM_CONTROL` = `0x36`), returning `Some(status)` if handled.
 #[inline(never)]
-unsafe fn try_handle_disp_ctrl(cmd: u32, params_ptr: *mut u8, params_size: u32) -> Option<u32> {
+unsafe fn try_handle_disp_ctrl(
+    h_client: u32,
+    h_object: u32,
+    cmd: u32,
+    params_ptr: *mut u8,
+    params_size: u32,
+) -> Option<u32> {
     unsafe {
         if (cmd >> 16) != 0x0073 {
             return None;
@@ -1112,6 +1127,15 @@ unsafe fn try_handle_disp_ctrl(cmd: u32, params_ptr: *mut u8, params_size: u32) 
             return Some(nv_rs_core::gpu::display::display_channels::NV_ERR_INVALID_ARGUMENT);
         }
         let buf = slice::from_raw_parts_mut(params_ptr, params_size as usize);
+        #[cfg(not(nv_rs_edu_guest))]
+        if cmd == nv_rs_core::gpu::display::display_channels::ctrl::NV0073_CTRL_CMD_SYSTEM_GET_SCANLINE {
+            // Strict lock order: nv_rs_rm_api_lock -> nv_rs_rmapi_lock.
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            if let Some(status) = crate::rmapi_node::disp_get_scanline_live(disp_mut(), h_client, h_object, buf) {
+                return Some(status);
+            }
+        }
+        let _ = (h_client, h_object);
         disp_mut().handle_nv0073_ctrl(cmd, buf, irqs_mut())
     }
 }
@@ -1125,6 +1149,7 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
         // +0x00 hRoot, +0x04 hObjectParent, +0x08 hObjectNew, +0x0c hClass,
         // +0x10 pAllocParms (u64), +0x18 status (u32)
         let h_client = *(nvos21 as *const u32);
+        let h_parent = *(nvos21.add(0x04) as *const u32);
         let h_object_new = *(nvos21.add(0x08) as *const u32);
         let h_class = *(nvos21.add(0x0c) as *const u32);
         if !DisplayProfile::is_display_rm_class(h_class) {
@@ -1150,7 +1175,20 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
             ptr::read_unaligned(alloc_parms)
         };
         let status = match disp_mut().alloc_object_for(h_client, h_object_new, h_class, instance, 0) {
-            Ok(_) => NV_OK,
+            Ok(_) => {
+                if h_class == nv_rs_core::gpu::display::display_channels::NV04_DISPLAY_COMMON {
+                    // Record the owning GPU (from the parent device) so `disp_get_scanline_live`
+                    // can resolve this object; it is not in the generic table.
+                    let gpu = {
+                        let _node_guard = RmapiNodeLockGuard::acquire();
+                        crate::rmapi_node::query_object_gpu_id(h_client, h_parent)
+                    };
+                    if let Some(gpu) = gpu {
+                        disp_mut().set_channel_gpu_for(h_client, h_object_new, gpu);
+                    }
+                }
+                NV_OK
+            }
             Err(e) => e,
         };
         Some(status)
@@ -1436,10 +1474,12 @@ unsafe fn modeset_op_locked(ops_cmd: *mut core::ffi::c_void, op_raw: u32, guard:
                     // +0x00 hClient, +0x04 hObject, +0x08 cmd, +0x0c flags,
                     // +0x10 params (u64), +0x18 paramsSize (u32), +0x1c status (u32)
                     let nvos54 = (ops_cmd as *mut u8).add(8);
+                    let h_client = *(nvos54 as *const u32);
+                    let h_object = *(nvos54.add(0x04) as *const u32);
                     let cmd = *(nvos54.add(0x08) as *const u32);
                     let params_ptr = *(nvos54.add(0x10) as *const u64) as *mut u8;
                     let params_size = *(nvos54.add(0x18) as *const u32);
-                    if let Some(status) = try_handle_disp_ctrl(cmd, params_ptr, params_size) {
+                    if let Some(status) = try_handle_disp_ctrl(h_client, h_object, cmd, params_ptr, params_size) {
                         *(nvos54.add(0x1c) as *mut u32) = status;
                         return;
                     }
@@ -1529,6 +1569,8 @@ unsafe fn modeset_op_locked(ops_cmd: *mut core::ffi::c_void, op_raw: u32, guard:
             }
         }
         crate::rmapi_node::execute_kernel_rmapi_op(ops_cmd);
+        #[cfg(not(nv_rs_edu_guest))]
+        let kcb_joins = crate::ga10x::take_pending_kcb_joins();
         drop(_node_guard);
         if let Some((h_client, _)) = free_client {
             // As stock, a free that removed a callback's object (its parent, or the client) destroyed the
@@ -1562,6 +1604,12 @@ unsafe fn modeset_op_locked(ops_cmd: *mut core::ffi::c_void, op_raw: u32, guard:
             let mask = vblank_cb_drain_mask(h_client, h_object, true);
             drop(_guard);
             vblank_cb_drain(mask);
+        } else {
+            drop(_guard);
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if kcb_joins.mask != 0 {
+            crate::ga10x::finish_pending_kcb_joins(&kcb_joins);
         }
     }
 }
@@ -3009,6 +3057,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_register(
     height: u32,
     layout: u32,
     format: u32,
+    iso_type: u32,
     backing_token: u64,
     out_surface_handle: *mut u32,
 ) -> i32 {
@@ -3026,6 +3075,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_register(
         height,
         layout,
         format,
+        iso_type,
         backing_token,
     ) {
         Ok(h) => {
@@ -3495,7 +3545,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_mode_from_edid(
     // SAFETY: the C caller passes the buffer and length of the EDID it read.
     let slice = unsafe { edid_bytes(edid, edid_len) };
     let out = unsafe { &mut *out_timing };
-    nv_rs_core::nvkms::modes::validate_mode_index_from_edid(slice, mode_index, out)
+    nv_rs_core::nvkms::modes::validate_mode_index_for_reply(slice, mode_index, out)
 }
 
 #[unsafe(no_mangle)]
@@ -3528,6 +3578,28 @@ pub unsafe extern "C" fn nv_rs_nvkms_edid_name(
     let slice = unsafe { core::slice::from_raw_parts(edid, (edid_len as usize).min(2048)) };
     let dst = unsafe { core::slice::from_raw_parts_mut(out_name, (out_cap as usize).min(128)) };
     nv_rs_core::nvkms::modes::extract_edid_monitor_name(slice, dst) as u32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_edid_sync_limits(
+    edid: *const u8,
+    edid_len: u32,
+    out_limits: *mut [u32; 4],
+) -> u8 {
+    if out_limits.is_null() {
+        return 0;
+    }
+    // SAFETY: `out_limits` is non-null and the C caller provides a writable `[u32; 4]`.
+    let out = unsafe { &mut *out_limits };
+    *out = [0, 0, 0, 0];
+    // SAFETY: the C caller passes the EDID buffer and length it read (or null/0 when absent).
+    let slice = unsafe { edid_bytes(edid, edid_len) };
+    if let Some(limits) = nv_rs_core::nvkms::modes::extract_edid_sync_limits(slice) {
+        *out = limits;
+        1
+    } else {
+        0
+    }
 }
 
 /// The backing token of a live owned or acquired surface, or 0.
@@ -4508,7 +4580,66 @@ pub unsafe extern "C" fn nv_rs_modeset_calc_dp_sst_watermark(
 mod tests {
     use super::*;
 
-    extern "C" fn no_op(_: usize, _: u32) {}
+    extern "C" fn no_op(_: usize, _: u32, _: u32) {}
+
+    #[test]
+    fn hotplug_dispatch_passes_plug_and_unplug_masks_and_vblank_passes_zero_unplug() {
+        use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static LAST_USER: AtomicUsize = AtomicUsize::new(0);
+        static LAST_HEAD_OR_DPY: AtomicU32 = AtomicU32::new(0);
+        static LAST_UNPLUG: AtomicU32 = AtomicU32::new(0);
+
+        extern "C" fn record_cb(user_data: usize, head_or_dpy: u32, unplug_mask: u32) {
+            LAST_USER.store(user_data, Ordering::Relaxed);
+            LAST_HEAD_OR_DPY.store(head_or_dpy, Ordering::Relaxed);
+            LAST_UNPLUG.store(unplug_mask, Ordering::Relaxed);
+            CALLS.fetch_add(1, Ordering::Release);
+        }
+
+        const HOTPLUG: u32 = DispIrqEventKind::Hotplug as u32;
+        const VBLANK: u32 = DispIrqEventKind::Vblank as u32;
+        let gpu_id = 0x7e09;
+        let cb_fn = record_cb as *const () as usize;
+
+        // SAFETY: `record_cb` matches the 3-argument IRQ callback signature; slots are
+        // unregistered before returning.
+        let (hp_slot, vb_slot) = unsafe {
+            (
+                nv_rs_modeset_register_irq_callback(HOTPLUG, gpu_id, 0x3800, 0, cb_fn, 0x1111, ptr::null_mut()),
+                nv_rs_modeset_register_irq_callback(VBLANK, gpu_id, 1, 0, cb_fn, 0x2222, ptr::null_mut()),
+            )
+        };
+        assert!(hp_slot >= 0 && vb_slot >= 0);
+
+        CALLS.store(0, Ordering::Release);
+        // Single coalesced hotplug callback delivers both plug and unplug masks.
+        assert_eq!(dispatch_irq(DispIrqEventKind::Hotplug, gpu_id, 0x0800, 0x2800, None), 1);
+        assert_eq!(CALLS.load(Ordering::Acquire), 1);
+        assert_eq!(LAST_USER.load(Ordering::Relaxed), 0x1111);
+        assert_eq!(LAST_HEAD_OR_DPY.load(Ordering::Relaxed), 0x0800);
+        assert_eq!(LAST_UNPLUG.load(Ordering::Relaxed), 0x2800);
+
+        // Unplug-only hotplug callback delivers plug=0 and unplug!=0.
+        assert_eq!(dispatch_irq(DispIrqEventKind::Hotplug, gpu_id, 0, 0x1000, None), 1);
+        assert_eq!(CALLS.load(Ordering::Acquire), 2);
+        assert_eq!(LAST_HEAD_OR_DPY.load(Ordering::Relaxed), 0);
+        assert_eq!(LAST_UNPLUG.load(Ordering::Relaxed), 0x1000);
+
+        // Vblank callback always receives unplug_mask == 0.
+        assert_eq!(dispatch_irq(DispIrqEventKind::Vblank, gpu_id, 1, 0xdead_beef, None), 1);
+        assert_eq!(CALLS.load(Ordering::Acquire), 3);
+        assert_eq!(LAST_USER.load(Ordering::Relaxed), 0x2222);
+        assert_eq!(LAST_HEAD_OR_DPY.load(Ordering::Relaxed), 1);
+        assert_eq!(LAST_UNPLUG.load(Ordering::Relaxed), 0);
+
+        // SAFETY: slots were registered above.
+        unsafe {
+            assert!(nv_rs_modeset_unregister_irq_callback(hp_slot as u32));
+            assert!(nv_rs_modeset_unregister_irq_callback(vb_slot as u32));
+        }
+    }
 
     #[test]
     fn vblank_registration_reports_an_unarmed_interrupt() {

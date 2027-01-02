@@ -315,6 +315,7 @@ class ModesetDisplaySessionTests(unittest.TestCase):
                 )
             ),
             MOCKS,
+            extract(source, "static void kms_push_notifier_addr_c9(", "}"),
             extract(source, "static u32 kms_register_sysmem_ctxdma(", "}"),
             extract(source, "static void kms_init_rm_display_session(", "}"),
             MAIN,

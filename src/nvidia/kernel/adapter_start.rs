@@ -53,6 +53,14 @@ unsafe extern "C" {
     fn nv_rs_force_pcie_gen() -> u32;
     fn nv_rs_force_pcie_gen_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_p100_hbm_ndiv() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_p4_gpc_ndiv() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_p4_clock_log(pci: *mut core::ffi::c_void, what: *const u8, first: u32, second: u32, hex: bool);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_idle_pstate() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_idle_pstate_delay_s() -> u32;
     fn nv_rs_p100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_hbm_clock_arch_log(
         arch_id: u32,
@@ -67,6 +75,12 @@ unsafe extern "C" {
     fn nv_rs_gm107_elcg() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gm107_cg() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gv100_cg() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gm107_gddr5_profile() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gp104_mclk_p0() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gpu_module_init_committed() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
@@ -103,6 +117,10 @@ unsafe extern "C" {
     #[cfg(test)]
     fn fixture_pci_remove(pci: *mut core::ffi::c_void);
     #[cfg(test)]
+    fn fixture_pci_set_dsn(pci: *mut core::ffi::c_void, dsn: u64);
+    #[cfg(test)]
+    fn fixture_register_accesses() -> u32;
+    #[cfg(test)]
     fn fixture_mmio_enable();
     #[cfg(test)]
     fn fixture_mmio_disable();
@@ -124,6 +142,14 @@ unsafe extern "C" {
     fn fixture_module_pins() -> u32;
     #[cfg(test)]
     fn fixture_mmio_writes() -> u32;
+    #[cfg(test)]
+    fn fixture_force_pcie_gen_set(value: u32);
+    #[cfg(test)]
+    fn fixture_force_pcie_gen_map_set(ptr: *const u8, len: usize);
+    #[cfg(test)]
+    fn fixture_pci_bdf_set(bus: u8, dev: u8, func: u8);
+    #[cfg(test)]
+    fn fixture_pci_bdf_fail_set(fail: bool);
     #[cfg(test)]
     fn fixture_live_dma() -> u32;
     #[cfg(test)]
@@ -150,7 +176,7 @@ unsafe extern "C" {
     fn vm_verify_open_irq(pci: *mut core::ffi::c_void, mode: u32) -> i32;
 }
 
-struct ApiGuard;
+pub(crate) struct ApiGuard;
 
 impl ApiGuard {
     unsafe fn acquire() -> Self {
@@ -162,7 +188,7 @@ impl ApiGuard {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
-    unsafe fn try_acquire() -> Option<Self> {
+    pub(crate) unsafe fn try_acquire() -> Option<Self> {
         // SAFETY: Caller ensures `rm_api` is not already held on this thread; `Drop` releases it.
         if unsafe { nv_rs_rm_api_trylock() } {
             Some(Self)
@@ -177,10 +203,10 @@ impl ApiGuard {
 /// `None` when the lock is busy so the caller skips telemetry update on that tick rather
 /// than clobbering the previous power reading, and drops the guard before returning.
 #[cfg(not(nv_rs_edu_guest))]
-fn poll_parked_pmu_power_with<G>(
+fn poll_parked_pmu_power_with<G, T>(
     try_lock: impl FnOnce() -> Option<G>,
-    poll: impl FnOnce() -> Option<u32>,
-) -> Option<Option<u32>> {
+    poll: impl FnOnce() -> Option<T>,
+) -> Option<Option<T>> {
     let _guard = try_lock()?;
     Some(poll())
 }
@@ -1378,6 +1404,17 @@ struct StageOwner<'a> {
     gpu_e01: bool,
     gpu_4de7_and_52f9: bool,
     system_encryption: bool,
+    /// Raw `gv100_cg` module parameter (#1803), validated at the start of
+    /// the open; `run_load` maps it through `Gv100CgMode::from_param`.
+    gv100_cg: u32,
+    /// Baselines the opt-in OBJBUS provider saved during StateLoad; the
+    /// teardown restores them in reverse order.
+    #[cfg(not(nv_rs_edu_guest))]
+    gv100_objbus_saved: Option<crate::gv100_objbus_load::SavedRegs>,
+    /// Baselines the opt-in OBJBIF provider (`gv100_cg=2`) saved during
+    /// StateLoad; the teardown restores them in reverse order.
+    #[cfg(not(nv_rs_edu_guest))]
+    gv100_objbif_saved: Option<crate::gv100_objbus_load::SavedRegs>,
     saved_regs: Option<(u32, u32)>,
     mc_reset_status: Option<Result<NvStatus, NvStatus>>,
     mc_load_status: Option<Result<NvStatus, NvStatus>>,
@@ -1441,6 +1478,7 @@ impl<'a> StageOwner<'a> {
         runtime: bool,
         inventory: bool,
         bar1_option: bool,
+        gv100_cg: u32,
     ) -> Self {
         Self {
             lease,
@@ -1463,6 +1501,11 @@ impl<'a> StageOwner<'a> {
             gpu_e01: false,
             gpu_4de7_and_52f9: false,
             system_encryption: false,
+            gv100_cg,
+            #[cfg(not(nv_rs_edu_guest))]
+            gv100_objbus_saved: None,
+            #[cfg(not(nv_rs_edu_guest))]
+            gv100_objbif_saved: None,
             saved_regs: None,
             mc_reset_status: None,
             mc_load_status: None,
@@ -1704,11 +1747,93 @@ impl<'a> StageOwner<'a> {
         Ok(ExecutedStatus::completed(NvStatus::OK))
     }
 
+    /// Runs one opt-in clock-gating provider (#1803): reserves the save
+    /// record on the kernel heap before any register write (the `gm107_cg`
+    /// wrapper's allocation order, #2999), loads the tables through the
+    /// provider, retains the baselines for the teardown restore, notes the
+    /// skipped writes and publishes the stage status. When the heap cannot
+    /// provide the record the provider loads nothing — no register is
+    /// written without a baseline — and the open continues: the provider is
+    /// diagnostic, never fatal.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn run_gv100_cg_provider(
+        guard: &mut LockedGpuRegisters,
+        pci: *mut core::ffi::c_void,
+        mode: crate::gv100_objbus_load::Gv100CgMode,
+        retained: &mut Option<crate::gv100_objbus_load::SavedRegs>,
+    ) {
+        let status = match crate::gv100_objbus_load::SavedRegs::new() {
+            Some(mut saved) => {
+                let status = match mode {
+                    crate::gv100_objbus_load::Gv100CgMode::Objbif => {
+                        crate::gv100_objbus_load::load_objbif(guard, &mut saved)
+                    }
+                    crate::gv100_objbus_load::Gv100CgMode::Objbus => {
+                        crate::gv100_objbus_load::load_objbus(guard, pci, &mut saved)
+                    }
+                    crate::gv100_objbus_load::Gv100CgMode::Off => Err(NvStatus::NOT_SUPPORTED),
+                };
+                let skipped = saved.skipped();
+                if !saved.is_empty() {
+                    *retained = Some(saved);
+                }
+                if skipped > 0 {
+                    // SAFETY: `pci` is the live PCI adapter token for this open.
+                    unsafe {
+                        nv_rs_bringup_note(
+                            pci,
+                            crate::gv100_objbus_load::NOTE_DIAGNOSTIC,
+                            skipped,
+                        )
+                    };
+                }
+                status
+            }
+            None => Err(NvStatus::INSUFFICIENT_RESOURCES),
+        };
+        Self::note_status(pci, crate::gv100_objbus_load::NOTE_STAGE, status);
+    }
+
     #[inline(never)]
     fn run_load(&mut self) -> Result<ExecutedStatus, NvStatus> {
         let guard = self.guard.as_mut().ok_or(NvStatus::INVALID_LOCK_STATE)?;
         let pci = self.pci_token;
         let outcome = self.mc_load_status.unwrap_or(Err(NvStatus::NOT_SUPPORTED));
+        // #1803: the stock StateLoad also loads the clock-gating tables: the
+        // OBJBIF BLCG tables (_nv030976rm regions 0x0 and 0x8b000 —
+        // registers 0x884e8 and 0x8e000) in the OBJBIF function, which the
+        // traced first open runs before the OBJBUS+188 half, and the OBJBUS
+        // bus-unit tables (BLCG _nv030976rm and SLCG _nv030977rm, region
+        // 0x1000) in the OBJBUS+188 half. Opt in with gv100_cg=2 (OBJBIF) or
+        // gv100_cg=1 (OBJBUS), in the same form as gm107_cg (#2999).
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.level >= 3 && outcome == Ok(NvStatus::OK) {
+            match crate::gv100_objbus_load::Gv100CgMode::from_param(self.gv100_cg) {
+                // The SLCG register 0x884ec is not loaded: on a GV100 the
+                // stock OBJBIF child callback for it (_nv019295rm, selected
+                // by _nv005862rm) only returns and writes nothing; the trace
+                // shows 0x884ec read-only in the following segment.
+                Some(mode @ crate::gv100_objbus_load::Gv100CgMode::Objbif) => {
+                    Self::run_gv100_cg_provider(
+                        guard,
+                        pci,
+                        mode,
+                        &mut self.gv100_objbif_saved,
+                    );
+                }
+                // The 220 half already ran in the engine reset (McReset
+                // bus_slot_220).
+                Some(mode @ crate::gv100_objbus_load::Gv100CgMode::Objbus) => {
+                    Self::run_gv100_cg_provider(
+                        guard,
+                        pci,
+                        mode,
+                        &mut self.gv100_objbus_saved,
+                    );
+                }
+                Some(crate::gv100_objbus_load::Gv100CgMode::Off) | None => {}
+            }
+        }
         // Levels 7 to 9 keep BAR2 bound until their own end, so levels 5 and
         // up run inside the BAR2 step (`upper_levels`); otherwise they follow it.
         let mut upper = Upper {
@@ -1801,8 +1926,68 @@ impl<'a> StageOwner<'a> {
         Ok(ExecutedStatus::completed(NvStatus::OK))
     }
 
+    /// #1803: restores the table baselines the opt-in `gv100_cg` provider
+    /// (OBJBUS or OBJBIF) saved during StateLoad, in reverse order, verified.
+    /// The result is noted under `NOTE_RESTORE` and the restore never fails
+    /// the open: the provider is opt-in and diagnostic, so a baseline that
+    /// cannot be restored — a write that errors or a read-back that does not
+    /// match — is carried by the note (the verified count, with bit 31 set)
+    /// instead of turning the teardown into an error a load failure would be.
+    /// It also never skips the PMC and bus-mask restores below (review
+    /// finding F6: one failed restore must not skip the others).
+    #[cfg(not(nv_rs_edu_guest))]
+    fn restore_gv100_cg(&self, saved: &crate::gv100_objbus_load::SavedRegs) {
+        // SAFETY: `self.lease` is the live GPU lease held for this open, so
+        // taking its register I/O lock is sound; the retry on the next line
+        // uses the same lease after the first attempt returned an error.
+        let mut guard = match unsafe { self.lease.lock_register_io() }
+            // SAFETY: same live lease as above; this is the retry branch.
+            .or_else(|_| unsafe { self.lease.lock_register_io() })
+        {
+            Ok(guard) => guard,
+            Err(_) => {
+                // SAFETY: `self.pci_token` is the live PCI adapter token for
+                // this open (or null, which `nv_rs_bringup_note` handles).
+                unsafe {
+                    nv_rs_bringup_note(
+                        self.pci_token,
+                        crate::gv100_objbus_load::NOTE_RESTORE,
+                        0x8000_0000,
+                    )
+                };
+                return;
+            }
+        };
+        let (restored, failed) =
+            crate::gv100_objbus_load::restore_saved_baselines(&mut guard, saved);
+        let value = restored | (u32::from(failed) << 31);
+        // SAFETY: `self.pci_token` is the live PCI adapter token for this
+        // open (or null, which `nv_rs_bringup_note` handles).
+        unsafe {
+            nv_rs_bringup_note(self.pci_token, crate::gv100_objbus_load::NOTE_RESTORE, value)
+        };
+    }
+
     #[inline(never)]
     fn teardown(&mut self) -> Result<(), i32> {
+        // #1803: restore the clock-gating table baselines first — they were
+        // written last, so reverse order restores them first. The OBJBUS
+        // tables follow the OBJBIF ones (the traced first open writes the
+        // OBJBIF function first), so the OBJBUS baselines are restored before
+        // the OBJBIF ones. The two modes are exclusive today, so at most one
+        // record is present. The restore is noted under `NOTE_RESTORE` and
+        // never fails the open: the provider is opt-in and diagnostic, so a
+        // baseline that cannot be restored is carried by the note, not by the
+        // open's result.
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            if let Some(saved) = self.gv100_objbus_saved.take() {
+                self.restore_gv100_cg(&saved);
+            }
+            if let Some(saved) = self.gv100_objbif_saved.take() {
+                self.restore_gv100_cg(&saved);
+            }
+        }
         let Some((saved, saved_bus_mask)) = self.saved_regs.take() else {
             return Ok(());
         };
@@ -2031,48 +2216,484 @@ impl stage::Services for StageOwner<'_> {
 }
 
 #[inline(never)]
-pub(crate) fn effective_force_pcie_gen(pci: *mut core::ffi::c_void) -> u32 {
+fn resolve_bdf_pcie_gen_with<T>(
+    pci: *mut core::ffi::c_void,
+    on_bdf_error_with_map: T,
+    f: impl FnOnce(u32, &[u8], u16, u8, u8, u8) -> T,
+) -> T {
+    // SAFETY: `nv_rs_force_pcie_gen` atomically reads the module-level `force_pcie_gen` parameter.
     let global = unsafe { nv_rs_force_pcie_gen() };
+    let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+    // SAFETY: `buf` provides 256 writable bytes and `nv_rs_force_pcie_gen_map_copy` returns
+    // the initialized byte count bounded by `cap` (`256`).
+    let n = unsafe { nv_rs_force_pcie_gen_map_copy(buf.as_mut_ptr().cast::<u8>(), 256) }.min(256);
+    // SAFETY: `nv_rs_force_pcie_gen_map_copy` initialized the first `n` bytes of `buf`.
+    let slice = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
     let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
+    // SAFETY: `pci` is the active device handle from `GpuLease`; the out-pointers are valid stack locals.
     if unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) } {
-        let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
-        let n = unsafe { nv_rs_force_pcie_gen_map_copy(buf.as_mut_ptr().cast::<u8>(), 256) }
-            .min(256);
-        if n > 0 {
-            let slice = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
-            return nv_rs_core::gpu::pcie_bif::effective_pcie_gen_for_bdf(
-                global, slice, domain, bus, dev, func,
-            );
-        }
+        return f(global, slice, domain, bus, dev, func);
     }
-    global
+    if !slice.trim_ascii().is_empty() {
+        return on_bdf_error_with_map;
+    }
+    f(global, &[], 0, 0, 0, 0)
+}
+
+#[inline(never)]
+pub(crate) fn effective_pcie_gen_action(
+    pci: *mut core::ffi::c_void,
+) -> nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction {
+    resolve_bdf_pcie_gen_with(
+        pci,
+        nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::Untouched,
+        nv_rs_core::gpu::pcie_bif::resolve_pcie_gen_action_for_bdf,
+    )
+}
+
+/// Returns `true` only when the unmatched global `force_pcie_gen=0` default is active for `pci`.
+/// Explicit global/per-BDF `Untouched` opt-outs (`1` / `=0` / `=1`), explicit generation overrides,
+/// and non-empty-map BDF lookup failures all block `idle_pcie_gen` retraining.
+#[inline]
+pub(crate) fn allows_idle_pcie_gen_downshift(pci: *mut core::ffi::c_void) -> bool {
+    matches!(
+        effective_pcie_gen_action(pci),
+        nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::AutoLegacyBif
+    )
+}
+
+#[inline(never)]
+pub(crate) fn effective_force_pcie_gen(pci: *mut core::ffi::c_void) -> u32 {
+    resolve_bdf_pcie_gen_with(
+        pci,
+        0,
+        nv_rs_core::gpu::pcie_bif::effective_pcie_gen_for_bdf,
+    )
+}
+
+enum PcieOverrideKind {
+    Generic {
+        req_gen: u32,
+        device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    },
+    LegacyBif {
+        bif_chip: nv_rs_core::gpu::pcie_bif::LegacyBifChip,
+        req_gen: Option<u32>,
+    },
+}
+
+/// Applies an automatic or opt-in generic / legacy XP BIF PCIe link-speed transition (#168)
+/// through a single upstream-port query, callback, and pending-port publication path.
+#[inline(never)]
+fn apply_pcie_gen_with_upstream<R: nv_rs_core::gpu::registers::RegisterIo>(
+    pci: *mut core::ffi::c_void,
+    kind: PcieOverrideKind,
+    pending_restore: &mut nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
+    io: &mut R,
+    delay_us: impl FnMut(u32),
+) -> Result<
+    Option<(
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    )>,
+    nv_rs_core::gpu::pcie_bif::LegacyBifError,
+> {
+    // SAFETY: `pci` is the active device handle (or null in unit tests, which the C helpers
+    // handle by returning 0) passed by the synchronous adapter start path.
+    let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
+    // SAFETY: `pci` remains valid for the duration of this synchronous PCIe override call.
+    let upstream_port = unsafe { crate::gpu::read_upstream_port_id(pci) };
+    // SAFETY: `pci` remains valid for the duration of this synchronous PCIe override call.
+    let get_target = || unsafe { nv_rs_pci_upstream_get_target_gen(pci) };
+    let set_target = |target_gen| {
+        if upstream_port.is_none() {
+            return -19;
+        }
+        // SAFETY: `pci` remains valid for the duration of this synchronous PCIe override call.
+        unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) }
+    };
+    let res = match kind {
+        PcieOverrideKind::Generic {
+            req_gen,
+            device_max,
+        } => nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream_and_pending(
+            req_gen,
+            device_max,
+            upstream_raw,
+            upstream_port,
+            get_target,
+            set_target,
+            Some(pending_restore),
+            io,
+            delay_us,
+        ),
+        PcieOverrideKind::LegacyBif {
+            bif_chip,
+            req_gen: Some(req_gen),
+        } => nv_rs_core::gpu::pcie_bif::apply_legacy_bif_pcie_gen_override_with_upstream_and_pending(
+            bif_chip,
+            req_gen,
+            upstream_raw,
+            upstream_port,
+            get_target,
+            set_target,
+            Some(pending_restore),
+            io,
+            delay_us,
+        ),
+        PcieOverrideKind::LegacyBif {
+            bif_chip,
+            req_gen: None,
+        } => nv_rs_core::gpu::pcie_bif::apply_legacy_bif_link_speed_with_upstream_and_pending(
+            bif_chip,
+            upstream_raw,
+            upstream_port,
+            get_target,
+            set_target,
+            Some(pending_restore),
+            io,
+            delay_us,
+        ),
+    };
+    if pending_restore.upstream_tls.is_some() && pending_restore.upstream_port.is_none() {
+        pending_restore.upstream_port = upstream_port;
+    }
+    res
+}
+
+fn publish_or_release_legacy_pcie_slot(
+    lease: &GpuLease,
+    pending_restore: &nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
+) {
+    if !pending_restore.is_empty() {
+        lease.record_pending_legacy_pcie_restore(pending_restore);
+    } else {
+        lease.release_unused_legacy_pcie_slot();
+    }
 }
 
 /// Applies the opt-in `force_pcie_gen` / `force_pcie_gen_map` override (#168), clamping to both
 /// the GPU's `device_max` and the upstream root port / bridge `PCI_EXP_LNKCAP` max speed.
-/// Returns `Some((before, target, after))` if a link speed transition was attempted and succeeded.
+/// Returns `Ok(Some((before, target, after)))` if a link speed transition was attempted and
+/// succeeded, `Ok(None)` if no override applied, or `Err(LegacyBifError)` preserving primary
+/// and rollback/cleanup statuses.
 #[inline(never)]
-pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::RegisterIo>(
+fn apply_opt_in_pcie_gen_override_with_req_gen<R: nv_rs_core::gpu::registers::RegisterIo>(
     pci: *mut core::ffi::c_void,
+    req_gen: u32,
+    pending_restore: &mut nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
     io: &mut R,
     device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed,
     delay_us: impl FnMut(u32),
-) -> Option<(
-    nv_rs_core::gpu::pcie_bif::PcieSpeed,
-    nv_rs_core::gpu::pcie_bif::PcieSpeed,
-    nv_rs_core::gpu::pcie_bif::PcieSpeed,
-)> {
-    let req_gen = effective_force_pcie_gen(pci);
-    let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
-    nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream(
-        req_gen,
-        device_max,
-        upstream_raw,
-        || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
-        |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
+) -> Result<
+    Option<(
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    )>,
+    nv_rs_core::gpu::pcie_bif::LegacyBifError,
+> {
+    apply_pcie_gen_with_upstream(
+        pci,
+        PcieOverrideKind::Generic {
+            req_gen,
+            device_max,
+        },
+        pending_restore,
         io,
         delay_us,
     )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemoryRestoreGate {
+    AllowSameBindingOrVerified,
+    RequireVerifiedEndpoint,
+    SkipUnverifiedEndpoint,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LegacyPcieStageError {
+    errno: i32,
+    memory_restore_gate: MemoryRestoreGate,
+}
+
+/// Attempts to recover any pending legacy PCIe control baselines stored on `lease` before
+/// returning early or entering later init stages. Emits `NOTE_LEGACY_PCIE_GEN` on failure.
+#[inline(never)]
+pub(crate) fn try_restore_pending_legacy_pcie<R: nv_rs_core::gpu::registers::RegisterIo>(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    io: &mut R,
+    delay_us: impl FnMut(u32),
+) -> Result<nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore, i32> {
+    let mut pending = nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore::default();
+    let mut memory_restore_gate = MemoryRestoreGate::AllowSameBindingOrVerified;
+    try_restore_pending_legacy_pcie_into(
+        lease,
+        pci,
+        io,
+        delay_us,
+        &mut pending,
+        &mut memory_restore_gate,
+    )?;
+    Ok(pending)
+}
+
+#[inline(never)]
+fn try_restore_pending_legacy_pcie_into<R: nv_rs_core::gpu::registers::RegisterIo>(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    io: &mut R,
+    delay_us: impl FnMut(u32),
+    out: &mut nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore,
+    memory_restore_gate: &mut MemoryRestoreGate,
+) -> Result<(), i32> {
+    *memory_restore_gate = MemoryRestoreGate::AllowSameBindingOrVerified;
+    let mut pending = match lease.pending_legacy_pcie_restore() {
+        Ok(pending) => pending,
+        Err(err) => {
+            *memory_restore_gate = match err {
+                crate::gpu::PendingLegacyPcieLoadError::UnverifiedBridge(_) => {
+                    MemoryRestoreGate::RequireVerifiedEndpoint
+                }
+                crate::gpu::PendingLegacyPcieLoadError::UnverifiedEndpoint(_) => {
+                    MemoryRestoreGate::SkipUnverifiedEndpoint
+                }
+            };
+            // SAFETY: `pci` is valid and `nv_rs_bringup_note` copies immediate status words.
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN, 0x8100_0000);
+            }
+            return Err(err.errno());
+        }
+    };
+    if !pending.is_empty() {
+        let expected_port = pending.upstream_port;
+        // SAFETY: `pci` remains valid for the duration of this synchronous PCIe restore call.
+        let current_port = unsafe { crate::gpu::read_upstream_port_id(pci) };
+        let restore_res = pending.try_restore_with_upstream(
+            io,
+            current_port,
+            // SAFETY: `pci` remains valid for the duration of this synchronous PCIe restore call.
+            |target_gen| unsafe {
+                crate::gpu::restore_upstream_target_gen(pci, expected_port, target_gen)
+            },
+            delay_us,
+        );
+        lease.set_pending_legacy_pcie_restore(&pending);
+        if let Err(err) = restore_res {
+            // SAFETY: `pci` is valid and `nv_rs_bringup_note` copies immediate status words.
+            unsafe {
+                nv_rs_bringup_note(
+                    pci,
+                    NOTE_LEGACY_PCIE_GEN,
+                    0x8100_0000 | (err.0 & 0x00ff_ffff),
+                );
+            }
+            return Err(-5);
+        }
+    }
+    crate::gpu::copy_pending_legacy_pcie(out, &pending);
+    Ok(())
+}
+
+/// Runs the generic opt-in PCIe link-speed stage with full `GpuLease` pending-restore
+/// recovery, pre-mutation slot reservation, and cross-open/cross-rebind persistence.
+/// Always attempts pending recovery BEFORE checking `force_pcie_gen`, so disabling the
+/// override on a subsequent open still enforces restoration before proceeding.
+#[inline(never)]
+pub(crate) fn run_generic_pcie_gen_stage<R: nv_rs_core::gpu::registers::RegisterIo>(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    io: &mut R,
+    device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    mut delay_us: impl FnMut(u32),
+) -> Result<
+    Option<(
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    )>,
+    i32,
+> {
+    let mut pending_pcie_restore =
+        try_restore_pending_legacy_pcie(lease, pci, io, &mut delay_us)?;
+    let req_gen = effective_force_pcie_gen(pci);
+    if req_gen < 2 || !lease.reserve_legacy_pcie_slot()? {
+        return Ok(None);
+    }
+    let outcome = apply_opt_in_pcie_gen_override_with_req_gen(
+        pci,
+        req_gen,
+        &mut pending_pcie_restore,
+        io,
+        device_max,
+        delay_us,
+    );
+    publish_or_release_legacy_pcie_slot(lease, &pending_pcie_restore);
+    let summary = outcome.as_ref().ok().copied().flatten();
+    record_legacy_pcie_gen_outcome(pci, outcome)?;
+    Ok(summary)
+}
+
+#[inline(never)]
+pub(crate) fn record_legacy_pcie_gen_outcome(
+    pci: *mut core::ffi::c_void,
+    outcome: Result<
+        Option<(
+            nv_rs_core::gpu::pcie_bif::PcieSpeed,
+            nv_rs_core::gpu::pcie_bif::PcieSpeed,
+            nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        )>,
+        nv_rs_core::gpu::pcie_bif::LegacyBifError,
+    >,
+) -> Result<(), i32> {
+    match outcome {
+        Ok(Some((before, target, after))) => {
+            let note = ((before as u32) << 16) | ((target as u32) << 8) | (after as u32);
+            // SAFETY: `pci` is valid and `nv_rs_bringup_note` copies only immediate note words.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN, note) };
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(err) => {
+            // SAFETY: `pci` is valid and `nv_rs_bringup_note` records immediate status diagnostics.
+            unsafe {
+                nv_rs_bringup_note(
+                    pci,
+                    NOTE_LEGACY_PCIE_GEN,
+                    0x8000_0000 | (err.status.0 & 0x7fff_ffff),
+                );
+                if let Some(cleanup_status) = err.cleanup_status {
+                    nv_rs_bringup_note(
+                        pci,
+                        NOTE_LEGACY_PCIE_GEN,
+                        0x8100_0000 | (cleanup_status.0 & 0x00ff_ffff),
+                    );
+                    return Err(-5);
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+#[inline(never)]
+fn run_legacy_pcie_gen_stage(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    guard: &mut LockedGpuRegisters,
+) -> Result<(), LegacyPcieStageError> {
+    // Recover any unrecovered temporary PCIe control baselines from an earlier failed open
+    // before running automatic training, an override, or continuing into later init stages
+    // (even if the link already reached target or opt-out `force_pcie_gen=1` / per-BDF `=0`/`=1`).
+    let mut pending_pcie_restore = nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore::default();
+    let mut memory_restore_gate = MemoryRestoreGate::AllowSameBindingOrVerified;
+    if let Err(errno) = try_restore_pending_legacy_pcie_into(
+        lease,
+        pci,
+        guard,
+        // SAFETY: `nv_rs_os_busy_us` is a scalar delay helper with no aliasing invariants.
+        |us| unsafe { nv_rs_os_busy_us(us) },
+        &mut pending_pcie_restore,
+        &mut memory_restore_gate,
+    ) {
+        return Err(LegacyPcieStageError {
+            errno,
+            memory_restore_gate,
+        });
+    }
+    // Stock 580.178.04 automatic Maxwell/Pascal XP BIF link training (`force_pcie_gen=0` with no
+    // per-BDF opt-out) or explicit `force_pcie_gen` / `force_pcie_gen_map` override (#168).
+    // Explicit global `force_pcie_gen=1` or per-BDF `=0`/`=1` leaves the link untouched.
+    // Reserve a module-lifetime recovery slot BEFORE mutating hardware so removal can never drop
+    // an unrecovered baseline.
+    let kind = match effective_pcie_gen_action(pci) {
+        nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::Untouched => return Ok(()),
+        nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::AutoLegacyBif => {
+            let Some(bif_chip) = nv_rs_core::gpu::pcie_bif::LegacyBifChip::from_chip_id(chip_id)
+            else {
+                return Ok(());
+            };
+            PcieOverrideKind::LegacyBif {
+                bif_chip,
+                req_gen: None,
+            }
+        }
+        nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::OptInOverride(req_gen) => {
+            if let Some(bif_chip) =
+                nv_rs_core::gpu::pcie_bif::LegacyBifChip::from_chip_id(chip_id)
+            {
+                PcieOverrideKind::LegacyBif {
+                    bif_chip,
+                    req_gen: Some(req_gen),
+                }
+            } else {
+                PcieOverrideKind::Generic {
+                    req_gen,
+                    device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+                }
+            }
+        }
+    };
+    if !lease.reserve_legacy_pcie_slot().map_err(|errno| LegacyPcieStageError {
+        errno,
+        memory_restore_gate: MemoryRestoreGate::SkipUnverifiedEndpoint,
+    })? {
+        return Ok(());
+    }
+    let outcome = apply_pcie_gen_with_upstream(
+        pci,
+        kind,
+        &mut pending_pcie_restore,
+        guard,
+        // SAFETY: `nv_rs_os_busy_us` delays deterministically for PCIe link poll backoff.
+        |us| unsafe { nv_rs_os_busy_us(us) },
+    );
+    publish_or_release_legacy_pcie_slot(lease, &pending_pcie_restore);
+    record_legacy_pcie_gen_outcome(pci, outcome).map_err(|errno| LegacyPcieStageError {
+        errno,
+        memory_restore_gate: MemoryRestoreGate::AllowSameBindingOrVerified,
+    })
+}
+
+#[inline(never)]
+fn run_legacy_pcie_gen_or_restore_memory_baselines(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    guard: &mut LockedGpuRegisters,
+) -> Result<(), i32> {
+    if let Err(err) = run_legacy_pcie_gen_stage(lease, pci, chip_id, guard) {
+        if err.memory_restore_gate != MemoryRestoreGate::SkipUnverifiedEndpoint {
+            restore_retained_memory_baselines(
+                lease,
+                pci,
+                guard,
+                err.memory_restore_gate == MemoryRestoreGate::RequireVerifiedEndpoint,
+            );
+        }
+        return Err(err.errno);
+    }
+    Ok(())
+}
+
+/// Reads the opt-in `gv100_cg` module parameter (#1803, same form as
+/// `gm107_cg`, #2999) and rejects a value no provider serves. The first-open
+/// caller runs it before the cold-IRQ admit and any PMC route write, so an
+/// invalid value fails with -EINVAL before any hardware is mutated.
+#[cfg(not(nv_rs_edu_guest))]
+fn validated_gv100_cg() -> Result<u32, i32> {
+    // SAFETY: `nv_rs_gv100_cg` takes no arguments and only returns the
+    // value of the read-only `gv100_cg` module parameter.
+    let value = unsafe { nv_rs_gv100_cg() };
+    if crate::gv100_objbus_load::Gv100CgMode::from_param(value).is_none() {
+        return Err(-22);
+    }
+    Ok(value)
 }
 
 #[inline(never)]
@@ -2081,10 +2702,12 @@ fn run_first_open_stages(
     inventory: bool,
     runtime: bool,
     level: u32,
+    gv100_cg: u32,
 ) -> Result<(), i32> {
     #[cfg(not(nv_rs_edu_guest))]
     if level >= 1 {
         unsafe { crate::rmapi_node::check_pci_runtime_recovery(lease.pci_token()) }?;
+        restore_pending_legacy_pcie_if_open_active(lease, level)?;
     }
     if inventory {
         log_inventory(lease)?;
@@ -2093,15 +2716,16 @@ fn run_first_open_stages(
     #[cfg(not(nv_rs_edu_guest))]
     if level >= 1 {
         let pci = lease.pci_token();
-        if effective_force_pcie_gen(pci) >= 2 {
-            let mut guard = unsafe { lease.lock_register_io() }?;
-            let _ = apply_opt_in_pcie_gen_override(
-                pci,
-                &mut guard,
-                nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
-                |us| unsafe { nv_rs_os_busy_us(us) },
-            );
-        }
+        // SAFETY: `lease` is active for this first-open sequence.
+        let mut guard = unsafe { lease.lock_register_io() }?;
+        let _ = run_generic_pcie_gen_stage(
+            lease,
+            pci,
+            &mut guard,
+            nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+            // SAFETY: `nv_rs_os_busy_us` delays deterministically for PCIe link poll backoff.
+            |us| unsafe { nv_rs_os_busy_us(us) },
+        )?;
     }
     // Level 4+ needs the firmware container (level 4 can run cold-POST Devinit
     // on an un-posted GV100 before BAR2 placement; level 5+ loads ACR/PMU).
@@ -2113,7 +2737,15 @@ fn run_first_open_stages(
         None
     };
     let bar1_option = unsafe { nv_rs_bringup_bar1() };
-    let mut stages = StageOwner::new(lease, firmware, level, runtime, inventory, bar1_option);
+    let mut stages = StageOwner::new(
+        lease,
+        firmware,
+        level,
+        runtime,
+        inventory,
+        bar1_option,
+        gv100_cg,
+    );
     let pre_init_outcome = stage::pre_init(&mut stages);
     #[cfg(not(test))]
     let mut init_outcome = None;
@@ -2152,7 +2784,12 @@ const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
 /// activation, the unload failed (value: its errno), or was skipped because the engines are not
 /// known to have stopped (`-EBUSY`).
 const NOTE_LEGACY_GR_UNLOAD_FAIL: u32 = 0x4c47_000b;
+const NOTE_LEGACY_PCIE_GEN: u32 = 0x4c47_0009;
 const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
+/// The start of the power counter of a GM107: 0, or the status that explains why it does not run. After the
+/// end of the runtime: the status with which its registers could not be put back.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GM107_BA_POWER: u32 = 0x4c47_00bf;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_LEGACY_IRQ_FAIL: u32 = 0x4c47_0025;
 /// Kepler (GK10x) diagnostic VRAM size, measured by `read_kepler_fb_bytes`
@@ -2173,6 +2810,34 @@ const NOTE_GM107_CG_APPLIED: u32 = 0x4c47_00b8;
 const NOTE_GM107_CG_SKIPPED: u32 = 0x4c47_00b9;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GM107_CG_RESTORE: u32 = 0x4c47_00ba;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GM107_GDDR5_APPLIED: u32 = 0x4c47_00bc;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GM107_GDDR5_CONFIG0: u32 = 0x4c47_00bd;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GM107_GDDR5_RESTORE: u32 = 0x4c47_00be;
+/// `gp104_mclk_p0=1`: `gp104_mclk_check::Preflight::note_word`, or `u32::MAX` when the
+/// snapshot read failed.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP104_MCLK_VERDICT: u32 = 0x4c47_0460;
+/// `gp104_mclk_check::teardown_note`: `0` when the memory clock words did not change.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP104_MCLK_TEARDOWN: u32 = 0x4c47_0461;
+/// VBIOS Memory Clock Table row for 3003 MHz (`min | max << 16`), `0` for none, or
+/// `0x8000_0000 | (status & 0x3fff_ffff)` when the table did not parse (bit 30 stays clear, so
+/// the value never equals `NOTE_GP104_MCLK_RANGE_NO_TABLE`).
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP104_MCLK_RANGE: u32 = 0x4c47_0462;
+/// `NOTE_GP104_MCLK_RANGE` value when no heap room for the table could be had. Bit 30 is set,
+/// which no parse-error value has.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP104_MCLK_RANGE_NO_TABLE: u32 = 0xc000_0000;
+/// A `gp104_mclk_p0` value this build does not serve (treated as off).
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP104_MCLK_PARAM: u32 = 0x4c47_0463;
+/// `+ i`: word `i` of the start snapshot (`gp104_mclk_check::Snapshot::first_difference` order).
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GP104_MCLK_RAW: u32 = 0x4c47_0470;
 
 #[cfg(not(nv_rs_edu_guest))]
 struct ColdIrqPublish(*mut core::ffi::c_void);
@@ -2429,25 +3094,15 @@ fn boot_maxwell_pascal_pre_gsp(
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
     if !runtime || level == 0 || profile.id != ChipId::Gp100 {
-        return boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime);
+        return boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime, None);
     }
+    // SAFETY: sleepable first-open context with no register lock held.
     let mut guard = unsafe { lease.lock_register_io()? };
     let owner_slot = crate::gpu_registry::key_for(lease)?.index() as usize;
-    PascalFlushOwnerStore::prepare(owner_slot, &mut guard)?;
-    let page = match PascalFlushPage::allocate(owner_slot, &mut guard) {
-        Ok(page) => page,
-        Err(error) => {
-            PascalFlushOwnerStore::cancel(owner_slot, guard.pci_token());
-            return Err(error);
-        }
-    };
-    let configured = page.program(&mut guard);
-    if let Err(error) = configured {
-        return retire_pascal_flush_page(page, &mut guard).and(Err(error));
-    }
+    let (page, baseline) = prepare_gp100_runtime_flush(owner_slot, &mut guard)?;
     drop(guard);
 
-    let result = boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime);
+    let result = boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime, baseline);
     let mut guard = match unsafe { lease.lock_register_io() } {
         Ok(guard) => guard,
         Err(error) => {
@@ -2463,6 +3118,26 @@ fn boot_maxwell_pascal_pre_gsp(
     };
     let retired = retire_pascal_flush_page(page, &mut guard);
     result.and(retired)
+}
+
+#[inline(never)]
+fn prepare_gp100_runtime_flush(
+    owner_slot: usize,
+    guard: &mut LockedGpuRegisters,
+) -> Result<(PascalFlushPage, Option<nv_rs_core::gpu::hbm_clock::HbmCoeff>), i32> {
+    let baseline = guard.refresh_gp100_hbm_baseline()?;
+    PascalFlushOwnerStore::prepare(owner_slot, guard)?;
+    let page = match PascalFlushPage::allocate(owner_slot, guard) {
+        Ok(verified) => verified,
+        Err(error) => {
+            PascalFlushOwnerStore::cancel(owner_slot, guard.pci_token());
+            return Err(error);
+        }
+    };
+    if let Err(error) = page.program(guard) {
+        return retire_pascal_flush_page(page, guard).and(Err(error));
+    }
+    Ok((page, baseline))
 }
 
 fn retire_pascal_flush_page(
@@ -2764,8 +3439,8 @@ const INA3221_PORT_LOCKED: u8 = 9;
 
 #[cfg(not(nv_rs_edu_guest))]
 enum LegacyIna3221Poll {
-    /// Monitor responded with valid TI INA3221 Mfg/Die IDs; sample is `Some(mw)` when in range.
-    Identified(Option<u32>),
+    /// Monitor responded with valid TI INA3221 Mfg/Die IDs.
+    Identified(nv_rs_core::gpu::pmgr_i2c::Ina3221Reading),
     /// Bus error, NACK, or unexpected Mfg/Die IDs, with a compact diagnostic reason and
     /// `NV_PMGR_I2C_OVERRIDE` readback byte after attempting bit-bang enable (`0x07`). With code
     /// [`INA3221_PORT_LOCKED`] nothing was tried, and the byte is the port's access mask.
@@ -2823,9 +3498,7 @@ fn poll_legacy_ina3221(
                     retryable: false,
                 };
             }
-            let mw = nv_rs_core::gpu::thermal_power::is_valid_power_mw(reading.total_mw)
-                .then_some(reading.total_mw);
-            LegacyIna3221Poll::Identified(mw)
+            LegacyIna3221Poll::Identified(reading)
         }
         Err(err) => {
             let (code, retryable) = match err {
@@ -2864,23 +3537,46 @@ fn poll_legacy_ina3221(
     }
 }
 
+/// The board power of one reading of the monitor, or `None` when it is not a plausible one.
+///
+/// `topology` makes the board power from the inputs of the monitor, as stock does. Without it, or
+/// when it has rows that are not known, the power is the sum of the inputs.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn board_power(
+    lease: &GpuLease,
+    cfg: &nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221,
+    reading: &nv_rs_core::gpu::pmgr_i2c::Ina3221Reading,
+    topology: Option<&crate::rmapi_node::PowerTopologyRef>,
+) -> Option<nv_rs_core::rmapi::nvml_ctrl::BoardPower> {
+    use nv_rs_core::rmapi::nvml_ctrl::BoardPower;
+    // SAFETY: the lease keeps its PCI token live for the call.
+    let pstate = unsafe { crate::rmapi_node::live_pstate(lease.pci_token()) };
+    let make = |table: Option<&_>| BoardPower::from_reading(cfg, reading, pstate, table);
+    let power = topology.map_or_else(|| make(None), |t| t.with_table(make));
+    nv_rs_core::gpu::thermal_power::is_valid_power_mw(power.mw).then_some(power)
+}
+
 /// One poll of the board power by the CPU's own I2C, with its note. Sets `sensor` to `None` when
 /// polling again cannot help.
 ///
 /// The first poll notes every result. A later poll goes on silently, with one exception: it ends
 /// the polling, with the note, when it finds that the CPU may not write the port. The first poll
-/// misses that when it cannot read the port's mask.
+/// misses that when it cannot read the port's mask. [`board_power`] makes the power of a reading.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn poll_cpu_board_power(
     lease: &GpuLease,
     chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
     sensor: &mut Option<nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221>,
+    topology: Option<&crate::rmapi_node::PowerTopologyRef>,
     first: bool,
-) -> Option<u32> {
+) -> Option<nv_rs_core::rmapi::nvml_ctrl::BoardPower> {
     let cfg = (*sensor)?;
-    let (mw, result) = match poll_legacy_ina3221(lease, cfg, chip.is_pascal(), first) {
-        LegacyIna3221Poll::Identified(mw) => (mw, first.then_some(0)),
+    let (power, result) = match poll_legacy_ina3221(lease, cfg, chip.is_pascal(), first) {
+        LegacyIna3221Poll::Identified(reading) => {
+            (board_power(lease, &cfg, &reading, topology), first.then_some(0))
+        }
         LegacyIna3221Poll::Unavailable {
             code,
             override_rb,
@@ -2899,7 +3595,494 @@ fn poll_cpu_board_power(
         // SAFETY: the lease keeps its PCI token live for the call.
         unsafe { nv_rs_bringup_note(lease.pci_token(), NOTE_LEGACY_INA3221, hdr | result) };
     }
-    mw
+    power
+}
+
+/// A running [`Meter`](nv_rs_core::gpu::ba_power::Meter), on the heap: the stack frame of
+/// [`boot_maxwell_pascal_pre_gsp_inner`] has no room for it.
+#[cfg(not(nv_rs_edu_guest))]
+struct BaPowerMeter(crate::nvdec_bringup::Storage);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl BaPowerMeter {
+    /// Allocates first, so that `start` writes no register when there is no memory.
+    fn new(
+        start: impl FnOnce() -> Result<nv_rs_core::gpu::ba_power::Meter, nv_rs_abi::NvStatus>,
+    ) -> Result<Self, nv_rs_abi::NvStatus> {
+        use nv_rs_core::gpu::ba_power::Meter;
+        let storage = crate::nvdec_bringup::Storage::zeroed(core::mem::size_of::<Meter>())
+            .filter(|storage| storage.aligned_for::<Meter>())
+            .ok_or(nv_rs_core::rmapi::status::NO_MEMORY)?;
+        let meter = start()?;
+        // SAFETY: the storage is owned here, large enough and aligned.
+        unsafe { storage.pointer.cast::<Meter>().write(meter) };
+        Ok(Self(storage))
+    }
+
+    fn get(&self) -> &nv_rs_core::gpu::ba_power::Meter {
+        // SAFETY: `new` wrote a `Meter`, and `self` owns the storage.
+        unsafe { self.0.pointer.cast().as_ref() }
+    }
+
+    fn get_mut(&mut self) -> &mut nv_rs_core::gpu::ba_power::Meter {
+        // SAFETY: as in `get`, and `self` is borrowed for writing.
+        unsafe { self.0.pointer.cast().as_mut() }
+    }
+}
+
+/// Starts the power counter of a GM107 (`nv_rs_core::gpu::ba_power`), from the tables of its VBIOS
+/// and its leakage fuse. The note gives the result, never the fuse.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn start_ba_power(lease: &GpuLease) -> Option<BaPowerMeter> {
+    use nv_rs_core::gpu::ba_power::{BaPower, Meter};
+    use nv_rs_core::gpu::registers::RegisterIo;
+    use nv_rs_core::rmapi::nvml_ctrl as rom;
+    use nv_rs_core::rmapi::status;
+    type Tables = (rom::VbiosPwrDevices, rom::VbiosPwrEquations);
+
+    // SAFETY: the caller holds the runtime session of `lease`, so BAR0 stays mapped until the guard
+    // drops.
+    let mut registers = unsafe { lease.lock_register_io() }.ok()?;
+    let started = (|| {
+        // 2.4 KiB, too much for the stack.
+        let mut tables = crate::nvdec_bringup::Storage::zeroed(core::mem::size_of::<Tables>())
+            .filter(|storage| storage.aligned_for::<Tables>())
+            .ok_or(status::NO_MEMORY)?;
+        // SAFETY: the storage is owned here, large enough and aligned, and every field of the two
+        // tables may be 0.
+        let (devices, equations) = unsafe { tables.pointer.cast::<Tables>().as_mut() };
+        let mut read = |at: u64| registers.read32(u32::try_from(at).ok()?).ok();
+        if !rom::try_read_prom_vbios_pwr_devices_into(&mut read, true, devices)
+            || !rom::try_read_prom_vbios_pwr_equations_into(&mut read, true, equations)
+        {
+            return Err(status::OBJECT_NOT_FOUND);
+        }
+        let rail = rom::read_prom_vbios_volt_pwm_v50(|at| read(at).unwrap_or(u32::MAX));
+        // The ROM and the fuses are read in turn, never at the same time.
+        let read = core::cell::RefCell::new(read);
+        let one = |at| (read.try_borrow_mut().ok()?)(at);
+        let iddq_ma = rom::try_read_prom_iddq_ma(true, one, one);
+        let counter = iddq_ma.and_then(|iddq_ma| BaPower::new(devices, equations, iddq_ma));
+        drop(read);
+        let (Some(counter), Some(rail)) = (counter, rail) else {
+            return Err(status::NOT_SUPPORTED);
+        };
+        BaPowerMeter::new(|| Meter::start(&mut registers, counter, rail))
+    })();
+    let result = started.as_ref().err().map_or(0, |error| error.0);
+    // SAFETY: the lease keeps its PCI token live for the call.
+    unsafe { nv_rs_bringup_note(lease.pci_token(), NOTE_GM107_BA_POWER, result) };
+    started.ok()
+}
+
+/// Puts back what the registers of the counter held before [`start_ba_power`]. A failure is noted.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn stop_ba_power(lease: &GpuLease, meter: &nv_rs_core::gpu::ba_power::Meter) {
+    // SAFETY: as in `start_ba_power`.
+    let stopped = unsafe { lease.lock_register_io() }
+        .map_err(|errno| errno as u32)
+        .and_then(|mut registers| meter.stop(&mut registers).map_err(|error| error.0));
+    if let Err(error) = stopped {
+        // SAFETY: the lease keeps its PCI token live for the call.
+        unsafe { nv_rs_bringup_note(lease.pci_token(), NOTE_GM107_BA_POWER, error) };
+    }
+}
+
+/// The core clock of a Tesla P4 in open loop (`nv_rs_core::gpu::gp104_open_loop`), opt-in with the
+/// module parameter `p4_gpc_ndiv`, stock divergence SD-5499: stock asks its PMU for every clock,
+/// this driver writes the multipliers at the boot voltage.
+///
+/// [`start`](Self::start) reads the VBIOS's words and writes nothing. Each telemetry tick of the
+/// runtime worker (200 ms) moves the clocks to where they belong for the chip's temperature, the
+/// load and the parameter. [`stop`](Self::stop) puts the VBIOS's words back when the worker
+/// leaves its loop, which every unbind, module unload, suspend, AER recovery and removal goes
+/// through.
+#[cfg(not(nv_rs_edu_guest))]
+struct P4Clock {
+    clock: nv_rs_core::gpu::gp104_open_loop::OpenLoop,
+    gpu_id: u32,
+    /// The RM activity epoch at the last tick.
+    epoch: u32,
+    /// What the log said last: the multiplier and the error, so a tick that changes nothing says nothing.
+    shown: Option<(u16, Option<nv_rs_core::gpu::gp104_open_loop::Error>)>,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl P4Clock {
+    /// The temperature the log shows when the sensor gave none.
+    const NO_CELSIUS: i32 = -128;
+    /// How often [`stop`](Self::stop) tries the restore.
+    const STOP_TRIES: u32 = 5;
+
+    /// The parameter: 0 leaves the clocks alone, any other value is the core NDIV asked for.
+    fn wanted() -> u16 {
+        // SAFETY: gpu_owner.c returns a module parameter with READ_ONCE; no argument, no state.
+        let ndiv = unsafe { nv_rs_p4_gpc_ndiv() };
+        u16::try_from(ndiv).unwrap_or(u16::MAX)
+    }
+
+    fn log(
+        pci: *mut core::ffi::c_void,
+        what: &core::ffi::CStr,
+        first: u32,
+        second: u32,
+        hex: bool,
+    ) {
+        // SAFETY: a NUL-terminated string, the token of the adapter the caller holds, and numbers.
+        unsafe { nv_rs_p4_clock_log(pci, what.as_ptr().cast(), first, second, hex) };
+    }
+
+    fn log_error(
+        pci: *mut core::ffi::c_void,
+        what: &core::ffi::CStr,
+        error: nv_rs_core::gpu::gp104_open_loop::Error,
+    ) {
+        use nv_rs_core::gpu::gp104_open_loop::Error;
+        let (first, second) = match error {
+            Error::Request(register, word) | Error::Rail(register, word) => (register, word),
+            Error::Register(status) => (u32::MAX, status.0),
+            Error::Chip(word) => (0, word),
+            Error::Board(word) => (0x8_8000, word),
+            Error::Halted => (u32::MAX, u32::MAX),
+        };
+        Self::log(pci, what, first, second, true);
+    }
+
+    /// The controller of a Tesla P4 whose clocks and rail are as the VBIOS leaves them, or none.
+    /// Finishes a restore kept from an earlier stop first. Without the parameter or the PMU
+    /// `session`, no controller starts and nothing else is read.
+    #[inline(never)]
+    fn start(lease: &GpuLease, session: bool) -> Option<Self> {
+        use nv_rs_core::gpu::gp104_open_loop::{self as open_loop, OpenLoop};
+        let pci = lease.pci_token();
+        // A restore that an earlier runtime stop could not finish is finished first, whatever the
+        // parameter is now; until it is, no controller starts.
+        if let Some(retained) = lease.p4_clock_retained() {
+            // SAFETY: as below.
+            let mut guard = unsafe { lease.lock_register_io() }.ok()?;
+            let finished = OpenLoop::resume(&mut guard, retained).and_then(|mut clock| {
+                // SAFETY: a busy wait of the settle time, with no lock but the register guard held.
+                let stopped = clock.stop(&mut guard, |us| unsafe { nv_rs_os_busy_us(us) });
+                if stopped.is_err() {
+                    // This stop may have moved some requests before it failed: the record kept
+                    // is the updated one, so that the next start takes those words for its own.
+                    lease.retain_p4_clock(Some(clock.retained()));
+                }
+                stopped
+            });
+            match finished {
+                Ok(()) => {
+                    lease.retain_p4_clock(None);
+                    Self::log(
+                        pci,
+                        c"p4_gpc_ndiv: finished the earlier restore, the VBIOS clocks are back",
+                        0,
+                        0,
+                        false,
+                    );
+                }
+                Err(error) => {
+                    Self::log_error(
+                        pci,
+                        c"p4_gpc_ndiv: the earlier restore is still not finished,",
+                        error,
+                    );
+                    return None;
+                }
+            }
+        }
+        if !session || Self::wanted() == 0 {
+            return None;
+        }
+        // SAFETY: the runtime worker holds the lease for the whole park session; BAR0 stays mapped
+        // until the guard drops.
+        let mut guard = unsafe { lease.lock_register_io() }.ok()?;
+        match OpenLoop::find(&mut guard) {
+            Ok(clock) => {
+                let rail = clock.rail();
+                Self::log(
+                    pci,
+                    c"p4_gpc_ndiv: found the VBIOS clocks, core kHz and highest kHz:",
+                    nv_rs_core::gpu::nafll_clock::gp10x_khz(clock.ndiv()),
+                    nv_rs_core::gpu::nafll_clock::gp10x_khz(open_loop::MAX_NDIV),
+                    false,
+                );
+                Self::log(
+                    pci,
+                    c"p4_gpc_ndiv: rail PWM 0 period and duty:",
+                    rail[0],
+                    rail[1],
+                    true,
+                );
+                Self::log(
+                    pci,
+                    c"p4_gpc_ndiv: rail PWM 1 period and duty:",
+                    rail[2],
+                    rail[3],
+                    true,
+                );
+                // SAFETY: the lease keeps its PCI token live for the call.
+                let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+                Some(Self {
+                    clock,
+                    gpu_id,
+                    epoch: crate::rmapi_node::gpu_activity_epoch(gpu_id),
+                    shown: None,
+                })
+            }
+            Err(error) => {
+                Self::log_error(pci, c"p4_gpc_ndiv: not started,", error);
+                None
+            }
+        }
+    }
+
+    /// One tick. A failed step is logged; the library has put the VBIOS's words back and keeps
+    /// them there until [`stop`](Self::stop).
+    #[inline(never)]
+    fn tick(&mut self, lease: &GpuLease) {
+        use nv_rs_core::gpu::{
+            ctxsw_dump::NV_PGRAPH_STATUS, gp104_open_loop::Sample, thermal_power,
+        };
+        if self.clock.halted() && self.clock.restored() {
+            return;
+        }
+        let pci = lease.pci_token();
+        // SAFETY: as in `start`.
+        let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
+            return;
+        };
+        let epoch = crate::rmapi_node::gpu_activity_epoch(self.gpu_id);
+        // Work since the last tick: an RM call that schedules work, or graphics/compute busy now.
+        // A status that does not read counts as busy; the rail and the temperature still decide.
+        let busy = epoch != self.epoch || guard.read(NV_PGRAPH_STATUS) != Ok(0);
+        self.epoch = epoch;
+        let sensor = guard
+            .read(0)
+            .ok()
+            .and_then(thermal_power::DieSensor::for_pmc_boot0);
+        let celsius = sensor.and_then(|sensor| {
+            let word = guard
+                .read(thermal_power::temperature_register(Some(sensor)))
+                .ok()?;
+            thermal_power::die_temperature_celsius(Some(sensor), |_| word)
+        });
+        // SAFETY: gpu_owner.c returns a module parameter with READ_ONCE; no argument, no state.
+        let idle = unsafe { nv_rs_idle_pstate() };
+        // SAFETY: as above.
+        let delay_s = unsafe { nv_rs_idle_pstate_delay_s() };
+        // Five ticks a second.
+        let idle_after = idle.then(|| delay_s.saturating_mul(5).max(1));
+        let sample = Sample {
+            celsius,
+            busy,
+            wanted: Self::wanted(),
+            idle_after,
+        };
+        // SAFETY: a busy wait of the settle time, with no lock but the register guard held.
+        let result = self
+            .clock
+            .settle(&mut guard, sample, |us| unsafe { nv_rs_os_busy_us(us) });
+        drop(guard);
+        let now = (self.clock.ndiv(), result.err());
+        if self.shown == Some(now) {
+            return;
+        }
+        self.shown = Some(now);
+        match result {
+            Ok(()) => Self::log(
+                pci,
+                c"p4_gpc_ndiv: core kHz and chip temperature:",
+                nv_rs_core::gpu::nafll_clock::gp10x_khz(now.0),
+                celsius.unwrap_or(Self::NO_CELSIUS) as u32,
+                false,
+            ),
+            Err(error) if self.clock.restored() => Self::log_error(
+                pci,
+                c"p4_gpc_ndiv: stopped, the VBIOS clocks are back,",
+                error,
+            ),
+            Err(error) => Self::log_error(
+                pci,
+                c"p4_gpc_ndiv: stopped, the VBIOS clocks are NOT back yet (retried each tick),",
+                error,
+            ),
+        }
+    }
+
+    /// Puts the VBIOS's words back, up to [`Self::STOP_TRIES`] times 1 ms apart. An error is logged
+    /// and returned as an errno.
+    ///
+    /// A restore that still fails is kept with the GPU (`retain_p4_clock`), with the words this
+    /// driver owns, and the next runtime start finishes it before anything else. A word of
+    /// somebody else is never written.
+    #[inline(never)]
+    fn stop(mut self, lease: &GpuLease) -> Result<(), i32> {
+        let pci = lease.pci_token();
+        let mut last = None;
+        for attempt in 0..Self::STOP_TRIES {
+            if attempt != 0 {
+                // SAFETY: a busy wait with no lock held.
+                unsafe { nv_rs_os_busy_us(1000) };
+            }
+            // SAFETY: as in `start`.
+            let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
+                continue;
+            };
+            // SAFETY: as in `tick`.
+            match self
+                .clock
+                .stop(&mut guard, |us| unsafe { nv_rs_os_busy_us(us) })
+            {
+                Ok(()) => {
+                    Self::log(
+                        pci,
+                        c"p4_gpc_ndiv: the VBIOS clocks are back, core kHz:",
+                        nv_rs_core::gpu::nafll_clock::gp10x_khz(self.clock.ndiv()),
+                        0,
+                        false,
+                    );
+                    return Ok(());
+                }
+                // A word of somebody else is never written, however often this is tried.
+                Err(error) => last = Some(error),
+            }
+        }
+        // Kept with the GPU, so that the next runtime start finishes it (`start`).
+        lease.retain_p4_clock(Some(self.clock.retained()));
+        match last {
+            Some(error) => {
+                Self::log_error(pci, c"p4_gpc_ndiv: the VBIOS clocks are NOT back,", error)
+            }
+            None => Self::log(
+                pci,
+                c"p4_gpc_ndiv: the VBIOS clocks are NOT back, no register lock",
+                0,
+                0,
+                false,
+            ),
+        }
+        Err(-5)
+    }
+}
+
+/// The [`P4Clock`] of a runtime session, on the heap: `boot_maxwell_pascal_pre_gsp_inner` holds
+/// only this vector header, so its stack frame stays under the module gate's 1,024 bytes.
+#[cfg(not(nv_rs_edu_guest))]
+struct P4ClockSlot(crate::kernel_vec::AutoKernelVec<P4Clock>);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl P4ClockSlot {
+    /// [`P4Clock::start`] on a GP104; empty on any other chip. If the controller cannot be kept
+    /// on the heap it is dropped before it wrote anything, and the clocks stay the VBIOS's.
+    #[inline(never)]
+    fn start(
+        lease: &GpuLease,
+        chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+        session: bool,
+    ) -> Self {
+        let mut slot = Self(crate::kernel_vec::AutoKernelVec(
+            crate::kernel_vec::KernelVec::new(),
+        ));
+        if chip != nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
+            return slot;
+        }
+        if let Some(clock) = P4Clock::start(lease, session) {
+            if slot.0 .0.push(clock).is_none() {
+                P4Clock::log(
+                    lease.pci_token(),
+                    c"p4_gpc_ndiv: not started, no memory for the controller",
+                    0,
+                    0,
+                    false,
+                );
+            }
+        }
+        slot
+    }
+
+    #[inline(never)]
+    fn tick(&mut self, lease: &GpuLease) {
+        if let Some(clock) = self.0 .0.iter_mut().next() {
+            clock.tick(lease);
+        }
+    }
+
+    #[inline(never)]
+    fn stop(&mut self, lease: &GpuLease) -> Result<(), i32> {
+        match self.0 .0.pop_owned() {
+            Some(clock) => clock.stop(lease),
+            None => Ok(()),
+        }
+    }
+}
+
+/// One reading of the counter in mW. `None` also when it is outside the range of a board.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn poll_ba_power(lease: &GpuLease, meter: &mut nv_rs_core::gpu::ba_power::Meter) -> Option<u32> {
+    // SAFETY: as in `start_ba_power`.
+    let mut registers = unsafe { lease.lock_register_io() }.ok()?;
+    meter
+        .poll(&mut registers)
+        .filter(|&mw| nv_rs_core::gpu::thermal_power::is_valid_power_mw(mw))
+}
+
+/// One poll of the board power by the runtime worker, published as live telemetry: through the LS
+/// PMU when its `session` is up, else by the CPU's own I2C. A GM107 without a sensor has the GPU's
+/// own `counter` for it. `first` is the poll at startup.
+///
+/// Returns the published power in mW. `None`: nothing was published, because the RM API lock was
+/// busy. The reading stays in this frame, so the caller's frame does not hold it.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn poll_and_publish_board_power(
+    lease: &GpuLease,
+    chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    session: Option<&mut crate::gp104_pmu_i2c::Session>,
+    sensor: &mut Option<nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221>,
+    topology: Option<&crate::rmapi_node::PowerTopologyRef>,
+    counter: Option<&mut nv_rs_core::gpu::ba_power::Meter>,
+    first: bool,
+) -> Option<Option<u32>> {
+    let pci = lease.pci_token();
+    let power = match (*sensor, session) {
+        (None, _) if first => {
+            // SAFETY: the lease keeps its PCI token live for the call.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, 0xff00_0000) };
+            // The counter has its first value at the next poll.
+            None
+        }
+        (None, _) => counter
+            .and_then(|meter| poll_ba_power(lease, meter))
+            .map(Into::into),
+        (Some(cfg), Some(session)) if first => {
+            let hdr = (u32::from(cfg.port) << 24) | (u32::from(cfg.addr_7bit) << 16);
+            let power = session
+                .poll_ina3221(lease, cfg)
+                .and_then(|reading| board_power(lease, &cfg, &reading, topology));
+            let result = hdr | if power.is_some() { 0 } else { 0x0500 };
+            // SAFETY: the lease keeps its PCI token live for the call.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, result) };
+            power
+        }
+        // Serialize PRAMIN window (`0x1700`) access against `rmapi_engine.rs`, which moves
+        // `0x1700` under `rm_api` without `lock_register_io()`. Skip this tick when `rm_api` is
+        // busy instead of racing or clearing the last reading.
+        (Some(cfg), Some(session)) => poll_parked_pmu_power_with(
+            // SAFETY: `nv_rs_runtime_park_wait` released `rm_api` while parked; `ApiGuard`
+            // releases it on drop.
+            || unsafe { ApiGuard::try_acquire() },
+            || session.poll_ina3221(lease, cfg),
+        )?
+        .and_then(|reading| board_power(lease, &cfg, &reading, topology)),
+        (Some(_), None) => poll_cpu_board_power(lease, chip, sensor, topology, first),
+    };
+    // SAFETY: the lease keeps its PCI handle live for the call.
+    unsafe { crate::rmapi_node::update_live_telemetry(pci, 0, None, power, None, first) };
+    Some(power.map(|p| p.mw))
 }
 
 /// Pre-GSP Pascal chips that run the LS PMU board-power session (`gp104_pmu_i2c`).
@@ -3110,11 +4293,35 @@ where
 }
 
 #[inline(never)]
+#[cfg(any(not(nv_rs_edu_guest), test))]
+fn probe_gp104_fb_or_restore_baselines<F>(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    runtime: bool,
+    chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    probed_vram_present: bool,
+    guard: &mut LockedGpuRegisters,
+    probe: F,
+) -> Result<Option<crate::devinit_bringup::Gp104FramebufferFacts>, i32>
+where
+    F: FnOnce(&mut LockedGpuRegisters) -> Result<crate::devinit_bringup::Gp104FramebufferFacts, i32>,
+{
+    match probe_gp104_fb_for_startup(runtime, chip_id, probed_vram_present, || probe(guard)) {
+        Ok(facts) => Ok(facts),
+        Err(errno) => {
+            restore_retained_refusal_baselines(lease, pci, guard);
+            Err(errno)
+        }
+    }
+}
+
+#[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     level: u32,
     runtime: bool,
+    gp100_baseline: Option<nv_rs_core::gpu::hbm_clock::HbmCoeff>,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::{chip::ChipId, mmu_v2_pascal, pre_gsp_boot, MmioOp};
 
@@ -3201,7 +4408,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     #[cfg(not(nv_rs_edu_guest))]
     if pascal_pmu_i2c_chip(profile.id) {
-        crate::gp104_pmu_i2c::reconcile_recovery(lease, gp104_runtime_fw.as_ref())?;
+        if let Err(error) =
+            crate::gp104_pmu_i2c::reconcile_recovery(lease, gp104_runtime_fw.as_ref())
+        {
+            restore_retained_refusal_baselines_unlocked(lease, pci);
+            return Err(error);
+        }
     }
 
     // The firmware of a GP100's signed graphics start (`gp100_signed_gr`) is requested here for the
@@ -3216,12 +4428,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         let pack = legacy_fw.as_ref().map_err(|error| error.errno());
         // SAFETY: the lease keeps `pci` alive and no spinlock is held here.
         if let Err(error) = unsafe { crate::gp100_signed_gr::request(pci, pack) } {
-            // As at the refusal without a memory size below: a memory clock that an earlier session
-            // left changed must not stay so because every open fails here.
-            // SAFETY: sleepable first-open context, and no register lock is held yet.
-            if let Ok(mut guard) = unsafe { lease.lock_register_io() } {
-                restore_retained_memory_baselines(lease, pci, &mut guard);
-            }
+            // As at the refusal without a memory size below: a memory clock or PCIe baseline that
+            // an earlier session left changed must not stay so because every open fails here.
+            restore_retained_refusal_baselines_unlocked(lease, pci);
             return Err(error);
         }
         crate::gp100_signed_gr::log_not_started(pci);
@@ -3233,8 +4442,37 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else {
         nv_rs_core::gpu::gm107_clock_gating::Gm107CgMode::Off
     };
+    #[cfg(not(nv_rs_edu_guest))]
+    let gm107_gddr5_profile = if profile.id == ChipId::Gm107 {
+        nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile::from_param(unsafe {
+            nv_rs_gm107_gddr5_profile()
+        })
+        .ok_or(-22)?
+    } else {
+        nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile::Stock
+    };
+    #[cfg(not(nv_rs_edu_guest))]
+    if profile.id == ChipId::Gm107 {
+        let early_pci_device = lease.device().unwrap_or(0);
+        if gm107_gddr5_has_pending_candidate(pci, lease, early_pci_device) {
+            // Replay any pending GDDR5 baseline in recovery-only (`Stock`) mode before
+            // unrelated startup failures (VRAM/FECS/activation/ELCG) can bypass recovery.
+            apply_gm107_gddr5_timings(
+                pci,
+                lease,
+                early_pci_device,
+                nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile::Stock,
+            )?;
+        }
+    }
 
+    // SAFETY: sleepable first-open context with no register lock held.
     let mut guard = unsafe { lease.lock_register_io() }?;
+    let gp100_baseline = if profile.id == ChipId::Gp100 && (!runtime || level == 0) {
+        guard.refresh_gp100_hbm_baseline()?
+    } else {
+        gp100_baseline
+    };
 
     // Opt-in cold POST of a never-started Tesla P100 (GP100) from its own VBIOS DEVINIT
     // on the PMU (module parameter `gp100_cold_post`, default off), before the VRAM-size
@@ -3245,7 +4483,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100
         && unsafe { nv_rs_gp100_cold_post() }
     {
-        crate::gp100_devinit::post_if_cold(&mut guard)?;
+        if let Err(error) = crate::gp100_devinit::post_if_cold(&mut guard) {
+            restore_retained_refusal_baselines(lease, pci, &mut guard);
+            return Err(error);
+        }
     }
 
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
@@ -3266,12 +4507,18 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         // SAFETY: nv_rs_pascal_cold_post_unverified (gpu_owner.c) takes no arguments and only
         // returns a read-only (0400) module parameter that is fixed once the module is loaded.
         let allow_unverified = unsafe { nv_rs_pascal_cold_post_unverified() };
-        crate::devinit_bringup::gp104_runtime_vram(
+        match crate::devinit_bringup::gp104_runtime_vram(
             &mut guard,
             lease.device()?,
             allow_unverified,
             &legacy_fw,
-        )?
+        ) {
+            Ok(vram) => vram,
+            Err(error) => {
+                restore_retained_refusal_baselines(lease, pci, &mut guard);
+                return Err(error);
+            }
+        }
     } else {
         None
     };
@@ -3303,11 +4550,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         // `None` only in diagnostic bring-up (`runtime_engines=0`), which publishes no memory.
         Ok(size) => size,
         Err(errno) => {
-            // No NEW obligation exists yet, but a retained HBM or GDDR5X
+            // No NEW obligation exists yet, but a retained HBM, GDDR5X, or PCIe
             // baseline from an earlier session still belongs to this board:
             // attempt its restore so repeated failed opens cannot leave it
             // dangling. Tuning and initialization stay refused.
-            restore_retained_memory_baselines(lease, pci, &mut guard);
+            restore_retained_refusal_baselines(lease, pci, &mut guard);
             let raw = guard
                 .read(nv_rs_core::mmu::vram::LOCAL_MEMORY_RANGE)
                 .unwrap_or(u32::MAX);
@@ -3345,39 +4592,28 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let userd_eligible =
         nv_rs_core::mmu::vram::legacy_userd_eligible(probed_vram_bytes.is_some(), eligible_bytes);
     #[cfg(not(nv_rs_edu_guest))]
-    let gp104_fb = match probe_gp104_fb_for_startup(
+    let gp104_fb = probe_gp104_fb_or_restore_baselines(
+        lease,
+        pci,
         runtime,
         profile.id,
         probed_vram_bytes.is_some(),
-        || crate::devinit_bringup::gp104_framebuffer_facts(&mut guard),
-    ) {
-        Ok(facts) => facts,
-        Err(errno) => {
-            restore_retained_memory_baselines(lease, pci, &mut guard);
-            return Err(errno);
-        }
-    };
-    // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
-    let _ = apply_opt_in_pcie_gen_override(
-        pci,
         &mut guard,
-        nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
-        |us| unsafe { nv_rs_os_busy_us(us) },
-    );
+        crate::devinit_bringup::gp104_framebuffer_facts,
+    )?;
+    run_legacy_pcie_gen_or_restore_memory_baselines(lease, pci, profile.id, &mut guard)?;
     // Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (default 0=stock, #1 #170).
     // Any pending baseline from an earlier failed restore or unverified tune lives in `KernelGpu`
     // (outliving this call) and MUST be restored before any new tuning or ACR/FECS bring-up.
     if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
-        if let Some(pending) = lease.gp100_hbm_baseline() {
+        if let Some(pending) = gp100_baseline {
             if restore_gp100_hbm_baseline(pci, &mut guard, pending) {
                 lease.clear_gp100_hbm_baseline();
             } else {
                 return Err(-5);
             }
         }
-        if !lease.reserve_gp100_hbm_slot() {
-            // Retained baseline table full: leave GP100 at stock rather than tuning without recovery storage.
-        } else {
+        if guard.reserve_gp100_hbm_slot() {
             match apply_opt_in_gp100_hbm(pci, &mut guard) {
                 Gp100HbmTuneOutcome::Unchanged => {
                     lease.release_unused_gp100_hbm_slot();
@@ -3400,26 +4636,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // `RETAINED_GDDR5X_BASELINES` (outliving this call) and MUST be restored before any
     // new tuning or ACR/FECS bring-up.
     if profile.id.is_pascal() {
-        if let Some(pending) = load_retained_gddr5x_baseline(pci) {
-            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &pending).is_ok() {
-                clear_retained_gddr5x_baseline(pci);
-            } else {
-                return Err(-5);
-            }
-        }
-        match apply_opt_in_gddr5x_timings(pci, &mut guard) {
-            Gddr5xApplyOutcome::Unchanged => {}
-            Gddr5xApplyOutcome::Applied(snap) => {
-                retain_gddr5x_baseline(pci, snap);
-            }
-            Gddr5xApplyOutcome::RollbackFailed(snap) => {
-                retain_gddr5x_baseline(pci, snap);
-                if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &snap).is_ok() {
-                    clear_retained_gddr5x_baseline(pci);
-                }
-                return Err(-5);
-            }
-        }
+        run_pascal_gddr5x_startup_stage(lease, pci, &mut guard)?;
     }
 
     // What ACR answered, or `None` when it did not run.
@@ -3517,7 +4734,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let (main_ctx_size, gm107_netlist_booted) = match init_res {
         Ok(pair) => pair,
         Err(err) => {
-            restore_retained_memory_baselines(lease, pci, &mut guard);
+            restore_retained_memory_baselines(lease, pci, &mut guard, false);
             // A diagnostic start (`bringup=`) leaves the interrupt on however it ends.
             if runtime && fault_intr_on {
                 mask_pascal_fault_intr(&mut guard);
@@ -3596,7 +4813,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 {
                                     // Cannot confirm all PMC interrupt banks are masked: fail
                                     // closed instead of entering degraded polled-only mode.
-                                    restore_retained_memory_baselines(lease, pci, &mut g);
+                                    restore_retained_memory_baselines(lease, pci, &mut g, false);
                                     drop(g);
                                     return Err(if mask_status == NvStatus(0xf) {
                                         -19
@@ -3633,21 +4850,30 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // again at stop, so the caller must own it across activate, park and
             // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
             // it this thread exits holding the lock and the next remove deadlocks.
+            let defer_gp104_irq_arm = profile.id == ChipId::Gp104
+                && gp104_runtime_fw.as_ref().is_some_and(Result::is_ok);
             let _api = ApiGuard::acquire();
             if let Err(failure) = crate::rmapi_node::activate_legacy_runtime(
                 pci,
                 profile,
                 main_ctx_size,
                 vram_bytes,
+                nv_rs_core::mmu::vram::legacy_board_vram_window(
+                    profile.id,
+                    pci_device,
+                    probed_vram_bytes,
+                    vram_bytes,
+                ),
                 userd_eligible,
                 gp104_fb,
+                defer_gp104_irq_arm,
             ) {
                 // The runtime stop below never runs, so take back here what this start changed,
                 // in the same order.
                 if profile.id.is_pascal()
                     && let Ok(mut guard) = lease.lock_register_io()
                 {
-                    restore_retained_memory_baselines(lease, pci, &mut guard);
+                    restore_retained_memory_baselines(lease, pci, &mut guard, false);
                     mask_pascal_fault_intr(&mut guard);
                 }
                 // The activation error is the one to return; an unload that failed or was skipped is
@@ -3660,7 +4886,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 );
                 return Err(failure.error);
             }
-            let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
+            let (mut legacy_ina3221, power_topology) = crate::rmapi_node::legacy_power_tables(pci);
             let mut pmu_i2c_err: Option<i32> = None;
             let mut pmu_i2c = match (legacy_ina3221, gp104_runtime_fw.as_ref()) {
                 (Some(_), Some(fw)) => {
@@ -3694,6 +4920,39 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 _ => None,
             };
             let mut park_err: Option<i32> = pmu_i2c_err;
+            // GP104 leaves PGRAPH/FECS gated until `gp104_pmu_i2c::Session::start` finishes;
+            // arming earlier causes repeated `NOTE_IRQ_STORM(-5)` retries against PRI-faulting
+            // `PGRAPH_INTR`. Skip arming if `Session::start` returned an unresolved error, or if
+            // `NV_PMC_ENABLE_PGRAPH` is still clear (e.g. `StartError::Clean` rolled back PGRAPH
+            // or `Session::start` did not run).
+            // Deliberate divergence from stock's activation-time arm order (stock divergence SD-5255).
+            #[cfg(not(nv_rs_edu_guest))]
+            if defer_gp104_irq_arm {
+                if park_err.is_some() {
+                    crate::rmapi_node::arm_legacy_pgraph_irq(pci, false);
+                } else {
+                    use nv_rs_core::gpu::legacy_hal::pre_gsp_boot::{
+                        NV_PMC_ENABLE, NV_PMC_ENABLE_PGRAPH,
+                    };
+                    let pgraph_enabled = lease
+                        .lock_register_io()
+                        .ok()
+                        .and_then(|mut g| g.read(NV_PMC_ENABLE).ok())
+                        .is_some_and(|v| {
+                            nv_rs_core::gpu::legacy_hal::readable_u32(v)
+                                && (v & NV_PMC_ENABLE_PGRAPH) != 0
+                        });
+                    if pgraph_enabled {
+                        crate::rmapi_node::arm_legacy_pgraph_irq(pci, true);
+                    } else {
+                        nv_rs_bringup_note(
+                            pci,
+                            crate::rmapi_node::NOTE_PGRAPH_ARM_SKIPPED,
+                            crate::rmapi_node::PGRAPH_ARM_SKIP_PGRAPH_GATED,
+                        );
+                    }
+                }
+            }
             let pascal_ecc_mask = if profile.id.is_pascal() {
                 crate::rmapi_node::gpu_ecc_partition_mask(pci)
             } else {
@@ -3709,28 +4968,28 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 #[cfg(not(nv_rs_edu_guest))]
                 // Integrated energy resets to 0 on a new runtime worker (stock divergence SD-3278).
                 crate::rmapi_node::reset_live_energy_mj(energy_gpu_id);
-                let init_power_mw = match legacy_ina3221 {
-                    None => {
-                        nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, 0xff00_0000);
-                        None
-                    }
-                    Some(cfg) => {
-                        if let Some(session) = pmu_i2c.as_mut() {
-                            let hdr =
-                                (u32::from(cfg.port) << 24) | (u32::from(cfg.addr_7bit) << 16);
-                            let mw = session.poll_power_mw(lease, cfg);
-                            nv_rs_bringup_note(
-                                pci,
-                                NOTE_LEGACY_INA3221,
-                                hdr | if mw.is_some() { 0 } else { 0x0500 },
-                            );
-                            mw
-                        } else {
-                            poll_cpu_board_power(lease, profile.id, &mut legacy_ina3221, true)
-                        }
-                    }
+                // The counter measures the GPU core. This is the power of the board only if the VBIOS has a
+                // channel for it; without one (laptops) stock shows no power.
+                #[cfg(not(nv_rs_edu_guest))]
+                let mut ba_power = if legacy_ina3221.is_none()
+                    && profile.id == ChipId::Gm107
+                    && power_topology.is_some_and(|t| {
+                        t.with_table(|t| t.is_some_and(|t| t.power_channel().is_some()))
+                    }) {
+                    start_ba_power(lease)
+                } else {
+                    None
                 };
-                crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None, true);
+                let init_power_mw = poll_and_publish_board_power(
+                    lease,
+                    profile.id,
+                    pmu_i2c.as_mut(),
+                    &mut legacy_ina3221,
+                    power_topology.as_ref(),
+                    ba_power.as_mut().map(BaPowerMeter::get_mut),
+                    true,
+                )
+                .flatten();
                 #[cfg(not(nv_rs_edu_guest))]
                 let mut energy = nv_rs_core::gpu::thermal_power::EnergyAccumulator::new(
                     energy_start_ns,
@@ -3740,6 +4999,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
                 }
                 nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+                #[cfg(not(nv_rs_edu_guest))]
+                let gp104_mclk_start = if profile.id == ChipId::Gp104 {
+                    gp104_mclk_check_start(pci, lease)
+                } else {
+                    None
+                };
                 if let Some(what) = profile.id.no_compute_log() {
                     nv_rs_legacy_fw_log(pci, what.as_ptr(), -95);
                 }
@@ -3792,44 +5057,61 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 };
                 #[cfg(nv_rs_edu_guest)]
                 let gm107_cg_err: Option<i32> = None;
-                if let Some(err) = gm107_elcg_err.or(gm107_cg_err) {
+                #[cfg(not(nv_rs_edu_guest))]
+                let (gm107_gddr5_saved, gm107_gddr5_err) = if profile.id == ChipId::Gm107 {
+                    let effective_gddr5_profile =
+                        if gm107_elcg_err.is_some() || gm107_cg_err.is_some() {
+                            nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile::Stock
+                        } else {
+                            gm107_gddr5_profile
+                        };
+                    match apply_gm107_gddr5_timings(
+                        pci,
+                        lease,
+                        pci_device,
+                        effective_gddr5_profile,
+                    ) {
+                        Ok(saved) => (saved, None),
+                        Err(err) => (None, Some(err)),
+                    }
+                } else {
+                    (None, None)
+                };
+                #[cfg(nv_rs_edu_guest)]
+                let gm107_gddr5_err: Option<i32> = None;
+                // The controller starts only with the GP104 PMU session up (its start leaves
+                // PGRAPH running, which the load signal reads); an earlier unfinished restore is
+                // finished either way.
+                #[cfg(not(nv_rs_edu_guest))]
+                let mut p4_clock = P4ClockSlot::start(lease, profile.id, pmu_i2c.is_some());
+                if let Some(err) = gm107_elcg_err.or(gm107_cg_err).or(gm107_gddr5_err) {
                     park_err = Some(err);
                 } else {
                     loop {
                         match nv_rs_runtime_park_wait(pci) {
                             0 => break,
                             1 => {
-                                nv_rs_runtime_gr_reset_complete(pci, -95);
+                                // GM107: reset PGRAPH and start its Falcons again from the netlist of
+                                // the start. The golden image in VRAM stays valid. Stock divergence SD-5450.
+                                let rc = match gm107_netlist.as_ref().filter(|_| gm107_netlist_booted) {
+                                    Some(netlist) => lease.lock_register_io().and_then(|mut guard| {
+                                        boot_gm107_netlist_fecs(pci, &mut guard, netlist)?.map(|_| ()).ok_or(-5)
+                                    }),
+                                    None => Err(-95),
+                                };
+                                nv_rs_runtime_gr_reset_complete(pci, rc.err().unwrap_or(0));
                                 crate::rmapi_engine::notify_gr_reset_complete(pci);
                             }
                             2 => {
-                                let telemetry_power = if let Some(session) = pmu_i2c.as_mut() {
-                                    if let Some(cfg) = legacy_ina3221 {
-                                        // Serialize PRAMIN window (`0x1700`) access against
-                                        // `rmapi_engine.rs`, which moves `0x1700` under `rm_api`
-                                        // without `lock_register_io()`. Skip this tick when `rm_api`
-                                        // is busy instead of racing or clearing the last reading.
-                                        poll_parked_pmu_power_with(
-                                            // SAFETY: `nv_rs_runtime_park_wait` released `rm_api`
-                                            // while parked; `ApiGuard` releases it on drop.
-                                            || ApiGuard::try_acquire(),
-                                            || session.poll_power_mw(lease, cfg),
-                                        )
-                                    } else {
-                                        Some(None)
-                                    }
-                                } else {
-                                    Some(poll_cpu_board_power(
-                                        lease,
-                                        profile.id,
-                                        &mut legacy_ina3221,
-                                        false,
-                                    ))
-                                };
-                                if let Some(hw_power_mw) = telemetry_power {
-                                    crate::rmapi_node::update_live_telemetry(
-                                        pci, 0, None, hw_power_mw, None, false,
-                                    );
+                                if let Some(_power_mw) = poll_and_publish_board_power(
+                                    lease,
+                                    profile.id,
+                                    pmu_i2c.as_mut(),
+                                    &mut legacy_ina3221,
+                                    power_topology.as_ref(),
+                                    ba_power.as_mut().map(BaPowerMeter::get_mut),
+                                    false,
+                                ) {
                                     #[cfg(not(nv_rs_edu_guest))]
                                     {
                                         // Integrate board energy from worker power readings
@@ -3837,7 +5119,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                         let now_ns = crate::clock::LinuxClock.monotonic_ns();
                                         crate::rmapi_node::add_live_energy_mj(
                                             energy_gpu_id,
-                                            energy.record(now_ns, hw_power_mw),
+                                            energy.record(now_ns, _power_mw),
                                         );
                                     }
                                 }
@@ -3848,6 +5130,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 if gp102_events_started {
                                     crate::gp102_events::recheck_parked_stall(pci);
                                 }
+                                #[cfg(not(nv_rs_edu_guest))]
+                                p4_clock.tick(lease);
                             }
                             3 => nv_rs_runtime_hshub_complete(pci, -95),
                             rc => {
@@ -3857,6 +5141,25 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 break;
                             }
                         }
+                    }
+                }
+                // The clocks go back to the VBIOS's before the PMU session stops.
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Err(err) = p4_clock.stop(lease) {
+                    park_err = park_err.or(Some(err));
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(meter) = &ba_power {
+                    stop_ba_power(lease, meter.get());
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(start) = gp104_mclk_start.as_ref() {
+                    gp104_mclk_check_end(pci, lease, start);
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some((snap, slot_idx)) = gm107_gddr5_saved {
+                    if let Err(err) = restore_gm107_gddr5_timings(pci, lease, &snap, slot_idx) {
+                        park_err = park_err.or(Some(err));
                     }
                 }
                 #[cfg(not(nv_rs_edu_guest))]
@@ -3913,14 +5216,22 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 restore_err = Some(-5);
                             }
                         }
-                        if let Some(snap) = load_retained_gddr5x_baseline(pci) {
-                            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut g, &snap)
-                                .is_ok()
-                            {
-                                clear_retained_gddr5x_baseline(pci);
-                            } else if restore_err.is_none() {
-                                restore_err = Some(-5);
+                        match lookup_retained_gddr5x_baseline(lease, pci) {
+                            RetainedGddr5xLookup::Verified(snap) => {
+                                if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut g, &snap)
+                                    .is_ok()
+                                {
+                                    clear_retained_gddr5x_baseline(lease, pci);
+                                } else if restore_err.is_none() {
+                                    restore_err = Some(-5);
+                                }
                             }
+                            RetainedGddr5xLookup::UnresolvedIdentity => {
+                                if restore_err.is_none() {
+                                    restore_err = Some(-5);
+                                }
+                            }
+                            RetainedGddr5xLookup::None => {}
                         }
                         mask_pascal_fault_intr(&mut g);
                     }
@@ -3929,7 +5240,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_LOCK_FAIL, err as u32);
                             restore_err = Some(err);
                         }
-                        if load_retained_gddr5x_baseline(pci).is_some() && restore_err.is_none() {
+                        if !matches!(
+                            lookup_retained_gddr5x_baseline(lease, pci),
+                            RetainedGddr5xLookup::None
+                        ) && restore_err.is_none()
+                        {
                             restore_err = Some(err);
                         }
                     }
@@ -3953,8 +5268,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     let mut restore_err: Option<i32> = None;
     let has_gp100_hbm = lease.gp100_hbm_baseline().is_some();
-    let has_gddr5x = load_retained_gddr5x_baseline(pci).is_some();
-    if has_gp100_hbm || has_gddr5x {
+    let gddr5x_state = lookup_retained_gddr5x_baseline(lease, pci);
+    if matches!(gddr5x_state, RetainedGddr5xLookup::UnresolvedIdentity) {
+        restore_err = Some(-5);
+    }
+    let has_verified_gddr5x = matches!(gddr5x_state, RetainedGddr5xLookup::Verified(_));
+    if has_gp100_hbm || has_verified_gddr5x {
         match unsafe { lease.lock_register_io() } {
             Ok(mut g) => {
                 if let Some(base) = lease.gp100_hbm_baseline() {
@@ -3964,9 +5283,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         restore_err = Some(-5);
                     }
                 }
-                if let Some(snap) = load_retained_gddr5x_baseline(pci) {
+                if let RetainedGddr5xLookup::Verified(snap) =
+                    lookup_retained_gddr5x_baseline(lease, pci)
+                {
                     if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut g, &snap).is_ok() {
-                        clear_retained_gddr5x_baseline(pci);
+                        clear_retained_gddr5x_baseline(lease, pci);
                     } else if restore_err.is_none() {
                         restore_err = Some(-5);
                     }
@@ -3976,7 +5297,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 if has_gp100_hbm {
                     unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_LOCK_FAIL, err as u32) };
                 }
-                restore_err = Some(err);
+                if restore_err.is_none() {
+                    restore_err = Some(err);
+                }
             }
         }
     }
@@ -4037,22 +5360,107 @@ fn mask_pascal_fault_intr(guard: &mut LockedGpuRegisters) {
     }
 }
 
-/// Best-effort restore of the memory clock (GP100) and the GDDR5X timings that an earlier session
-/// left changed, for a start that ends here. A baseline is dropped only after a verified restore.
+/// Restores any pending retained legacy PCIe baseline before read-only inventory logging or
+/// later refusal exits when `level > 0`. Performs zero register writes when `level == 0` or no
+/// baseline is pending, leaving fresh overrides to the post-admission stage. If PCIe recovery
+/// fails (including bridge identity uncertainty), attempts best-effort restoration of any
+/// retained memory baselines before returning the original PCIe error.
+#[inline(never)]
+fn restore_pending_legacy_pcie_if_open_active(
+    lease: &GpuLease,
+    level: u32,
+) -> Result<(), i32> {
+    if level == 0 {
+        return Ok(());
+    }
+    // SAFETY: `lease` is active for this first-open sequence and no register lock is held.
+    let mut guard = unsafe { lease.lock_register_io() }?;
+    let pci = guard.pci_token();
+    let mut pending_pcie_restore = nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore::default();
+    let mut memory_restore_gate = MemoryRestoreGate::AllowSameBindingOrVerified;
+    // SAFETY: `nv_rs_os_busy_us` is a scalar delay helper with no aliasing invariants.
+    match try_restore_pending_legacy_pcie_into(
+        lease,
+        pci,
+        &mut guard,
+        |us| unsafe { nv_rs_os_busy_us(us) },
+        &mut pending_pcie_restore,
+        &mut memory_restore_gate,
+    ) {
+        Ok(()) => Ok(()),
+        Err(errno) => {
+            if memory_restore_gate != MemoryRestoreGate::SkipUnverifiedEndpoint {
+                restore_retained_memory_baselines(
+                    lease,
+                    pci,
+                    &mut guard,
+                    memory_restore_gate == MemoryRestoreGate::RequireVerifiedEndpoint,
+                );
+            }
+            Err(errno)
+        }
+    }
+}
+
+/// Best-effort restore of retained memory and PCIe baselines on an early open refusal
+/// before `run_legacy_pcie_gen_stage` runs. Any unresolved baseline stays retained.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn restore_retained_refusal_baselines_unlocked(lease: &GpuLease, pci: *mut core::ffi::c_void) {
+    // SAFETY: sleepable first-open refusal context, and no register lock is held.
+    if let Ok(mut guard) = unsafe { lease.lock_register_io() } {
+        restore_retained_refusal_baselines(lease, pci, &mut guard);
+    }
+}
+
+#[inline(never)]
+fn restore_retained_refusal_baselines(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) {
+    let mut pending_pcie_restore = nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore::default();
+    let mut memory_restore_gate = MemoryRestoreGate::AllowSameBindingOrVerified;
+    let _ = try_restore_pending_legacy_pcie_into(
+        lease,
+        pci,
+        guard,
+        // SAFETY: `nv_rs_os_busy_us` is a scalar delay helper with no aliasing invariants.
+        |us| unsafe { nv_rs_os_busy_us(us) },
+        &mut pending_pcie_restore,
+        &mut memory_restore_gate,
+    );
+    if memory_restore_gate != MemoryRestoreGate::SkipUnverifiedEndpoint {
+        restore_retained_memory_baselines(
+            lease,
+            pci,
+            guard,
+            memory_restore_gate == MemoryRestoreGate::RequireVerifiedEndpoint,
+        );
+    }
+}
+
+/// Best-effort restore of retained GP100 HBM and GDDR5X baselines that an earlier
+/// session left changed, for a start that ends here. Each baseline is dropped only
+/// after a verified restore. When `require_verified_endpoint` is true (bridge-only
+/// uncertainty), only records matching a verified physical endpoint identity are restored.
 #[inline(never)]
 fn restore_retained_memory_baselines(
     lease: &GpuLease,
     pci: *mut core::ffi::c_void,
     guard: &mut LockedGpuRegisters,
+    require_verified_endpoint: bool,
 ) {
     if let Some(base) = lease.gp100_hbm_baseline() {
-        if restore_gp100_hbm_baseline(pci, guard, base) {
-            lease.clear_gp100_hbm_baseline();
+        if !require_verified_endpoint || lease.legacy_pcie_endpoint_identity().is_verifiable() {
+            if restore_gp100_hbm_baseline(pci, guard, base) {
+                lease.clear_gp100_hbm_baseline();
+            }
         }
     }
-    if let Some(snap) = load_retained_gddr5x_baseline(pci) {
+    if let RetainedGddr5xLookup::Verified(snap) = lookup_retained_gddr5x_baseline(lease, pci) {
         if nv_rs_core::gpu::gddr5x_timings::restore_baseline(guard, &snap).is_ok() {
-            clear_retained_gddr5x_baseline(pci);
+            clear_retained_gddr5x_baseline(lease, pci);
         }
     }
 }
@@ -5034,6 +6442,548 @@ fn restore_gm107_cg(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy)]
+struct Gm107Gddr5RecoverySlot {
+    occupied: bool,
+    pending: bool,
+    in_recovery: bool,
+    module_pinned: bool,
+    ident: Gm107DieIdentity,
+    saved: Option<nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Snapshot>,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const EMPTY_GM107_GDDR5_SLOT: Gm107Gddr5RecoverySlot = Gm107Gddr5RecoverySlot {
+    occupied: false,
+    pending: false,
+    in_recovery: false,
+    module_pinned: false,
+    ident: EMPTY_GM107_DIE_IDENTITY,
+    saved: None,
+};
+
+#[cfg(not(nv_rs_edu_guest))]
+struct Gm107Gddr5RecoveryTable(core::cell::UnsafeCell<[Gm107Gddr5RecoverySlot; 32]>);
+#[cfg(not(nv_rs_edu_guest))]
+// SAFETY: All access to the inner array is serialized by `GM107_GDDR5_LOCK`.
+unsafe impl Sync for Gm107Gddr5RecoveryTable {}
+
+#[cfg(not(nv_rs_edu_guest))]
+static GM107_GDDR5_LOCK: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(not(nv_rs_edu_guest))]
+static GM107_GDDR5_PENDING_COUNT: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+#[cfg(not(nv_rs_edu_guest))]
+static GM107_GDDR5_RECOVERY: Gm107Gddr5RecoveryTable =
+    Gm107Gddr5RecoveryTable(core::cell::UnsafeCell::new([EMPTY_GM107_GDDR5_SLOT; 32]));
+
+#[cfg(not(nv_rs_edu_guest))]
+struct Gm107Gddr5LockGuard;
+#[cfg(not(nv_rs_edu_guest))]
+impl Gm107Gddr5LockGuard {
+    fn lock() -> Self {
+        while GM107_GDDR5_LOCK
+            .compare_exchange_weak(
+                false,
+                true,
+                core::sync::atomic::Ordering::Acquire,
+                core::sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        Self
+    }
+}
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for Gm107Gddr5LockGuard {
+    fn drop(&mut self) {
+        GM107_GDDR5_LOCK.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn gm107_gddr5_module_get() -> bool {
+    // SAFETY: Calls into the module-lifetime FFI helpers; `nv_rs_gpu_module_get` only runs after `init_committed`.
+    unsafe { nv_rs_gpu_module_init_committed() && nv_rs_gpu_module_get() }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn gm107_gddr5_module_put() {
+    // SAFETY: Balances one prior successful `gm107_gddr5_module_get` pin held by the caller's slot.
+    unsafe { nv_rs_gpu_module_put() }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn gm107_gddr5_release_reserved(slot_idx: usize) {
+    let was_pinned = {
+        let _lock = Gm107Gddr5LockGuard::lock();
+        // SAFETY: `GM107_GDDR5_LOCK` serializes exclusive access; `slot_idx < 32` was reserved by this session.
+        let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
+        let pinned = slots[slot_idx].module_pinned;
+        slots[slot_idx] = EMPTY_GM107_GDDR5_SLOT;
+        pinned
+    };
+    if was_pinned {
+        gm107_gddr5_module_put();
+    }
+}
+
+/// Keeps the pre-acquired `THIS_MODULE` pin and baseline snapshot until a later
+/// bind/open of the same die successfully replays `restore_gm107_gddr5` and
+/// releases the pin (`rmmod` returns `-EBUSY` until then; `pci_driver.remove`
+/// returns `void` and logs the teardown error via `dev_err`). Matches
+/// `RETAINED_GV100_RECOVERY` / `RETAINED_GP100_HBM_RECOVERY`.
+#[cfg(not(nv_rs_edu_guest))]
+fn gm107_gddr5_retain_pending(
+    slot_idx: usize,
+    snap: &nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Snapshot,
+) {
+    use core::sync::atomic::Ordering;
+    {
+        let _lock = Gm107Gddr5LockGuard::lock();
+        // SAFETY: `GM107_GDDR5_LOCK` serializes exclusive access; `slot_idx < 32` was reserved by this session.
+        let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
+        slots[slot_idx].pending = true;
+        slots[slot_idx].saved = Some(*snap);
+    }
+    GM107_GDDR5_PENDING_COUNT.fetch_add(1, Ordering::AcqRel);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn gm107_gddr5_has_pending_candidate(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    pci_device: u16,
+) -> bool {
+    use core::sync::atomic::Ordering;
+    if GM107_GDDR5_PENDING_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let Ok(boot) = lease.boot() else {
+        return true;
+    };
+    // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+    let dsn = sanitize_pci_dsn(unsafe { nv_rs_pci_dsn(pci) });
+    let _lock = Gm107Gddr5LockGuard::lock();
+    // SAFETY: `GM107_GDDR5_LOCK` prevents concurrent mutation while inspecting `GM107_GDDR5_RECOVERY`.
+    let slots = unsafe { &*GM107_GDDR5_RECOVERY.0.get() };
+    slots.iter().any(|slot| {
+        slot.occupied
+            && slot.pending
+            && slot.ident.boot0 == boot.boot0
+            && slot.ident.pci_device == pci_device
+            && (slot.ident.dsn == 0 || dsn == 0 || slot.ident.dsn == dsn)
+    })
+}
+
+/// `gp104_mclk_p0=1` on a Tesla P4: reads the memory clock, FBPA training and rank words,
+/// parses the VBIOS Memory Clock Table and notes the P0-switch verdict
+/// (`gp104_mclk_check::preflight`). Writes no register. Returns the snapshot for the
+/// teardown comparison, or `None` when the check is off or could not read the card.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gp104_mclk_check_start(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+) -> Option<nv_rs_core::gpu::gp104_mclk_check::Snapshot> {
+    use nv_rs_core::gpu::gp104_mclk_check::{self as check, Mode};
+    // SAFETY: reads a module parameter; no preconditions.
+    match Mode::from_param(unsafe { nv_rs_gp104_mclk_p0() }) {
+        Ok(Mode::Off) => return None,
+        Ok(Mode::Check) => {}
+        Err(value) => {
+            // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+            unsafe { nv_rs_bringup_note(pci, NOTE_GP104_MCLK_PARAM, value) };
+            return None;
+        }
+    }
+    // SAFETY: called from the runtime worker with a valid `GpuLease` and no register lock held.
+    let mut guard = match unsafe { lease.lock_register_io() } {
+        Ok(guard) => guard,
+        Err(_) => {
+            // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+            unsafe { nv_rs_bringup_note(pci, NOTE_GP104_MCLK_VERDICT, u32::MAX) };
+            return None;
+        }
+    };
+    // Other GP104 boards get one identity read and nothing else.
+    let pci_id = match guard.read(check::PCI_ID_MIRROR) {
+        Ok(pci_id) => pci_id,
+        Err(_) => {
+            drop(guard);
+            // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+            unsafe { nv_rs_bringup_note(pci, NOTE_GP104_MCLK_VERDICT, u32::MAX) };
+            return None;
+        }
+    };
+    if pci_id != nv_rs_core::gpu::gp104_mclk::PCI_ID_TESLA_P4 {
+        return None;
+    }
+    let snap = match check::Snapshot::read(&mut guard) {
+        Ok(snap) => snap,
+        Err(_) => {
+            drop(guard);
+            // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+            unsafe { nv_rs_bringup_note(pci, NOTE_GP104_MCLK_VERDICT, u32::MAX) };
+            return None;
+        }
+    };
+    if snap.pci_id != nv_rs_core::gpu::gp104_mclk::PCI_ID_TESLA_P4 {
+        return None;
+    }
+    let (verdict, range) = gp104_mclk_preflight(&mut guard, &snap);
+    drop(guard);
+    let words = [snap.pci_id]
+        .into_iter()
+        .chain(snap.clock)
+        .chain(snap.training)
+        .chain(snap.fbpa_050)
+        .chain([snap.substate_ctrl]);
+    for (i, word) in words.enumerate() {
+        // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+        unsafe { nv_rs_bringup_note(pci, NOTE_GP104_MCLK_RAW + i as u32, word) };
+    }
+    // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_GP104_MCLK_RANGE, range);
+        nv_rs_bringup_note(pci, NOTE_GP104_MCLK_VERDICT, verdict);
+    }
+    Some(snap)
+}
+
+/// Parses the PROM VBIOS Memory Clock Table and runs the preflight. Kept out of line so
+/// the table (and the parser's own frame) stay off the caller's stack frame.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gp104_mclk_preflight(
+    guard: &mut LockedGpuRegisters,
+    snap: &nv_rs_core::gpu::gp104_mclk_check::Snapshot,
+) -> (u32, u32) {
+    use nv_rs_core::gpu::{gp104_mclk::Gp104ClockTable, gp104_mclk_check as check};
+    // The table lives on the heap, zeroed without `memset` (`HeapBuf::alloc`); a
+    // `Gp104ClockTable::EMPTY` local lowers to `memset` in the kernel object.
+    let size = core::mem::size_of::<Gp104ClockTable>();
+    let Some(mut buf) = crate::devinit_bringup::HeapBuf::alloc(size) else {
+        return (
+            check::preflight(snap, Err(NvStatus::INSUFFICIENT_RESOURCES)).note_word(),
+            NOTE_GP104_MCLK_RANGE_NO_TABLE,
+        );
+    };
+    let bytes = buf.as_mut_slice();
+    if bytes.as_ptr().align_offset(core::mem::align_of::<Gp104ClockTable>()) != 0 {
+        return (
+            check::preflight(snap, Err(NvStatus::INSUFFICIENT_RESOURCES)).note_word(),
+            NOTE_GP104_MCLK_RANGE_NO_TABLE,
+        );
+    }
+    // SAFETY: `bytes` is a live, exclusively borrowed, zeroed allocation of
+    // `size_of::<Gp104ClockTable>()` bytes, aligned as checked above. All-zero bytes are a valid
+    // bit pattern for every field type (integers, `false`, `Option<u8>`), so the reference is
+    // valid, and `init_empty` then writes every field before any read.
+    let table = unsafe { &mut *(bytes.as_mut_ptr() as *mut Gp104ClockTable) };
+    table.init_empty();
+    let parsed = gp104_mclk_parse_table(guard, table);
+    let verdict = check::preflight(snap, parsed.map(|()| &*table));
+    let range = match (parsed, verdict.p0_range) {
+        (Err(status), _) => 0x8000_0000 | (status.0 & 0x3fff_ffff),
+        (Ok(()), Some((min, max))) => u32::from(min) | u32::from(max) << 16,
+        (Ok(()), None) => 0,
+    };
+    (verdict.note_word(), range)
+}
+
+/// Opens the PROM VBIOS through BAR0 and decodes its Memory Clock Table into `table`
+/// (`gp104_mclk::parse_gp104_clock_table`, which leaves `table` as it was on failure).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gp104_mclk_parse_table(
+    guard: &mut LockedGpuRegisters,
+    table: &mut nv_rs_core::gpu::gp104_mclk::Gp104ClockTable,
+) -> Result<(), NvStatus> {
+    use nv_rs_core::gpu::{gp104_mclk, rom::PROM_BASE, vbios_image::VbiosImage};
+    let mut image = VbiosImage::open(|off| guard.read(PROM_BASE + off).ok(), true)
+        .map_err(|_| NvStatus(0xffff))?;
+    gp104_mclk::parse_gp104_clock_table(&mut image, table)
+}
+
+/// `gp104_mclk_p0=1` teardown: reads the words again and notes the first that changed.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gp104_mclk_check_end(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    start: &nv_rs_core::gpu::gp104_mclk_check::Snapshot,
+) {
+    use nv_rs_core::gpu::gp104_mclk_check as check;
+    // SAFETY: called from the runtime worker with a valid `GpuLease` and no register lock held.
+    let end = match unsafe { lease.lock_register_io() } {
+        Ok(mut guard) => check::Snapshot::read(&mut guard),
+        Err(_) => Err(NvStatus(0xffff)),
+    };
+    // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_GP104_MCLK_TEARDOWN, check::teardown_note(start, end))
+    };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn apply_gm107_gddr5_timings(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    pci_device: u16,
+    profile: nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile,
+) -> Result<Option<(nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Snapshot, usize)>, i32> {
+    use core::sync::atomic::Ordering;
+    use nv_rs_core::gpu::gm107_gddr5_timings as g5;
+
+    if pci_device != g5::K2200_DEVICE_ID {
+        return Ok(None);
+    }
+    let has_pending = gm107_gddr5_has_pending_candidate(pci, lease, pci_device);
+    // Fast-path: zero BAR0 reads when Stock and no pending record can match this die.
+    if !profile.writes_hardware() && !has_pending {
+        return Ok(None);
+    }
+    // SAFETY: Caller holds the runtime park session for `lease`; BAR0 remains mapped until guard drop.
+    let mut guard = match unsafe { lease.lock_register_io() } {
+        Ok(g) => g,
+        Err(err) => {
+            return Err(if has_pending { -5 } else { err });
+        }
+    };
+    let Ok(ident) = read_gm107_die_identity(pci, lease, &mut guard, pci_device) else {
+        return if has_pending { Err(-5) } else { Ok(None) };
+    };
+    // Skip genuinely unsupported boards only after subsystem ID read succeeded without PRI fault.
+    if ident.subsys != g5::K2200_SUBSYSTEM_ID {
+        return Ok(None);
+    }
+    if has_pending {
+        let pending_entry = {
+            let _lock = Gm107Gddr5LockGuard::lock();
+            // SAFETY: `GM107_GDDR5_LOCK` serializes exclusive mutable access to `GM107_GDDR5_RECOVERY`.
+            let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
+            let mut found = None;
+            let mut busy = false;
+            let mut ambiguous = false;
+            for (idx, slot) in slots.iter_mut().enumerate() {
+                if !slot.occupied {
+                    continue;
+                }
+                if gm107_die_matches(&slot.ident, &ident) {
+                    if slot.pending && !slot.in_recovery {
+                        if let Some(snap) = slot.saved {
+                            slot.in_recovery = true;
+                            found = Some((idx, snap));
+                        } else {
+                            busy = true;
+                        }
+                    } else {
+                        busy = true;
+                    }
+                    break;
+                } else if slot.pending && gm107_die_may_match_ambiguous(&slot.ident, &ident) {
+                    ambiguous = true;
+                }
+            }
+            if busy {
+                Err(-16)
+            } else if found.is_some() {
+                Ok(found)
+            } else if ambiguous {
+                Err(-5)
+            } else {
+                Ok(None)
+            }
+        }?;
+        if let Some((idx, retained)) = pending_entry {
+            let ok = g5::restore_gm107_gddr5(&mut guard, &retained).is_ok();
+            drop(guard);
+            if !ok {
+                {
+                    let _lock = Gm107Gddr5LockGuard::lock();
+                    // SAFETY: `GM107_GDDR5_LOCK` serializes exclusive access; `idx` came from the table enumeration above.
+                    let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
+                    slots[idx].in_recovery = false;
+                }
+                // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+                unsafe {
+                    nv_rs_bringup_note(pci, NOTE_GM107_GDDR5_RESTORE, 0x8000_0001);
+                }
+                return Err(-5);
+            }
+            let was_pinned = {
+                let _lock = Gm107Gddr5LockGuard::lock();
+                // SAFETY: `GM107_GDDR5_LOCK` serializes exclusive access; `idx` came from the table enumeration above.
+                let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
+                let pinned = slots[idx].module_pinned;
+                slots[idx] = EMPTY_GM107_GDDR5_SLOT;
+                pinned
+            };
+            GM107_GDDR5_PENDING_COUNT.fetch_sub(1, Ordering::AcqRel);
+            if was_pinned {
+                gm107_gddr5_module_put();
+            }
+            // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_GM107_GDDR5_RESTORE, 0);
+            }
+            if !profile.writes_hardware() {
+                return Ok(None);
+            }
+            // SAFETY: Caller holds the runtime park session for `lease`; BAR0 remains mapped until guard drop.
+            guard = match unsafe { lease.lock_register_io() } {
+                Ok(g) => g,
+                Err(_) => return Ok(None),
+            };
+        }
+    }
+    if !profile.writes_hardware() {
+        return Ok(None);
+    }
+    // No pending recovery debt remains for this die; skip optional timing tuning gracefully
+    // if the card lacks a unique identifier or the module is not accepting pins.
+    if !gm107_die_has_unique_id(&ident) {
+        return Ok(None);
+    }
+    // Pre-reserve a recovery slot and one THIS_MODULE pin BEFORE any FBPA timing write,
+    // matching `RETAINED_GV100_RECOVERY`. On every opened DMA-owning GPU `pci_adapter.c`
+    // (`p->dma_module_pin`) already pins `THIS_MODULE` until explicit PCI unbind, and pre-pinning
+    // guarantees rollback ownership survives teardown even if unload races with a restore error.
+    if !gm107_gddr5_module_get() {
+        return Ok(None);
+    }
+    let slot_idx = {
+        let _lock = Gm107Gddr5LockGuard::lock();
+        // SAFETY: `GM107_GDDR5_LOCK` serializes exclusive mutable access to `GM107_GDDR5_RECOVERY`.
+        let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
+        let mut free_idx = None;
+        let mut duplicate = false;
+        let mut ambiguous = false;
+        for (idx, slot) in slots.iter().enumerate() {
+            if slot.occupied {
+                if gm107_die_matches(&slot.ident, &ident) {
+                    duplicate = true;
+                    break;
+                } else if gm107_die_may_match_ambiguous(&slot.ident, &ident) {
+                    ambiguous = true;
+                }
+            } else if free_idx.is_none() {
+                free_idx = Some(idx);
+            }
+        }
+        if duplicate {
+            Err(-16)
+        } else if ambiguous {
+            Err(-5)
+        } else if let Some(idx) = free_idx {
+            let mut stored_ident = ident;
+            copy_uuid16(&mut stored_ident.silicon_uuid, &ident.silicon_uuid);
+            slots[idx] = Gm107Gddr5RecoverySlot {
+                occupied: true,
+                pending: false,
+                in_recovery: false,
+                module_pinned: true,
+                ident: stored_ident,
+                saved: None,
+            };
+            Ok(idx)
+        } else {
+            Err(-28)
+        }
+    };
+    let slot_idx = match slot_idx {
+        Ok(idx) => idx,
+        Err(_) => {
+            // No pending recovery debt for this die (checked above): skip optional timing tuning
+            // gracefully when the table is full or an active non-pending slot conflicts.
+            gm107_gddr5_module_put();
+            return Ok(None);
+        }
+    };
+    let res = g5::apply_gm107_gddr5(&mut guard, pci_device, ident.subsys, profile);
+    drop(guard);
+    match res {
+        Ok(Some(applied)) => {
+            let note = (profile.as_u32() << 24)
+                | (u32::from(g5::config3_t0(applied.target_config3)) << 16)
+                | (u32::from(g5::config4_t1(applied.target_config4)) << 8)
+                | u32::from(g5::config0_trp(applied.target_config0));
+            // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_GM107_GDDR5_APPLIED, note);
+                nv_rs_bringup_note(pci, NOTE_GM107_GDDR5_CONFIG0, applied.target_config0);
+            }
+            Ok(Some((applied.snapshot, slot_idx)))
+        }
+        Ok(None) => {
+            gm107_gddr5_release_reserved(slot_idx);
+            Ok(None)
+        }
+        Err(g5::Gm107Gddr5Error::RollbackFailed(snap)) => {
+            gm107_gddr5_retain_pending(slot_idx, &snap);
+            // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_GM107_GDDR5_RESTORE, 0x8000_0001);
+            }
+            Err(-5)
+        }
+        Err(_) => {
+            gm107_gddr5_release_reserved(slot_idx);
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn restore_gm107_gddr5_timings(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    snap: &nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Snapshot,
+    slot_idx: usize,
+) -> Result<(), i32> {
+    // SAFETY: Caller holds the runtime park session for `lease`; BAR0 remains mapped until guard drop.
+    let mut guard = match unsafe { lease.lock_register_io() } {
+        Ok(g) => g,
+        Err(err) => {
+            gm107_gddr5_retain_pending(slot_idx, snap);
+            // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_GM107_GDDR5_RESTORE, 0x8000_0001);
+            }
+            return Err(err);
+        }
+    };
+    let ok = nv_rs_core::gpu::gm107_gddr5_timings::restore_gm107_gddr5(&mut guard, snap).is_ok();
+    drop(guard);
+    if ok {
+        gm107_gddr5_release_reserved(slot_idx);
+    } else {
+        gm107_gddr5_retain_pending(slot_idx, snap);
+    }
+    // SAFETY: `pci` is the live PCI device token for this open GPU lease.
+    unsafe {
+        nv_rs_bringup_note(
+            pci,
+            NOTE_GM107_GDDR5_RESTORE,
+            if ok { 0 } else { 0x8000_0001 },
+        );
+    }
+    if ok {
+        Ok(())
+    } else {
+        Err(-5)
+    }
+}
+
 /// Applies opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (#1, #170).
 /// Kept `#[inline(never)]` so the 256-byte BDF map buffer stays out of the caller's frame.
 #[inline(never)]
@@ -5090,28 +7040,69 @@ fn apply_opt_in_gp100_hbm(
     }
 }
 
+#[derive(Clone, Copy)]
 struct RetainedGddr5xBaseline {
-    bdf_key: core::sync::atomic::AtomicU64,
-    boot0: core::sync::atomic::AtomicU32,
-    config3: core::sync::atomic::AtomicU32,
-    config4: core::sync::atomic::AtomicU32,
+    occupied: bool,
+    bdf_key: u64,
+    owner_gen: u64,
+    identity: crate::gpu::LegacyPcieIdentity,
+    boot0: u32,
+    config3: u32,
+    config4: u32,
 }
 
-#[allow(clippy::declare_interior_mutable_const)]
 const EMPTY_RETAINED_GDDR5X: RetainedGddr5xBaseline = RetainedGddr5xBaseline {
-    bdf_key: core::sync::atomic::AtomicU64::new(0),
-    boot0: core::sync::atomic::AtomicU32::new(0),
-    config3: core::sync::atomic::AtomicU32::new(0),
-    config4: core::sync::atomic::AtomicU32::new(0),
+    occupied: false,
+    bdf_key: 0,
+    owner_gen: 0,
+    identity: crate::gpu::LegacyPcieIdentity {
+        dsn: 0,
+        silicon_uuid: [0u8; 16],
+        boot0: 0,
+    },
+    boot0: 0,
+    config3: 0,
+    config4: 0,
 };
 
-static RETAINED_GDDR5X_BASELINES: [RetainedGddr5xBaseline; 16] = [EMPTY_RETAINED_GDDR5X; 16];
+struct RetainedGddr5xTable(core::cell::UnsafeCell<[RetainedGddr5xBaseline; 16]>);
+
+// SAFETY: All accesses to `RETAINED_GDDR5X_BASELINES` are serialized by `RetainedGddr5xLockGuard`.
+unsafe impl Sync for RetainedGddr5xTable {}
+
+static RETAINED_GDDR5X_LOCK: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+struct RetainedGddr5xLockGuard;
+
+impl RetainedGddr5xLockGuard {
+    fn lock() -> Self {
+        use core::sync::atomic::Ordering;
+        while RETAINED_GDDR5X_LOCK
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        Self
+    }
+}
+
+impl Drop for RetainedGddr5xLockGuard {
+    fn drop(&mut self) {
+        RETAINED_GDDR5X_LOCK.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
+static RETAINED_GDDR5X_BASELINES: RetainedGddr5xTable =
+    RetainedGddr5xTable(core::cell::UnsafeCell::new([EMPTY_RETAINED_GDDR5X; 16]));
 
 fn gddr5x_pci_key(pci: *mut core::ffi::c_void) -> u64 {
     let mut dom = 0u16;
     let mut bus = 0u8;
     let mut dev = 0u8;
     let mut func = 0u8;
+    // SAFETY: `pci` is a live PCI handle and out-pointers are valid stack slots.
     if unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) } {
         (1u64 << 63)
             | (u64::from(dom) << 16)
@@ -5123,68 +7114,310 @@ fn gddr5x_pci_key(pci: *mut core::ffi::c_void) -> u64 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetainedGddr5xLookup {
+    None,
+    Verified(nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot),
+    UnresolvedIdentity,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gddr5xReserve {
+    Reserved,
+    TableFull,
+    UnresolvedIdentity,
+}
+
+fn gddr5x_slot_matches_identity(
+    slot: &RetainedGddr5xBaseline,
+    ident: crate::gpu::LegacyPcieIdentity,
+) -> bool {
+    slot.occupied
+        && slot.identity.is_verifiable()
+        && crate::gpu::match_endpoint_identity(slot.identity, ident)
+            == crate::gpu::RetainedLegacyPcieMatch::SameVerified
+}
+
+fn gddr5x_slot_matches_verified(
+    slot: &RetainedGddr5xBaseline,
+    ident: crate::gpu::LegacyPcieIdentity,
+) -> bool {
+    slot.boot0 != 0 && gddr5x_slot_matches_identity(slot, ident)
+}
+
+fn gddr5x_slot_is_unresolved(
+    slot: &RetainedGddr5xBaseline,
+    bdf_key: u64,
+    ident: crate::gpu::LegacyPcieIdentity,
+) -> bool {
+    if !slot.occupied {
+        return false;
+    }
+    if slot.identity.is_verifiable() {
+        crate::gpu::match_endpoint_identity(slot.identity, ident)
+            == crate::gpu::RetainedLegacyPcieMatch::Unverified
+    } else {
+        slot.bdf_key == bdf_key
+    }
+}
+
+fn update_gddr5x_slot_identity(
+    slot: &mut RetainedGddr5xBaseline,
+    bdf_key: u64,
+    owner_gen: u64,
+    ident: crate::gpu::LegacyPcieIdentity,
+) {
+    slot.bdf_key = bdf_key;
+    slot.owner_gen = owner_gen;
+    if slot.identity.dsn == 0 && ident.dsn != 0 {
+        slot.identity.dsn = ident.dsn;
+    }
+    if nv_rs_core::le::idx::eq(&slot.identity.silicon_uuid, &[0u8; 16])
+        && !nv_rs_core::le::idx::eq(&ident.silicon_uuid, &[0u8; 16])
+    {
+        nv_rs_core::le::idx::copy(&mut slot.identity.silicon_uuid, &ident.silicon_uuid);
+    }
+    if slot.identity.boot0 == 0 && ident.boot0 != 0 {
+        slot.identity.boot0 = ident.boot0;
+    }
+}
+
+fn clear_gddr5x_slot(slot: &mut RetainedGddr5xBaseline) {
+    slot.occupied = false;
+    slot.bdf_key = 0;
+    slot.owner_gen = 0;
+    slot.identity.dsn = 0;
+    nv_rs_core::le::idx::zero(&mut slot.identity.silicon_uuid);
+    slot.identity.boot0 = 0;
+    slot.boot0 = 0;
+    slot.config3 = 0;
+    slot.config4 = 0;
+}
+
+fn reserve_gddr5x_baseline_slot(
+    bdf_key: u64,
+    owner_gen: u64,
+    ident: crate::gpu::LegacyPcieIdentity,
+) -> Gddr5xReserve {
+    if !ident.is_verifiable() {
+        return Gddr5xReserve::UnresolvedIdentity;
+    }
+    let _lock = RetainedGddr5xLockGuard::lock();
+    // SAFETY: `RetainedGddr5xLockGuard` serializes access to `RETAINED_GDDR5X_BASELINES`.
+    let slots = unsafe { &mut *RETAINED_GDDR5X_BASELINES.0.get() };
+    if slots
+        .iter()
+        .any(|slot| gddr5x_slot_is_unresolved(slot, bdf_key, ident))
+    {
+        return Gddr5xReserve::UnresolvedIdentity;
+    }
+    for slot in slots.iter_mut() {
+        if gddr5x_slot_matches_identity(slot, ident) {
+            update_gddr5x_slot_identity(slot, bdf_key, owner_gen, ident);
+            return Gddr5xReserve::Reserved;
+        }
+    }
+    for slot in slots.iter_mut() {
+        if !slot.occupied {
+            slot.occupied = true;
+            slot.bdf_key = bdf_key;
+            slot.owner_gen = owner_gen;
+            slot.identity.dsn = ident.dsn;
+            nv_rs_core::le::idx::copy(&mut slot.identity.silicon_uuid, &ident.silicon_uuid);
+            slot.identity.boot0 = ident.boot0;
+            slot.boot0 = 0;
+            slot.config3 = 0;
+            slot.config4 = 0;
+            return Gddr5xReserve::Reserved;
+        }
+    }
+    Gddr5xReserve::TableFull
+}
+
+fn release_gddr5x_reservation(ident: crate::gpu::LegacyPcieIdentity, owner_gen: u64) {
+    let _lock = RetainedGddr5xLockGuard::lock();
+    // SAFETY: `RetainedGddr5xLockGuard` serializes access to `RETAINED_GDDR5X_BASELINES`.
+    let slots = unsafe { &mut *RETAINED_GDDR5X_BASELINES.0.get() };
+    for slot in slots.iter_mut() {
+        if slot.boot0 == 0
+            && slot.owner_gen == owner_gen
+            && gddr5x_slot_matches_identity(slot, ident)
+        {
+            clear_gddr5x_slot(slot);
+            return;
+        }
+    }
+}
+
+fn retain_gddr5x_baseline_with_identity(
+    bdf_key: u64,
+    owner_gen: u64,
+    ident: crate::gpu::LegacyPcieIdentity,
+    snap: nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot,
+) -> bool {
+    if !ident.is_verifiable() || snap.boot0 == 0 {
+        return false;
+    }
+    let _lock = RetainedGddr5xLockGuard::lock();
+    // SAFETY: `RetainedGddr5xLockGuard` serializes access to `RETAINED_GDDR5X_BASELINES`.
+    let slots = unsafe { &mut *RETAINED_GDDR5X_BASELINES.0.get() };
+    for slot in slots.iter_mut() {
+        if gddr5x_slot_matches_identity(slot, ident) {
+            // Preserve the original factory snapshot if already retained; populate if reserved.
+            update_gddr5x_slot_identity(slot, bdf_key, owner_gen, ident);
+            if slot.boot0 == 0 {
+                slot.boot0 = snap.boot0;
+                slot.config3 = snap.config3;
+                slot.config4 = snap.config4;
+            }
+            return true;
+        }
+    }
+    // Never overwrite or shadow an unresolved factory baseline record.
+    if slots
+        .iter()
+        .any(|slot| gddr5x_slot_is_unresolved(slot, bdf_key, ident))
+    {
+        return false;
+    }
+    for slot in slots.iter_mut() {
+        if !slot.occupied {
+            slot.occupied = true;
+            slot.bdf_key = bdf_key;
+            slot.owner_gen = owner_gen;
+            slot.identity.dsn = ident.dsn;
+            nv_rs_core::le::idx::copy(&mut slot.identity.silicon_uuid, &ident.silicon_uuid);
+            slot.identity.boot0 = ident.boot0;
+            slot.boot0 = snap.boot0;
+            slot.config3 = snap.config3;
+            slot.config4 = snap.config4;
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
 fn retain_gddr5x_baseline(
+    lease: &GpuLease,
     pci: *mut core::ffi::c_void,
     snap: nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot,
 ) {
-    use core::sync::atomic::Ordering;
-    let key = gddr5x_pci_key(pci);
-    for slot in RETAINED_GDDR5X_BASELINES.iter() {
-        if slot.bdf_key.load(Ordering::Acquire) == key {
-            // Preserve the original factory snapshot if already retained.
-            return;
-        }
-    }
-    for slot in RETAINED_GDDR5X_BASELINES.iter() {
-        if slot
-            .bdf_key
-            .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            slot.boot0.store(snap.boot0, Ordering::Release);
-            slot.config3.store(snap.config3, Ordering::Release);
-            slot.config4.store(snap.config4, Ordering::Release);
-            return;
-        }
-    }
+    let _ = retain_gddr5x_baseline_with_identity(
+        gddr5x_pci_key(pci),
+        lease.legacy_pcie_owner_gen(),
+        lease.legacy_pcie_endpoint_identity(),
+        snap,
+    );
 }
 
-fn load_retained_gddr5x_baseline(
+fn lookup_retained_gddr5x_baseline(
+    lease: &GpuLease,
     pci: *mut core::ffi::c_void,
-) -> Option<nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot> {
-    use core::sync::atomic::Ordering;
+) -> RetainedGddr5xLookup {
     let key = gddr5x_pci_key(pci);
-    for slot in RETAINED_GDDR5X_BASELINES.iter() {
-        if slot.bdf_key.load(Ordering::Acquire) == key {
-            let boot0 = slot.boot0.load(Ordering::Acquire);
-            if boot0 == 0 {
-                return None;
-            }
-            return Some(nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot {
-                boot0,
-                fbio_broadcast: 0,
-                timing1_refresh: 0,
-                config0: 0,
-                config1: 0,
-                config2: 0,
-                config3: slot.config3.load(Ordering::Acquire),
-                config4: slot.config4.load(Ordering::Acquire),
-            });
+    let ident = lease.legacy_pcie_endpoint_identity();
+    let _lock = RetainedGddr5xLockGuard::lock();
+    // SAFETY: `RetainedGddr5xLockGuard` serializes access to `RETAINED_GDDR5X_BASELINES`.
+    let slots = unsafe { &*RETAINED_GDDR5X_BASELINES.0.get() };
+    for slot in slots.iter() {
+        if gddr5x_slot_matches_verified(slot, ident) {
+            return RetainedGddr5xLookup::Verified(
+                nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot {
+                    boot0: slot.boot0,
+                    fbio_broadcast: 0,
+                    timing1_refresh: 0,
+                    config0: 0,
+                    config1: 0,
+                    config2: 0,
+                    config3: slot.config3,
+                    config4: slot.config4,
+                },
+            );
         }
     }
-    None
+    if slots
+        .iter()
+        .any(|slot| gddr5x_slot_is_unresolved(slot, key, ident))
+    {
+        return RetainedGddr5xLookup::UnresolvedIdentity;
+    }
+    RetainedGddr5xLookup::None
 }
 
-fn clear_retained_gddr5x_baseline(pci: *mut core::ffi::c_void) {
-    use core::sync::atomic::Ordering;
-    let key = gddr5x_pci_key(pci);
-    for slot in RETAINED_GDDR5X_BASELINES.iter() {
-        if slot.bdf_key.load(Ordering::Acquire) == key {
-            slot.boot0.store(0, Ordering::Release);
-            slot.config3.store(0, Ordering::Release);
-            slot.config4.store(0, Ordering::Release);
-            slot.bdf_key.store(0, Ordering::Release);
+fn clear_retained_gddr5x_baseline(lease: &GpuLease, pci: *mut core::ffi::c_void) {
+    let _ = pci;
+    let ident = lease.legacy_pcie_endpoint_identity();
+    let _lock = RetainedGddr5xLockGuard::lock();
+    // SAFETY: `RetainedGddr5xLockGuard` serializes access to `RETAINED_GDDR5X_BASELINES`.
+    let slots = unsafe { &mut *RETAINED_GDDR5X_BASELINES.0.get() };
+    for slot in slots.iter_mut() {
+        if gddr5x_slot_matches_verified(slot, ident) {
+            clear_gddr5x_slot(slot);
             return;
+        }
+    }
+}
+
+#[inline(never)]
+fn run_pascal_gddr5x_startup_stage(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) -> Result<(), i32> {
+    match lookup_retained_gddr5x_baseline(lease, pci) {
+        RetainedGddr5xLookup::Verified(pending) => {
+            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(guard, &pending).is_ok() {
+                clear_retained_gddr5x_baseline(lease, pci);
+            } else {
+                return Err(-5);
+            }
+        }
+        RetainedGddr5xLookup::UnresolvedIdentity => {
+            // Fail closed when a retained factory baseline cannot be verified for this
+            // endpoint: never tune over still-tuned registers and keep the factory record intact.
+            return Err(-5);
+        }
+        RetainedGddr5xLookup::None => {}
+    }
+    let target = resolve_opt_in_gddr5x_profile(pci);
+    if target == nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingProfile::Stock {
+        return Ok(());
+    }
+    let ident = lease.legacy_pcie_endpoint_identity();
+    if !ident.is_verifiable() {
+        return Ok(());
+    }
+    let bdf_key = gddr5x_pci_key(pci);
+    let owner_gen = lease.legacy_pcie_owner_gen();
+    match reserve_gddr5x_baseline_slot(bdf_key, owner_gen, ident) {
+        Gddr5xReserve::Reserved => {}
+        Gddr5xReserve::TableFull => return Ok(()),
+        Gddr5xReserve::UnresolvedIdentity => return Err(-5),
+    }
+    match apply_opt_in_gddr5x_timings(target, guard) {
+        Gddr5xApplyOutcome::Unchanged => {
+            release_gddr5x_reservation(ident, owner_gen);
+            Ok(())
+        }
+        Gddr5xApplyOutcome::Applied(snap) => {
+            if retain_gddr5x_baseline_with_identity(bdf_key, owner_gen, ident, snap) {
+                Ok(())
+            } else {
+                let _ = nv_rs_core::gpu::gddr5x_timings::restore_baseline(guard, &snap);
+                release_gddr5x_reservation(ident, owner_gen);
+                Err(-5)
+            }
+        }
+        Gddr5xApplyOutcome::RollbackFailed(snap) => {
+            let stored = retain_gddr5x_baseline_with_identity(bdf_key, owner_gen, ident, snap);
+            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(guard, &snap).is_ok() {
+                clear_retained_gddr5x_baseline(lease, pci);
+                release_gddr5x_reservation(ident, owner_gen);
+            } else if !stored {
+                release_gddr5x_reservation(ident, owner_gen);
+            }
+            Err(-5)
         }
     }
 }
@@ -5195,37 +7428,47 @@ enum Gddr5xApplyOutcome {
     RollbackFailed(nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot),
 }
 
-/// Applies opt-in Pascal GP102/GP104 GDDR5X runtime memory timings (#171).
+/// Resolves the effective opt-in GDDR5X timing profile for `pci`.
 /// Kept `#[inline(never)]` so the 256-byte BDF map buffer stays out of the caller's frame.
 #[inline(never)]
-fn apply_opt_in_gddr5x_timings(
+fn resolve_opt_in_gddr5x_profile(
     pci: *mut core::ffi::c_void,
-    guard: &mut LockedGpuRegisters,
-) -> Gddr5xApplyOutcome {
-    use nv_rs_core::gpu::gddr5x_timings::{
-        Gddr5xTimingError, Gddr5xTimingProfile, apply_profile, effective_profile_for_bdf,
-    };
+) -> nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingProfile {
+    use nv_rs_core::gpu::gddr5x_timings::{Gddr5xTimingProfile, effective_profile_for_bdf};
+    // SAFETY: reads read-only module parameter and copies bounded BDF map into local buffer.
     let global_raw = unsafe { nv_rs_gddr5x_timing_profile() };
     let mut map_buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
+    // SAFETY: `map_buf` has capacity 256 bytes and `nv_rs_gddr5x_timing_map_copy` writes at most `cap` bytes.
     let map_len = unsafe { nv_rs_gddr5x_timing_map_copy(map_buf.as_mut_ptr().cast::<u8>(), 256) }
         .min(256);
     let mut dom = 0u16;
     let mut bus = 0u8;
     let mut dev = 0u8;
     let mut func = 0u8;
-    let target = if map_len > 0
-        && unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) }
-    {
-        let map_slice = unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
+    // SAFETY: `pci` is a live PCI handle and out-pointers are valid stack slots.
+    if map_len > 0 && unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) } {
+        // SAFETY: `nv_rs_gddr5x_timing_map_copy` initialized the first `map_len` bytes.
+        let map_slice =
+            unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
         effective_profile_for_bdf(global_raw, map_slice, dom, bus, dev, func)
     } else {
         Gddr5xTimingProfile::from_raw(global_raw).unwrap_or(Gddr5xTimingProfile::Stock)
-    };
+    }
+}
+
+/// Applies opt-in Pascal GP102/GP104 GDDR5X runtime memory timings (#171).
+#[inline(never)]
+fn apply_opt_in_gddr5x_timings(
+    target: nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingProfile,
+    guard: &mut LockedGpuRegisters,
+) -> Gddr5xApplyOutcome {
+    use nv_rs_core::gpu::gddr5x_timings::{Gddr5xTimingError, Gddr5xTimingProfile, apply_profile};
     if target == Gddr5xTimingProfile::Stock {
         return Gddr5xApplyOutcome::Unchanged;
     }
     match apply_profile(guard, target) {
         Ok(outcome) => {
+            // SAFETY: logging helper takes only scalar values.
             unsafe {
                 nv_rs_gddr5x_timing_log(
                     outcome.profile.as_u32(),
@@ -5299,19 +7542,24 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     // is the only cold-open caller of the inventory, so record the
                     // read-only registers here. The inventory describes the card,
                     // not the level: `boot_gsp_rm` returns at its level-0 gate
-                    // before any other read. No write is made and no GSP register
-                    // state is touched. The GV100 firmware container probe stays on
-                    // the pre-GSP path, where that container is the one consumed.
+                    // before any other read. When `level > 0`, restore any pending
+                    // PCIe baseline first so inventory sees the pre-override view
+                    // and an inventory failure cannot bypass restoration.
+                    let (_runtime, level) = resolve_bringup_mode();
+                    restore_pending_legacy_pcie_if_open_active(&lease, level)?;
                     if nv_rs_hardware_inventory() {
                         log_register_inventory(&lease)?;
                     }
-                    let (_runtime, level) = resolve_bringup_mode();
                     return crate::gsp_bringup::boot_gsp_rm(&lease, boot_id, level);
                 }
                 if let Some(legacy_profile) =
                     nv_rs_core::gpu::legacy_hal::chip::profile_for_pmc_boot(boot.boot0, boot.boot42)
                 {
                     open_trace_note(lease.pci_token(), 0x05);
+                    let (runtime, level) = resolve_bringup_mode();
+                    if !legacy_profile.id.is_kepler() {
+                        restore_pending_legacy_pcie_if_open_active(&lease, level)?;
+                    }
                     #[cfg(not(nv_rs_edu_guest))]
                     if legacy_profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107
                         && nv_rs_core::gpu::gm107_clock_gating::Gm107CgMode::from_param(
@@ -5321,13 +7569,22 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     {
                         return Err(-22);
                     }
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if legacy_profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107
+                        && nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile::from_param(
+                            nv_rs_gm107_gddr5_profile(),
+                        )
+                        .is_none()
+                    {
+                        return Err(-22);
+                    }
                     // The legacy pre-GSP path never reaches `run_first_open_stages`,
                     // so this is its only cold-open caller of the inventory. Without it
                     // `hardware_inventory=1` logs nothing on Maxwell or Pascal and
                     // `tools/run_hardware_first_open.py` can never satisfy its
-                    // `inventory > 0` pass criterion. No write is made and no chip
-                    // state is touched; the GV100 firmware container probe stays in
-                    // `log_inventory`, where that container is the one consumed.
+                    // `inventory > 0` pass criterion. No write is made when `level == 0`
+                    // or no PCIe baseline is pending; the GV100 firmware container probe
+                    // stays in `log_inventory`, where that container is the one consumed.
                     if nv_rs_hardware_inventory() {
                         if legacy_profile.id.is_kepler() {
                             log_kepler_inventory(&lease)?;
@@ -5335,13 +7592,19 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                             log_register_inventory(&lease)?;
                         }
                     }
-                    let (runtime, level) = resolve_bringup_mode();
                     #[cfg(not(nv_rs_edu_guest))]
                     if legacy_profile.id.is_pascal() {
                         crate::irq::retry_deferred_cold_irq_closes_for_pci(lease.pci_token())?;
                     }
                     return boot_maxwell_pascal_pre_gsp(&lease, legacy_profile, level, runtime);
                 }
+                // Opt-in GV100 clock gating (#1803): validated before the cold-IRQ
+                // admit and the PMC route writes below, so an invalid value fails
+                // with -EINVAL before any hardware is mutated.
+                #[cfg(not(nv_rs_edu_guest))]
+                let gv100_cg = validated_gv100_cg()?;
+                #[cfg(nv_rs_edu_guest)]
+                let gv100_cg = 0u32;
                 #[cfg(not(nv_rs_edu_guest))]
                 crate::irq::retry_deferred_cold_irq_closes_for_pci(lease.pci_token())?;
                 #[cfg(not(nv_rs_edu_guest))]
@@ -5390,7 +7653,7 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     drop(guard);
                     let inventory = nv_rs_hardware_inventory();
                     let (runtime, level) = resolve_bringup_mode();
-                    run_first_open_stages(&lease, inventory, runtime, level)
+                    run_first_open_stages(&lease, inventory, runtime, level, gv100_cg)
                 })?
             })?
         })();
@@ -5562,7 +7825,8 @@ mod pm_verify_tests {
         fixture_mmio_set,
         fixture_mmio_fail_read_nth, fixture_mmio_writes, fixture_mmio_after_reads_seen_count,
         fixture_module_pins,
-        fixture_pci_close, fixture_pci_create, fixture_pci_remove,
+        fixture_pci_close, fixture_pci_create, fixture_pci_remove, fixture_pci_set_dsn,
+        fixture_register_accesses,
         fixture_gpu_owner_destroy, fixture_gpu_owner_lock, fixture_gpu_owner_retry,
         fixture_gpu_owner_unlock,
         run_first_open_stages, verify_boot0_alive, StageOwner, FIRST_OPEN_INIT_LOAD,
@@ -5693,6 +7957,7 @@ mod pm_verify_tests {
                 profile_for_chip(ChipId::Gm107),
                 1,
                 true,
+                None,
             );
             (result, gpu.writes() - before)
         };
@@ -5743,6 +8008,7 @@ mod pm_verify_tests {
                 profile_for_chip(ChipId::Gp107),
                 1,
                 runtime,
+                None,
             );
             // SAFETY: as above; these read back what the start stored last.
             let (set, clear) = unsafe {
@@ -5777,6 +8043,7 @@ mod pm_verify_tests {
                 profile_for_chip(ChipId::Gp100),
                 1,
                 true,
+                None,
             );
             (result, gpu.writes() - before)
         };
@@ -5888,7 +8155,7 @@ mod pm_verify_tests {
     fn start_inner(gpu: &GpuFixture) -> Result<(), i32> {
         use nv_rs_core::gpu::legacy_hal::chip::profile_for_chip;
         let gp100 = profile_for_chip(ChipId::Gp100);
-        super::boot_maxwell_pascal_pre_gsp_inner(&gpu.lease(), gp100, 1, true)
+        super::boot_maxwell_pascal_pre_gsp_inner(&gpu.lease(), gp100, 1, true, None)
     }
 
     fn start_gp100(device: u16) -> (Result<(), i32>, u32) {
@@ -5951,9 +8218,11 @@ mod pm_verify_tests {
     #[test]
     fn a_missing_file_of_the_signed_start_does_not_keep_the_memory_clock_changed() {
         use crate::gp100_signed_gr::tests::Files;
-        use nv_rs_core::gpu::hbm_clock::{HbmCoeff, CFG_PLL_LOCK, PROFILE_GP100};
+        use nv_rs_core::gpu::hbm_clock::{HbmCoeff, CFG_PLL_LOCK, PROFILE_GP100, PTOP_SCAL_NUM_FBPAS};
         const STOCK: HbmCoeff = HbmCoeff(0x0001_3502);
         let start = |gpu: &GpuFixture| {
+            // SAFETY: the fixture exclusively owns this test register map.
+            unsafe { fixture_mmio_set(PTOP_SCAL_NUM_FBPAS.into(), 16) };
             for &site in PROFILE_GP100.sites {
                 // SAFETY: the fixture exclusively owns this test register map.
                 unsafe {
@@ -6015,6 +8284,41 @@ mod pm_verify_tests {
         }
     }
 
+    /// #1803 review (the never-fatal contract): when one saved baseline cannot
+    /// be restored — here a register whose read-back after the restore write
+    /// does not answer — the teardown still succeeds and the failure is
+    /// carried by the `NOTE_RESTORE` note (the verified count, with bit 31
+    /// set). The opt-in provider's restore is a note, not an open error.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_clock_gating_restore_that_does_not_read_back_is_noted_not_fatal() {
+        let fixture = GpuFixture::new(DevinitProgress::Fresh, 0);
+        let lease = fixture.lease();
+        let mut stages = StageOwner::new(&lease, None, 3, false, false, false, 1);
+        let mut saved = crate::gv100_objbus_load::SavedRegs::new().expect("kernel heap");
+        {
+            // SAFETY: the fixture holds a live GPU lease and serializes test access.
+            let mut guard = unsafe { lease.lock_register_io().unwrap() };
+            let status =
+                crate::gv100_objbus_load::load_objbus(&mut guard, core::ptr::null_mut(), &mut saved);
+            assert_eq!(status, Ok(NvStatus::OK));
+        }
+        assert_eq!(saved.len(), 11);
+        stages.gv100_objbus_saved = Some(saved);
+        // The read-back after the restore write of 0x1900 fails: the fault is
+        // armed after the load, so that read-back is the first read of the
+        // offset the fixture counts.
+        // SAFETY: the fixture exclusively owns this test register map.
+        unsafe { fixture_mmio_fail_read_nth(0x1900, 1) };
+        crate::rmapi_engine::take_test_notes();
+        let result = stages.teardown();
+        let notes = crate::rmapi_engine::take_test_notes();
+        // Never fatal: the teardown succeeds, and the note carries the ten
+        // verified restores with bit 31 set for the one that failed.
+        assert_eq!(result, Ok(()));
+        assert!(notes.contains(&(crate::gv100_objbus_load::NOTE_RESTORE, 10 | 0x8000_0000)));
+    }
+
     /// The access mask and the line register of I2C port 2.
     #[cfg(not(nv_rs_edu_guest))]
     const INA3221_PORT: (u64, u64) = (0xd7a8, 0xd054);
@@ -6039,6 +8343,7 @@ mod pm_verify_tests {
             fixture_mmio_halt_on_write(lines, 0x30);
         }
         let mut sensor = Some(nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221 {
+            device: 0,
             port: 2,
             addr_7bit: 0x40,
             shunts_fxp8_8: [0x0200; 3],
@@ -6049,7 +8354,8 @@ mod pm_verify_tests {
             // SAFETY: these read the fixture's own counters.
             let counters = || unsafe { (fixture_register_accesses(), fixture_mmio_writes()) };
             let before = counters();
-            let mw = super::poll_cpu_board_power(&lease, chip, &mut sensor, first);
+            let mw = super::poll_cpu_board_power(&lease, chip, &mut sensor, None, first)
+                .map(|p| p.mw);
             let after = counters();
             let notes = crate::rmapi_engine::take_test_notes();
             (mw, after.0 - before.0, after.1 - before.1, sensor.is_some(), notes)
@@ -6128,7 +8434,7 @@ mod pm_verify_tests {
     fn pre_init_retention_error_stops_the_stage_before_init_or_load() {
         let fixture = GpuFixture::new(DevinitProgress::Fresh, 0);
         let lease = fixture.lease();
-        let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+        let mut stages = StageOwner::new(&lease, None, 1, false, false, false, 0);
         // SAFETY: the fixture holds a live GPU lease and serializes test access.
         stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
         stages.cold_post_override = Some(fail_cold_post);
@@ -6148,7 +8454,7 @@ mod pm_verify_tests {
     fn pre_init_retained_progress_refuses_even_with_posted_marker() {
         let fixture = GpuFixture::new(DevinitProgress::DmaRetained, 2);
         let lease = fixture.lease();
-        let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+        let mut stages = StageOwner::new(&lease, None, 1, false, false, false, 0);
         // SAFETY: the fixture holds a live GPU lease and serializes test access.
         stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
         let writes_before = fixture.writes();
@@ -6186,7 +8492,7 @@ mod pm_verify_tests {
                 }
             }
             let lease = fixture.lease();
-            let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+            let mut stages = StageOwner::new(&lease, None, 1, false, false, false, 0);
             // SAFETY: the fixture holds a live GPU lease and serializes register access.
             stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
             let _ = stages.run_pre_init();
@@ -6313,7 +8619,7 @@ mod pm_verify_tests {
             // SAFETY: the fixture retains the GPU owner and this test runs serially.
             let generation = unsafe { gpu::fixture_seed_waiting_gv100_recovery(fixture.raw, uuid) };
             assert!(gpu::fixture_waiting_gv100_recovery(uuid));
-            let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+            let mut stages = StageOwner::new(&lease, None, 1, false, false, false, 0);
             stages.cold_post_override = Some(fail_cold_post);
             // SAFETY: the fixture holds a live GPU lease and serializes test access.
             stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
@@ -6327,7 +8633,7 @@ mod pm_verify_tests {
             let lease = fixture.lease();
             // SAFETY: the fixture retains the GPU owner and this test runs serially.
             let generation = unsafe { gpu::fixture_seed_waiting_gv100_recovery(fixture.raw, uuid) };
-            let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+            let mut stages = StageOwner::new(&lease, None, 1, false, false, false, 0);
             stages.cold_post_override = Some(|| Ok(()));
             // SAFETY: the fixture holds a live GPU lease and serializes test access.
             stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
@@ -6344,7 +8650,7 @@ mod pm_verify_tests {
         let lease = fixture.lease();
         // SAFETY: the fixture retains the owner and this test is serial.
         let generation = unsafe { gpu::fixture_seed_waiting_gv100_recovery(fixture.raw, uuid) };
-        let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+        let mut stages = StageOwner::new(&lease, None, 1, false, false, false, 0);
         stages.cold_post_override = Some(fail_cold_post);
         // SAFETY: the live fixture lease owns and serializes the GPU's register access.
         stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
@@ -6461,10 +8767,32 @@ mod pm_verify_tests {
         let _lease = fixture.lease();
         FIRST_OPEN_INIT_LOAD.store(0, Ordering::SeqCst);
         assert_eq!(
-            run_first_open_stages(&_lease, false, false, 1),
+            run_first_open_stages(&_lease, false, false, 1, 0),
             Err(-5)
         );
         assert_eq!(FIRST_OPEN_INIT_LOAD.load(Ordering::SeqCst), 0);
+    }
+
+    /// #1803: `gv100_cg` values no provider serves fail the open with -EINVAL
+    /// in the validation the first-open caller runs before its cold-IRQ admit
+    /// and PMC route writes; the served values (0, 1, 2) pass through.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gv100_cg_rejects_unserved_values_before_the_open_touches_hardware() {
+        use super::validated_gv100_cg;
+
+        unsafe extern "C" {
+            safe fn fixture_gv100_cg_set(value: u32);
+        }
+        for value in [3, 4, u32::MAX] {
+            fixture_gv100_cg_set(value);
+            assert_eq!(validated_gv100_cg(), Err(-22), "gv100_cg={value}");
+        }
+        for value in [0, 1, 2] {
+            fixture_gv100_cg_set(value);
+            assert_eq!(validated_gv100_cg(), Ok(value), "gv100_cg={value}");
+        }
+        fixture_gv100_cg_set(0);
     }
 
     #[test]
@@ -6530,7 +8858,7 @@ mod pm_verify_tests {
 
         // Busy lock: poll is never invoked and caller gets `None` (skip telemetry update).
         let polled = Cell::new(false);
-        let busy = poll_parked_pmu_power_with::<MockGuard<'_>>(
+        let busy = poll_parked_pmu_power_with::<MockGuard<'_>, u32>(
             || None,
             || {
                 polled.set(true);
@@ -6563,7 +8891,7 @@ mod pm_verify_tests {
                 held.set(true);
                 Some(MockGuard(&held))
             },
-            || None,
+            || None::<u32>,
         );
         assert_eq!(failed, Some(None));
         assert!(!held.get());
@@ -6617,6 +8945,952 @@ mod pm_verify_tests {
         assert_eq!(
             probe_gp104_fb_for_startup(true, ChipId::Gp104, true, || Err(-5)),
             Err(-5)
+        );
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gp100_runtime_flush_requires_verified_baseline_before_register_access() {
+        use crate::gpu::{GpuLease, KernelGpu};
+        use crate::gsp_quarantine::test_quarantine_lock;
+        use nv_rs_core::gpu::hbm_clock::HbmCoeff;
+
+        unsafe extern "C" fn lock(_: *mut c_void) -> i32 { 0 }
+        unsafe extern "C" fn done(_: *mut c_void) {}
+
+        let _guard = test_quarantine_lock();
+        let info = ProbeInfo {
+            vendor: 0x10de, device: 0x15f0, subvendor: 0x10de, subdevice: 0,
+            boot0: 0x1300_00a1, boot1: 0, boot42: 0x1300_0000,
+        };
+        // SAFETY: `fixture_pci_create` returns a fresh test PCI handle owned by this test.
+        let pci = unsafe { fixture_pci_create() };
+        let (dsn, baseline) = (0x1234_5678_9abc_def0, HbmCoeff(0x0001_3502));
+        let mut storage = std::boxed::Box::<KernelGpu>::new_uninit();
+        let raw = MaybeUninit::as_mut_ptr(&mut storage);
+        let prepare = || {
+            // SAFETY: `pci` is live, `raw` is pinned boxed storage, and no other leases exist.
+            unsafe {
+                assert_eq!(
+                    gpu::nv_rs_gpu_prepare_owned(pci, &info, raw, pci, Some(done), Some(done), Some(lock), Some(done)),
+                    0
+                );
+                assert_eq!(gpu::nv_rs_gpu_set_probe_identity(raw, 5, 26, 3, 0, 0), 0);
+                GpuLease::acquire_pinned(raw).unwrap()
+            }
+        };
+
+        // SAFETY: `pci` is live and single-threaded test owns the lease and `raw`.
+        unsafe {
+            fixture_pci_set_dsn(pci, dsn);
+            let lease = prepare();
+            let guard = lease.lock_register_io().unwrap();
+            assert!(guard.reserve_gp100_hbm_slot());
+            lease.record_gp100_hbm_baseline(baseline);
+            drop(guard);
+            drop(lease);
+            gpu::nv_rs_gpu_release_driver(raw);
+
+            fixture_pci_set_dsn(pci, 0);
+            let lease = prepare();
+            let before = fixture_register_accesses();
+            let gp100 = nv_rs_core::gpu::legacy_hal::chip::profile_for_chip(
+                nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100,
+            );
+            assert_eq!(super::boot_maxwell_pascal_pre_gsp(&lease, gp100, 0, true), Err(-95));
+            assert_eq!(super::boot_maxwell_pascal_pre_gsp(&lease, gp100, 1, false), Err(-11));
+            assert_eq!(fixture_register_accesses(), before);
+            let mut guard = lease.lock_register_io().unwrap();
+            let before = fixture_register_accesses();
+            assert_eq!(super::prepare_gp100_runtime_flush(0, &mut guard).err(), Some(-11));
+            assert_eq!(fixture_live_dma(), 0);
+            assert_eq!(fixture_register_accesses(), before);
+
+            super::PascalFlushOwnerStore::prepare(0, &mut guard).unwrap();
+            let page = super::PascalFlushPage::allocate(0, &mut guard).unwrap();
+            assert!(super::PascalFlushOwnerStore::retain_reserved(page).is_ok());
+            let (before, allocations) = (fixture_register_accesses(), fixture_live_dma());
+            assert_eq!(allocations, 1);
+            assert_eq!(super::prepare_gp100_runtime_flush(0, &mut guard).err(), Some(-11));
+            assert_eq!(fixture_register_accesses(), before);
+            assert_eq!(fixture_live_dma(), allocations);
+
+            let flags = super::PascalFlushOwnerStore::lock();
+            let retained = (&mut *super::PASCAL_FLUSH_OWNERS.0.get())[0].take();
+            super::PascalFlushOwnerStore::unlock(flags);
+            let Some(super::PascalFlushOwnerState::Retained(mut page)) = retained else {
+                panic!("same-owner flush page must remain retained");
+            };
+            assert_eq!(page.pci, pci);
+            page.dma.force_close().unwrap();
+            fixture_pci_set_dsn(pci, dsn);
+            assert_eq!(guard.refresh_gp100_hbm_baseline(), Ok(Some(baseline)));
+            // Populated baseline must still fail closed if live DSN becomes 0 or mismatches.
+            fixture_pci_set_dsn(pci, 0);
+            assert_eq!(guard.refresh_gp100_hbm_baseline(), Err(-11));
+            fixture_pci_set_dsn(pci, dsn ^ 1);
+            assert_eq!(guard.refresh_gp100_hbm_baseline(), Err(-11));
+            fixture_pci_set_dsn(pci, dsn);
+            assert_eq!(guard.refresh_gp100_hbm_baseline(), Ok(Some(baseline)));
+            lease.clear_gp100_hbm_baseline();
+            drop(guard);
+            drop(lease);
+            gpu::nv_rs_gpu_release_driver(raw);
+
+            // Cached nonzero probe DSN must not authorize reservation when live DSN drops to 0.
+            fixture_pci_set_dsn(pci, dsn);
+            assert_eq!(
+                gpu::nv_rs_gpu_prepare_owned(pci, &info, raw, pci, Some(done), Some(done), Some(lock), Some(done)),
+                0
+            );
+            assert_eq!(gpu::nv_rs_gpu_set_probe_identity(raw, 5, 26, 4, 0, 0), 0);
+            let lease = GpuLease::acquire_pinned(raw).unwrap();
+            let guard = lease.lock_register_io().unwrap();
+            fixture_pci_set_dsn(pci, 0);
+            assert_eq!(guard.refresh_gp100_hbm_baseline(), Ok(None));
+            assert!(!guard.reserve_gp100_hbm_slot());
+            fixture_pci_set_dsn(pci, dsn);
+            assert!(guard.reserve_gp100_hbm_slot());
+            lease.release_unused_gp100_hbm_slot();
+            drop(guard);
+            drop(lease);
+            gpu::nv_rs_gpu_release_driver(raw);
+            assert_eq!(fixture_pci_close(pci), 0);
+        }
+    }
+
+    #[test]
+    fn unrecovered_pcie_gen_cleanup_fails_closed_before_next_stage() {
+        use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+        use nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore;
+
+        let _legacy_pcie = gpu::legacy_pcie_restore_table();
+        // Exercise the production `run_legacy_pcie_gen_stage` control flow on a GP104 fixture:
+        // with an unrecovered ASPM baseline persisted on the GPU and a failing BAR0 read,
+        // `run_legacy_pcie_gen_stage` must fail closed (`Err(-5)`) before any later stage runs.
+        let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1340_00a1);
+        let lease = fixture.lease();
+        let pending = PendingLegacyPcieRestore {
+            xve_aspm: Some(0x3),
+            ..PendingLegacyPcieRestore::default()
+        };
+        lease.record_pending_legacy_pcie_restore(&pending);
+        // SAFETY: configure only this fixture's isolated MMIO map to fail the ASPM read once.
+        unsafe {
+            super::fixture_mmio_fail_read_nth(
+                u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_CONTROL_STATUS),
+                1,
+            );
+        }
+        // SAFETY: the fixture holds a live GPU lease and serializes test access.
+        let mut guard = unsafe { lease.lock_register_io().unwrap() };
+        assert_eq!(
+            super::run_legacy_pcie_gen_stage(&lease, lease.pci_token(), ChipId::Gp104, &mut guard),
+            Err(super::LegacyPcieStageError {
+                errno: -5,
+                memory_restore_gate: super::MemoryRestoreGate::AllowSameBindingOrVerified,
+            })
+        );
+        // Once the transient BAR0 fault clears, the next open recovers the ASPM baseline cleanly
+        // and proceeds (`Ok(())`).
+        // SAFETY: configure only this fixture's isolated MMIO map with a valid LCS word.
+        unsafe {
+            fixture_mmio_set(
+                u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_CONTROL_STATUS),
+                (16 << 20) | (1 << 16),
+            );
+        }
+        assert_eq!(
+            super::run_legacy_pcie_gen_stage(&lease, lease.pci_token(), ChipId::Gp104, &mut guard),
+            Ok(())
+        );
+        assert!(lease.pending_legacy_pcie_restore().unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_pcie_gen_stage_runs_auto_bif_at_default_and_honors_opt_outs() {
+        use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+        use nv_rs_core::gpu::pcie_bif::{
+            NV_XVE_LINK_CONTROL_STATUS, NV_XVE_LINK_CONTROL_STATUS_2, NV_XVE_PRIV_MISC_2,
+            NV_XVE_PRIV_XV_0, NV_XVE_PRIV_XV_BLKCG2_PCIE,
+        };
+
+        struct ResetForcePcieGen;
+        impl Drop for ResetForcePcieGen {
+            fn drop(&mut self) {
+                // SAFETY: test-only FFI globals reset to default on exit.
+                unsafe {
+                    super::fixture_force_pcie_gen_set(0);
+                    super::fixture_force_pcie_gen_map_set(core::ptr::null(), 0);
+                    super::fixture_pci_bdf_set(0, 0, 0);
+                    super::fixture_pci_bdf_fail_set(false);
+                }
+            }
+        }
+        let _reset = ResetForcePcieGen;
+        // SAFETY: normalize BDF fixture state in case an earlier test mutated it.
+        unsafe { super::fixture_pci_bdf_set(0, 0, 0) };
+
+        // Seed a Gen3-capable GP104 with verifiable PCI identity (so `reserve_legacy_pcie_slot`
+        // succeeds) already settled at Gen3 so automatic BIF setup applies stock `_nv017632rm`
+        // prerequisites without needing hardware retrain emulation.
+        let seed_gen3_gp104 = |fixture: &GpuFixture| {
+            // SAFETY: fixture exclusively owns this isolated test MMIO map and GPU storage.
+            unsafe {
+                fixture_pci_set_dsn(fixture.pci, 0x1122_3344_5566_7788);
+                assert_eq!(
+                    gpu::nv_rs_gpu_set_probe_identity(fixture.raw, 0, 0, 0, 0, 0),
+                    0
+                );
+                fixture_mmio_set(u64::from(NV_XVE_PRIV_XV_BLKCG2_PCIE), 0x1001);
+                fixture_mmio_set(u64::from(NV_XVE_LINK_CONTROL_STATUS), (16 << 20) | (3 << 16));
+                fixture_mmio_set(u64::from(NV_XVE_LINK_CONTROL_STATUS_2), 1);
+                fixture_mmio_set(u64::from(NV_XVE_PRIV_MISC_2), 0);
+                fixture_mmio_set(u64::from(NV_XVE_PRIV_XV_0), 0);
+            }
+        };
+
+        // 1) Global `force_pcie_gen=1` opts out cleanly with zero BAR0 accesses.
+        {
+            let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1340_00a1);
+            seed_gen3_gp104(&fixture);
+            // SAFETY: test-only FFI global setter.
+            unsafe { super::fixture_force_pcie_gen_set(1) };
+            let lease = fixture.lease();
+            // SAFETY: fixture holds a live GPU lease.
+            let mut guard = unsafe { lease.lock_register_io().unwrap() };
+            // SAFETY: read isolated fixture access counter.
+            let accesses_before = unsafe { fixture_register_accesses() };
+            assert_eq!(
+                super::run_legacy_pcie_gen_stage(&lease, lease.pci_token(), ChipId::Gp104, &mut guard),
+                Ok(())
+            );
+            // SAFETY: read isolated fixture access counter.
+            assert_eq!(unsafe { fixture_register_accesses() }, accesses_before);
+        }
+
+        // 2) Per-BDF `=0`/`=1` opt-outs and BDF lookup failure with non-empty map all fail
+        //    closed to `Untouched` with zero BAR0 accesses.
+        for (map, fail_bdf) in [
+            (b"0000:00:00.0=0".as_slice(), false),
+            (b"0000:00:00.0=1".as_slice(), false),
+            (b"0000:00:00.0=0".as_slice(), true),
+        ] {
+            let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1340_00a1);
+            seed_gen3_gp104(&fixture);
+            // SAFETY: test-only FFI global setters; `map` is valid for the copy call.
+            unsafe {
+                super::fixture_force_pcie_gen_set(0);
+                super::fixture_force_pcie_gen_map_set(map.as_ptr(), map.len());
+                super::fixture_pci_bdf_fail_set(fail_bdf);
+            }
+            let lease = fixture.lease();
+            // SAFETY: fixture holds a live GPU lease.
+            let mut guard = unsafe { lease.lock_register_io().unwrap() };
+            // SAFETY: read isolated fixture access counter.
+            let accesses_before = unsafe { fixture_register_accesses() };
+            assert_eq!(
+                super::run_legacy_pcie_gen_stage(&lease, lease.pci_token(), ChipId::Gp104, &mut guard),
+                Ok(())
+            );
+            // SAFETY: read isolated fixture access counter.
+            assert_eq!(unsafe { fixture_register_accesses() }, accesses_before);
+        }
+
+        // 3) Kepler (`ChipId::Gk104`) stays untouched at default `force_pcie_gen=0` with zero BAR0 accesses.
+        {
+            let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x0e40_00a2);
+            seed_gen3_gp104(&fixture);
+            // SAFETY: test-only FFI global setters.
+            unsafe {
+                super::fixture_force_pcie_gen_set(0);
+                super::fixture_force_pcie_gen_map_set(core::ptr::null(), 0);
+                super::fixture_pci_bdf_fail_set(false);
+            }
+            let lease = fixture.lease();
+            // SAFETY: fixture holds a live GPU lease.
+            let mut guard = unsafe { lease.lock_register_io().unwrap() };
+            // SAFETY: read isolated fixture access counter.
+            let accesses_before = unsafe { fixture_register_accesses() };
+            assert_eq!(
+                super::run_legacy_pcie_gen_stage(&lease, lease.pci_token(), ChipId::Gk104, &mut guard),
+                Ok(())
+            );
+            // SAFETY: read isolated fixture access counter.
+            assert_eq!(unsafe { fixture_register_accesses() }, accesses_before);
+        }
+
+        // 4) Default `force_pcie_gen=0` with empty map runs automatic Maxwell/Pascal BIF setup
+        //    and releases its temporary retention slot cleanly.
+        {
+            let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1340_00a1);
+            seed_gen3_gp104(&fixture);
+            // SAFETY: test-only FFI global setters.
+            unsafe {
+                super::fixture_force_pcie_gen_set(0);
+                super::fixture_force_pcie_gen_map_set(core::ptr::null(), 0);
+                super::fixture_pci_bdf_fail_set(false);
+            }
+            let lease = fixture.lease();
+            // SAFETY: fixture holds a live GPU lease.
+            let mut guard = unsafe { lease.lock_register_io().unwrap() };
+            // SAFETY: read isolated fixture pin counter.
+            let pins_before = unsafe { fixture_module_pins() };
+            assert_eq!(
+                super::run_legacy_pcie_gen_stage(&lease, lease.pci_token(), ChipId::Gp104, &mut guard),
+                Ok(())
+            );
+            // SAFETY: read isolated fixture MMIO and pin counter.
+            unsafe {
+                assert_eq!(fixture_mmio_get(u64::from(NV_XVE_PRIV_MISC_2)), 0x11b);
+                assert_eq!(fixture_mmio_get(u64::from(NV_XVE_PRIV_XV_0)), 0x180);
+                assert_eq!(fixture_mmio_get(u64::from(NV_XVE_LINK_CONTROL_STATUS_2)) & 0xf, 3);
+                assert_eq!(fixture_module_pins(), pins_before);
+            }
+            assert!(lease.pending_legacy_pcie_restore().unwrap().is_empty());
+        }
+
+        // 5) `allows_idle_pcie_gen_downshift` permits idle Gen1 downshift only for the unmatched
+        //    global `0` default and excludes explicit `1` / per-BDF `=0`/`=1` opt-outs, overrides,
+        //    and non-empty-map BDF lookup failures.
+        {
+            let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1340_00a1);
+            let lease = fixture.lease();
+            let cases: &[(u32, &[u8], bool, bool)] = &[
+                (0, b"", false, true),
+                (0, b"0000:01:00.0=1", false, true),
+                (1, b"", false, false),
+                (2, b"", false, false),
+                (0, b"0000:00:00.0=0", false, false),
+                (0, b"0000:00:00.0=1", false, false),
+                (0, b"0000:00:00.0=3", false, false),
+                (0, b"0000:01:00.0=1", true, false),
+            ];
+            for &(global, map, fail_bdf, expected) in cases {
+                // SAFETY: test-only FFI global setters; `map` is valid for the copy call.
+                unsafe {
+                    super::fixture_force_pcie_gen_set(global);
+                    super::fixture_force_pcie_gen_map_set(map.as_ptr(), map.len());
+                    super::fixture_pci_bdf_fail_set(fail_bdf);
+                }
+                assert_eq!(
+                    super::allows_idle_pcie_gen_downshift(lease.pci_token()),
+                    expected,
+                    "global={global} fail_bdf={fail_bdf}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_pcie_gen_error_still_restores_retained_memory_baselines() {
+        use nv_rs_core::gpu::hbm_clock::{HbmCoeff, CFG_PLL_LOCK, PROFILE_GP100, PTOP_SCAL_NUM_FBPAS};
+        use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+        use nv_rs_core::gpu::pcie_bif::{PendingLegacyPcieRestore, NV_XVE_LINK_CONTROL_STATUS};
+
+        const STOCK: HbmCoeff = HbmCoeff(0x0001_3502);
+        let _legacy_pcie = gpu::legacy_pcie_restore_table();
+        let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1300_00a1);
+        let lease = fixture.lease();
+        let pending = PendingLegacyPcieRestore {
+            xve_aspm: Some(0x3),
+            ..PendingLegacyPcieRestore::default()
+        };
+        lease.record_pending_legacy_pcie_restore(&pending);
+        // SAFETY: the fixture exclusively owns this isolated test MMIO map.
+        unsafe { fixture_mmio_set(PTOP_SCAL_NUM_FBPAS.into(), 16) };
+        for &site in PROFILE_GP100.sites {
+            // SAFETY: the fixture exclusively owns this isolated test MMIO map.
+            unsafe {
+                fixture_mmio_set(PROFILE_GP100.site_cfg(site).into(), CFG_PLL_LOCK);
+                fixture_mmio_set(PROFILE_GP100.site_coeff(site).into(), STOCK.0);
+            }
+        }
+        lease.record_gp100_hbm_baseline(STOCK);
+        assert_eq!(lease.gp100_hbm_baseline(), Some(STOCK));
+        // SAFETY: fail the ASPM read so `run_legacy_pcie_gen_stage` returns Err(-5).
+        unsafe {
+            super::fixture_mmio_fail_read_nth(u64::from(NV_XVE_LINK_CONTROL_STATUS), 1);
+        }
+        // SAFETY: the fixture holds a live GPU lease and serializes test access.
+        let mut guard = unsafe { lease.lock_register_io().unwrap() };
+        let res = super::run_legacy_pcie_gen_or_restore_memory_baselines(
+            &lease,
+            lease.pci_token(),
+            ChipId::Gp100,
+            &mut guard,
+        );
+        drop(guard);
+        assert_eq!(res, Err(-5));
+        // PCIe error is preserved and pending PCIe state stays retained while HBM recovery ran.
+        assert_eq!(lease.pending_legacy_pcie_restore().unwrap(), pending);
+        // SAFETY: read back only this fixture's isolated MMIO map.
+        let written = unsafe { fixture_mmio_get(PROFILE_GP100.coeff_write_reg.into()) };
+        assert_eq!(written, STOCK.0);
+        assert_eq!(lease.gp100_hbm_baseline(), None);
+        // Recover the test's synthetic pending PCIe baseline so fixture teardown sees zero pins.
+        // SAFETY: configure only this fixture's isolated MMIO map with a valid LCS word.
+        unsafe {
+            fixture_mmio_set(u64::from(NV_XVE_LINK_CONTROL_STATUS), (16 << 20) | (1 << 16));
+        }
+        // SAFETY: the fixture holds a live GPU lease and serializes test access.
+        let mut guard = unsafe { lease.lock_register_io().unwrap() };
+        assert_eq!(
+            super::run_legacy_pcie_gen_stage(&lease, lease.pci_token(), ChipId::Gp100, &mut guard),
+            Ok(())
+        );
+        assert!(lease.pending_legacy_pcie_restore().unwrap().is_empty());
+    }
+
+    #[test]
+    fn gp104_fb_probe_failure_restores_or_retains_pending_pcie_and_preserves_errno() {
+        use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+        use nv_rs_core::gpu::pcie_bif::{
+            PendingLegacyPcieRestore, LINK_CTRL_ASPM_MASK, NV_XVE_LINK_CONTROL_STATUS,
+        };
+
+        let _legacy_pcie = gpu::legacy_pcie_restore_table();
+        let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1340_00a1);
+        let lease = fixture.lease();
+        let lcs_reg = u64::from(NV_XVE_LINK_CONTROL_STATUS);
+        let initial_lcs = (16 << 20) | (1 << 16);
+        let pending = PendingLegacyPcieRestore {
+            xve_aspm: Some(0x3),
+            ..PendingLegacyPcieRestore::default()
+        };
+        lease.record_pending_legacy_pcie_restore(&pending);
+        // SAFETY: configure only this fixture's isolated MMIO map with a known LCS word
+        // and fail the first ASPM read so phase 1 must retain pending state without writing.
+        unsafe {
+            fixture_mmio_set(lcs_reg, initial_lcs);
+            super::fixture_mmio_fail_read_nth(lcs_reg, 1);
+        }
+        // SAFETY: the fixture holds a live GPU lease and serializes test access.
+        let mut guard = unsafe { lease.lock_register_io().unwrap() };
+        // When PCIe recovery fails during a GP104 framebuffer probe failure, preserve the
+        // framebuffer errno and retain the unresolved PCIe baseline for a later retry.
+        assert_eq!(
+            super::probe_gp104_fb_or_restore_baselines(
+                &lease,
+                lease.pci_token(),
+                true,
+                ChipId::Gp104,
+                true,
+                &mut guard,
+                |_| Err(-19),
+            ),
+            Err(-19)
+        );
+        assert_eq!(lease.pending_legacy_pcie_restore().unwrap(), pending);
+        // SAFETY: read back only this fixture's isolated MMIO map.
+        assert_eq!(unsafe { fixture_mmio_get(lcs_reg) }, initial_lcs);
+
+        // Once BAR0 recovers, a subsequent GP104 framebuffer probe failure restores and clears
+        // the pending PCIe baseline while still returning the framebuffer errno.
+        assert_eq!(
+            super::probe_gp104_fb_or_restore_baselines(
+                &lease,
+                lease.pci_token(),
+                true,
+                ChipId::Gp104,
+                true,
+                &mut guard,
+                |_| Err(-19),
+            ),
+            Err(-19)
+        );
+        assert!(lease.pending_legacy_pcie_restore().unwrap().is_empty());
+        // SAFETY: read back only this fixture's isolated MMIO map.
+        assert_eq!(unsafe { fixture_mmio_get(lcs_reg) } & LINK_CTRL_ASPM_MASK, 0x3);
+    }
+
+    struct ClearRetainedGddr5xGuard;
+    impl Drop for ClearRetainedGddr5xGuard {
+        fn drop(&mut self) {
+            let _lock = super::RetainedGddr5xLockGuard::lock();
+            // SAFETY: `RetainedGddr5xLockGuard` serializes access to `RETAINED_GDDR5X_BASELINES`.
+            let slots = unsafe { &mut *super::RETAINED_GDDR5X_BASELINES.0.get() };
+            for slot in slots.iter_mut() {
+                slot.occupied = false;
+                slot.bdf_key = 0;
+                slot.owner_gen = 0;
+                slot.identity.dsn = 0;
+                nv_rs_core::le::idx::zero(&mut slot.identity.silicon_uuid);
+                slot.identity.boot0 = 0;
+                slot.boot0 = 0;
+                slot.config3 = 0;
+                slot.config4 = 0;
+            }
+        }
+    }
+
+    #[test]
+    fn early_open_and_devinit_refusals_restore_pending_pcie_baseline() {
+        use nv_rs_core::gpu::pcie_bif::{
+            PendingLegacyPcieRestore, LINK_CTRL_ASPM_MASK, NV_XVE_LINK_CONTROL_STATUS,
+        };
+
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let _legacy_pcie = gpu::legacy_pcie_restore_table();
+        let _clear_gddr5x = ClearRetainedGddr5xGuard;
+        let fixture = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1340_0000, 0x1b81);
+        let lease = fixture.lease();
+        let lcs_reg = u64::from(NV_XVE_LINK_CONTROL_STATUS);
+        let initial_lcs = (16 << 20) | (1 << 16);
+        let pending = PendingLegacyPcieRestore {
+            xve_aspm: Some(0x3),
+            ..PendingLegacyPcieRestore::default()
+        };
+        // SAFETY: configure only this fixture's isolated MMIO map.
+        unsafe {
+            fixture_mmio_set(lcs_reg, initial_lcs);
+        }
+        lease.record_pending_legacy_pcie_restore(&pending);
+        let before = fixture.writes();
+        // Level 0 leaves hardware untouched and preserves the retained PCIe baseline.
+        assert_eq!(super::restore_pending_legacy_pcie_if_open_active(&lease, 0), Ok(()));
+        assert_eq!(fixture.writes(), before);
+        assert_eq!(lease.pending_legacy_pcie_restore().unwrap(), pending);
+        // Level >= 1 restores before inventory logging or any subsequent refusal path.
+        assert_eq!(super::restore_pending_legacy_pcie_if_open_active(&lease, 1), Ok(()));
+        assert!(lease.pending_legacy_pcie_restore().unwrap().is_empty());
+        // SAFETY: read back only this fixture's isolated MMIO map.
+        assert_eq!(unsafe { fixture_mmio_get(lcs_reg) } & LINK_CTRL_ASPM_MASK, 0x3);
+
+        // When early PCIe recovery fails, any retained GDDR5X baseline is still restored
+        // and cleared while preserving the original PCIe error and pending PCIe slot.
+        let gddr5x_snap = nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot {
+            boot0: 0x1340_00a1,
+            fbio_broadcast: 0x8,
+            timing1_refresh: 0x0000_0400,
+            config0: 0x1020_3040,
+            config1: 0,
+            config2: 0,
+            config3: 0x0000_4400,
+            config4: 0x0004_0000,
+        };
+        let cfg3 = u64::from(nv_rs_core::gpu::gddr5x_timings::FBPA_CONFIG3);
+        let cfg4 = u64::from(nv_rs_core::gpu::gddr5x_timings::FBPA_CONFIG4);
+        struct ClearDsnGuard(*mut core::ffi::c_void);
+        impl Drop for ClearDsnGuard {
+            fn drop(&mut self) {
+                // SAFETY: fixture owns this PCI token for the test duration.
+                unsafe { super::fixture_pci_set_dsn(self.0, 0) };
+            }
+        }
+        // SAFETY: configure only this fixture's isolated MMIO map and DSN stub.
+        unsafe {
+            super::fixture_pci_set_dsn(lease.pci_token(), 0x1111_2222_3333_4444);
+            fixture_mmio_set(lcs_reg, 0xffff_ffff);
+            fixture_mmio_set(cfg3, 0x0000_2200);
+            fixture_mmio_set(cfg4, 0x0002_0000);
+        }
+        let _clear_dsn = ClearDsnGuard(lease.pci_token());
+        lease.record_pending_legacy_pcie_restore(&pending);
+        super::retain_gddr5x_baseline(&lease, lease.pci_token(), gddr5x_snap);
+        assert_eq!(super::restore_pending_legacy_pcie_if_open_active(&lease, 1), Err(-5));
+        assert_eq!(lease.pending_legacy_pcie_restore().unwrap(), pending);
+        assert_eq!(
+            super::lookup_retained_gddr5x_baseline(&lease, lease.pci_token()),
+            super::RetainedGddr5xLookup::None
+        );
+        // SAFETY: read back only this fixture's isolated MMIO map.
+        unsafe {
+            assert_eq!(fixture_mmio_get(cfg3), gddr5x_snap.config3);
+            assert_eq!(fixture_mmio_get(cfg4), gddr5x_snap.config4);
+        }
+        lease.set_pending_legacy_pcie_restore(&PendingLegacyPcieRestore::default());
+    }
+
+    #[test]
+    fn legacy_pcie_identity_failure_skips_memory_baseline_replay() {
+        use nv_rs_core::gpu::gddr5x_timings::{Gddr5xTimingSnapshot, FBPA_CONFIG3, FBPA_CONFIG4};
+        use nv_rs_core::gpu::hbm_clock::{HbmCoeff, PROFILE_GP100};
+        use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+
+        const STOCK: HbmCoeff = HbmCoeff(0x0001_3502);
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let _legacy_pcie = gpu::legacy_pcie_restore_table();
+        let _clear_gddr5x = ClearRetainedGddr5xGuard;
+        let fixture = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1340_0000, 0x1b81);
+        let lease = fixture.lease();
+        let gddr5x_snap = Gddr5xTimingSnapshot {
+            boot0: 0x1340_00a1,
+            fbio_broadcast: 0x8,
+            timing1_refresh: 0x0000_0400,
+            config0: 0x1020_3040,
+            config1: 0,
+            config2: 0,
+            config3: 0x0000_4400,
+            config4: 0x0004_0000,
+        };
+        let cfg3 = u64::from(FBPA_CONFIG3);
+        let cfg4 = u64::from(FBPA_CONFIG4);
+        let hbm_reg = u64::from(PROFILE_GP100.coeff_write_reg);
+        // SAFETY: configure only this fixture's isolated MMIO map and DSN stub.
+        unsafe {
+            super::fixture_pci_set_dsn(lease.pci_token(), 0x5555_6666_7777_8888);
+            fixture_mmio_set(cfg3, 0x0000_2200);
+            fixture_mmio_set(cfg4, 0x0002_0000);
+            fixture_mmio_set(hbm_reg, 0xdead_beef);
+        }
+        super::retain_gddr5x_baseline(&lease, lease.pci_token(), gddr5x_snap);
+        lease.record_gp100_hbm_baseline(STOCK);
+        struct RestoreGuard<'a> {
+            lease: &'a gpu::GpuLease,
+            saved: (Option<gpu::PciIdentity>, bool),
+        }
+        impl Drop for RestoreGuard<'_> {
+            fn drop(&mut self) {
+                // SAFETY: `fixture` owns the pinned `KernelGpu` exclusively for this test.
+                unsafe {
+                    self.lease.restore_legacy_pcie_identity_for_test(self.saved);
+                    super::fixture_pci_set_dsn(self.lease.pci_token(), 0);
+                }
+                self.lease.clear_gp100_hbm_baseline();
+            }
+        }
+        // SAFETY: `fixture` owns the pinned `KernelGpu` exclusively for this test.
+        let saved_id = unsafe { lease.set_legacy_pcie_unverified_for_test() };
+        let _restore = RestoreGuard {
+            lease: &lease,
+            saved: saved_id,
+        };
+
+        let assert_untouched = || {
+            assert!(matches!(
+                super::lookup_retained_gddr5x_baseline(&lease, lease.pci_token()),
+                super::RetainedGddr5xLookup::Verified(_)
+            ));
+            assert_eq!(lease.gp100_hbm_baseline(), Some(STOCK));
+            // SAFETY: read back only this fixture's isolated MMIO map.
+            unsafe {
+                assert_eq!(fixture_mmio_get(cfg3), 0x0000_2200);
+                assert_eq!(fixture_mmio_get(cfg4), 0x0002_0000);
+                assert_eq!(fixture_mmio_get(hbm_reg), 0xdead_beef);
+            }
+        };
+
+        // SAFETY: the fixture holds a live GPU lease and serializes test access.
+        let mut guard = unsafe { lease.lock_register_io().unwrap() };
+        assert_eq!(
+            super::run_legacy_pcie_gen_or_restore_memory_baselines(
+                &lease,
+                lease.pci_token(),
+                ChipId::Gp104,
+                &mut guard,
+            ),
+            Err(-5)
+        );
+        assert_untouched();
+        super::restore_retained_refusal_baselines(&lease, lease.pci_token(), &mut guard);
+        assert_untouched();
+        drop(guard);
+
+        assert_eq!(
+            super::restore_pending_legacy_pcie_if_open_active(&lease, 1),
+            Err(-5)
+        );
+        assert_untouched();
+    }
+
+    #[test]
+    fn bridge_uncertainty_restores_only_matching_gddr5x_and_keeps_pcie_blocked() {
+        use nv_rs_core::gpu::gddr5x_timings::{Gddr5xTimingSnapshot, FBPA_CONFIG3, FBPA_CONFIG4};
+        use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+        use nv_rs_core::gpu::pcie_bif::{PendingLegacyPcieRestore, UpstreamPortId};
+
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let _legacy_pcie = gpu::legacy_pcie_restore_table();
+        let _clear_gddr5x = ClearRetainedGddr5xGuard;
+        struct ClearLegacyPcieGuard;
+        impl Drop for ClearLegacyPcieGuard {
+            fn drop(&mut self) {
+                gpu::GpuLease::clear_all_retained_legacy_pcie_for_test();
+            }
+        }
+        let _clear_pcie = ClearLegacyPcieGuard;
+
+        let fixture = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1340_0000, 0x1b81);
+        let lease = fixture.lease();
+        let pci_id = gpu::PciIdentity {
+            domain: 0,
+            bus: 1,
+            slot: 0,
+            function: 0,
+            is_virtfn: false,
+        };
+        let dsn_a = 0xaaaa_1111_2222_3333u64;
+        let dsn_b = 0xbbbb_4444_5555_6666u64;
+        let ident_a = gpu::LegacyPcieIdentity {
+            dsn: dsn_a,
+            silicon_uuid: [0u8; 16],
+            boot0: 0x1340_00a1,
+        };
+        let ident_b = gpu::LegacyPcieIdentity {
+            dsn: dsn_b,
+            silicon_uuid: [0u8; 16],
+            boot0: 0x1340_00a1,
+        };
+        // Fixture upstream stub returns `(bdf_key=(1<<63)|0x10, vid_did=0x8086_1234, dsn=0)`.
+        // Seeding a saved nonzero DSN on the same BDF+VID/DID reproduces reduced-cfg_size
+        // bridge uncertainty while endpoint `ident_a` is verified.
+        let pending = PendingLegacyPcieRestore {
+            xve_aspm: Some(0x3),
+            upstream_tls: Some(1),
+            upstream_port: Some(UpstreamPortId {
+                bdf_key: (1u64 << 63) | 0x0010,
+                vid_did: 0x8086_1234,
+                dsn: 0x9988_7766_5544_3322,
+            }),
+            ..PendingLegacyPcieRestore::default()
+        };
+        assert!(gpu::GpuLease::seed_unowned_legacy_pcie_slot_for_test(
+            pci_id, ident_a, &pending
+        ));
+
+        let gddr5x_a = Gddr5xTimingSnapshot {
+            boot0: 0x1340_00a1,
+            fbio_broadcast: 0x8,
+            timing1_refresh: 0x0000_0400,
+            config0: 0x1020_3040,
+            config1: 0,
+            config2: 0,
+            config3: 0x0000_4400,
+            config4: 0x0004_0000,
+        };
+        let gddr5x_b = Gddr5xTimingSnapshot {
+            config3: 0x0000_6600,
+            config4: 0x0006_0000,
+            ..gddr5x_a
+        };
+        let cfg3 = u64::from(FBPA_CONFIG3);
+        let cfg4 = u64::from(FBPA_CONFIG4);
+        let bdf_key = super::gddr5x_pci_key(lease.pci_token());
+        // Seed a DIFFERENT GPU's GDDR5X record under the same BDF first; it must NOT be
+        // applied to GPU A even when GPU A's endpoint is verified under bridge uncertainty.
+        super::retain_gddr5x_baseline_with_identity(bdf_key, 999, ident_b, gddr5x_b);
+
+        struct RebindGuard<'a> {
+            lease: &'a gpu::GpuLease,
+            saved: (Option<gpu::PciIdentity>, u64, bool),
+        }
+        impl Drop for RebindGuard<'_> {
+            fn drop(&mut self) {
+                // SAFETY: `fixture` owns the pinned `KernelGpu` exclusively for this test.
+                unsafe {
+                    let _ = self.lease.set_legacy_pcie_rebind_state_for_test(
+                        self.saved.0,
+                        self.saved.1,
+                        self.saved.2,
+                    );
+                    super::fixture_pci_set_dsn(self.lease.pci_token(), 0);
+                }
+            }
+        }
+        // SAFETY: `fixture` owns the pinned `KernelGpu` exclusively for this test.
+        unsafe {
+            super::fixture_pci_set_dsn(lease.pci_token(), dsn_a);
+            fixture_mmio_set(cfg3, 0x0000_2200);
+            fixture_mmio_set(cfg4, 0x0002_0000);
+        }
+        // SAFETY: `fixture` owns the pinned `KernelGpu` exclusively for this test.
+        let saved = unsafe { lease.set_legacy_pcie_rebind_state_for_test(Some(pci_id), dsn_a, true) };
+        let _rebind = RebindGuard {
+            lease: &lease,
+            saved,
+        };
+
+        assert_eq!(
+            lease.pending_legacy_pcie_restore(),
+            Err(gpu::PendingLegacyPcieLoadError::UnverifiedBridge(-5))
+        );
+        // SAFETY: the fixture holds a live GPU lease and serializes test access.
+        let mut guard = unsafe { lease.lock_register_io().unwrap() };
+        assert_eq!(
+            super::run_legacy_pcie_gen_or_restore_memory_baselines(
+                &lease,
+                lease.pci_token(),
+                ChipId::Gp104,
+                &mut guard,
+            ),
+            Err(-5)
+        );
+        // Different GPU's GDDR5X record at the same BDF was NOT applied.
+        // SAFETY: read back only this fixture's isolated MMIO map.
+        unsafe {
+            assert_eq!(fixture_mmio_get(cfg3), 0x0000_2200);
+            assert_eq!(fixture_mmio_get(cfg4), 0x0002_0000);
+        }
+
+        // Now retain GPU A's own GDDR5X record (even under a different BDF key to simulate
+        // renumbering) and verify bridge uncertainty restores GPU A's baseline while keeping
+        // PCIe initialization blocked (`Err(-5)`).
+        super::retain_gddr5x_baseline_with_identity(bdf_key ^ 0x100, 998, ident_a, gddr5x_a);
+        assert_eq!(
+            super::run_legacy_pcie_gen_or_restore_memory_baselines(
+                &lease,
+                lease.pci_token(),
+                ChipId::Gp104,
+                &mut guard,
+            ),
+            Err(-5)
+        );
+        // SAFETY: read back only this fixture's isolated MMIO map.
+        unsafe {
+            assert_eq!(fixture_mmio_get(cfg3), gddr5x_a.config3);
+            assert_eq!(fixture_mmio_get(cfg4), gddr5x_a.config4);
+        }
+        assert_eq!(
+            super::lookup_retained_gddr5x_baseline(&lease, lease.pci_token()),
+            super::RetainedGddr5xLookup::None
+        );
+        // PCIe slot remains blocked on bridge uncertainty.
+        assert_eq!(
+            lease.pending_legacy_pcie_restore(),
+            Err(gpu::PendingLegacyPcieLoadError::UnverifiedBridge(-5))
+        );
+    }
+
+    #[test]
+    fn gddr5x_unresolved_identity_fails_closed_without_tuning_or_clearing() {
+        use nv_rs_core::gpu::gddr5x_timings::{Gddr5xTimingSnapshot, FBPA_CONFIG3, FBPA_CONFIG4};
+
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let _clear_gddr5x = ClearRetainedGddr5xGuard;
+        let fixture = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1340_0000, 0x1b81);
+        let lease = fixture.lease();
+        let pci = lease.pci_token();
+        let cfg3 = u64::from(FBPA_CONFIG3);
+        let cfg4 = u64::from(FBPA_CONFIG4);
+        let factory = Gddr5xTimingSnapshot {
+            boot0: 0x1340_00a1,
+            fbio_broadcast: 0x8,
+            timing1_refresh: 0x0000_0400,
+            config0: 0x1020_3040,
+            config1: 0,
+            config2: 0,
+            config3: 0x0000_4400,
+            config4: 0x0004_0000,
+        };
+        let dsn_a = 0xaaaa_bbbb_cccc_dddd;
+        let ident_a = gpu::LegacyPcieIdentity {
+            dsn: dsn_a,
+            silicon_uuid: [0u8; 16],
+            boot0: 0x1340_00a1,
+        };
+        let bdf_key = super::gddr5x_pci_key(pci);
+        // Unverifiable identity (zero DSN + zero UUID) is never stored in the retained table.
+        super::retain_gddr5x_baseline_with_identity(
+            bdf_key,
+            10,
+            gpu::LegacyPcieIdentity {
+                dsn: 0,
+                silicon_uuid: [0u8; 16],
+                boot0: 0x1340_00a1,
+            },
+            factory,
+        );
+        assert_eq!(
+            super::lookup_retained_gddr5x_baseline(&lease, pci),
+            super::RetainedGddr5xLookup::None
+        );
+
+        // Seed GPU A's verified factory baseline, then simulate a rebind whose DSN/UUID
+        // cannot be read (fixture default DSN=0, UUID=0).
+        super::retain_gddr5x_baseline_with_identity(bdf_key, 11, ident_a, factory);
+        // SAFETY: configure only this fixture's isolated MMIO map.
+        unsafe {
+            fixture_mmio_set(cfg3, 0x0000_2200);
+            fixture_mmio_set(cfg4, 0x0002_0000);
+        }
+        assert_eq!(
+            super::lookup_retained_gddr5x_baseline(&lease, pci),
+            super::RetainedGddr5xLookup::UnresolvedIdentity
+        );
+        // SAFETY: fixture holds a live GPU lease and serializes test access.
+        let mut guard = unsafe { lease.lock_register_io().unwrap() };
+        // Startup must fail closed without tuning or clearing the retained factory baseline.
+        assert_eq!(
+            super::run_pascal_gddr5x_startup_stage(&lease, pci, &mut guard),
+            Err(-5)
+        );
+        // Refusal/cleanup paths must also leave the unverified record and registers untouched.
+        super::restore_retained_memory_baselines(&lease, pci, &mut guard, false);
+        assert_eq!(
+            super::lookup_retained_gddr5x_baseline(&lease, pci),
+            super::RetainedGddr5xLookup::UnresolvedIdentity
+        );
+        // SAFETY: read back only this fixture's isolated MMIO map.
+        unsafe {
+            assert_eq!(fixture_mmio_get(cfg3), 0x0000_2200);
+            assert_eq!(fixture_mmio_get(cfg4), 0x0002_0000);
+        }
+
+        // Once GPU A's DSN is readable again, startup restores the factory baseline and clears it.
+        struct ClearDsnGuard(*mut core::ffi::c_void);
+        impl Drop for ClearDsnGuard {
+            fn drop(&mut self) {
+                // SAFETY: fixture owns this PCI token for the test duration.
+                unsafe { super::fixture_pci_set_dsn(self.0, 0) };
+            }
+        }
+        // SAFETY: configure only this fixture's isolated DSN stub.
+        unsafe { super::fixture_pci_set_dsn(pci, dsn_a) };
+        let _clear_dsn = ClearDsnGuard(pci);
+        assert_eq!(
+            super::run_pascal_gddr5x_startup_stage(&lease, pci, &mut guard),
+            Ok(())
+        );
+        assert_eq!(
+            super::lookup_retained_gddr5x_baseline(&lease, pci),
+            super::RetainedGddr5xLookup::None
+        );
+        // SAFETY: read back only this fixture's isolated MMIO map.
+        unsafe {
+            assert_eq!(fixture_mmio_get(cfg3), factory.config3);
+            assert_eq!(fixture_mmio_get(cfg4), factory.config4);
+        }
+
+        // An active reservation blocks a concurrent same-boot0 device with non-overlapping
+        // identity (UUID-only vs DSN-only) before any timing writes, and releases cleanly.
+        let ident_uuid_only = gpu::LegacyPcieIdentity {
+            dsn: 0,
+            silicon_uuid: [0x5au8; 16],
+            boot0: 0x1340_00a1,
+        };
+        assert_eq!(
+            super::reserve_gddr5x_baseline_slot(bdf_key, 20, ident_a),
+            super::Gddr5xReserve::Reserved
+        );
+        assert_eq!(
+            super::reserve_gddr5x_baseline_slot(bdf_key ^ 0x200, 21, ident_uuid_only),
+            super::Gddr5xReserve::UnresolvedIdentity
+        );
+        super::release_gddr5x_reservation(ident_a, 20);
+        assert_eq!(
+            super::reserve_gddr5x_baseline_slot(bdf_key ^ 0x200, 21, ident_uuid_only),
+            super::Gddr5xReserve::Reserved
+        );
+        super::release_gddr5x_reservation(ident_uuid_only, 21);
+
+        // Full 16-slot table rejects new reservations with `TableFull` so startup skips tuning.
+        for i in 0..16u64 {
+            let id_i = gpu::LegacyPcieIdentity {
+                dsn: 0x1000_0000 + i + 1,
+                silicon_uuid: [0u8; 16],
+                boot0: 0x1340_00a1,
+            };
+            assert!(super::retain_gddr5x_baseline_with_identity(
+                bdf_key ^ ((i + 1) << 12),
+                30 + i,
+                id_i,
+                factory
+            ));
+        }
+        assert_eq!(
+            super::reserve_gddr5x_baseline_slot(bdf_key, 50, ident_a),
+            super::Gddr5xReserve::TableFull
         );
     }
 }

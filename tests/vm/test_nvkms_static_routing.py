@@ -26,7 +26,8 @@ typedef uint8_t u8;
 #define mutex_lock(l) ((void)0)
 #define mutex_unlock(l) ((void)0)
 #define nv_rs_nvkms_validate_query_dpy_static_data(...) 0
-#define static_assert _Static_assert
+#undef static_assert
+#define static_assert(expr) _Static_assert((expr), #expr)
 '''
 FIXTURE = r'''
 struct nv_rs_kms_device_slot { u32 num_disps, num_conns; struct nv_rs_kms_connector_info conns[2]; };
@@ -43,7 +44,7 @@ int main(void) {
     struct nv_rs_kms_connector_info *ci = &file.device.conns[1];
     ci->dpy_id = 4; ci->possible_heads = 0x5; ci->internal = 1;
     ci->display_type = 2; /* NV0073 display type DFP */
-    assert(sizeof(args) == 96 && sizeof(*ci) == 40);
+    assert(sizeof(args) == 96 && sizeof(*ci) == 44);
     assert(nv_rs_modeset_query_dpy_static_data(&file, &params) == 0);
     assert(args.reply.connector == 2 && args.reply.heads == 0x5);
     assert(args.reply.type == 2 && args.reply.internal && !args.reply.mst);

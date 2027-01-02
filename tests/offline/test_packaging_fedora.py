@@ -86,13 +86,16 @@ class FedoraPackagingTests(unittest.TestCase):
                 continue
             if line.startswith("%"):
                 break
-            if ":" in line and not line.startswith("#"):
+            if ":" in line and not line.lstrip().startswith("#"):
                 key, val = line.split(":", 1)
+                if key.strip().lower() == "release":
+                    key = "Release"
+                    self.assertNotIn(key, fields, "duplicate active RPM Release tag")
                 fields.setdefault(key.strip(), val.strip())
 
         self.assertEqual(fields["Name"], "nvdriver-dkms")
         self.assertEqual(fields["Version"], expected_version)
-        self.assertEqual(fields["License"], "MIT")
+        self.assertEqual(fields["License"], "LicenseRef-MITNC-1.1")
         self.assertEqual(fields["Source0"], "nvdriver-%{version}.tar.gz")
         self.assertEqual(fields["Source1"], "nvdriver.conf")
         archs = fields["ExclusiveArch"].split()
@@ -139,6 +142,7 @@ class FedoraPackagingTests(unittest.TestCase):
 
         changelog_sec = _extract_spec_section(spec_text, "changelog")
         first_entry = changelog_sec.splitlines()[0]
+        self.assertTrue(fields["Release"].endswith("%{?dist}"), "Release must preserve the optional dist suffix")
         release = fields["Release"].removesuffix("%{?dist}")
         self.assertTrue(first_entry.endswith(f"- {expected_version}-{release}"))
 

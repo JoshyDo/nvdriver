@@ -1,7 +1,7 @@
 //! GP106 SEC2 HS loader leaves of _nv028470rm.
 //! The caller owns reset, the bound VID instance and its visible page tables.
 //! Loading and CPU start are separate so a failed load cannot start the CPU.
-use super::{falcon_imem, registers::RegisterIo};
+use super::{bar0_poll::read32_checked, falcon_imem, registers::RegisterIo};
 use nv_rs_abi::NvStatus;
 
 pub const BASE: u32 = 0x87000;
@@ -51,33 +51,22 @@ impl<'a> Loader<'a> {
         for word in descriptor.as_chunks::<4>().0 {
             io.write32(BASE + 0x1c4, crate::le::idx::u32(word, 0))?;
         }
-        let hardware = io.read32(BASE + 0x108)?;
+        // stock divergence SD-5366: fail closed on PRI faults / bus loss in
+        // HWCFG before computing the transfer or loading IMEM.
+        let hardware = read32_checked(io, BASE + 0x108)?;
         let (transfer, entry) =
             falcon_imem::bootloader_transfer(&self.metadata, self.code, hardware)
                 .map_err(Error::Loader)?;
-        falcon_imem::load(&mut Relative(io), self.code, transfer, self.max_words)
-            .map_err(Error::Loader)?;
+        falcon_imem::load(
+            &mut falcon_imem::Relative { io, base: BASE },
+            self.code,
+            transfer,
+            self.max_words,
+        )
+        .map_err(Error::Loader)?;
         io.write32(BASE + 0x40, 0xfe)?;
         io.write32(BASE + 0x104, entry)?;
         Ok(())
-    }
-}
-
-/// GP106 _nv028764rm, mode outside 2/3 and +1d0 _nv028761rm = true.
-/// Caller invokes this only after reset, instance binding and a successful load.
-pub fn start<R: RegisterIo>(io: &mut R) -> Result<(), Error> {
-    let cpuctl = io.read32(BASE + 0x100)?;
-    io.write32(BASE + if cpuctl & 0x40 != 0 { 0x130 } else { 0x100 }, 2)?;
-    Ok(())
-}
-
-struct Relative<'a, R>(&'a mut R);
-impl<R: RegisterIo> RegisterIo for Relative<'_, R> {
-    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        self.0.read32(BASE + offset)
-    }
-    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        self.0.write32(BASE + offset, value)
     }
 }
 

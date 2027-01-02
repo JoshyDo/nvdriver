@@ -92,6 +92,7 @@ struct nv_rs_kms_memory {
     u8 block_linear, compressible, is_vidmem, no_scanout;
     u64 vram_offset, vram_token, bar1_phys, bar1_cookie;
     bool bar1_revoked, bar1_zap_done;
+    bool bar1_suspended, bar1_peer_suspended;
     u32 rm_mem_handle, rm_ctxdma_handle;
     struct page **pages; u32 refcount;
 };
@@ -105,6 +106,7 @@ struct nv_rs_kms_device {
     bool rm_open, rm_disp_ready, hw_channels_ready, win_ready[NV_RS_KMS_MAX_HEADS];
     struct { u64 bar1_phys; u32 generic_page_kind, window_channel_class; void *os_device_ptr; } caps;
     int mem_list; u64 bar1_revoke_epoch; struct ida fb_slot_ida;
+    bool bar1_quiesced;
 };
 struct nv_rs_drm_device { struct nv_rs_kms_device *kms_dev; struct pci_dev *pdev; };
 struct drm_device { struct nv_rs_drm_device *nv; };

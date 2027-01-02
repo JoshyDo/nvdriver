@@ -353,7 +353,7 @@ def main():
             result["verified_artifact_count"] = verify_artifacts(manifest, args.artifact_dir)
             result["capture_contents_checked"] = manifest["schema"] in STRUCTURED
         serialized = json.dumps(result, indent=2, allow_nan=False)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
         parser.error(str(exc))
     print(serialized)
     return 0 if result["passes_declared_checks"] else 1

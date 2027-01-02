@@ -17,6 +17,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "pci_bdf.h"
+
 #define ESC(n,s) _IOC(_IOC_READ|_IOC_WRITE,'F',(n),(s))
 struct alloc { uint32_t root,parent,object,klass; uint64_t params,rights; uint32_t size,flags,status,pad; };
 struct ctrl { uint32_t client,object,cmd,flags; uint64_t params; uint32_t size,status; };
@@ -160,9 +162,11 @@ static int prepare(const char *bdf, uint32_t instance)
         goto out;
     }
     struct alloc root = {0};
-    if (checked_ioctl(0x2b, &root, sizeof root, &root.status, "root") || root.klass != 0x41)
+    if (checked_ioctl(0x2b, &root, sizeof root, &root.status, "root"))
         goto out;
     client = root.object;
+    if (!client || root.klass != 0x41)
+        goto out;
     uint32_t dev[14] = {instance, client};
     dev[12] = 2;
     uint32_t zero = 0;
@@ -227,10 +231,12 @@ out:
         struct freereq req = {client, 0, client, 0};
         if (checked_ioctl(0x29, &req, sizeof req, &req.status, "free prepared root"))
             outcome = 1;
+        client = 0;
     }
     if (gpu >= 0)
         close(gpu);
     close(ctl);
+    ctl = -1;
     return outcome;
 }
 
@@ -260,10 +266,12 @@ int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--self-test"))
         return self_test();
-    if (argc == 4 && !strcmp(argv[1], "--prepare-only")) {
+    if (argc == 4 && !strcmp(argv[1], "--prepare-only") && valid_bdf(argv[2])) {
         char *end;
+        errno = 0;
         unsigned long instance = strtoul(argv[3], &end, 0);
-        if (end != argv[3] && !*end && instance <= 31) {
+        if (argv[3][0] >= '0' && argv[3][0] <= '9' &&
+            errno == 0 && end != argv[3] && !*end && instance <= 31) {
             if (arm_prepare_watchdog(PREPARE_TIMEOUT_SEC) < 0) {
                 perror("arm preparation watchdog");
                 return 1;
@@ -273,6 +281,6 @@ int main(int argc, char **argv)
             return result;
         }
     }
-    fprintf(stderr, "usage: %s --self-test | --prepare-only BDF RM_DEVICE_INSTANCE\n", argv[0]);
+    fprintf(stderr, "usage: %s --self-test | --prepare-only DDDD:BB:DD.F RM_DEVICE_INSTANCE\n", argv[0]);
     return 2;
 }

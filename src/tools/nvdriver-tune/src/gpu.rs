@@ -1,6 +1,7 @@
 //! Hardware discovery, PCIe Device Serial Number (DSN) extraction, and per-family clock ladders.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Tunable GPU silicon families supported by `nvdriver-tune`.
@@ -109,6 +110,26 @@ impl GpuFamily {
         }
     }
 
+    /// The GPC ladder the calibrator probes on one card: [`Self::gpc_ladder`] without the rungs
+    /// above the card's rated maximum boost clock (`max_boost_mhz`, from the card's own VBIOS
+    /// through NVML, else [`rated_max_boost_mhz_for_device`]). The SXM2 rungs 190 (1425 MHz) and
+    /// 184 stay on SXM2 boards (1530 MHz); a 1380 MHz PCIe board starts at 184. Unknown
+    /// `max_boost_mhz` leaves the ladder as it is. Can be empty when the card's boost is below
+    /// the safe baseline, in which case the GPC stage is skipped.
+    pub fn gpc_ladder_for_card(
+        self,
+        pmu_volt_enabled: bool,
+        max_boost_mhz: Option<u32>,
+    ) -> Vec<u16> {
+        self.gpc_ladder(pmu_volt_enabled)
+            .iter()
+            .copied()
+            .filter(|&ndiv| {
+                max_boost_mhz.is_none_or(|max| self.gpc_ndiv_to_mhz(ndiv) <= max as f32 + 0.5)
+            })
+            .collect()
+    }
+
     /// Safe all-bin P0 GPC NDIV baseline.
     pub const fn safe_gpc_ndiv(self) -> u16 {
         match self {
@@ -181,6 +202,24 @@ impl GpuFamily {
     }
 }
 
+/// Rated maximum boost GPC clock for the V100 PCIe boards (`0x1db4` 16 GB, `0x1db6` 32 GB:
+/// 1380 MHz, 250 W), used only when NVML cannot report the card's own VBIOS maximum. Every other
+/// device returns `None` and keeps the full ladder.
+pub const fn rated_max_boost_mhz_for_device(pci_device: u16) -> Option<u32> {
+    match pci_device {
+        0x1db4 | 0x1db6 => Some(1380),
+        _ => None,
+    }
+}
+
+/// Diagnostic board power in milliwatts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoardPower {
+    Instantaneous(u32),
+    /// The kernel exposes only `power1_average`, whose statistic and window are unqualified.
+    LegacyUnqualified(u32),
+}
+
 /// Live hwmon telemetry snapshot for a GPU (read without opening `/dev/nvidia*`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HwmonSample {
@@ -189,7 +228,7 @@ pub struct HwmonSample {
     pub gpu_util_pct: Option<u32>,
     pub mem_util_pct: Option<u32>,
     pub temp_c: Option<u32>,
-    pub power_mw: Option<u32>,
+    pub power: Option<BoardPower>,
 }
 
 /// Discovered NVIDIA GPU bound to `nvidia_rs`.
@@ -216,6 +255,23 @@ impl DiscoveredGpu {
     /// physical card across reboots and slot swaps.
     pub fn has_stable_identity(&self) -> bool {
         self.dsn.is_some() || self.uuid.is_some()
+    }
+
+    /// True when `recorded_id` matches this GPU's hardware identity, including when a previously
+    /// UUID-bound event is re-checked after PCIe DSN discovery recovers (so `self.id` changed from
+    /// `"uuid:..."` to `"dsn:..."` while `self.uuid` still matches). Never matches solely by BDF
+    /// when a hardware identity was recorded.
+    pub fn matches_recorded_id(&self, recorded_id: &str) -> bool {
+        if self.id == recorded_id {
+            return true;
+        }
+        if let Some(uuid) = recorded_id.strip_prefix("uuid:") {
+            return self.uuid.as_deref() == Some(uuid);
+        }
+        if let Some(dsn_hex) = recorded_id.strip_prefix("dsn:") {
+            return self.dsn.is_some_and(|d| format!("{d:016x}") == dsn_hex);
+        }
+        false
     }
 }
 
@@ -245,6 +301,18 @@ pub fn normalize_bdf(raw: &str) -> Option<String> {
     let (dom_opt, bus, dev, func) = parse_bdf_parts(raw)?;
     let dom = dom_opt.unwrap_or(0);
     Some(format!("{dom:04x}:{bus:02x}:{dev:02x}.{func:x}"))
+}
+
+/// True when a fault-event PCI address matches `gpu_bdf`. Explicit `dddd:bb:dd.f` addresses match
+/// exactly; functionless stock/GSP-RM Xid addresses (`dddd:bb:dd`) match any function on that
+/// device. Callers with a GPU inventory must only resolve functionless addresses when unique.
+pub fn fault_bdf_matches(fault_bdf: &str, gpu_bdf: &str) -> bool {
+    if fault_bdf.contains('.') {
+        return fault_bdf == gpu_bdf;
+    }
+    gpu_bdf
+        .rsplit_once('.')
+        .is_some_and(|(device, _)| device == fault_bdf)
 }
 
 /// Computes the driver's `nv_rs_pci_gpu_id` encoding (`(domain << 16) | (bus << 8) | dev`)
@@ -332,8 +400,22 @@ fn read_hex_u16(path: &Path) -> Option<u16> {
     u16::from_str_radix(hex, 16).ok()
 }
 
-fn read_u32_file(path: &Path) -> Option<u32> {
-    fs::read_to_string(path).ok()?.trim().parse::<u32>().ok()
+fn read_u32_file(path: &Path) -> io::Result<u32> {
+    fs::read_to_string(path)?
+        .trim()
+        .parse()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+fn read_board_power(mut read: impl FnMut(&str) -> io::Result<u32>) -> Option<BoardPower> {
+    match read("power1_input") {
+        Ok(uw) => Some(BoardPower::Instantaneous(uw / 1000)),
+        // ENODATA (including expiry) and failed reads preserve an instantaneous gap.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Some(BoardPower::LegacyUnqualified(
+            read("power1_average").ok()? / 1000,
+        )),
+        Err(_) => None,
+    }
 }
 
 /// Discovers all NVIDIA GPUs currently bound to `nvidia_rs` under `sys_pci_root`
@@ -383,8 +465,53 @@ pub fn discover_gpus_in(sys_pci_root: &Path, proc_gpus_root: &Path) -> Vec<Disco
             family: GpuFamily::from_pci_device(pci_device),
         });
     }
+    drop_colliding_identities(&mut out);
     out.sort_by(|a, b| a.bdf.cmp(&b.bdf));
     out
+}
+
+fn pci_device_part(bdf: &str) -> &str {
+    bdf.rsplit_once('.').map_or(bdf, |(device, _)| device)
+}
+
+/// A DSN or UUID only identifies a physical card when no other PCI device reports the same
+/// value. Boards with a constant or blank-programmed serial, or a hypervisor that synthesizes
+/// one, would otherwise make two cards share one saved profile. A value seen on more than one
+/// PCI device is dropped from every card that reports it (DSN first, then UUID), which leaves
+/// those cards on the next identity or on `bdf:` (inventory-only). Functions of one PCI device
+/// may share a DSN and keep it.
+pub fn drop_colliding_identities(gpus: &mut [DiscoveredGpu]) {
+    fn shared_across_devices(
+        gpus: &[DiscoveredGpu],
+        key: fn(&DiscoveredGpu) -> Option<String>,
+    ) -> Vec<bool> {
+        gpus.iter()
+            .map(|g| {
+                key(g).is_some_and(|k| {
+                    gpus.iter().any(|o| {
+                        pci_device_part(&o.bdf) != pci_device_part(&g.bdf)
+                            && key(o).as_deref() == Some(k.as_str())
+                    })
+                })
+            })
+            .collect()
+    }
+
+    let dup_dsn = shared_across_devices(gpus, |g| g.dsn.map(|d| format!("{d:016x}")));
+    for (g, dup) in gpus.iter_mut().zip(dup_dsn) {
+        if dup {
+            g.dsn = None;
+        }
+    }
+    let dup_uuid = shared_across_devices(gpus, |g| g.uuid.clone());
+    for (g, dup) in gpus.iter_mut().zip(dup_uuid) {
+        if dup {
+            g.uuid = None;
+        }
+    }
+    for g in gpus.iter_mut() {
+        g.id = build_gpu_id(g.dsn, g.uuid.as_deref(), &g.bdf);
+    }
 }
 
 /// Reads live hwmon telemetry for `bdf` under `sys_pci_root` without opening `/dev/nvidia*`.
@@ -407,18 +534,73 @@ pub fn read_hwmon_sample(sys_pci_root: &Path, bdf: &str) -> HwmonSample {
         return HwmonSample::default();
     };
     HwmonSample {
-        gpc_clock_mhz: read_u32_file(&dir.join("gpc_clock_mhz")),
-        mem_clock_mhz: read_u32_file(&dir.join("mem_clock_mhz")),
-        gpu_util_pct: read_u32_file(&dir.join("gpu_util_pct")),
-        mem_util_pct: read_u32_file(&dir.join("mem_util_pct")),
-        temp_c: read_u32_file(&dir.join("temp1_input")).map(|mc| mc / 1000),
-        power_mw: read_u32_file(&dir.join("power1_average")).map(|uw| uw / 1000),
+        gpc_clock_mhz: read_u32_file(&dir.join("gpc_clock_mhz")).ok(),
+        mem_clock_mhz: read_u32_file(&dir.join("mem_clock_mhz")).ok(),
+        gpu_util_pct: read_u32_file(&dir.join("gpu_util_pct")).ok(),
+        mem_util_pct: read_u32_file(&dir.join("mem_util_pct")).ok(),
+        temp_c: read_u32_file(&dir.join("temp1_input"))
+            .ok()
+            .map(|mc| mc / 1000),
+        power: read_board_power(|file| read_u32_file(&dir.join(file))),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_reader_prefers_input_and_only_falls_back_on_absence() {
+        use BoardPower::{Instantaneous, LegacyUnqualified};
+
+        let missing = || Err(io::ErrorKind::NotFound.into());
+        let legacy = || Ok(166_000_000);
+        let cases = [
+            (missing(), legacy(), Some(LegacyUnqualified(166_000)), true),
+            (
+                Ok(211_300_999),
+                missing(),
+                Some(Instantaneous(211_300)),
+                false,
+            ),
+            (
+                Ok(211_300_000),
+                legacy(),
+                Some(Instantaneous(211_300)),
+                false,
+            ),
+            (Ok(0), legacy(), Some(Instantaneous(0)), false),
+            (
+                Err(io::ErrorKind::InvalidData.into()),
+                legacy(),
+                None,
+                false,
+            ),
+            (Err(io::Error::from_raw_os_error(61)), legacy(), None, false), // Linux ENODATA
+            (
+                Err(io::ErrorKind::PermissionDenied.into()),
+                legacy(),
+                None,
+                false,
+            ),
+            (missing(), Err(io::Error::from_raw_os_error(61)), None, true),
+            (missing(), missing(), None, true),
+        ];
+        for (input, average, expected, uses_legacy) in cases {
+            let mut input = Some(input);
+            let mut average = Some(average);
+            assert_eq!(
+                read_board_power(|file| match file {
+                    "power1_input" => input.take().unwrap(),
+                    "power1_average" => average.take().unwrap(),
+                    _ => panic!("unexpected channel {file}"),
+                }),
+                expected,
+            );
+            assert!(input.is_none());
+            assert_eq!(average.is_none(), uses_legacy);
+        }
+    }
 
     #[test]
     fn parse_pcie_dsn_walks_ext_cap_chain() {
@@ -467,6 +649,14 @@ mod tests {
     }
 
     #[test]
+    fn fault_bdf_matches_explicit_and_functionless_devices() {
+        assert!(fault_bdf_matches("0000:81:00.1", "0000:81:00.1"));
+        assert!(!fault_bdf_matches("0000:81:00.1", "0000:81:00.0"));
+        assert!(fault_bdf_matches("0000:81:00", "0000:81:00.1"));
+        assert!(!fault_bdf_matches("0000:81:00", "0000:81:01.0"));
+    }
+
+    #[test]
     fn parse_proc_info_extracts_uuid_and_minor() {
         let txt = "Model: \t\t NVIDIA GPU (0x1db5)\n\
                    GPU UUID: \t GPU-11223344-5566-7788-99aa-bbccddeeff00\n\
@@ -487,5 +677,108 @@ mod tests {
         let (uuid, minor) = parse_proc_gpu_info(txt);
         assert_eq!(uuid, None);
         assert_eq!(minor, Some(0));
+    }
+
+    #[test]
+    fn pcie_v100_ladder_stops_at_its_rated_boost() {
+        let gv = GpuFamily::Gv100;
+        // V100-PCIE-16GB (10de:1db4): 1380 MHz rated boost -> 184 is the top rung.
+        assert_eq!(rated_max_boost_mhz_for_device(0x1db4), Some(1380));
+        assert_eq!(rated_max_boost_mhz_for_device(0x1db6), Some(1380));
+        assert_eq!(
+            gv.gpc_ladder_for_card(true, Some(1380)),
+            vec![184, 180, 172]
+        );
+        // SXM2 (1530 MHz) and unknown boost keep the full ladder.
+        assert_eq!(rated_max_boost_mhz_for_device(0x1db5), None);
+        assert_eq!(
+            gv.gpc_ladder_for_card(true, Some(1530)),
+            vec![190, 184, 180, 172]
+        );
+        assert_eq!(gv.gpc_ladder_for_card(true, None), vec![190, 184, 180, 172]);
+        // Exactly at a rung counts as allowed; below the baseline leaves nothing to probe.
+        assert_eq!(
+            gv.gpc_ladder_for_card(true, Some(1425)),
+            vec![190, 184, 180, 172]
+        );
+        assert_eq!(gv.gpc_ladder_for_card(true, Some(1379)), vec![180, 172]);
+        assert!(gv.gpc_ladder_for_card(true, Some(1200)).is_empty());
+        // `v100_pmu_volt=0` still caps at 172 whatever the boost.
+        assert_eq!(gv.gpc_ladder_for_card(false, Some(1530)), vec![172]);
+    }
+
+    fn gpu_with(bdf: &str, dsn: Option<u64>, uuid: Option<&str>) -> DiscoveredGpu {
+        DiscoveredGpu {
+            bdf: bdf.into(),
+            id: build_gpu_id(dsn, uuid, bdf),
+            dsn,
+            uuid: uuid.map(str::to_string),
+            minor: Some(0),
+            pci_device: 0x1db4,
+            family: GpuFamily::Gv100,
+        }
+    }
+
+    #[test]
+    fn colliding_dsn_or_uuid_is_not_used_as_card_identity() {
+        // Two cards behind one PCIe switch in a VFIO guest reporting the same DSN fall back to
+        // their (distinct) UUIDs; a third card with a unique DSN keeps it.
+        let mut gpus = vec![
+            gpu_with("0000:04:00.0", Some(0x1234), Some("GPU-aaaa")),
+            gpu_with("0000:05:00.0", Some(0x1234), Some("GPU-bbbb")),
+            gpu_with("0000:06:00.0", Some(0x5678), Some("GPU-cccc")),
+        ];
+        drop_colliding_identities(&mut gpus);
+        assert_eq!(gpus[0].id, "uuid:GPU-aaaa");
+        assert_eq!(gpus[1].id, "uuid:GPU-bbbb");
+        assert_eq!(gpus[2].id, "dsn:0000000000005678");
+
+        // Same DSN and same UUID on two devices: neither is a card identity, both are BDF-only.
+        let mut gpus = vec![
+            gpu_with("0000:04:00.0", Some(0x1234), Some("GPU-aaaa")),
+            gpu_with("0000:05:00.0", Some(0x1234), Some("GPU-aaaa")),
+        ];
+        drop_colliding_identities(&mut gpus);
+        assert_eq!(gpus[0].id, "bdf:0000:04:00.0");
+        assert_eq!(gpus[1].id, "bdf:0000:05:00.0");
+        assert!(!gpus[0].has_stable_identity() && !gpus[1].has_stable_identity());
+
+        // Functions of one PCI device may share a DSN and keep it.
+        let mut gpus = vec![
+            gpu_with("0000:81:00.0", Some(0x42), None),
+            gpu_with("0000:81:00.1", Some(0x42), None),
+        ];
+        drop_colliding_identities(&mut gpus);
+        assert_eq!(gpus[0].id, "dsn:0000000000000042");
+        assert_eq!(gpus[1].id, "dsn:0000000000000042");
+    }
+
+    #[test]
+    fn discovery_drops_a_dsn_shared_by_two_cards() {
+        let root = std::env::temp_dir().join(format!("nvdriver-tune-dsn-{}", std::process::id()));
+        let pci = root.join("pci");
+        let procfs = root.join("proc");
+        let mut cfg = vec![0u8; 0x200];
+        cfg[0x100..0x104].copy_from_slice(&0x0003u32.to_le_bytes());
+        cfg[0x104..0x108].copy_from_slice(&0x0000_0001u32.to_le_bytes());
+        for (bdf, uuid) in [("0000:04:00.0", "GPU-aaaa"), ("0000:05:00.0", "GPU-bbbb")] {
+            let dev = pci.join(bdf);
+            fs::create_dir_all(&dev).unwrap();
+            fs::create_dir_all(root.join("drivers/nvidia_rs")).unwrap();
+            std::os::unix::fs::symlink(root.join("drivers/nvidia_rs"), dev.join("driver")).unwrap();
+            fs::write(dev.join("vendor"), "0x10de\n").unwrap();
+            fs::write(dev.join("device"), "0x1db4\n").unwrap();
+            fs::write(dev.join("config"), &cfg).unwrap();
+            fs::create_dir_all(procfs.join(bdf)).unwrap();
+            fs::write(
+                procfs.join(bdf).join("information"),
+                format!("GPU UUID: \t {uuid}\nDevice Minor: \t 0\n"),
+            )
+            .unwrap();
+        }
+        let gpus = discover_gpus_in(&pci, &procfs);
+        let ids: Vec<&str> = gpus.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(ids, ["uuid:GPU-aaaa", "uuid:GPU-bbbb"]);
+        fs::remove_dir_all(root).unwrap();
     }
 }

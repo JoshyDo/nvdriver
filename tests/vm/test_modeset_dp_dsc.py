@@ -3965,8 +3965,6 @@ struct nv_rs_kms_device {{
     struct list_head bar1_put_link;
     bool bar1_quiesced;
     struct list_head vblank_sem_list;
-    struct list_head bar1_put_link;
-    bool bar1_quiesced;
 }};
 
 static mutex_t nv_rs_kms_open_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -4187,7 +4185,6 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 #define nv_rs_modeset_dma_gpu_session_stop_confirmed(gpu, sid) false
 #define nv_rs_modeset_dma_gpu_current_session(gpu) 0ULL
 #define nv_rs_modeset_dma_reclaim(gpu) ((void)(gpu))
-#define kms_bar1_quiesce_active_locked(gpu) false /* no BAR1 suspend here */
 {extract_function(source, "static bool kms_retained_session_stop_confirmed(")}
 {extract_function(source, "static bool kms_release_stopped_retained_sessions(")}
 {extract_function(source, "static void kms_map_disp_bar0(")}

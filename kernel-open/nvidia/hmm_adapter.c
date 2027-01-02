@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 /*
  * HMM (615-H step H3a), see hmm_adapter.h. After OGKM 615.71.09 kernel-open/nvidia-uvm/uvm_hmm.c and
  * uvm_va_space_mm.c; used by the fault worker's pass for deferred pageable faults (uvm_node.c, H3b-3).
@@ -12,7 +12,7 @@
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/types.h>
-#if IS_ENABLED(CONFIG_HMM_MIRROR) && IS_ENABLED(CONFIG_MMU_NOTIFIER)
+#if IS_ENABLED(CONFIG_HMM_MIRROR) && IS_ENABLED(CONFIG_MMU_NOTIFIER) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_HMM))
 #include <linux/hmm.h>
 #include <linux/mmu_notifier.h>
 #include <linux/userfaultfd_k.h>
@@ -52,7 +52,10 @@ bool nv_rs_hmm_vma_range_valid(struct mm_struct *mm, u64 start, u64 length)
     return false;
 }
 
-#if IS_ENABLED(CONFIG_HMM_MIRROR) && IS_ENABLED(CONFIG_MMU_NOTIFIER)
+/* stock divergence SD-5247: Linux HMM mirror and MMU interval notifier APIs are
+ * EXPORT_SYMBOL_GPL; default non-GPL module builds use the built-in non-HMM fallback
+ * below. Build with -DNV_RS_GPL_HMM=1 to enable HMM / pageable access. */
+#if IS_ENABLED(CONFIG_HMM_MIRROR) && IS_ENABLED(CONFIG_MMU_NOTIFIER) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_HMM))
 
 /* hmm_pfns are unsigned long in the kernel; the Rust side hands u64 arrays. */
 static_assert(sizeof(unsigned long) == sizeof(u64));
@@ -66,11 +69,16 @@ struct nv_rs_hmm_notifier {
  * hmm_invalidate (uvm_hmm.c:416-517): soft-dirty and release events need nothing (a full-range MMU_NOTIFY_UNMAP
  * follows the release in exit_mmap); a non-blockable range (only the OOM reaper) is refused; otherwise the sequence is
  * advanced under the mutex the mapping side holds, so a pending nv_rs_hmm_range_fault result is retried, and the GPU's
- * PTEs in the range are cleared and its TLB invalidated (nv_rs_uvm_hmm_invalidate, uvm_node.c).
+ * PTEs in the range are cleared and its TLB invalidated (nv_rs_uvm_hmm_invalidate, uvm_node.c). MMU_NOTIFY_UNMAP, a
+ * munmap or mremap (a MAP_FIXED mapping unmaps what it replaces first), also tells the deferred faults that the
+ * mapping they were looked at under is gone (nv_rs_uvm_hmm_vma_unmapped); reclaim, migration and copy-on-write come as
+ * other events and leave it.
  */
 static bool nv_rs_hmm_invalidate(struct mmu_interval_notifier *mni, const struct mmu_notifier_range *range,
                                  unsigned long cur_seq)
 {
+    u64 cookie = container_of(mni, struct nv_rs_hmm_notifier, mni)->cookie;
+
     if (range->event == MMU_NOTIFY_SOFT_DIRTY || range->event == MMU_NOTIFY_RELEASE)
         return true;
     /* The driver's own migrations do not invalidate its mappings (stock hmm_invalidate, uvm_hmm.c:447-449, 615.71.09):
@@ -90,9 +98,11 @@ static bool nv_rs_hmm_invalidate(struct mmu_interval_notifier *mni, const struct
         return false;
     mutex_lock(&nv_rs_hmm_mutex);
     mmu_interval_set_seq(mni, cur_seq);
+    if (range->event == MMU_NOTIFY_UNMAP)
+        nv_rs_uvm_hmm_vma_unmapped(cookie, range->start, range->end);
     /* the GPU stops mapping the range before the callback returns (H3c), except a GPU that stopped confirming TLB
      * invalidates during its end, whose pages in the range stay held (stock divergence SD-269) */
-    nv_rs_uvm_hmm_invalidate(container_of(mni, struct nv_rs_hmm_notifier, mni)->cookie, range->start, range->end);
+    nv_rs_uvm_hmm_invalidate(cookie, range->start, range->end);
     mutex_unlock(&nv_rs_hmm_mutex);
     return true;
 }
@@ -446,7 +456,7 @@ void nv_rs_hmm_dma_unmap(void *dev_ptr, u64 dma)
 
 #endif
 
-#if IS_ENABLED(CONFIG_HMM_MIRROR) && IS_ENABLED(CONFIG_MMU_NOTIFIER) && IS_ENABLED(CONFIG_DEVICE_PRIVATE) && \
+#if IS_ENABLED(CONFIG_HMM_MIRROR) && IS_ENABLED(CONFIG_MMU_NOTIFIER) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_HMM)) && IS_ENABLED(CONFIG_DEVICE_PRIVATE) && \
     defined(NV_RS_HAVE_MIGRATE_DEVICE_RANGE) && !(defined(CONFIG_ARM64) && !defined(DIRECT_MAP_PHYSMEM_END))
 /*
  * HMM H4a: the device-private pages of a GPU's video memory (uvm_devmem.c:192-268, 615.71.09). One

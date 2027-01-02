@@ -116,6 +116,7 @@ check:
 	cd $(ROOT) && python3 tools/generate_hardware.py --check
 	cd $(ROOT) && python3 tools/driver_profile.py generate --check
 	cd $(ROOT) && CARGO="$(CARGO)" NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
+	cd $(ROOT) && CARGO="$(CARGO)" python3 tools/verify_generation_readiness.py
 	cd $(ROOT) && python3 tools/gen_uvm_nr_queue_vectors.py --check
 	cd $(ROOT) && python3 tools/gsp_rpc_profile.py --base --check
 	cd $(ROOT) && python3 tools/gen_uvm_push_vectors.py --check
@@ -146,6 +147,7 @@ check:
 	cd $(ROOT) && python3 tests/vm/test_connector_edid.py
 	cd $(ROOT) && python3 tests/vm/test_cuda12_workload_matrix.py
 	cd $(ROOT) && python3 tests/vm/test_desktop_crc.py
+	cd $(ROOT) && python3 tests/vm/test_desktop_dependencies.py
 	cd $(ROOT) && python3 tests/vm/test_desktop_guest_shutdown.py
 	cd $(ROOT) && python3 tests/vm/test_desktop_initramfs.py
 	cd $(ROOT) && python3 tests/vm/test_desktop_output_route.py
@@ -173,6 +175,7 @@ check:
 	cd $(ROOT) && python3 tests/vm/test_nvkms_boot_displays.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_connector_names.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_idle_base_channel.py
+	cd $(ROOT) && python3 tests/vm/test_nvkms_mode_description.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_mode_frequency.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_mode_image_size.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_static_routing.py
@@ -326,6 +329,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_supplied_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_cached_source_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_prom_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_gsp_vbios_extract_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_vbios_voltage_map_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_inforom_locate_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_pf_rom_linux_leaves_binary.py

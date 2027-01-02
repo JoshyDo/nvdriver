@@ -266,13 +266,13 @@ def parsed(base=0, ok=True, pmgr0=0, links_crt=0):
             "ctype": 0x30, "cloc": 0, "chp": 1, "pmgr": 0, "aux": -1},
            {"type": 0, "i2c": 0, "heads": 3, "conn": 0, "bus": 0, "loc": 0, "or": 2, "links": links_crt,
             "ctype": 0x30, "cloc": 0, "chp": 1, "pmgr": 0, "aux": -1}]
-    dcb = {"ok": ok, "count": 2, "conns": 1, "ccb_present": True, "supported_mask": 3, "ddc_mask": 3,
+    dcb = {"ok": ok, "count": 2, "conns": 1, "ccb_present": True, "supported_mask": 0x101, "ddc_mask": 0x101,
            "boot_mask": 0, "outputs": out,
            "ccb": [{"idx": 0, "raw": CCB40[0], "pmgr": pmgr0, "aux": -1, "khz": 300},
                    {"idx": 1, "raw": CCB40[1], "pmgr": -1, "aux": 1, "khz": 100}]}
     perf = {"perf": 0x400, "memory_clock": 0x410, "voltage": 0x420, "thermal": 0x430,
             "power_sensors": 0x450, "power_capping": 0x460}
-    return {"dcb": dcb if ok else {"ok": False}, "enum": {"count": 2, "same": True},
+    return {"dcb": dcb if ok else {"ok": False},
             "bit": {"offset": base + 0x100, "tokens": [[80, 2, 0x68, 0x200]], "perf": perf}}
 
 

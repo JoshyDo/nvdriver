@@ -186,6 +186,18 @@ class PeermemShimHostTests(unittest.TestCase):
             inc = root / "include/linux"
             inc.mkdir(parents=True)
             (inc / "types.h").write_text(MOCK_TYPES_H, encoding="utf-8")
+            (inc / "mm_types.h").write_text(
+                "#ifndef MOCK_LINUX_MM_TYPES_H\n#define MOCK_LINUX_MM_TYPES_H\n"
+                "typedef long long loff_t;\n"
+                "typedef unsigned int vm_fault_t;\n"
+                "struct mm_struct;\n#endif\n",
+                encoding="utf-8",
+            )
+            (inc / "list.h").write_text(
+                "#ifndef MOCK_LINUX_LIST_H\n#define MOCK_LINUX_LIST_H\n"
+                "#include <linux/types.h>\n#endif\n",
+                encoding="utf-8",
+            )
             (inc / "pci.h").write_text(MOCK_PCI_H, encoding="utf-8")
             (inc / "module.h").write_text(MOCK_MODULE_H, encoding="utf-8")
 

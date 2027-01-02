@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Host C unit tests for kernel-open/nvidia/gpu_owner.c.
 
 Compiles the real, unmodified kernel-open/nvidia/gpu_owner.c against the real
@@ -22,6 +21,8 @@ a POSIX-threaded mock Linux kernel layer, then exercises:
   nv_rs_runtime_park_wait readiness & PM unpin, GR reset round-trip /
   unstarted -ETIMEDOUT cancel / in-flight -EINPROGRESS drain, HSHUB update
   round-trip & stop refusal, bounded stop timeout + reclaim on next start)
+- hwmon startup staging, readiness publication, and retirement on failed
+  startup, suspend revocation, stop, and AER
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ NVIDIA_INC = ROOT / "kernel-open" / "nvidia"
 COMMON_INC = ROOT / "kernel-open" / "common"
 
 sys.path.insert(0, str(ROOT / "tests" / "vm"))
-from cc_helper import cc_cmd, run_probe  # noqa: E402
+from cc_helper import cc_cmd, run_probe
 
 MOCK_TYPES_H = """\
 #ifndef _MOCK_LINUX_TYPES_H
@@ -61,6 +62,20 @@ typedef int8_t s8;
 typedef int16_t s16;
 typedef int32_t s32;
 typedef int64_t s64;
+/* Use the host UAPI when available. Equal-width stdint types can conflict
+ * with the long long aliases pulled in by the scheduler headers. */
+#if __has_include_next(<linux/types.h>)
+#include_next <linux/types.h>
+#elif __has_include(<asm/types.h>)
+#include <asm/types.h>
+#else
+typedef uint32_t __u32;
+typedef uint64_t __u64;
+typedef int32_t __s32;
+typedef int64_t __s64;
+#endif
+_Static_assert(sizeof(__u32) == 4 && sizeof(__s32) == 4 && sizeof(__u64) == 8,
+               "linux/types.h must preserve the scheduler ABI");
 typedef uint64_t dma_addr_t;
 typedef uint64_t phys_addr_t;
 typedef uint64_t resource_size_t;
@@ -73,6 +88,7 @@ typedef unsigned short umode_t;
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define IS_REACHABLE(x) (x)
 #define CONFIG_CRYPTO_HASH 1
+#define PAGE_SIZE 4096UL
 
 #define READ_ONCE(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
 #define WRITE_ONCE(x, val) __atomic_store_n(&(x), (val), __ATOMIC_RELAXED)
@@ -220,6 +236,7 @@ static inline void wake_up(wait_queue_head_t *wq) {
 static inline void wake_up_all(wait_queue_head_t *wq) { wake_up(wq); }
 
 unsigned long mock_effective_timeout_ms(unsigned long jiffies_timeout);
+unsigned long mock_idle_hrtimeout_ms(unsigned long ns, int state);
 void mock_abs_deadline(struct timespec *ts, unsigned long ms);
 
 #define wait_event(wq, cond) do { \
@@ -246,6 +263,11 @@ void mock_abs_deadline(struct timespec *ts, unsigned long ms);
 })
 
 #define wait_event_idle_timeout(wq, cond, timeout) wait_event_timeout((wq), (cond), (timeout))
+#define NSEC_PER_MSEC 1000000UL
+#define TASK_IDLE 0x402
+#define ns_to_ktime(ns) (ns)
+#define __wait_event_hrtimeout(wq, cond, timeout, state) \
+    wait_event_timeout((wq), (cond), mock_idle_hrtimeout_ms((timeout), (state)))
 #endif
 """
 
@@ -288,12 +310,22 @@ struct task_struct {
     int refcount;
     bool started;
     bool joined;
+    bool should_stop;
+    bool wake_pending;
     pthread_mutex_t m;
     pthread_cond_t c;
 };
 
 struct task_struct *mock_get_current(void);
 #define current (mock_get_current())
+
+/* Scheduler states and helpers that the kernel's kthread.h exposes. */
+#define TASK_RUNNING 0
+#define TASK_INTERRUPTIBLE 1
+#define set_current_state(state) do { (void)(state); } while (0)
+#define __set_current_state(state) do { (void)(state); } while (0)
+void schedule(void);
+bool kthread_should_stop(void);
 
 struct task_struct *kthread_create(int (*threadfn)(void *data), void *data, const char *namefmt, ...);
 int wake_up_process(struct task_struct *p);
@@ -328,9 +360,14 @@ static inline void INIT_DELAYED_WORK(struct delayed_work *dw, work_func_t fn) {
 }
 struct workqueue_struct *alloc_ordered_workqueue(const char *fmt, unsigned int flags);
 void destroy_workqueue(struct workqueue_struct *wq);
+static inline void INIT_WORK(struct work_struct *w, work_func_t fn) { w->func = fn; }
+bool queue_work(struct workqueue_struct *wq, struct work_struct *work);
+bool flush_work(struct work_struct *work);
 bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay);
 bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay);
 bool cancel_delayed_work_sync(struct delayed_work *dw);
+bool cancel_delayed_work(struct delayed_work *dw);
+void flush_workqueue(struct workqueue_struct *wq);
 bool delayed_work_pending(struct delayed_work *dw);
 #endif
 """
@@ -455,6 +492,11 @@ MOCK_PCI_H = """\
 #define PCI_EXP_LNKCAP_SLS 0x0000000fu
 #define PCI_EXP_LNKCTL2 0x30
 #define PCI_EXP_LNKCTL2_TLS 0x000fu
+#define PCI_CFG_SPACE_SIZE 256
+#define PCI_CFG_SPACE_EXP_SIZE 4096
+#define PCI_EXT_CAP_ID(header) ((header) & 0x0000ffffu)
+#define PCI_EXT_CAP_NEXT(header) (((header) >> 20) & 0xffcu)
+#define PCI_EXT_CAP_ID_DSN 0x03
 
 struct device {
     const char *init_name;
@@ -466,21 +508,39 @@ struct pci_bus {
 struct pci_dev {
     struct device dev;
     struct pci_bus *bus;
+    struct pci_bus *subordinate;
     struct pci_dev *upstream_bridge;
     unsigned int devfn;
+    u8 hdr_type;
     bool is_virtfn;
     bool is_pcie;
+    int cfg_size;
+    u16 vendor;
+    u16 device;
+    u16 subsystem_vendor;
+    u16 subsystem_device;
     u32 lnkcap;
     u16 lnkctl2;
+    unsigned int lnkctl2_writes;
     u64 dsn;
+    int dsn_cfg_fail_where;
+    int dsn_cfg_fail_rc;
+    u32 dsn_cfg_fail_val;
+    int dsn_cfg_hdr_after_fail;
+    int dsn_cfg_hdr_reads;
 };
 
+#define PCI_HEADER_TYPE_BRIDGE 1
 #define to_pci_dev(d) container_of((d), struct pci_dev, dev)
 static inline const char *dev_name(const struct device *dev) { return dev->init_name; }
+static inline const char *pci_name(const struct pci_dev *pdev) { return dev_name(&pdev->dev); }
 static inline int pci_domain_nr(struct pci_bus *bus) { return bus ? bus->domain : 0; }
 static inline struct pci_dev *pci_upstream_bridge(struct pci_dev *dev) { return dev->upstream_bridge; }
 static inline bool pci_is_pcie(const struct pci_dev *dev) { return dev->is_pcie; }
 static inline u64 pci_get_dsn(struct pci_dev *dev) { return dev->dsn; }
+struct pci_dev *pci_get_device(unsigned int vendor, unsigned int device, struct pci_dev *from);
+void pci_dev_put(struct pci_dev *dev);
+int pci_read_config_dword(const struct pci_dev *dev, int where, u32 *val);
 int pcie_capability_read_dword(struct pci_dev *dev, int pos, u32 *val);
 int pcie_capability_read_word(struct pci_dev *dev, int pos, u16 *val);
 int pcie_capability_write_word(struct pci_dev *dev, int pos, u16 val);
@@ -531,7 +591,6 @@ struct firmware {
     const u8 *data;
 };
 int request_firmware(const struct firmware **fw, const char *name, struct device *device);
-int request_firmware_direct(const struct firmware **fw, const char *name, struct device *device);
 void release_firmware(const struct firmware *fw);
 #endif
 """
@@ -569,7 +628,9 @@ MOCK_EMPTY_H = """\
 """
 
 HARNESS_C = r"""
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
@@ -606,10 +667,13 @@ HARNESS_C = r"""
 #include "clock_store_adapter.h"
 #include "pci_adapter.h"
 #include "gpu_owner.h"
+#include "hwmon_adapter.h"
+#include "rmapi_node.h"
 
 /* Parameter accessors emitted by our mock module_param / module_param_cb macros */
 extern void *mock_param_allow_laptop_tgp_override(void);
 extern void *mock_param_v100_p0_volt_uv(void);
+extern void *mock_param_v100_disable_dbi(void);
 extern void *mock_param_runtime_engines(void);
 extern void *mock_param_firmware_provenance(void);
 extern const struct kernel_param_ops *mock_cb_ops_gpc_clk_offset_mhz(void);
@@ -631,6 +695,9 @@ struct nv_rs_pci {
     bool pm_resume_caller;
     bool pm_resuming_current;
     bool suspend_revoked;
+    bool aer_recovering;
+    int retire_gsp_dma_calls;
+    int finish_remove_calls;
     int power_refs;
     int pm_hold_count;
 };
@@ -650,15 +717,17 @@ struct task_struct *mock_get_current(void) {
     return tls_current ? tls_current : &g_main_task;
 }
 
+enum mock_hwmon_state {
+    MOCK_HWMON_RETIRED,
+    MOCK_HWMON_STAGED,
+    MOCK_HWMON_READY,
+};
+
 /* Global mock state */
 static struct {
     unsigned long timeout_cap_ms;
     bool in_atomic_flag;
     bool process_ctx;
-
-    /* Crypto hash mock */
-    int crypto_alloc_err;
-    int crypto_digest_err;
 
     /* Workqueue tracking */
     struct delayed_work *last_dwork;
@@ -682,6 +751,8 @@ static struct {
     int first_open_calls;
     int first_open_ret;
     bool first_open_runs_runtime_loop;
+    bool idle_poll_first_tick;
+    bool idle_poll_timed_out;
     bool first_open_hang_gr_reset;
     bool first_open_ignore_stop_once;
     bool wait_gr_claimed_on_timeout;
@@ -691,6 +762,9 @@ static struct {
     bool pm_is_suspended;
     bool pm_is_runtime_suspended;
     bool pm_has_resume_failed;
+    int vram_read_calls;
+    int vram_read_error;
+    struct nv_rs_gpu_owner *vram_aer_owner;
     bool retry_dma_leases_ok;
     int retry_dma_leases_calls;
     int release_driver_calls;
@@ -710,6 +784,16 @@ static struct {
     int (*saved_lock)(void *);
     void (*saved_unlock)(void *);
     struct nv_rs_pci *active_pci;
+    struct nv_rs_gpu_owner *worker_state_owner;
+    enum mock_hwmon_state hwmon_state;
+    bool stop_before_runtime_ready;
+    struct nv_rs_gpu_owner *aer_before_runtime_ready;
+    enum mock_hwmon_state aer_hwmon_state;
+    bool bar1_trigger_aer;
+    unsigned int bar1_reads;
+    struct pci_dev *pci_devs[8];
+    unsigned int pci_dev_count;
+    int pci_dev_refs;
 } M;
 
 static void reset_mock(void)
@@ -717,8 +801,6 @@ static void reset_mock(void)
     __atomic_store_n(&M.timeout_cap_ms, 0UL, __ATOMIC_RELEASE);
     M.in_atomic_flag = false;
     M.process_ctx = true;
-    M.crypto_alloc_err = 0;
-    M.crypto_digest_err = 0;
     M.last_dwork = NULL;
     M.last_dwork_delay = 0;
     M.queue_dwork_calls = 0;
@@ -735,12 +817,17 @@ static void reset_mock(void)
     M.first_open_calls = 0;
     M.first_open_ret = 0;
     M.first_open_runs_runtime_loop = false;
+    M.idle_poll_first_tick = false;
+    M.idle_poll_timed_out = false;
     __atomic_store_n(&M.first_open_hang_gr_reset, false, __ATOMIC_RELEASE);
     __atomic_store_n(&M.first_open_ignore_stop_once, false, __ATOMIC_RELEASE);
     __atomic_store_n(&M.wait_gr_claimed_on_timeout, false, __ATOMIC_RELEASE);
     M.pm_is_suspended = false;
     M.pm_is_runtime_suspended = false;
     M.pm_has_resume_failed = false;
+    M.vram_read_calls = 0;
+    M.vram_read_error = 0;
+    M.vram_aer_owner = NULL;
     M.retry_dma_leases_ok = true;
     M.retry_dma_leases_calls = 0;
     M.release_driver_calls = 0;
@@ -752,6 +839,15 @@ static void reset_mock(void)
     M.misc_reg_calls = 0;
     M.misc_dereg_calls = 0;
     M.pm_hold_acquire_ret = 0;
+    M.worker_state_owner = NULL;
+    M.active_pci = NULL;
+    __atomic_store_n(&M.hwmon_state, MOCK_HWMON_RETIRED, __ATOMIC_RELEASE);
+    M.stop_before_runtime_ready = false;
+    M.aer_before_runtime_ready = NULL;
+    M.bar1_trigger_aer = false;
+    M.bar1_reads = 0;
+    M.pci_dev_count = 0;
+    M.pci_dev_refs = 0;
 }
 
 /* Time / completion / kthread / kernel primitive implementations */
@@ -766,6 +862,11 @@ unsigned long mock_effective_timeout_ms(unsigned long jiffies_timeout) {
     if (cap > 0 && jiffies_timeout > cap)
         return cap;
     return jiffies_timeout;
+}
+
+unsigned long mock_idle_hrtimeout_ms(unsigned long ns, int state) {
+    assert(ns == NSEC_PER_MSEC && state == TASK_IDLE);
+    return ns / NSEC_PER_MSEC;
 }
 
 void mock_abs_deadline(struct timespec *ts, unsigned long ms) {
@@ -881,9 +982,27 @@ struct task_struct *kthread_create(int (*threadfn)(void *data), void *data, cons
 int wake_up_process(struct task_struct *p) {
     pthread_mutex_lock(&p->m);
     p->started = true;
+    p->wake_pending = true;
     pthread_cond_broadcast(&p->c);
     pthread_mutex_unlock(&p->m);
     return 1;
+}
+/* Blocks the calling kthread until wake_up_process() or kthread_stop(). */
+void schedule(void) {
+    struct task_struct *t = current;
+    pthread_mutex_lock(&t->m);
+    while (!t->wake_pending && !t->should_stop)
+        pthread_cond_wait(&t->c, &t->m);
+    t->wake_pending = false;
+    pthread_mutex_unlock(&t->m);
+}
+bool kthread_should_stop(void) {
+    struct task_struct *t = current;
+    bool stop;
+    pthread_mutex_lock(&t->m);
+    stop = t->should_stop;
+    pthread_mutex_unlock(&t->m);
+    return stop;
 }
 void get_task_struct(struct task_struct *t) { __atomic_add_fetch(&t->refcount, 1, __ATOMIC_SEQ_CST); }
 void put_task_struct(struct task_struct *t) {
@@ -892,6 +1011,9 @@ void put_task_struct(struct task_struct *t) {
 }
 int kthread_stop(struct task_struct *k) {
     int r;
+    pthread_mutex_lock(&k->m);
+    k->should_stop = true;
+    pthread_mutex_unlock(&k->m);
     wake_up_process(k);
     if (!k->joined) {
         pthread_join(k->tid, NULL);
@@ -1005,6 +1127,22 @@ struct workqueue_struct *alloc_ordered_workqueue(const char *fmt, unsigned int f
     return &g_cleanup_wq;
 }
 void destroy_workqueue(struct workqueue_struct *wq) { (void)wq; }
+static struct work_struct *mock_pending_work;
+static int mock_quarantine_calls;
+bool queue_work(struct workqueue_struct *wq, struct work_struct *work)
+{
+    assert(wq == system_unbound_wq && !mock_pending_work);
+    mock_pending_work = work;
+    return true;
+}
+bool flush_work(struct work_struct *work)
+{
+    if (mock_pending_work != work)
+        return false;
+    mock_pending_work = NULL;
+    work->func(work);
+    return true;
+}
 bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay) {
     (void)wq;
     if (dw->pending)
@@ -1030,8 +1168,74 @@ bool cancel_delayed_work_sync(struct delayed_work *dw) {
     M.cancel_dwork_calls++;
     return true;
 }
+bool cancel_delayed_work(struct delayed_work *dw) {
+    bool was_pending = dw->pending;
+    dw->pending = false;
+    M.cancel_dwork_calls++;
+    return was_pending;
+}
+void flush_workqueue(struct workqueue_struct *wq) {
+    assert(wq != NULL);
+}
 bool delayed_work_pending(struct delayed_work *dw) { return dw->pending; }
 
+struct pci_dev *pci_get_device(unsigned int vendor, unsigned int device, struct pci_dev *from) {
+    unsigned int start = 0;
+    if (from) {
+        M.pci_dev_refs--;
+        for (unsigned int i = 0; i < M.pci_dev_count; i++) {
+            if (M.pci_devs[i] == from) {
+                start = i + 1;
+                break;
+            }
+        }
+    }
+    for (unsigned int i = start; i < M.pci_dev_count; i++) {
+        struct pci_dev *cand = M.pci_devs[i];
+        if (!cand)
+            continue;
+        if ((vendor == 0xffffu || cand->vendor == vendor) &&
+            (device == 0xffffu || cand->device == device)) {
+            M.pci_dev_refs++;
+            return cand;
+        }
+    }
+    return NULL;
+}
+
+void pci_dev_put(struct pci_dev *dev) {
+    if (dev)
+        M.pci_dev_refs--;
+}
+
+int pci_read_config_dword(const struct pci_dev *dev, int where, u32 *val) {
+    if (!dev || !val || where < 0 || where > dev->cfg_size - 4)
+        return -EINVAL;
+    if (dev->dsn_cfg_fail_where >= PCI_CFG_SPACE_SIZE &&
+        dev->dsn_cfg_fail_where == where) {
+        *val = dev->dsn_cfg_fail_val;
+        return dev->dsn_cfg_fail_rc;
+    }
+    if (where == PCI_CFG_SPACE_SIZE) {
+        if (dev->dsn_cfg_hdr_after_fail &&
+            ((struct pci_dev *)dev)->dsn_cfg_hdr_reads++ > 0) {
+            *val = 0xffffffffu;
+            return 0;
+        }
+        *val = dev->dsn ? (u32)PCI_EXT_CAP_ID_DSN : 0u;
+        return 0;
+    }
+    if (where == PCI_CFG_SPACE_SIZE + 4) {
+        *val = (u32)dev->dsn;
+        return 0;
+    }
+    if (where == PCI_CFG_SPACE_SIZE + 8) {
+        *val = (u32)(dev->dsn >> 32);
+        return 0;
+    }
+    *val = 0u;
+    return 0;
+}
 int pcie_capability_read_dword(struct pci_dev *dev, int pos, u32 *val) {
     if (pos == PCI_EXP_LNKCAP) { *val = dev->lnkcap; return 0; }
     return -EINVAL;
@@ -1041,7 +1245,7 @@ int pcie_capability_read_word(struct pci_dev *dev, int pos, u16 *val) {
     return -EINVAL;
 }
 int pcie_capability_write_word(struct pci_dev *dev, int pos, u16 val) {
-    if (pos == PCI_EXP_LNKCTL2) { dev->lnkctl2 = val; return 0; }
+    if (pos == PCI_EXP_LNKCTL2) { dev->lnkctl2 = val; dev->lnkctl2_writes++; return 0; }
     return -EINVAL;
 }
 
@@ -1062,26 +1266,16 @@ int request_firmware(const struct firmware **fw, const char *name, struct device
     (void)fw; (void)name; (void)device;
     return -ENOENT;
 }
-int request_firmware_direct(const struct firmware **fw, const char *name, struct device *device) {
-    (void)fw; (void)name; (void)device;
-    return -ENOENT;
-}
 void release_firmware(const struct firmware *fw) { (void)fw; }
 
 static struct crypto_shash g_tfm = { .id = 1 };
 struct crypto_shash *crypto_alloc_shash(const char *alg_name, u32 type, u32 mask) {
     (void)alg_name; (void)type; (void)mask;
-    if (M.crypto_alloc_err)
-        return ERR_PTR(M.crypto_alloc_err);
     return &g_tfm;
 }
 unsigned int crypto_shash_descsize(struct crypto_shash *tfm) { (void)tfm; return 16; }
 int crypto_shash_digest(struct shash_desc *desc, const u8 *data, unsigned int len, u8 *out) {
     (void)desc;
-    if (M.crypto_digest_err) {
-        memset(out, 0xa5, 32);
-        return M.crypto_digest_err;
-    }
     for (unsigned int i = 0; i < 32; i++)
         out[i] = (u8)((data[i % len] ^ (u8)i) + 1u);
     return 0;
@@ -1096,6 +1290,26 @@ bool nv_rs_ga10x_sync_clock_overrides(void) { return M.gsp_clk_sync_ok; }
 u32 nv_rs_ga10x_sync_laptop_tgp_overrides(void) { return M.laptop_tgp_sync_res; }
 
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci) { return pci ? pci->dev : NULL; }
+static enum mock_hwmon_state mock_hwmon_state(void) {
+    return __atomic_load_n(&M.hwmon_state, __ATOMIC_ACQUIRE);
+}
+static void set_mock_hwmon_state(struct device *dev, enum mock_hwmon_state state) {
+    if (M.active_pci && dev == M.active_pci->dev)
+        __atomic_store_n(&M.hwmon_state, state, __ATOMIC_RELEASE);
+}
+void nv_rs_hwmon_worker_session_open(struct device *dev) {
+    set_mock_hwmon_state(dev, MOCK_HWMON_STAGED);
+}
+void nv_rs_hwmon_worker_stop(struct device *dev) {
+    set_mock_hwmon_state(dev, MOCK_HWMON_RETIRED);
+}
+void nv_rs_hwmon_worker_ready(struct device *dev) {
+    enum mock_hwmon_state staged = MOCK_HWMON_STAGED;
+
+    if (M.active_pci && dev == M.active_pci->dev)
+        __atomic_compare_exchange_n(&M.hwmon_state, &staged, MOCK_HWMON_READY,
+                                    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
 bool nv_rs_pci_get(struct nv_rs_pci *pci) {
     if (!pci) return false;
     __atomic_add_fetch(&pci->refcount, 1, __ATOMIC_SEQ_CST);
@@ -1106,6 +1320,8 @@ void nv_rs_pci_put(struct nv_rs_pci *pci) {
     __atomic_sub_fetch(&pci->refcount, 1, __ATOMIC_SEQ_CST);
 }
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci) { pci->removed = true; }
+bool nv_rs_pci_is_removed(struct nv_rs_pci *pci) { return pci ? pci->removed : true; }
+int nv_rs_gpu_retry_legacy_pcie_restore(void *storage) { (void)storage; return 0; }
 bool nv_rs_pci_is_suspended(struct nv_rs_pci *pci) { return pci->suspended; }
 bool nv_rs_pci_is_pm_resume_caller(struct nv_rs_pci *pci) { return pci->pm_resume_caller; }
 bool nv_rs_pci_is_pm_resuming_current(struct nv_rs_pci *pci) { return pci->pm_resuming_current; }
@@ -1137,17 +1353,80 @@ void nv_rs_pci_pm_hold_release(struct nv_rs_pci_pm_hold *hold) {
         hold->active = false;
     }
 }
-int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *pci, void (*fn)(void *), void *ctx) {
-    if (pci->suspend_revoked)
+int nv_rs_pci_call_while_operational(struct nv_rs_pci *pci, void (*fn)(void *), void *ctx) {
+    if (fn && M.aer_before_runtime_ready && mock_hwmon_state() == M.aer_hwmon_state) {
+        nv_rs_gpu_owner_set_aer_recovering(M.aer_before_runtime_ready, true);
+        assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
+        M.aer_before_runtime_ready = NULL;
+    }
+    if (pci->suspend_revoked || pci->aer_recovering)
         return -EIO;
     if (fn)
         fn(ctx);
     return 0;
 }
+void nv_rs_pci_set_aer_recovering(struct nv_rs_pci *pci, bool recovering) {
+    if (pci)
+        __atomic_store_n(&pci->aer_recovering, recovering, __ATOMIC_RELEASE);
+}
+bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *pci) {
+    return pci ? __atomic_load_n(&pci->aer_recovering, __ATOMIC_ACQUIRE) : false;
+}
+void nv_rs_pci_retire_gsp_dma(struct nv_rs_pci *pci) {
+    if (pci)
+        pci->retire_gsp_dma_calls++;
+}
+void nv_rs_pci_finish_remove(struct nv_rs_pci *pci) {
+    if (pci)
+        pci->finish_remove_calls++;
+}
 
 bool nv_rs_gpu_pm_is_suspended(const void *storage) { (void)storage; return M.pm_is_suspended; }
 bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage) { (void)storage; return M.pm_is_runtime_suspended; }
 bool nv_rs_gpu_pm_has_resume_failed(const void *storage) { (void)storage; return M.pm_has_resume_failed; }
+u64 nv_rs_rmapi_bar1_sample_begin(const struct nv_rs_gpu_owner *owner)
+{
+    assert(owner == M.worker_state_owner);
+    return 7;
+}
+void nv_rs_rmapi_bar1_sample_update(u64 ticket, const u64 *bytes)
+{
+    assert(ticket == 7);
+    assert(!bytes || *bytes == 0);
+}
+int nv_rs_rmapi_read_bar1_static_bytes(const struct nv_rs_gpu_owner *owner, u64 *bytes)
+{
+    assert(owner == M.worker_state_owner && M.rmapi_lock_depth == 0);
+    M.bar1_reads++;
+    *bytes = 0;
+    if (M.bar1_trigger_aer)
+        nv_rs_gpu_owner_set_aer_recovering(M.worker_state_owner, true);
+    return 0;
+}
+int nv_rs_rmapi_read_client_vram(u32 minor, u64 generation, struct nv_rs_client_vram_snapshot *out)
+{
+    assert(minor == 3 && generation == 7);
+    assert(M.rmapi_lock_depth == 0);
+    M.vram_read_calls++;
+    if (M.vram_read_error)
+        return M.vram_read_error;
+    *out = (struct nv_rs_client_vram_snapshot){8, 100, 90, 70, 60};
+    if (M.vram_aer_owner)
+        nv_rs_gpu_owner_set_aer_recovering(M.vram_aer_owner, true);
+    return 0;
+}
+int nv_rs_gpu_pm_verify_alive(void *storage) { (void)storage; return 0; }
+u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id) { (void)gpu_id; return 0; }
+void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id)
+{
+    assert(gpu_id != U32_MAX);
+    mock_quarantine_calls++;
+}
+bool nv_rs_rmapi_pm_lost_latched(u32 gpu_id) { (void)gpu_id; return false; }
+u64 nv_rs_rmapi_pm_bar1_gen(u32 gpu_id) { (void)gpu_id; return 0; }
+bool nv_rs_rmapi_runtime_userd_ready_pm_gen(u32 gpu_id, u64 expected_pm_gen) { (void)gpu_id; (void)expected_pm_gen; return true; }
+u64 nv_rs_rmapi_runtime_bar1_seq(u32 gpu_id) { (void)gpu_id; return 0; }
+void nv_rs_rmapi_restore_runtime_bar1_seq(u32 gpu_id, u64 expected_seq) { (void)gpu_id; (void)expected_seq; }
 bool nv_rs_gpu_pm_retry_dma_leases(u32 gpu_id) {
     (void)gpu_id;
     M.retry_dma_leases_calls++;
@@ -1204,6 +1483,20 @@ int nv_rs_gpu_retry_gv100_p0_restore(void *storage) { (void)storage; M.p0_restor
 int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *key) {
     (void)key;
     __atomic_add_fetch(&M.first_open_calls, 1, __ATOMIC_SEQ_CST);
+    if (M.worker_state_owner) {
+        struct nv_rs_client_vram_snapshot sample;
+        bool staging_blocked = M.active_pci->suspend_revoked ||
+            nv_rs_gpu_owner_aer_recovering(M.worker_state_owner);
+
+        assert(strcmp(nv_rs_gpu_owner_worker_state(M.worker_state_owner), "starting") == 0);
+        assert(nv_rs_gpu_owner_read_client_vram(M.worker_state_owner, &sample) == -ENODATA);
+        assert(mock_hwmon_state() == (staging_blocked ? MOCK_HWMON_RETIRED : MOCK_HWMON_STAGED));
+        if (M.stop_before_runtime_ready) {
+            /* The start caller owns runtime_lock while it waits for first open. */
+            assert(!nv_rs_gpu_owner_runtime_stop_bounded(M.worker_state_owner, 0));
+            assert(mock_hwmon_state() == MOCK_HWMON_STAGED);
+        }
+    }
     if (!M.first_open_runs_runtime_loop)
         return M.first_open_ret;
 
@@ -1212,13 +1505,18 @@ int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *key) {
     assert(nv_rs_pci_power_get(M.active_pci) == 0);
     nv_rs_rm_api_lock();
     assert(nv_rs_is_runtime_kthread() == true);
-    nv_rs_runtime_set_short_wait(M.active_pci, true);
+    u64 ticket = nv_rs_runtime_bar1_sample_begin(M.active_pci);
+    assert(ticket == 7);
+    nv_rs_runtime_bar1_sample_publish(ticket, 0);
+    bool idle_poll = M.idle_poll_first_tick;
+    nv_rs_runtime_set_short_wait(M.active_pci, true, idle_poll);
     for (;;) {
         int ev = nv_rs_runtime_park_wait(M.active_pci);
         if (ev <= 0) {
             if (__atomic_exchange_n(&M.first_open_ignore_stop_once, false, __ATOMIC_ACQ_REL)) {
                 wait_for_completion(&M.worker_allow_exit);
             }
+            nv_rs_runtime_bar1_sample_retire(ticket);
             nv_rs_rm_api_unlock();
             nv_rs_pci_power_put(M.active_pci);
             return ev;
@@ -1229,6 +1527,10 @@ int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *key) {
                 wait_for_completion(&M.worker_allow_gr_done);
             }
             nv_rs_runtime_gr_reset_complete(M.active_pci, 0);
+        } else if (ev == 2 && idle_poll) {
+            idle_poll = false;
+            nv_rs_runtime_set_short_wait(M.active_pci, true, idle_poll);
+            __atomic_store_n(&M.idle_poll_timed_out, true, __ATOMIC_RELEASE);
         } else if (ev == 3) {
             u32 args[4] = {0};
             nv_rs_runtime_hshub_get_args(M.active_pci, args);
@@ -1258,7 +1560,7 @@ static void test_gsp_clk_overrides(void)
     assert(kp.ops->set("210", &kp) == 0);
     assert(nv_rs_gpc_clk_max_mhz() == 210u);
     assert(nv_rs_gsp_clk_any_override_configured() == true);
-    assert(M.mod_dwork_calls == 1 && M.last_dwork_delay == 0);
+    assert(M.cancel_dwork_calls == 1 && M.queue_dwork_calls == 1 && M.last_dwork_delay == 0);
 
     /* Signed BDF map parsing: valid & invalid edge cases. */
     kp.ops = mock_cb_ops_gpc_clk_offset_map();
@@ -1399,7 +1701,10 @@ static void test_metadata_clamps_and_sha256(void)
         .bus = &bus,
         .upstream_bridge = &bridge,
         .devfn = (3u << 3) | 1u,
+        .is_pcie = true,
+        .cfg_size = PCI_CFG_SPACE_EXP_SIZE,
         .dsn = 0x1122334455667788ULL,
+        .dsn_cfg_fail_where = -1,
     };
     struct nv_rs_pci pci = { .dev = &pdev.dev, .refcount = 1 };
 
@@ -1419,32 +1724,153 @@ static void test_metadata_clamps_and_sha256(void)
     u16 dom = 0; u8 b = 0, d = 0, f = 0;
     assert(nv_rs_pci_bdf(&pci, &dom, &b, &d, &f) && dom == 2 && b == 0x41 && d == 3 && f == 1);
     assert(nv_rs_pci_dsn(&pci) == 0x1122334455667788ULL);
+    /* Fault injection: partial link-down reads on DSN lo/hi or header re-read fail closed (-EIO). */
+    bridge.bus = &bus;
+    bridge.is_pcie = true;
+    bridge.cfg_size = PCI_CFG_SPACE_EXP_SIZE;
+    bridge.dsn = 0x1122334455667788ULL;
+    bridge.dsn_cfg_fail_where = PCI_CFG_SPACE_SIZE + 4;
+    bridge.dsn_cfg_fail_rc = 0;
+    bridge.dsn_cfg_fail_val = 0xffffffffu;
+    u64 u_bdf = 0, u_dsn = 0;
+    u32 u_vid = 0;
+    assert(nv_rs_pci_upstream_identity(&pci, &u_bdf, &u_vid, &u_dsn) == -EIO);
+    bridge.dsn_cfg_fail_where = PCI_CFG_SPACE_SIZE + 8;
+    bridge.dsn_cfg_fail_val = 0xffffffffu;
+    assert(nv_rs_pci_upstream_identity(&pci, &u_bdf, &u_vid, &u_dsn) == -EIO);
+    bridge.dsn_cfg_fail_where = -1;
+    bridge.dsn_cfg_hdr_after_fail = 1;
+    bridge.dsn_cfg_hdr_reads = 0;
+    assert(nv_rs_pci_upstream_identity(&pci, &u_bdf, &u_vid, &u_dsn) == -EIO);
+    bridge.dsn_cfg_hdr_after_fail = 0;
+    /* Inaccessible extended config space (cfg_size <= 256) cannot verify DSN absence: fail closed (-EIO). */
+    bridge.cfg_size = PCI_CFG_SPACE_SIZE;
+    u_bdf = 0;
+    u_dsn = 0xdeadbeefULL;
+    assert(nv_rs_pci_upstream_identity(&pci, &u_bdf, &u_vid, &u_dsn) == -EIO &&
+           u_bdf != 0ULL && u_dsn == 0ULL);
+    bridge.lnkctl2_writes = 0;
+    assert(nv_rs_pci_upstream_restore_target_gen(&pci, 2, u_bdf, u_vid, 0ULL) == -EIO);
+    assert(bridge.lnkctl2_writes == 0);
+    /* Genuine DSN absence established by readable extended capability headers returns 0 with dsn == 0. */
+    bridge.cfg_size = PCI_CFG_SPACE_EXP_SIZE;
+    bridge.dsn = 0;
+    u_dsn = 0xdeadbeefULL;
+    assert(nv_rs_pci_upstream_identity(&pci, &u_bdf, &u_vid, &u_dsn) == 0 && u_dsn == 0ULL);
+    bridge.dsn_cfg_fail_where = PCI_CFG_SPACE_SIZE;
+    bridge.dsn_cfg_fail_rc = 0;
+    bridge.dsn_cfg_fail_val = 0x0001u; /* non-DSN ext cap (AER) with next == 0 */
+    u_dsn = 0xdeadbeefULL;
+    assert(nv_rs_pci_upstream_identity(&pci, &u_bdf, &u_vid, &u_dsn) == 0 && u_dsn == 0ULL);
+    bridge.dsn_cfg_fail_where = -1;
+    bridge.dsn = 0x1122334455667788ULL;
+    /* Corrupt/truncated next pointer past cfg_size - 4 during the walk fails closed (-EIO). */
+    bridge.cfg_size = 0x200;
+    bridge.dsn_cfg_fail_where = PCI_CFG_SPACE_SIZE;
+    bridge.dsn_cfg_fail_rc = 0;
+    bridge.dsn_cfg_fail_val = (0x200u << 20) | 0x0001u;
+    assert(nv_rs_pci_upstream_identity(&pci, &u_bdf, &u_vid, &u_dsn) == -EIO);
+    bridge.dsn_cfg_fail_where = -1;
+    bridge.cfg_size = PCI_CFG_SPACE_SIZE + 2;
+    assert(nv_rs_pci_upstream_identity(&pci, &u_bdf, &u_vid, &u_dsn) == -EIO);
+    bridge.cfg_size = PCI_CFG_SPACE_EXP_SIZE;
+    bridge.dsn = 0;
+    pdev.dsn_cfg_fail_where = PCI_CFG_SPACE_SIZE + 4;
+    pdev.dsn_cfg_fail_rc = 0;
+    pdev.dsn_cfg_fail_val = 0xffffffffu;
+    assert(nv_rs_pci_dsn(&pci) == 0ULL);
+    pdev.dsn_cfg_fail_where = -1;
     assert(nv_rs_pci_upstream_max_gen(&pci) == 4u);
     assert(nv_rs_pci_upstream_get_target_gen(&pci) == 2u);
     assert(nv_rs_pci_upstream_set_target_gen(&pci, 0) == -EINVAL);
     assert(nv_rs_pci_upstream_set_target_gen(&pci, 5) == -EINVAL); /* > max_gen=4 */
+    bridge.lnkcap = ~0u;
+    bridge.lnkctl2_writes = 0;
+    assert(nv_rs_pci_upstream_set_target_gen(&pci, 3) == -EIO);
+    assert(bridge.lnkctl2_writes == 0 && bridge.lnkctl2 == 0x0032u);
+    bridge.lnkcap = 0x104u;
+    bridge.lnkctl2 = 0xffffu;
+    assert(nv_rs_pci_upstream_set_target_gen(&pci, 3) == -EIO);
+    assert(bridge.lnkctl2_writes == 0 && bridge.lnkctl2 == 0xffffu);
+    bridge.lnkctl2 = 0x0032u;
     assert(nv_rs_pci_upstream_set_target_gen(&pci, 3) == 0);
-    assert(bridge.lnkctl2 == 0x0033u); /* preserves upper bits */
+    assert(bridge.lnkctl2_writes == 1 && bridge.lnkctl2 == 0x0033u); /* preserves upper bits */
 
-    /* Boot input SHA-256 validation & failure output preservation */
+    /* PCI-wide bridge identity presence scan for safe renumbering vs replacement */
+    struct pci_dev br_a = {
+        .bus = &bus, .devfn = (0x01u << 3) | 0u, .hdr_type = PCI_HEADER_TYPE_BRIDGE,
+        .is_pcie = true, .cfg_size = PCI_CFG_SPACE_EXP_SIZE,
+        .vendor = 0x8086u, .device = 0x2f08u, .dsn = 0x1111222233334444ULL,
+        .dsn_cfg_fail_where = -1,
+    };
+    struct pci_dev br_b = {
+        .bus = &bus, .devfn = (0x02u << 3) | 0u, .hdr_type = PCI_HEADER_TYPE_BRIDGE,
+        .is_pcie = true, .cfg_size = PCI_CFG_SPACE_EXP_SIZE,
+        .vendor = 0x8086u, .device = 0x2f08u, .dsn = 0x5555666677778888ULL,
+        .dsn_cfg_fail_where = -1,
+    };
+    struct pci_dev br_nodsn = {
+        .bus = &bus, .devfn = (0x03u << 3) | 0u, .hdr_type = PCI_HEADER_TYPE_BRIDGE,
+        .is_pcie = true, .cfg_size = PCI_CFG_SPACE_SIZE,
+        .vendor = 0x10deu, .device = 0x0be5u, .dsn = 0ULL,
+        .dsn_cfg_fail_where = -1,
+    };
+    struct pci_dev ep_same_vid = {
+        .bus = &bus, .devfn = (0x04u << 3) | 0u, .hdr_type = 0,
+        .is_pcie = true, .cfg_size = PCI_CFG_SPACE_EXP_SIZE,
+        .vendor = 0x1022u, .device = 0x1483u, .dsn = 0x9999aaaabbbbccccULL,
+        .dsn_cfg_fail_where = -1,
+    };
+    M.pci_devs[0] = &br_a;
+    M.pci_devs[1] = &br_b;
+    M.pci_devs[2] = &br_nodsn;
+    M.pci_devs[3] = &ep_same_vid;
+    M.pci_dev_count = 4;
+    M.pci_dev_refs = 0;
+    assert(nv_rs_pci_bridge_identity_present(0u, 0ULL) == -EINVAL);
+    assert(nv_rs_pci_bridge_identity_present(~0u, 0ULL) == -EINVAL);
+    assert(nv_rs_pci_bridge_identity_present(0x80862f08u, 0x1111222233334444ULL) == 1);
+    assert(nv_rs_pci_bridge_identity_present(0x80862f08u, 0x5555666677778888ULL) == 1);
+    assert(nv_rs_pci_bridge_identity_present(0x80862f08u, 0xdeadbeefcafebabeULL) == 0);
+    assert(nv_rs_pci_bridge_identity_present(0x80862f08u, 0ULL) == 0);
+    assert(nv_rs_pci_bridge_identity_present(0x10de0be5u, 0ULL) == -EIO);
+    assert(nv_rs_pci_bridge_identity_present(0x10de0be5u, 0x123456789abcdef0ULL) == -EIO);
+    br_nodsn.cfg_size = PCI_CFG_SPACE_EXP_SIZE;
+    assert(nv_rs_pci_bridge_identity_present(0x10de0be5u, 0x123456789abcdef0ULL) == 0);
+    assert(nv_rs_pci_bridge_identity_present(0x10de0be5u, 0ULL) == 1);
+    br_nodsn.cfg_size = PCI_CFG_SPACE_SIZE;
+    assert(nv_rs_pci_bridge_identity_present(0x10221483u, 0x9999aaaabbbbccccULL) == 0);
+    br_b.cfg_size = PCI_CFG_SPACE_SIZE;
+    assert(nv_rs_pci_bridge_identity_present(0x80862f08u, 0xdeadbeefcafebabeULL) == -EIO);
+    assert(nv_rs_pci_bridge_identity_present(0x80862f08u, 0x1111222233334444ULL) == 1);
+    br_b.cfg_size = PCI_CFG_SPACE_EXP_SIZE;
+    br_b.dsn_cfg_fail_where = PCI_CFG_SPACE_SIZE + 4;
+    br_b.dsn_cfg_fail_val = 0xffffffffu;
+    assert(nv_rs_pci_bridge_identity_present(0x80862f08u, 0xdeadbeefcafebabeULL) == -EIO);
+    assert(nv_rs_pci_bridge_identity_present(0x80862f08u, 0x1111222233334444ULL) == 1);
+    br_b.dsn_cfg_fail_where = -1;
+    assert(M.pci_dev_refs == 0);
+    M.pci_dev_count = 0;
+
+    /* Boot input SHA-256 validation & known-answer digest */
     u8 input[4] = { 0xaa, 0xbb, 0xcc, 0xdd };
-    u8 sentinel[32], expected[32], out[32];
-    memset(sentinel, 0x55, sizeof(sentinel));
-    for (unsigned int i = 0; i < 32; i++)
-        expected[i] = (u8)((input[i % 4] ^ (u8)i) + 1u);
-    memcpy(out, sentinel, sizeof(out));
+    u8 abc[3] = { 'a', 'b', 'c' };
+    /* FIPS 180-4 example vector: SHA-256("abc"). */
+    static const u8 abc_digest[32] = {
+        0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea,
+        0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+        0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c,
+        0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+    };
+    u8 out[32];
     assert(nv_rs_boot_input_sha256(NULL, 4, out) == -EINVAL);
     assert(nv_rs_boot_input_sha256(input, 0, out) == -EINVAL);
     assert(nv_rs_boot_input_sha256(input, 64 * 1024 * 1024 + 1, out) == -EINVAL);
     M.process_ctx = false;
     assert(nv_rs_boot_input_sha256(input, 4, out) == -EWOULDBLOCK);
     M.process_ctx = true;
-    M.crypto_digest_err = -EIO;
-    assert(nv_rs_boot_input_sha256(input, 4, out) == -EIO);
-    assert(memcmp(out, sentinel, sizeof(out)) == 0); /* all 32 bytes unchanged on failure */
-    M.crypto_digest_err = 0;
-    assert(nv_rs_boot_input_sha256(input, 4, out) == 0);
-    assert(memcmp(out, expected, sizeof(out)) == 0); /* all 32 bytes match mock digest */
+    assert(nv_rs_boot_input_sha256(abc, sizeof(abc), out) == 0);
+    assert(memcmp(out, abc_digest, sizeof(out)) == 0);
 }
 
 static void test_owner_lifecycle_and_diag_open(void)
@@ -1485,6 +1911,18 @@ static void test_owner_lifecycle_and_diag_open(void)
     assert(M.registered_misc->mode == 0600);
     assert(M.registered_misc->fops->llseek == NULL);
 
+    /* An expired AER deadline leaves quarantine queued. Repeated callbacks
+     * for that recovery observe its completion, and a new recovery can queue it again. */
+    nv_rs_gpu_owner_set_aer_recovering(owner, true);
+    mock_quarantine_calls = 0;
+    assert(!nv_rs_gpu_owner_aer_quarantine_diagnostic(owner, jiffies));
+    assert(!nv_rs_gpu_owner_aer_quarantine_diagnostic(owner, jiffies));
+    assert(mock_pending_work && mock_quarantine_calls == 0);
+    assert(flush_work(mock_pending_work));
+    assert(nv_rs_gpu_owner_aer_quarantine_diagnostic(owner, jiffies));
+    assert(mock_quarantine_calls == 1);
+    nv_rs_gpu_owner_set_aer_recovering(owner, false);
+
     /* Diagnostic open/release gating */
     struct inode inode = {0};
     struct file filp = { .private_data = M.registered_misc };
@@ -1516,26 +1954,13 @@ static void test_owner_lifecycle_and_diag_open(void)
     assert(M.saved_lock(M.saved_owner_ctx) == 0);
     M.saved_unlock(M.saved_owner_ctx);
 
-    /* Remove with delayed DMA lease retry: first attempt schedules retry_worker,
-     * second retry completes retirement and frees owner + PCI ref. */
-    M.retry_dma_leases_ok = false;
+    /* Remove retires GSP DMA, finishes PCI removal, and releases the driver immediately. */
+    assert(!nv_rs_gpu_owner_aer_quarantine_diagnostic(owner, jiffies));
     nv_rs_gpu_owner_remove(owner);
+    assert(mock_quarantine_calls == 2 && !mock_pending_work);
     assert(M.hbm_restore_calls == 1 && M.p0_restore_calls == 1);
     assert(pci.removed == true);
-    assert(nv_rs_gpu_owner_pending() == 1);
-    assert(nv_rs_gpu_owner_retries() == 1);
-    assert(M.last_dwork != NULL);
-
-    /* Retry once while still busy -> reschedules */
-    struct delayed_work *rdw = M.last_dwork;
-    rdw->pending = false;
-    rdw->work.func(&rdw->work);
-    assert(nv_rs_gpu_owner_pending() == 1 && nv_rs_gpu_owner_retries() == 2);
-
-    /* DMA leases clear -> retry_worker releases driver and destroys owner */
-    M.retry_dma_leases_ok = true;
-    rdw->pending = false;
-    rdw->work.func(&rdw->work);
+    assert(pci.retire_gsp_dma_calls == 1 && pci.finish_remove_calls == 1);
     assert(nv_rs_gpu_owner_pending() == 0);
     assert(pci.refcount == 0);
     nv_rs_gpu_owner_queue_destroy();
@@ -1557,9 +1982,20 @@ static void test_runtime_kthread_and_requests(void)
     assert(nv_rs_gpu_owner_queue_init() == 0);
     assert(nv_rs_gpu_owner_create(&pci, &info, &owner) == 0);
     M.active_pci = &pci;
+    M.worker_state_owner = owner;
     init_completion(&M.worker_gr_claimed);
     init_completion(&M.worker_allow_gr_done);
     init_completion(&M.worker_allow_exit);
+
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
+    assert(!nv_rs_gpu_owner_aer_recovering(NULL));
+    struct nv_rs_client_vram_snapshot sample;
+    u64 bar1_bytes = 1;
+    assert(nv_rs_gpu_owner_read_bar1_static_bytes(owner, &bar1_bytes) == -ENODATA);
+    assert(nv_rs_gpu_owner_read_client_vram(owner, &sample) == -ENODATA);
+    assert(bar1_bytes == 1 && !M.bar1_reads);
+    assert(nv_rs_runtime_bar1_sample_begin(&pci) == 0);
+    assert(M.first_open_calls == 0 && pci.power_refs == 0);
 
     /* AER recovering blocks runtime_start with -EAGAIN; suspended blocks with -EIO. */
     nv_rs_gpu_owner_set_aer_recovering(owner, true);
@@ -1568,6 +2004,7 @@ static void test_runtime_kthread_and_requests(void)
     pci.suspended = true;
     assert(nv_rs_gpu_owner_runtime_start(owner) == -EIO);
     pci.suspended = false;
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
 
     /* Requests fail with -ENODEV before runtime worker is parked. */
     assert(nv_rs_runtime_request_gr_reset(&pci) == -ENODEV);
@@ -1575,9 +2012,44 @@ static void test_runtime_kthread_and_requests(void)
 
     /* Start live runtime worker thread */
     M.first_open_runs_runtime_loop = true;
+    M.idle_poll_first_tick = true;
     assert(nv_rs_gpu_owner_runtime_start(owner) == 0);
+    for (int i = 0; i < 100 && !__atomic_load_n(&M.idle_poll_timed_out, __ATOMIC_ACQUIRE); i++)
+        usleep(5000);
+    assert(__atomic_load_n(&M.idle_poll_timed_out, __ATOMIC_ACQUIRE));
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "started") == 0);
     assert(nv_rs_gpu_owner_runtime_active(owner) == true);
+    assert(mock_hwmon_state() == MOCK_HWMON_READY);
     assert(nv_rs_is_runtime_kthread() == false);
+    assert(nv_rs_runtime_bar1_sample_begin(&pci) == 0);
+    assert(nv_rs_gpu_owner_read_bar1_static_bytes(owner, &bar1_bytes) == 0 && bar1_bytes == 0);
+    assert(nv_rs_gpu_owner_read_client_vram(owner, &sample) == -ENODATA);
+    assert(M.vram_read_calls == 0);
+    nv_rs_gpu_owner_set_rm_minor(owner, 3);
+    assert(nv_rs_gpu_owner_read_client_vram(owner, &sample) == 0);
+    assert(sample.revision == 8 && sample.effective_total == 100 && sample.heap_total == 90 &&
+           sample.heap_free == 70 && sample.largest_free == 60 && M.vram_read_calls == 1);
+
+    bool *pm_gates[] = { &M.pm_is_suspended, &M.pm_is_runtime_suspended, &M.pm_has_resume_failed };
+    for (size_t i = 0; i < ARRAY_SIZE(pm_gates); i++) {
+        *pm_gates[i] = true;
+        assert(nv_rs_gpu_owner_read_client_vram(owner, &sample) == -ENODATA);
+        assert(nv_rs_gpu_owner_read_bar1_static_bytes(owner, &bar1_bytes) == -ENODATA);
+        *pm_gates[i] = false;
+    }
+    assert(M.vram_read_calls == 1);
+    M.vram_read_error = -ENODATA;
+    assert(nv_rs_gpu_owner_read_client_vram(owner, &sample) == -ENODATA);
+    M.vram_read_error = 0;
+    assert(M.vram_read_calls == 2 && M.first_open_calls == 1);
+
+    assert(M.bar1_reads == 1);
+    M.bar1_trigger_aer = true;
+    assert(nv_rs_gpu_owner_read_bar1_static_bytes(owner, &bar1_bytes) == -ENODATA);
+    M.bar1_trigger_aer = false;
+    assert(nv_rs_gpu_owner_read_bar1_static_bytes(owner, &bar1_bytes) == -ENODATA);
+    assert(M.bar1_reads == 2);
+    nv_rs_gpu_owner_set_aer_recovering(owner, false);
 
     /* Normal GR reset round-trip */
     assert(nv_rs_runtime_request_gr_reset(&pci) == 0);
@@ -1607,8 +2079,14 @@ static void test_runtime_kthread_and_requests(void)
      * until worker exits, then reclaims cleanly and restarts! */
     __atomic_store_n(&M.first_open_ignore_stop_once, true, __ATOMIC_RELEASE);
     assert(nv_rs_gpu_owner_runtime_stop_bounded(owner, 25) == false);
+    assert(nv_rs_gpu_owner_read_client_vram(owner, &sample) == -ENODATA);
+    assert(M.vram_read_calls == 2);
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopping") == 0);
+    assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
+    assert(nv_rs_gpu_owner_read_bar1_static_bytes(owner, &bar1_bytes) == -ENODATA);
     assert(nv_rs_gpu_owner_runtime_active(owner) == true);
     assert(nv_rs_gpu_owner_runtime_start(owner) == -EBUSY);
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopping") == 0);
 
     /* Allow deferred worker to exit, wait briefly, then start reclaims and spawns fresh worker. */
     complete(&M.worker_allow_exit);
@@ -1620,8 +2098,66 @@ static void test_runtime_kthread_and_requests(void)
         usleep(5000);
     }
     assert(restart_rc == 0);
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "started") == 0);
+    assert(mock_hwmon_state() == MOCK_HWMON_READY);
+    /* Enter AER during the snapshot read and check both readers retire. */
+    M.vram_aer_owner = owner;
+    assert(nv_rs_gpu_owner_read_client_vram(owner, &sample) == -ENODATA);
+    M.vram_aer_owner = NULL;
+    assert(nv_rs_gpu_owner_read_client_vram(owner, &sample) == -ENODATA);
+    assert(M.vram_read_calls == 3);
+    assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
+    nv_rs_gpu_owner_set_aer_recovering(owner, false);
+    assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
     assert(nv_rs_gpu_owner_runtime_stop(owner) == 0);
     assert(nv_rs_gpu_owner_runtime_active(owner) == false);
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
+
+    /* PM resume may enter the start path while the GPU is still suspended.
+     * Revocation before readiness must leave hwmon retired. */
+    M.pm_is_suspended = true;
+    pci.pm_resume_caller = true;
+    pci.suspend_revoked = true;
+    assert(nv_rs_gpu_owner_runtime_start(owner) == -EIO);
+    assert(!nv_rs_gpu_owner_runtime_active(owner));
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
+    assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
+
+    pci.suspend_revoked = false;
+    pci.pm_resume_caller = false;
+    M.pm_is_suspended = false;
+
+    /* A failed first open retires the hidden session as the worker exits. */
+    M.stop_before_runtime_ready = true;
+    M.first_open_runs_runtime_loop = false;
+    M.first_open_ret = -EIO;
+    assert(nv_rs_gpu_owner_runtime_start(owner) == -EIO);
+    assert(!nv_rs_gpu_owner_runtime_active(owner));
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
+    assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
+    M.stop_before_runtime_ready = false;
+    M.first_open_ret = 0;
+    M.first_open_runs_runtime_loop = true;
+
+    /* Inject AER before preparation and again between staging and readiness.
+     * nv_rs_pci_call_while_operational rejects publication under AER containment
+     * with -EIO, leaving the worker stopped and hwmon retired. */
+    const enum mock_hwmon_state aer_states[] = { MOCK_HWMON_RETIRED, MOCK_HWMON_STAGED };
+    for (size_t i = 0; i < ARRAY_SIZE(aer_states); i++) {
+        M.aer_hwmon_state = aer_states[i];
+        M.aer_before_runtime_ready = owner;
+        assert(nv_rs_gpu_owner_runtime_start(owner) == -EIO);
+        assert(M.aer_before_runtime_ready == NULL);
+        assert(!nv_rs_gpu_owner_runtime_active(owner));
+        assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
+        assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
+        nv_rs_gpu_owner_set_aer_recovering(owner, false);
+        assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
+    }
+    assert(nv_rs_gpu_owner_runtime_start(owner) == 0);
+    assert(mock_hwmon_state() == MOCK_HWMON_READY);
+    assert(nv_rs_gpu_owner_runtime_stop(owner) == 0);
+    assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
     assert(__atomic_load_n(&pci.power_refs, __ATOMIC_SEQ_CST) == 0);
 
     nv_rs_gpu_owner_remove(owner);
@@ -1629,8 +2165,34 @@ static void test_runtime_kthread_and_requests(void)
     nv_rs_gpu_owner_queue_destroy();
 }
 
+static void test_v100_dbi_admission(void)
+{
+    struct pci_dev pdev = {
+        .dev = { .init_name = "0000:61:00.0" },
+        .vendor = 0x10de, .device = 0x1db1,
+        .subsystem_vendor = 0x10de, .subsystem_device = 0x1212,
+    };
+    struct nv_rs_pci pci = { .dev = &pdev.dev };
+    char **selector = mock_param_v100_disable_dbi();
+    char *saved = *selector;
+
+    assert(!nv_rs_v100_disable_dbi(&pci));
+    *selector = "0000:61:00.0";
+    assert(nv_rs_v100_disable_dbi(&pci));
+    u16 *fields[] = { &pdev.vendor, &pdev.device, &pdev.subsystem_vendor, &pdev.subsystem_device };
+    for (size_t i = 0; i < ARRAY_SIZE(fields); ++i) {
+        *fields[i] ^= 1;
+        assert(!nv_rs_v100_disable_dbi(&pci));
+        *fields[i] ^= 1;
+    }
+    *selector = "0000:61:00.1";
+    assert(!nv_rs_v100_disable_dbi(&pci));
+    *selector = saved;
+}
+
 int main(void)
 {
+    test_v100_dbi_admission();
     test_gsp_clk_overrides();
     test_laptop_tgp_overrides();
     test_metadata_clamps_and_sha256();

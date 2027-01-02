@@ -51,6 +51,63 @@ On Fedora/Nobara, running the QEMU EDU and sandboxed offline steps in
 `guest_build` fails linking `rmapi_user_test` with `cannot find -lc`),
 `busybox`, `qemu-system-x86-core`, and `bubblewrap`.
 
+On Debian/Ubuntu the same steps need `qemu-system-x86`, `busybox-static` and
+`bubblewrap`. Debian 12 also needs `libdrm-dev`, because its kernel headers
+package leaves out `drm/drm.h`.
+
+On x86-64, RHEL 9 and its rebuilds can run the offline check too (checked on
+Rocky Linux 9, not on RHEL itself), with four differences from Fedora:
+
+- The tools need Python 3.10 or newer and the default `python3` is 3.9: install
+  `python3.12`
+- `glibc-static` is in the CRB repository and `busybox` in EPEL
+- The QEMU package is `qemu-kvm`, and its program is `/usr/libexec/qemu-kvm`
+- The scripts call `python3` and `qemu-system-x86_64`, so put both names first
+  in `PATH`
+
+Enable the two repositories on Rocky Linux:
+
+```sh
+sudo dnf install -y epel-release dnf-plugins-core
+sudo dnf config-manager --set-enabled crb
+```
+
+Or on RHEL 9:
+
+```sh
+sudo subscription-manager repos --enable "codeready-builder-for-rhel-9-$(arch)-rpms"
+sudo dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-9.noarch.rpm
+```
+
+Then on either one:
+
+```sh
+sudo dnf install -y \
+  python3.12 libasan libubsan glibc-static busybox qemu-kvm bubblewrap
+mkdir -p ~/nvdriver-bin
+ln -s /usr/bin/python3.12 ~/nvdriver-bin/python3
+ln -s /usr/libexec/qemu-kvm ~/nvdriver-bin/qemu-system-x86_64
+```
+
+After Step 2, run the check from the repository root:
+
+```sh
+PATH=~/nvdriver-bin:$PATH bash tools/validate_all.sh --offline
+```
+
+With binutils 2.35 (RHEL 9), two duplicate-section-name cases of
+`test_kernel_module_gate` fail. That is a known failure, not a setup error.
+
+On every distribution, the QEMU steps use KVM and need read/write access to
+`/dev/kvm` (for example through the `kvm` group). On a machine without it, set
+`NV_RS_VM_ACCEL=tcg` for the check to use software emulation, which is slower.
+
+Both KVM and TCG need a non-empty kernel image matching the guest module build.
+The initramfs builder tries `/usr/lib/modules/${KERNEL_UNAME:-$(uname -r)}/vmlinuz`
+and then `/boot/vmlinuz-${KERNEL_UNAME:-$(uname -r)}`. If neither is readable and
+you cannot read the latter with `sudo -n cat`, set `NV_RS_VMLINUZ` to the path of
+a readable matching image before running the check.
+
 ### NixOS
 
 NixOS does not populate `/lib/modules/$(uname -r)/build` or writable `/lib/modules` / `/etc/modprobe.d` paths like conventional FHS distributions. Enter a build shell that includes the matching kernel development tree (replace `linuxPackages` with your configured `boot.kernelPackages` attribute, e.g. `linuxPackages_latest`):
@@ -525,18 +582,73 @@ When it does not own those nodes, `/sys/module/nvidia` does not exist unless pre
 
 ### `cuInit` returns 999 (CUDA_ERROR_UNKNOWN) in a VFIO guest
 
+If `nvidia-smi` works after a manual load (`AUTOLOAD=0`), follow the checks
+for the UVM implementation CUDA uses. The default standalone install builds
+the bridge (`BUILD_BRIDGES=1`) and binds `/dev/nvidia-uvm` to built-in UVM.
+
+- **Built-in UVM** — skip the bridge check and see the device-node repair below.
+- **Stock UVM** — check that both modules are loaded
+  (`lsmod | grep -E '^nvidia_(rs_uvm_bridge|uvm) '`). If the bridge is missing,
+  run `sudo modprobe nvidia_rs_uvm_bridge`. Loading the bridge does not load
+  stock `nvidia_uvm`. If that module is missing, run `sudo modprobe nvidia_uvm`
+  and verify it appears in `lsmod`. Use `ls -L -l /dev/nvidia-uvm` to check that
+  the node has minor 0 and the major registered by stock `nvidia_uvm` for
+  `nvidia-uvm` in `/proc/devices`.
+
+In either case, check that `/dev/nvidia-uvm` exists and is readable and writable
+by the account running CUDA. In the [CMP 70HX field report](https://github.com/nvdriver/nvdriver/issues/2669),
+the CUDA smoke test passed after the bridge and device access were in place.
+
 Stock `libcuda.so` probes `/sys/module/nvidia_uvm/initstate` during `cuInit`; when the access fails it
 asks `nvidia-modprobe -u` to load stock UVM, and if that cannot load (the usual VFIO guest with stock
 modules unloaded or masked) `cuInit` aborts with 999. When `nvidia_rs.ko` owns the major-195 nodes
 (through the standard registration or `compat_chardev_major=1`), it presents
 `/sys/module/nvidia_uvm` as a link to `/sys/module/nvidia_rs` so the probe sees `live` and uses the
-built-in UVM. This is on by default; load the module with `uvm_sysfs_compat=0` to turn the link off on
-a host where stock `nvidia_uvm` owns that name. Check with `cat /sys/module/nvidia_uvm/initstate`
-(prints `live`). The `/dev/nvidia-uvm` node must also reach nvdriver's UVM device
+built-in UVM. The link is a GPL-symbol opt-in: it exists only in a build with `NV_RS_GPL_SYSFS` defined.
+The default build creates no link, whatever `uvm_sysfs_compat` is set to, so the probe above needs that
+opt-in or stock `nvidia_uvm`. With the opt-in, `uvm_sysfs_compat` is on by default; load the module with
+`uvm_sysfs_compat=0` to turn the link off on a host where stock `nvidia_uvm` owns that name. Check with `cat /sys/module/nvidia_uvm/initstate`
+(prints `live`).
+
+**Built-in UVM only.** The `/dev/nvidia-uvm` node must also reach nvdriver's UVM device
 (`/dev/nvidia-rs-uvm`, `tools/bind_dev_nodes.sh` / `tools/vm/run_vfio_guest.py` bind it). A stale
 stock `240:0` node left from a previous stock module load makes `cuInit` fail with 999 again even
 with the sysfs link present; replace it with the bind mount or symlink to `/dev/nvidia-rs-uvm`. When
 the UVM node has stock's kind of number (next section), `nvidia-modprobe` repairs a stale node itself.
+
+**Stale `/dev/nvidia-modeset` node after a live swap.** After unloading stock `nvidia_modeset`
+without rebooting, devtmpfs can keep stock's old `195:254` `/dev/nvidia-modeset` node even though
+`nvidia_rs_modeset` registers misc `/dev/nvidia-rs-modeset` and logs
+`registered /dev/nvidia-rs-modeset and /dev/nvidia-modeset`. Opening `/dev/nvidia-modeset` then
+fails with `ENXIO`, and `vulkaninfo --summary` can hit `vkGetPhysicalDeviceDisplayPropertiesKHR`
+`ERROR_UNKNOWN` and segfault in `libnvidia-eglcore.so.620.85.02` during `__cxa_finalize` (see
+`#2167` for the `display_present=0` case). Bind-mount `/dev/nvidia-rs-modeset` onto
+`/dev/nvidia-modeset` (or run through `tools/rmapi_namespace_launcher.py`, or reboot).
+
+### `nvidia-smi` works but `cuInit(0)` returns 3 (CUDA_ERROR_NOT_INITIALIZED)
+
+Working NVML telemetry does not establish that CUDA initialization or UVM works.
+On current `master`, reproduce with the same `libcuda.so` and, for standalone
+`nvidia_rs`, confirm that `/dev/nvidia-uvm` reaches the built-in UVM device as
+described above. Record whether stock `nvidia_uvm` and the UVM bridge were loaded.
+
+Run the CUDA probe without tracing first. Keep its result and the kernel log
+from that attempt as the baseline. If the failure persists, repeat the probe
+with `strace -f -e trace=openat,ioctl` and save the kernel log for that run
+separately. As an unprivileged user, `strace -f` follows the setuid
+`nvidia-modprobe` helper that CUDA can invoke during UVM setup, including on
+the first start after boot. Tracing can prevent the helper from gaining root
+privileges. A helper or device-open failure seen only under tracing may be
+caused by the trace itself.
+
+Include the loaded `libcuda.so` path and version, the firmware version from the
+boot log, the commit, and the last failing RM or UVM operation, if known.
+The return code alone cannot distinguish a
+device-open failure from an RM or UVM initialization failure. In [#2447], the
+`0xc639` allocation failure appeared in only one of three runs that returned 3,
+and the tested revision predates the class support added in #1213.
+
+[#2447]: https://github.com/nvdriver/nvdriver/issues/2447
 
 ### The UVM node's device number and mode
 
@@ -550,9 +662,33 @@ not serve that node). With `uvm_sysfs_compat=0`, or when stock `nvidia` owns maj
   themselves when they run as root. With the bind mount or the symlink it is the same node under both names.
 - The node is in the udev subsystem `nvidia-rs-compat`, not in `misc`. After an update from an older nvdriver, run
   `tools/install_desktop_boot.sh` or `tools/dev_mode.sh on` again if you use them, and let your own rules for it
-  match both: `SUBSYSTEM=="misc|nvidia-rs-compat"`.
+  match both: `SUBSYSTEM=="misc|nvidia-rs-compat"`. The same holds for the per-GPU nodes
+  `/dev/nvidia-rs-rmapi-gpu<N>`; with older rules a set `NVreg_DeviceFileUID`, `GID` or `Mode` is not applied to them.
+  A module built without `-DNV_RS_GPL_CLASS_DEVICE=1` (the default `make modules`) cannot make class devices, and its
+  per-GPU nodes stay misc devices (`/sys/class/misc/nvidia-rs-rmapi-gpu<N>`).
 - The number can change when the module is loaded again. Recreate containers that were started with
   `--device /dev/nvidia-uvm` before the update or the reload.
+
+### Vulkan does not start, or `vulkaninfo` lists only `llvmpipe`
+
+If `vkCreateInstance` returns `VK_ERROR_INCOMPATIBLE_DRIVER`, first check that `libEGL.so.1` is installed. NVIDIA's
+Vulkan driver needs it and fails this way without it, with the stock kernel driver too
+([test on an RTX 500 Ada Laptop](https://github.com/nvdriver/nvdriver/issues/1425#issuecomment-7729084159)):
+
+```sh
+ldconfig -p | grep 'libEGL\.so\.1'   # prints nothing when it is missing
+```
+
+The package is `libegl1` on Debian/Ubuntu and `libglvnd` on Arch.
+
+`tools/rmapi_namespace_launcher.py` gives the program a private `/dev` without `/dev/dri`. `vulkaninfo --summary` and
+creating a Vulkan device worked there on that card ([report](https://github.com/nvdriver/nvdriver/issues/1425#issuecomment-7839713907)), but
+a program that opens a DRM render node, such as `tools/vm/vulkan_smoke.c`, finds none. Run it on the normal `/dev`
+instead, with a DRM module loaded (see [Stage 1 and Stage 2](DESKTOP.md#stage-1-and-stage-2)).
+
+One report is still unexplained: on an RTX 4060 with `580.178.04` userspace, `vulkaninfo` crashed in
+`libnvidia-eglcore.so` under the launcher ([#1425](https://github.com/nvdriver/nvdriver/issues/1425)). If you see this, add a backtrace
+(`coredumpctl gdb`), the `dmesg` output and your `master` commit to that issue.
 
 ### NVIDIA CDI refresh requires PyYAML
 
@@ -603,7 +739,7 @@ The device and driver names differ with `simpledrm` (see `/sys/bus/platform/driv
 
 ### GP104 recovery after a Devinit DMA timeout
 
-If a GTX 1080 Ti, Tesla P4, GTX 1070, Quadro P400, or a board admitted by `pascal_cold_post_unverified` logs `Devinit DMA retained`, close its clients and unbind its PCI function from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. For a connected function, cleanup checks for disabled bus mastering and drained PCIe transactions while it is unbound; physical disconnect also allows the retained owner to be released.
+If a GTX 1080 Ti, Tesla P40, Tesla P4, GTX 1070, Quadro P400, or a board admitted by `pascal_cold_post_unverified` logs `Devinit DMA retained`, close its clients and unbind its PCI function from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. For a connected function, cleanup checks for disabled bus mastering and drained PCIe transactions while it is unbound; physical disconnect also allows the retained owner to be released.
 
 Binding the connected function to `nvidia_rs` retries the drain during PCI probe. The probe returns `EAGAIN` while the old owner finishes cleanup. Once the kernel logs `Devinit DMA cleanup complete; BAR0 released`, bind again; this line can also follow physical disconnect, when there is no function to bind. If the device remains connected and the drain keeps failing, arrange a maintenance power cycle.
 
@@ -654,11 +790,11 @@ sudo rmmod nvidia_rs
 
 Afterwards, `echo 0000:01:00.1 | sudo tee /sys/bus/pci/drivers_probe` binds a function again.
 
-Then load the module again; until it is reloaded it keeps refusing this GPU. When the write fails, nothing is freed. The kernel log has the error, and the GPU state before and after the reset if there was one:
+Then load the module again; until it is reloaded it keeps refusing this GPU. When the write fails before the reset, nothing is freed. The kernel log has the error, and the GPU state before and after the reset if there was one:
 
 | Error | Meaning |
 |---|---|
-| `EBUSY` | The GPU still has a driver, virtual functions that are enabled or being removed, or another PCI operation is under way (try again). Not reset. |
+| `EBUSY` | Before reset: the GPU still has a driver, virtual functions that are enabled or being removed, or another PCI operation is under way (try again; not reset). After reset: FLR completed and any matching retained sets were freed, but retained memory remained (for example a pinned PCI DMA claim whose original DMA configuration changed, or memory retained concurrently by a teardown worker; retry or restore the original IOMMU/DMA configuration / reboot). |
 | `ENOENT` | Nothing that this switch can free is kept for this GPU. Something else holds the module, for example a buffer whose PCI lease could not be released (`PCIe DMA quiesce failed, keeping PCI lease` in the kernel log), which this switch neither resets nor frees. Not reset. |
 | `EOPNOTSUPP` | No FLR, a GPU from before Turing or from Hopper on, or a GPU in D3hot that loses its config space on the way out. Not reset. |
 | `ENODEV` | No PCI device with this address, or its registers read all ones (before or after the reset). |

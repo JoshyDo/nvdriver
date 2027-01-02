@@ -266,13 +266,13 @@ def parsed(base=0, ok=True, pmgr0=0, links_crt=0):
             "ctype": 0x30, "cloc": 0, "chp": 1, "pmgr": 0, "aux": -1},
            {"type": 0, "i2c": 0, "heads": 3, "conn": 0, "bus": 0, "loc": 0, "or": 2, "links": links_crt,
             "ctype": 0x30, "cloc": 0, "chp": 1, "pmgr": 0, "aux": -1}]
-    dcb = {"ok": ok, "count": 2, "conns": 1, "ccb_present": True, "supported_mask": 3, "ddc_mask": 3,
+    dcb = {"ok": ok, "count": 2, "conns": 1, "ccb_present": True, "supported_mask": 0x101, "ddc_mask": 0x101,
            "boot_mask": 0, "outputs": out,
            "ccb": [{"idx": 0, "raw": CCB40[0], "pmgr": pmgr0, "aux": -1, "khz": 300},
                    {"idx": 1, "raw": CCB40[1], "pmgr": -1, "aux": 1, "khz": 100}]}
     perf = {"perf": 0x400, "memory_clock": 0x410, "voltage": 0x420, "thermal": 0x430,
             "power_sensors": 0x450, "power_capping": 0x460}
-    return {"dcb": dcb if ok else {"ok": False}, "enum": {"count": 2, "same": True},
+    return {"dcb": dcb if ok else {"ok": False},
             "bit": {"offset": base + 0x100, "tokens": [[80, 2, 0x68, 0x200]], "perf": perf}}
 
 
@@ -373,6 +373,24 @@ class CorpusCheckTests(unittest.TestCase):
         self.assertEqual(vcc.manifest_hash(imgs), vcc.manifest_hash(again))
         lines = "".join(f"{s} {len(x)}\n" for s, x in sorted((hashlib.sha256(x).hexdigest(), x) for x in (a, b)))
         self.assertEqual(vcc.manifest_hash(imgs), hashlib.sha256(lines.encode()).hexdigest())
+
+    def test_inventory_keeps_same_named_images_distinct_across_directories(self):
+        a, b = image(), nvflash(image(device=0x1401))
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first, second, copy = (root / name / "gpu.rom" for name in ("a", "b", "c"))
+            for path, data in ((second, b), (copy, a), (first, a)):
+                path.parent.mkdir()
+                path.write_bytes(data)
+            scanned, skipped = vcc.inventory([str(root)])
+            explicit, explicit_skips = vcc.inventory([str(p) for p in (copy, second, first)])
+            self.assertFalse(skipped)
+            self.assertFalse(explicit_skips)
+            expected = {hashlib.sha256(a).hexdigest(): [str(first), str(copy)],
+                        hashlib.sha256(b).hexdigest(): [str(second)]}
+            self.assertEqual({key: record["paths"] for key, record in scanned.items()}, expected)
+            self.assertEqual({key: sorted(record["paths"]) for key, record in explicit.items()}, expected)
+            self.assertEqual(vcc.manifest_hash(scanned), vcc.manifest_hash(explicit))
 
     def test_representations(self):
         img = image()

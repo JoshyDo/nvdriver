@@ -60,7 +60,23 @@ typedef unsigned long pgprot_t;
 
 #define GFP_KERNEL 0U
 #define GFP_KERNEL_ACCOUNT 0U
+#define GFP_ATOMIC 0U
+#define GFP_NOWAIT 0U
+#define __GFP_NOWARN 0U
 #define U32_MAX 0xffffffffU
+#define U64_MAX 0xffffffffffffffffULL
+#define EBUSY 16
+#define jiffies 100UL
+#define time_after(a, b) ((long)((b) - (a)) < 0)
+static inline unsigned long msecs_to_jiffies(unsigned int m) { return m; }
+static inline void schedule_timeout_uninterruptible(long t) { (void)t; }
+#ifndef __aligned_u64
+#define __aligned_u64 __u64 __attribute__((aligned(8)))
+#endif
+typedef uint32_t __u32;
+typedef uint64_t __u64;
+typedef int32_t __s32;
+typedef int64_t __s64;
 
 #define PAGE_SHIFT 12U
 #define PAGE_SIZE (1UL << PAGE_SHIFT)
@@ -217,12 +233,20 @@ typedef struct {
     int counter;
 } atomic_t;
 typedef struct {
+    long long counter;
+} atomic64_t;
+typedef struct {
     long counter;
 } atomic_long_t;
 #define ATOMIC_INIT(i) { (i) }
+#define ATOMIC64_INIT(i) { (i) }
 static inline int atomic_read(const atomic_t *v) { return v->counter; }
+static inline void atomic_set(atomic_t *v, int i) { v->counter = i; }
 static inline void atomic_inc(atomic_t *v) { v->counter++; }
 static inline void atomic_dec(atomic_t *v) { v->counter--; }
+static inline int atomic_dec_and_test(atomic_t *v) { return --v->counter == 0; }
+static inline long long atomic64_read(const atomic64_t *v) { return v->counter; }
+static inline long long atomic64_inc_return(atomic64_t *v) { return ++v->counter; }
 static inline long atomic_long_inc_not_zero(atomic_long_t *v)
 {
     if (v->counter == 0)
@@ -245,6 +269,7 @@ static inline void mutex_destroy(struct mutex *m) { (void)m; }
 void mock_mutex_lock(struct mutex *m);
 void mock_mutex_unlock(struct mutex *m);
 static inline void mutex_lock(struct mutex *m) { mock_mutex_lock(m); }
+static inline bool mutex_trylock(struct mutex *m) { if (m->locked) return false; mock_mutex_lock(m); return true; }
 static inline void mutex_unlock(struct mutex *m) { mock_mutex_unlock(m); }
 #endif
 """
@@ -258,6 +283,8 @@ typedef struct {
 #define DEFINE_SPINLOCK(name) spinlock_t name = { 0 }
 static inline void spin_lock(spinlock_t *l) { l->locked++; }
 static inline void spin_unlock(spinlock_t *l) { l->locked--; }
+#define spin_lock_irqsave(l, f) do { (void)(f); spin_lock(l); } while (0)
+#define spin_unlock_irqrestore(l, f) do { (void)(f); spin_unlock(l); } while (0)
 #endif
 """
 
@@ -300,7 +327,16 @@ struct work_struct {
     work_func_t func;
     bool pending;
 };
+#define WQ_UNBOUND (1U << 1)
+struct workqueue_struct { int dummy; };
+static inline struct workqueue_struct *alloc_workqueue(const char *fmt, unsigned int flags, int max_active)
+{ (void)fmt; (void)flags; (void)max_active; static struct workqueue_struct wq; return &wq; }
+static inline void destroy_workqueue(struct workqueue_struct *wq) { (void)wq; }
 #define DECLARE_WORK(n, f) struct work_struct n = { .func = (f), .pending = false }
+static inline void INIT_WORK(struct work_struct *w, work_func_t fn) { w->func = fn; w->pending = false; }
+static inline bool queue_work(struct workqueue_struct *wq, struct work_struct *w)
+{ (void)wq; if (w->func) w->func(w); return true; }
+static inline bool cancel_work_sync(struct work_struct *w) { (void)w; return false; }
 bool schedule_work(struct work_struct *work);
 bool flush_work(struct work_struct *work);
 #endif
@@ -573,6 +609,11 @@ struct dma_buf {
     struct dma_buf_attachment *active_attach;
     struct sg_table *active_sgt;
 };
+static inline void get_dma_buf(struct dma_buf *dmabuf)
+{
+    if (dmabuf && dmabuf->file)
+        dmabuf->file->f_count.counter++;
+}
 
 struct dma_buf_export_info {
     const struct dma_buf_ops *ops;
@@ -1330,6 +1371,47 @@ static void test_deferred_bar1_and_scoped_revocation(void)
     assert(!nv_rs_dmabuf_any_live() && gpu.refcount == 1);
 }
 
+static void test_dmabuf_runtime_bar1_static_window(void)
+{
+    struct pci_dev gpu = make_gpu(0xe000000000ULL, 0x100000ULL);
+    struct device importer_dev = { .name = "0000:04:00.0", .is_pci = true };
+    struct nv_rs_dmabuf_extent rt_ext = { .bar1_phys = 0x20000000ULL, .size = 0x4000ULL };
+    struct nv_rs_dmabuf_extent st_ext = { .bar1_phys = 0xe000010000ULL, .size = 0x4000ULL };
+    struct nv_rs_dmabuf_pin rt_pin = { .gpu = 2, .offset = 0, .bytes = 0x4000ULL, .bar1_deferred = NV_RS_DMABUF_BAR1_PLACED, .runtime_bar1 = 1 };
+    struct nv_rs_dmabuf_pin st_pin = { .gpu = 2, .offset = 0, .bytes = 0x4000ULL, .bar1_deferred = NV_RS_DMABUF_BAR1_PLACED };
+    struct nv_rs_dmabuf_removal removal;
+
+    /* A runtime-window pin is refused while the static window is not live. */
+    mock_has_static_limit = false;
+    assert(IS_ERR(nv_rs_dmabuf_export_create(&gpu, 1, 2, 2, 1, 0x4000ULL, true, &rt_ext, 1, &rt_pin, 1)));
+
+    mock_has_static_limit = true;
+    mock_static_limit = 0x100000ULL;
+    struct dma_buf *db_rt = nv_rs_dmabuf_export_create(&gpu, 1, 2, 2, 1, 0x4000ULL, true, &rt_ext, 1, &rt_pin, 1);
+    struct dma_buf *db_st = nv_rs_dmabuf_export_create(&gpu, 1, 3, 2, 1, 0x4000ULL, true, &st_ext, 1, &st_pin, 1);
+    assert(!IS_ERR(db_rt) && !IS_ERR(db_st));
+
+    /* Retiring the dynamic BAR1 revokes the runtime-window export; the plain static export stays live. */
+    nv_rs_dmabuf_revoke_dyn_bar1(&gpu);
+    struct dma_buf_attachment att_rt = { .dmabuf = db_rt, .dev = &importer_dev, .peer2peer = true, .revocable = true };
+    struct dma_buf_attachment att_st = { .dmabuf = db_st, .dev = &importer_dev, .peer2peer = true, .revocable = true };
+    assert(db_rt->ops->attach(db_rt, &att_rt) == -ENODEV);
+    assert(db_st->ops->attach(db_st, &att_st) == 0);
+
+    mock_has_static_limit = false;
+    nv_rs_dmabuf_revoke_pdev(&gpu, &removal);
+    nv_rs_rmapi_node_lock();
+    nv_rs_dmabuf_drop_pdev_pins(&gpu);
+    nv_rs_rmapi_node_unlock();
+    nv_rs_dmabuf_removal_done(&removal);
+
+    dma_buf_put(db_rt);
+    dma_buf_put(db_st);
+    nv_rs_dmabuf_flush_unpins();
+    assert(!nv_rs_dmabuf_any_live() && gpu.refcount == 1);
+    mock_static_limit = 0;
+}
+
 static void test_p2p_page_tables(void)
 {
     struct pci_dev gpu = make_gpu(0xe000000000ULL, 0x100000ULL);
@@ -1369,6 +1451,7 @@ int main(void)
     test_raw_bar1_export_and_pm();
     test_multibatch_sg_coalesce_split_and_mmap();
     test_deferred_bar1_and_scoped_revocation();
+    test_dmabuf_runtime_bar1_static_window();
     test_p2p_page_tables();
     assert(mock_live_allocs == 0);
     assert(mock_mutex_depth == 0);
@@ -1384,6 +1467,36 @@ def _write_mock_headers(inc_dir: Path) -> None:
     linux_dir.mkdir(parents=True)
     headers = {
         "atomic.h": MOCK_ATOMIC_H,
+        "kref.h": (
+            "#ifndef _MOCK_LINUX_KREF_H\n"
+            "#define _MOCK_LINUX_KREF_H\n"
+            "#include <linux/atomic.h>\n"
+            "struct kref { atomic_t refcount; };\n"
+            "static inline void kref_init(struct kref *k) { atomic_set(&k->refcount, 1); }\n"
+            "static inline void kref_get(struct kref *k) { atomic_inc(&k->refcount); }\n"
+            "static inline int kref_put(struct kref *k, void (*rel)(struct kref *))\n"
+            "{ if (atomic_dec_and_test(&k->refcount)) { rel(k); return 1; } return 0; }\n"
+            "#endif\n"
+        ),
+        "completion.h": (
+            "#ifndef _MOCK_LINUX_COMPLETION_H\n"
+            "#define _MOCK_LINUX_COMPLETION_H\n"
+            "#include <linux/types.h>\n"
+            "struct completion { unsigned int done; };\n"
+            "static inline void init_completion(struct completion *x) { x->done = 0; }\n"
+            "static inline void complete(struct completion *x) { x->done++; }\n"
+            "static inline void complete_all(struct completion *x) { x->done = ~0U; }\n"
+            "static inline unsigned long wait_for_completion_timeout(struct completion *x, unsigned long t)\n"
+            "{ (void)t; return x->done ? 1UL : 0UL; }\n"
+            "#endif\n"
+        ),
+        "mm_types.h": (
+            "#ifndef _MOCK_LINUX_MM_TYPES_H\n"
+            "#define _MOCK_LINUX_MM_TYPES_H\n"
+            "#include <linux/types.h>\n"
+            "struct mm_struct { int dummy; };\n"
+            "#endif\n"
+        ),
         "dma-buf.h": MOCK_DMA_BUF_H,
         "dma-mapping.h": MOCK_DMA_MAPPING_H,
         "dma-resv.h": MOCK_DMA_RESV_H,
@@ -1397,6 +1510,12 @@ def _write_mock_headers(inc_dir: Path) -> None:
         "pci-p2pdma.h": MOCK_PCI_P2PDMA_H,
         "pci.h": MOCK_PCI_H,
         "pm_runtime.h": MOCK_EMPTY_H,
+        "sched.h": (
+            "#ifndef _MOCK_LINUX_SCHED_H\n"
+            "#define _MOCK_LINUX_SCHED_H\n"
+            "#include <linux/types.h>\n"
+            "#endif\n"
+        ),
         "scatterlist.h": MOCK_SCATTERLIST_H,
         "slab.h": MOCK_SLAB_H,
         "spinlock.h": MOCK_SPINLOCK_H,
@@ -1434,6 +1553,7 @@ class DmabufP2pHostTests(unittest.TestCase):
                 "-Wstrict-prototypes",
                 "-Wno-unused-parameter",
                 "-DCONFIG_PCI_P2PDMA=1",
+                "-DNV_RS_GPL_DMABUF=1",
                 "-DNV_RS_HAVE_DMABUF_ATTACH_REVOCABLE=1",
                 "-DNV_RS_HAVE_DMABUF_INVALIDATE_MAPPINGS=1",
                 "-DNV_RS_HAVE_DMA_RESV_USAGE=1",
@@ -1449,6 +1569,45 @@ class DmabufP2pHostTests(unittest.TestCase):
             subprocess.run(cmd, check=True, timeout=SUBPROCESS_TIMEOUT)
             res = subprocess.run([str(binary)], check=True, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
             self.assertEqual(res.stdout.strip(), "OK")
+
+    def test_dmabuf_p2p_default_backend_compiles(self) -> None:
+        # Without NV_RS_GPL_DMABUF the Linux dma-buf backend is replaced by -EOPNOTSUPP stubs.
+        # Compile only: the stubs must build with the same mocks and -Werror.
+        compiler = shutil.which("cc")
+        if not compiler:
+            self.skipTest("requires cc")
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            inc_dir = td / "include"
+            _write_mock_headers(inc_dir)
+            obj = td / "dmabuf_p2p_default.o"
+            cmd = [
+                compiler,
+                "-std=gnu11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wmissing-prototypes",
+                "-Wstrict-prototypes",
+                "-Wno-unused-parameter",
+                "-DCONFIG_PCI_P2PDMA=1",
+                "-I",
+                str(inc_dir),
+                "-I",
+                str(NVIDIA_DIR),
+                "-c",
+                str(DMABUF_C),
+                "-o",
+                str(obj),
+            ]
+            subprocess.run(cmd, check=True, timeout=SUBPROCESS_TIMEOUT)
+            # The stubs return -EOPNOTSUPP without any dma-buf call: no dma_buf_* symbol may be left undefined.
+            nm = shutil.which("nm")
+            if nm:
+                undefined = subprocess.run([nm, "-u", str(obj)], capture_output=True, text=True,
+                                           check=True, timeout=SUBPROCESS_TIMEOUT).stdout
+                self.assertNotIn("dma_buf_", undefined)
 
 
 if __name__ == "__main__":

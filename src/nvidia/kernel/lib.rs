@@ -17,8 +17,16 @@ mod codegen_audit;
 mod device_software;
 #[cfg(not(nv_rs_edu_guest))]
 mod devinit_bringup;
+#[allow(dead_code)]
+mod gp104_bar1_dynamic;
 #[cfg(not(nv_rs_edu_guest))]
 mod gp104_pmu_i2c;
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
+mod gp104_video;
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
+mod gp104_video_fw;
 #[allow(dead_code)]
 mod dma;
 #[cfg(not(nv_rs_edu_guest))]
@@ -56,6 +64,8 @@ mod firmware_pack;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x;
 #[cfg(not(nv_rs_edu_guest))]
+mod ga10x_bar2;
+#[cfg(not(nv_rs_edu_guest))]
 mod ga10x_events;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x_gsp;
@@ -80,7 +90,11 @@ mod gr_bringup;
 mod gsp_bringup;
 mod gsp_quarantine;
 #[cfg(not(nv_rs_edu_guest))]
+mod gsp_retire;
+#[cfg(not(nv_rs_edu_guest))]
 mod gsp_route;
+#[cfg(not(nv_rs_edu_guest))]
+mod gv100_objbus_load;
 #[allow(dead_code)]
 mod gv11b_platform;
 #[allow(dead_code)]
@@ -173,10 +187,12 @@ use protocol::{Device, File};
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     #[cfg(target_arch = "x86_64")]
+    // SAFETY: `ud2` is a defined trap instruction in kernel panic context and never returns.
     unsafe {
         core::arch::asm!("ud2", options(noreturn, nostack))
     }
     #[cfg(target_arch = "aarch64")]
+    // SAFETY: `brk #0` is a defined trap instruction in kernel panic context and never returns.
     unsafe {
         core::arch::asm!("brk #0", options(noreturn, nostack))
     }
@@ -210,6 +226,8 @@ fn valid<T>(p: *mut T) -> bool {
 // user pointer is dereferenced in the Rust layer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_device_init(p: *mut Device) -> i32 {
+    // SAFETY: Caller supplies exclusively owned, `size_of::<Device>()`-byte storage; `valid(p)`
+    // checks non-null and alignment before writing zero bytes across `Device`.
     unsafe {
         if !valid(p) {
             return -22;
@@ -224,6 +242,9 @@ pub unsafe extern "C" fn nv_rs_device_init(p: *mut Device) -> i32 {
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_file_open(d: *mut Device, f: *mut File) -> i32 {
+    // SAFETY: C (`nv_rs_open`) holds `nv_rs_device_lock` for initialized `d` and passes freshly
+    // allocated, not-yet-published `File` storage `f` (`context->state`), giving exclusive access
+    // to both; `valid(d)` and `valid(f)` check non-null and alignment.
     unsafe {
         if !valid(d) || !valid(f) {
             return -22;
@@ -246,6 +267,8 @@ pub unsafe extern "C" fn nv_rs_file_open(d: *mut Device, f: *mut File) -> i32 {
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_file_close(d: *mut Device, f: *mut File) -> i32 {
+    // SAFETY: C holds the device/file mutexes and provides initialized, exclusively owned `Device`
+    // and `File` pointers; `valid(d)` and `valid(f)` check non-null and alignment.
     unsafe {
         if !valid(d) || !valid(f) {
             return -22;
@@ -261,6 +284,8 @@ pub unsafe extern "C" fn nv_rs_ioctl(
     data: *mut u8,
     length: usize,
 ) -> i32 {
+    // SAFETY: C holds the device/file mutexes and provides initialized `d`/`f` plus a writable
+    // kernel buffer `data[..length]`; pointer null/alignment and `length <= OUTER_MAX` are checked.
     unsafe {
         if !valid(d) || !valid(f) || data.is_null() || length > protocol::OUTER_MAX {
             return -22;
@@ -299,6 +324,8 @@ pub unsafe extern "C" fn nv_rs_nested_plan(
     pointer: *mut u64,
     size: *mut usize,
 ) -> i32 {
+    // SAFETY: C provides readable `data[..length]` and writable out-pointers `pointer`/`size`;
+    // null/alignment and `length <= OUTER_MAX` are checked before access.
     unsafe {
         if data.is_null() || !valid(pointer) || !valid(size) || length > protocol::OUTER_MAX {
             return -22;
@@ -323,6 +350,9 @@ pub unsafe extern "C" fn nv_rs_rm_ioctl(
     nested: *mut u8,
     nested_length: usize,
 ) -> i32 {
+    // SAFETY: C holds device/file mutexes and provides initialized `d`/`f` plus disjoint writable
+    // kernel buffers `data[..length]` and (when `nested_length > 0`) `nested[..nested_length]`;
+    // null, alignment, and length bounds are checked before creating references.
     unsafe {
         if !valid(d)
             || !valid(f)
@@ -356,6 +386,8 @@ pub unsafe extern "C" fn nv_rs_rm_preflight(
     data: *mut u8,
     length: usize,
 ) -> i32 {
+    // SAFETY: C holds device/file mutexes and provides initialized `d`/`f` plus writable
+    // `data[..length]`; null, alignment, and `length <= OUTER_MAX` are checked before access.
     unsafe {
         if !valid(d) || !valid(f) || data.is_null() || length > protocol::OUTER_MAX {
             return -22;
@@ -370,6 +402,8 @@ pub unsafe extern "C" fn nv_rs_nested_copy_error(
     length: usize,
     output: bool,
 ) -> i32 {
+    // SAFETY: C provides a writable kernel buffer `data[..length]`; null and `length <= OUTER_MAX`
+    // are checked before constructing the mutable slice.
     unsafe {
         if data.is_null() || length > protocol::OUTER_MAX {
             return -22;
@@ -399,6 +433,19 @@ pub extern "C" fn nv_rs_pci_admitted(
     nv_rs_core::hardware::claim_allowed(device, inventory, named)
 }
 
+/// Returns whether the user opted in via `experimental_kepler=1` (default: `false`).
+/// Used to keep upcoming Kepler runtime and standalone `nvidia_rs_kepler_drm.ko`
+/// display wiring fail-closed (`-EOPNOTSUPP`) by default.
+#[allow(dead_code)]
+pub(crate) fn experimental_kepler_enabled() -> bool {
+    unsafe extern "C" {
+        fn nv_rs_experimental_kepler() -> bool;
+    }
+    // SAFETY: gpu_owner.c defines this with the same signature; it takes no arguments and
+    // only returns a module parameter that is fixed at load.
+    unsafe { nv_rs_experimental_kepler() }
+}
+
 /// CPU manager startup precedes PCI registration; shutdown follows all owner
 /// queues. Failed shutdown retains its resources and must prevent module unload.
 #[unsafe(no_mangle)]
@@ -425,6 +472,8 @@ pub extern "C" fn nv_rs_software_manager_shutdown() -> i32 {
 /// is held by the parent RM procedure. This constructs CPU state only.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_software_prepare(storage: *mut gpu::KernelGpu) -> i32 {
+    // SAFETY: Caller owns a live managed `KernelGpu` storage slot; `acquire_pinned` validates
+    // and pins the storage before constructing CPU-only adapter state.
     unsafe {
         let lease = match gpu::GpuLease::acquire_pinned(storage) {
             Ok(lease) => lease,
@@ -448,7 +497,7 @@ pub unsafe extern "C" fn nv_rs_gpu_software_prepare(storage: *mut gpu::KernelGpu
     }
 }
 
-/// Polls live telemetry for `/sys/class/hwmon` on an active GA10x+ (GSP-RM) or GP102 GPU.
+/// Polls live telemetry for `/sys/class/hwmon` on an active GA10x+ (GSP-RM) or GP100/GP102 GPU.
 ///
 /// # Safety
 /// - If `out` is non-null, it must be valid, properly aligned, initialized, and exclusively
@@ -497,8 +546,40 @@ pub extern "C" fn nv_rs_ga10x_hwmon_session(gpu_id: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_nvpcf_event() {
     #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: Caller holds `nv_rs_rmapi_node_lock` per the C FFI contract above.
     unsafe {
         rmapi_node::ga10x_nvpcf_event();
+    }
+}
+
+/// Reads the GSP-RM LibOS log stream of a GA10x+ GPU for debugfs (`gsp_log_adapter.c`).
+/// After GSP-RM teardown the retained host mirrors are served until the GPU is removed or a new boot is attempted.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_gsp_log_read(gpu_id: u32, off: u64, dst: *mut u8, len: usize, layout: *mut u32) -> isize {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::gsp_log_read(gpu_id, off, dst, len, layout)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, off, dst, len, layout);
+        -19
+    }
+}
+
+/// Ends the GPU work of every program on `gpu_id` without a reset (`ga10x_objects::end_clients`): 0, or an errno when some
+/// may go on. Caller must be inside the entry gate and hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_end_programs(gpu_id: u32) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        gsp_route::end_programs(gpu_id).map_or_else(|e| e, |_| 0)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        -19
     }
 }
 

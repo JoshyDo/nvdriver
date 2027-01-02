@@ -1,6 +1,8 @@
 //! GSP-RM saves itself to system memory for a sleep and goes on from there: with the 580 GSP ABI on GPUs that boot
-//! through FSP and on Turing, with the 615 one on GA10x and AD10x. On all but the FSP ones Booter saves WPR2 and loads
-//! it again (`kgspTeardown_TU102`, `kgspBootstrap_TU102`: the HALs of Turing to Ada, 615.71.09 `g_kernel_gsp_nvoc.c`).
+//! through FSP and on Turing, with the 615 one (620 has the same) on Turing, GA10x and AD10x. On Turing, 615 and 620
+//! need #1818, which boots them there; without it this is not reached. On all but the FSP ones Booter saves WPR2 and
+//! loads it again (`kgspTeardown_TU102`, `kgspBootstrap_TU102`: the HALs of Turing to Ada, 615.71.09
+//! `g_kernel_gsp_nvoc.c`).
 //! The formats are in `nv_rs_core::gpu::gsp_sleep`.
 use super::*;
 use nv_rs_core::gpu::gsp_sleep;
@@ -71,7 +73,7 @@ impl Ga10xGsp {
     fn saves_itself(&self) -> bool {
         use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::{Ad10x, Ga10x};
         if self.gmc {
-            return matches!(self.fw_family, Ga10x | Ad10x);
+            return self.turing() || matches!(self.fw_family, Ga10x | Ad10x);
         }
         (self.turing() || fsp::boots_through_cot(self.fw_family)) && !fw::is_zero_fb_family(self.fw_family)
     }
@@ -409,7 +411,8 @@ mod tests {
             (false, Family::Ga10x, false, false),
             (false, Family::Ad10x, false, false),
             (false, Family::Gb20x, true, true),
-            (true, Family::Tu10x, false, false),
+            (true, Family::Tu10x, true, false),
+            (true, Family::Tu11x, true, false),
             (true, Family::Ga10x, true, false),
             (true, Family::Ad10x, true, true),
             (true, Family::Gb20x, false, false),
@@ -443,6 +446,27 @@ mod tests {
             gsp.fw_family = Family::Gb20x;
             gsp.wr(progress, 0);
             assert_eq!(gsp.wait_gfw_boot_and_set_time(), Ok(()));
+        });
+    }
+
+    /// A GPU that comes out of D3cold has no memory size before its own boot is over: that is no size of 0.
+    #[test]
+    fn the_memory_size_is_read_after_the_gpu_boot() {
+        with_test_gmc_pci(&[], |gsp| {
+            for (family, reg, value, mb) in [
+                (Family::Ga10x, 0x11_83a4, 0x4000, 0x4000),
+                (Family::Tu10x, 0x10_0ce0, 0x8a, 0x2000),
+            ] {
+                gsp.fw_family = family;
+                let [cpuctl, plm, progress, ..] = fw::gsp_after_reset_regs(family).unwrap();
+                for (reg, value) in [(cpuctl, 0x10), (plm, 1), (progress, 1), (reg, 0)] {
+                    gsp.wr(reg, value);
+                }
+                assert_eq!(gsp.read_fb_mb(), Err(ETIMEDOUT), "{family:?}");
+                gsp.wr(progress, 0xff);
+                gsp.wr(reg, value);
+                assert_eq!(gsp.read_fb_mb(), Ok(mb), "{family:?}");
+            }
         });
     }
 
@@ -492,12 +516,17 @@ mod tests {
         fw::wr32(&mut halted, 8, length).unwrap();
         for records in [
             [(NVDM_TYPE_GMCAPI, &done[..]), (NVDM_TYPE_GMCAPI, &refused[..])],
+            [(NVDM_TYPE_GMCAPI, &refused[..]), (NVDM_TYPE_GMCAPI, &done[..])],
             [(NVDM_TYPE_GMCAPI, &done[..]), (NVDM_TYPE_RM_RPC, &halted[..])],
             [(NVDM_TYPE_RM_RPC, &halted[..]), (NVDM_TYPE_GMCAPI, &done[..])],
         ] {
-            with_test_gmc_pci(&records, |gsp| assert_eq!(gsp.wait_resume_done_gmc(), Err(ENODEV)));
+            with_test_gmc_pci(&records, |gsp| {
+                gsp.strict = true;
+                assert_eq!(gsp.wait_resume_done_gmc(), Err(ENODEV));
+            });
             // a deadline that has passed ends a round after one record, with the other one still queued
             with_test_gmc_pci(&records, |gsp| {
+                gsp.strict = true;
                 let first = gsp.resume_done_gmc(0);
                 assert_ne!(first, Ok(true));
                 if first == Ok(false) {
@@ -505,6 +534,27 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn failed_falcon_command_stops_default_transport() {
+        with_test_gmc_pci(&[], |gsp| {
+            assert!(!gsp.strict);
+            assert_eq!(gsp.gmc_falcon_result(b"done\0", Err(super::super::NV_ERR_TIMEOUT)), Err(ENODEV));
+            assert!(!gsp.running);
+        });
+    }
+
+    /// GSP-RM that waits for a refused falcon request shows the mailbox bit of a suspend: Booter must not save it.
+    #[test]
+    fn a_615_suspend_is_not_confirmed_after_a_refused_falcon_request() {
+        use nv_rs_core::gpu::gsp_rpc::{gmcapi_cmd::EXEC_HS_BINARY, NVDM_TYPE_GMCAPI};
+        with_test_gmc_pci(&[(NVDM_TYPE_GMCAPI, &gmc_event(EXEC_HS_BINARY))], |gsp| {
+            gsp.fwr(GSP, 0x040, 0x8000_0000);
+            assert!(!gsp.suspend_gmc(0));
+            assert!(!gsp.running);
+            assert_eq!(gsp.send_gmc(nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_RM_RPC, 0), Err(ENODEV));
+        });
     }
 
     /// #3594 review (randomchaos7800-hub): a GPU that is lost after `GSP_SUSPEND` was sent has not suspended, whatever
